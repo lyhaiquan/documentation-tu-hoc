@@ -443,6 +443,7 @@ if(firstOpen)firstOpen.open=true;
 if(location.hash){var h=document.getElementById(location.hash.slice(1));if(h){var ww=h.closest("details.wk");if(ww)ww.open=true;}}
 })();
 </script>
+<script src="vi-links.js"></script>
 </body>
 </html>
 '''
