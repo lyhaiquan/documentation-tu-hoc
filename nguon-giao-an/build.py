@@ -361,7 +361,7 @@ __WEEKS__
 
 <h2>Nếu trễ lịch thì cắt ở đâu</h2>
 <div class="box">
-<p>Không cắt các nền: LIN, SYS, KER-01…KER-17, KER-22…KER-23, NET-01…NET-15, NET-19…NET-23, DBS-01…DBS-10, DIS-04…DIS-14, AIS-01…AIS-09. Khi buộc phải cắt, theo thứ tự: bài tham khảo Docker (CON-05, CON-10) → NET-16…NET-18 (HTTP) → KER-18 (thời gian) và KER-21 (đĩa cứng) → AIS-24 và AIS-25 → DBS-17…DBS-19 (một phần truy vấn) → DIS-15 và DIS-17. Không cắt các ngày tổng kết cuối môn (có bài làm ghép nhiều môn).</p>
+<p>Không cắt các nền: LIN, SYS, KER-01…KER-12, KER-14…KER-18, NET-01…NET-15, NET-19…NET-23, DBS-01…DBS-10, DIS-04…DIS-14, AIS-01…AIS-09. Khi buộc phải cắt, theo thứ tự: bài tham khảo Docker (CON-05, CON-10) → NET-16…NET-18 (HTTP) → KER-13 (thời gian) và KER-20 (VFS và lớp block) → AIS-24 và AIS-25 → DBS-17…DBS-19 (một phần truy vấn) → DIS-15 và DIS-17. Không cắt các ngày tổng kết cuối môn (có bài làm ghép nhiều môn).</p>
 </div>
 
 <p class="foot">Dữ liệu và trang kiểm tự động từ mục lục PDF; chưa chạy lab trên máy bạn. Khi sách và máy khác nhau, lấy máy làm chuẩn rồi ghi lại sự khác biệt vào sổ ghi (đó cũng là kiến thức).</p>

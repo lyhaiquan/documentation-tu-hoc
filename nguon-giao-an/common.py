@@ -59,19 +59,24 @@ ALLOC = []
 def _w(n, A, a, B, b):
     for _ in range(n):
         ALLOC.append((A, a, B, b))
-_w(4, 'LIN', 3, 'GOL', 3)
-_w(2, 'SYS', 3, 'GOL', 3)
-_w(1, 'SYS', 5, 'GOL', 1)
-_w(4, 'SYS', 3, 'NET', 3)
-_w(3, 'KER', 3, 'NET', 3)
-_w(1, 'KER', 2, 'NET', 4)
-_w(4, 'KER', 3, 'CON', 3)
-_w(1, 'KER', 3, 'K8S', 3)
-_w(1, 'KER', 1, 'K8S', 5)
+def _seq(*codes):
+    ALLOC.append(('SEQ', list(codes)))
+
+
+# LIN 5 và KER 22 ngày (đã rút gọn cho người có nền); tổng 185 ngày, 31 tuần
+_w(1, 'LIN', 3, 'GOL', 3)
+_w(1, 'LIN', 2, 'GOL', 4)
+_w(4, 'SYS', 3, 'GOL', 3)
+_w(3, 'SYS', 3, 'NET', 3)
+_w(1, 'SYS', 2, 'NET', 4)
+_w(4, 'KER', 3, 'NET', 3)
+_w(3, 'KER', 3, 'CON', 3)
+_seq('KER', 'CON', 'CON', 'CON', 'K8S', 'K8S')
+_w(2, 'K8S', 3, 'DBS', 3)
 _w(1, 'K8S', 4, 'DBS', 2)
-_w(5, 'DBS', 3, 'DIS', 3)
-_w(1, 'DBS', 5, 'DIS', 1)
-_w(1, 'DIS', 3, 'AIS', 3)
+_w(4, 'DBS', 3, 'DIS', 3)
+_w(1, 'DBS', 2, 'DIS', 4)
+_seq('DIS', 'DIS', 'DIS', 'AIS', 'AIS', 'AIS')
 _w(3, 'AIS', 6, None, 0)
 _w(1, 'AIS', 5, None, 0)
 
@@ -95,8 +100,12 @@ def schedule(days):
     """Trả danh sách tuần: mỗi tuần là list các (code, idx) theo thứ tự thứ 2..thứ 7."""
     ptr = {c: 0 for c in SUBJECTS}
     weeks = []
-    for (A, a, B, b) in ALLOC:
-        seq = interleave(A, a, B, b) if B else [A] * a
+    for ent in ALLOC:
+        if ent[0] == 'SEQ':
+            seq = ent[1]
+        else:
+            A, a, B, b = ent
+            seq = interleave(A, a, B, b) if B else [A] * a
         wk = []
         for c in seq:
             wk.append((c, ptr[c]))

@@ -75,8 +75,8 @@ PRE = {
     'NET': [('LIN', L(days['LIN']))],
     'CON': [('NET', L(days['NET'])), ('SYS', L(days['SYS']))],
     'K8S': [('CON', L(days['CON'])), ('GOL', L(days['GOL'])), ('NET', L(days['NET']))],
-    'DBS': [('SYS', L(days['SYS'])), ('GOL', L(days['GOL'])), ('KER', 23)],
-    'DIS': [('GOL', L(days['GOL'])), ('NET', L(days['NET'])), ('KER', 23)],
+    'DBS': [('SYS', L(days['SYS'])), ('GOL', L(days['GOL'])), ('KER', 18)],
+    'DIS': [('GOL', L(days['GOL'])), ('NET', L(days['NET'])), ('KER', 18)],
     'AIS': [('KER', L(days['KER'])), ('NET', L(days['NET']))],
 }
 for c, lst in PRE.items():

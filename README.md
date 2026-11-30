@@ -8,7 +8,7 @@ Mọi thứ nằm ở cấp ngoài cùng: các trang HTML mở thẳng bằng tr
 
 | Tệp | Nội dung |
 |---|---|
-| [giao-an-theo-mon.html](giao-an-theo-mon.html) | **Giáo án chính**: 197 ngày, 10 môn, 33 tuần; mỗi ngày ghi sách, chương, trang, bài thực hành |
+| [giao-an-theo-mon.html](giao-an-theo-mon.html) | **Giáo án chính**: 185 ngày, 10 môn, 31 tuần; mỗi ngày ghi sách, chương, trang, bài thực hành |
 | [lo-trinh-tong-52-tuan.html](lo-trinh-tong-52-tuan.html) | Lộ trình tổng 52 tuần |
 | [lo-trinh-c.html](lo-trinh-c.html) | 55 đơn vị lập trình C |
 | [lo-trinh-aws.html](lo-trinh-aws.html) | Lộ trình AWS |

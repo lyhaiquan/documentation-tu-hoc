@@ -122,7 +122,7 @@ Mọi thứ nằm ở cấp ngoài cùng: các trang HTML mở thẳng bằng tr
 
 | Tệp | Nội dung |
 |---|---|
-| [giao-an-theo-mon.html](giao-an-theo-mon.html) | **Giáo án chính**: 197 ngày, 10 môn, 33 tuần; mỗi ngày ghi sách, chương, trang, bài thực hành |
+| [giao-an-theo-mon.html](giao-an-theo-mon.html) | **Giáo án chính**: {ND} ngày, {NS} môn, {NW} tuần; mỗi ngày ghi sách, chương, trang, bài thực hành |
 | [lo-trinh-tong-52-tuan.html](lo-trinh-tong-52-tuan.html) | Lộ trình tổng 52 tuần |
 | [lo-trinh-c.html](lo-trinh-c.html) | 55 đơn vị lập trình C |
 | [lo-trinh-aws.html](lo-trinh-aws.html) | Lộ trình AWS |
@@ -150,6 +150,8 @@ Mọi thứ nằm ở cấp ngoài cùng: các trang HTML mở thẳng bằng tr
 - Bản trên máy tác giả giữ bố cục theo chủ đề (`Go/`, `Kubernetes/`...); repo này là bản phẳng sinh bằng `nguon-giao-an/export_repo.py`.
 - Tiến độ học lưu trong trình duyệt (localStorage), không nằm trong repo.
 ''' % n_pdf
+_w, _ = common.schedule(days)
+readme = readme.replace('{ND}', str(sum(len(v) for v in days.values()))).replace('{NS}', str(len(common.SUBJECTS))).replace('{NW}', str(len(_w)))
 open(DST + '/README.md', 'w', encoding='utf-8').write(readme)
 open(DST + '/.gitignore', 'w', encoding='utf-8').write('*.zip\n*.epub\n*.docx\n__pycache__/\n')
 shutil.copy2(os.path.abspath(__file__), DST + '/nguon-giao-an/export_repo.py')
