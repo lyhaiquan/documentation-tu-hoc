@@ -5,7 +5,16 @@
 (function () {
   "use strict";
   var VI = {
-    "CSAPP_2016.pdf": { mono: "sach/CSAPP_2016.vi.mono.pdf", dual: "sach/CSAPP_2016.vi.dual.pdf" }
+    "CSAPP_2016.pdf": { mono: "sach/CSAPP_2016.vi.mono.pdf", dual: "sach/CSAPP_2016.vi.dual.pdf" },
+    "Distributed Systems Principles and Paradigms 2nd Ed (Tanenbaum, van Steen).pdf": {
+      mono: "sach/Distributed Systems Principles and Paradigms 2nd Ed (Tanenbaum, van Steen).vi.mono.pdf",
+      dual: "sach/Distributed Systems Principles and Paradigms 2nd Ed (Tanenbaum, van Steen).vi.dual.pdf" },
+    "Database Internals - A Deep Dive (Alex Petrov).pdf": {
+      mono: "sach/Database Internals - A Deep Dive (Alex Petrov).vi.mono.pdf",
+      dual: "sach/Database Internals - A Deep Dive (Alex Petrov).vi.dual.pdf" },
+    "PostgreSQL 14 Internals (Egor Rogov).pdf": {
+      mono: "sach/PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf",
+      dual: "sach/PostgreSQL 14 Internals (Egor Rogov).vi.dual.pdf" }
   };
 
   var css = document.createElement("style");
