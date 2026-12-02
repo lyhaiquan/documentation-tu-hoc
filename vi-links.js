@@ -21,7 +21,10 @@
     // Chỉ dịch trang 1-526 (chương 1-24); giáo án không link quá trang 499
     "Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.pdf": {
       mono: "sach/Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.vi.mono.pdf",
-      dual: "sach/Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.vi.dual.pdf" }
+      dual: "sach/Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.vi.dual.pdf" },
+    "Linux Kernel Development 3rd Ed (Robert Love).pdf": {
+      mono: "sach/Linux Kernel Development 3rd Ed (Robert Love).vi.mono.pdf",
+      dual: "sach/Linux Kernel Development 3rd Ed (Robert Love).vi.dual.pdf" }
   };
 
   var css = document.createElement("style");
