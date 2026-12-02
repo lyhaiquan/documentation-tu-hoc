@@ -14,7 +14,14 @@
       dual: "sach/Database Internals - A Deep Dive (Alex Petrov).vi.dual.pdf" },
     "PostgreSQL 14 Internals (Egor Rogov).pdf": {
       mono: "sach/PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf",
-      dual: "sach/PostgreSQL 14 Internals (Egor Rogov).vi.dual.pdf" }
+      dual: "sach/PostgreSQL 14 Internals (Egor Rogov).vi.dual.pdf" },
+    "High Performance Browser Networking (Ilya Grigorik).pdf": {
+      mono: "sach/High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf",
+      dual: "sach/High Performance Browser Networking (Ilya Grigorik).vi.dual.pdf" },
+    // Chỉ dịch trang 1-526 (chương 1-24); giáo án không link quá trang 499
+    "Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.pdf": {
+      mono: "sach/Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.vi.mono.pdf",
+      dual: "sach/Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.vi.dual.pdf" }
   };
 
   var css = document.createElement("style");
