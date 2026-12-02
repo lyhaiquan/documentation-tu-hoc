@@ -24,7 +24,10 @@
       dual: "sach/Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.vi.dual.pdf" },
     "Linux Kernel Development 3rd Ed (Robert Love).pdf": {
       mono: "sach/Linux Kernel Development 3rd Ed (Robert Love).vi.mono.pdf",
-      dual: "sach/Linux Kernel Development 3rd Ed (Robert Love).vi.dual.pdf" }
+      dual: "sach/Linux Kernel Development 3rd Ed (Robert Love).vi.dual.pdf" },
+    "The Linux Programming Interface (Kerrisk).pdf": {
+      mono: "sach/The Linux Programming Interface (Kerrisk).vi.mono.pdf",
+      dual: "sach/The Linux Programming Interface (Kerrisk).vi.dual.pdf" }
   };
 
   var css = document.createElement("style");
