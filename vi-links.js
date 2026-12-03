@@ -27,7 +27,10 @@
       dual: "sach/Linux Kernel Development 3rd Ed (Robert Love).vi.dual.pdf" },
     "The Linux Programming Interface (Kerrisk).pdf": {
       mono: "sach/The Linux Programming Interface (Kerrisk).vi.mono.pdf",
-      dual: "sach/The Linux Programming Interface (Kerrisk).vi.dual.pdf" }
+      dual: "sach/The Linux Programming Interface (Kerrisk).vi.dual.pdf" },
+    "Container Security 2nd Ed (Liz Rice).pdf": {
+      mono: "sach/Container Security 2nd Ed (Liz Rice).vi.mono.pdf",
+      dual: "sach/Container Security 2nd Ed (Liz Rice).vi.dual.pdf" }
   };
 
   var css = document.createElement("style");
