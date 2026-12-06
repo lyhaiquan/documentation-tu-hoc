@@ -30,7 +30,13 @@
       dual: "sach/The Linux Programming Interface (Kerrisk).vi.dual.pdf" },
     "Container Security 2nd Ed (Liz Rice).pdf": {
       mono: "sach/Container Security 2nd Ed (Liz Rice).vi.mono.pdf",
-      dual: "sach/Container Security 2nd Ed (Liz Rice).vi.dual.pdf" }
+      dual: "sach/Container Security 2nd Ed (Liz Rice).vi.dual.pdf" },
+    "Operating Systems - Three Easy Pieces.pdf": {
+      mono: "sach/Operating Systems - Three Easy Pieces.vi.mono.pdf",
+      dual: "sach/Operating Systems - Three Easy Pieces.vi.dual.pdf" },
+    "Understanding AI Infra v1.0 EN (Bojie Li).pdf": {
+      mono: "sach/Understanding AI Infra v1.0 EN (Bojie Li).vi.mono.pdf",
+      dual: "sach/Understanding AI Infra v1.0 EN (Bojie Li).vi.dual.pdf" }
   };
 
   var css = document.createElement("style");
