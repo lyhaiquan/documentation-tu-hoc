@@ -36,7 +36,10 @@
       dual: "sach/Operating Systems - Three Easy Pieces.vi.dual.pdf" },
     "Understanding AI Infra v1.0 EN (Bojie Li).pdf": {
       mono: "sach/Understanding AI Infra v1.0 EN (Bojie Li).vi.mono.pdf",
-      dual: "sach/Understanding AI Infra v1.0 EN (Bojie Li).vi.dual.pdf" }
+      dual: "sach/Understanding AI Infra v1.0 EN (Bojie Li).vi.dual.pdf" },
+    "Docker Deep Dive 2020 Ed (Nigel Poulton).pdf": {
+      mono: "sach/Docker Deep Dive 2020 Ed (Nigel Poulton).vi.mono.pdf",
+      dual: "sach/Docker Deep Dive 2020 Ed (Nigel Poulton).vi.dual.pdf" }
   };
 
   var css = document.createElement("style");
