@@ -39,7 +39,13 @@
       dual: "sach/Understanding AI Infra v1.0 EN (Bojie Li).vi.dual.pdf" },
     "Docker Deep Dive 2020 Ed (Nigel Poulton).pdf": {
       mono: "sach/Docker Deep Dive 2020 Ed (Nigel Poulton).vi.mono.pdf",
-      dual: "sach/Docker Deep Dive 2020 Ed (Nigel Poulton).vi.dual.pdf" }
+      dual: "sach/Docker Deep Dive 2020 Ed (Nigel Poulton).vi.dual.pdf" },
+    "Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf": {
+      mono: "sach/Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.mono.pdf",
+      dual: "sach/Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.dual.pdf" },
+    "Learning Go 2nd Ed (Jon Bodner).pdf": {
+      mono: "sach/Learning Go 2nd Ed (Jon Bodner).vi.mono.pdf",
+      dual: "sach/Learning Go 2nd Ed (Jon Bodner).vi.dual.pdf" }
   };
 
   var css = document.createElement("style");
