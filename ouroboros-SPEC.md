@@ -289,6 +289,124 @@ Mở rộng, không viết lại.
 
 ---
 
+## Lớp dịch vụ — `ouro-cloud` (thêm 13/12/2026)
+
+> Phần này **thêm vào** kế hoạch gốc, không thay phase nào ở trên.
+> Nền (Phase 0–7) giống như tự viết etcd, runc và Kubernetes. Muốn thành một
+> **đám mây cho người khác thuê**, cần thêm một lớp dịch vụ ở trên. Lớp này mới là
+> microservice, và là BTL chung cho ba môn HK2 2026–2027: Kiến trúc và thiết kế
+> phần mềm (INT1427), Phát triển phần mềm hướng dịch vụ (INT1448), Đảm bảo chất
+> lượng phần mềm (INT1416).
+
+### Vị trí trong hệ thống
+
+```
+  Người dùng ── ouroctl / web console
+        │
+ ┌──────▼─────────── LỚP DỊCH VỤ ouro-cloud (microservice) ──────────┐
+ │ Gateway · IAM/tenant · Compute API · Object API · Billing · Quota  │
+ │ mỗi service: DB riêng, gọi nhau qua gRPC / sự kiện                  │
+ └──────┬─────────────────────────────────────────────────────────────┘
+        │ chỉ gọi qua interface, không biết bên dưới là gì
+ ┌──────▼─────────── NỀN (Phase 1–7) ──────────────────────────────────┐
+ │ ouro-ctl · ouro-run · ouro-dist · ouro-net · ouro-store · ouro-scope│
+ └─────────────────────────────────────────────────────────────────────┘
+```
+
+🐍 Con rắn vẫn cắn đuôi: các service cho thuê cũng chạy thành container do
+`ouro-ctl` đặt xuống, và lưu trạng thái vào `ouro-store`.
+
+### Sáu service
+
+| Service | Trách nhiệm | API chính | Sự kiện phát ra | DB riêng |
+|---|---|---|---|---|
+| **Gateway** | Cửa vào duy nhất: xác thực token, rate limit (token bucket), định tuyến, gắn request ID | chuyển tiếp `/v1/*` | — | không có |
+| **IAM / tenant** | Tài khoản, project (tenant), khóa API, vai trò admin/member | `POST /v1/signup`, `/v1/login`, `/v1/projects`, `/v1/keys` | `ProjectCreated`, `KeyRevoked` | tài khoản, project, khóa |
+| **Compute API** | Thuê container: nhận yêu cầu, điều phối Saga tạo/xóa, báo trạng thái | `POST /v1/instances`, `GET /v1/instances/{id}`, `DELETE ...` | `InstanceRequested`, `InstanceStarted`, `InstanceFailed`, `InstanceStopped` | instance, outbox |
+| **Object API** | Bucket và object kiểu S3 thu nhỏ | `PUT/GET/DELETE /v1/buckets/{b}/objects/{k}` | `ObjectStored`, `ObjectDeleted` | metadata object |
+| **Quota** | Hạn mức từng project (CPU, RAM, số container, GB lưu trữ); giữ chỗ và trả chỗ | gRPC `Reserve`, `Release`, `Get` | `QuotaExceeded` | hạn mức, lượng đang giữ |
+| **Billing** | Nhận usage, định giá, hóa đơn theo tháng | `GET /v1/usage`, `/v1/invoices` | `InvoiceIssued` | usage, hóa đơn |
+
+Luật vàng áp lên lớp này: **service không đọc DB của service khác.** Cần dữ liệu
+thì gọi API hoặc nghe sự kiện.
+
+### Thuê một container là một Saga
+
+```
+1. Compute API  lưu PENDING + dòng outbox trong CÙNG một transaction
+2. Quota        Reserve(cpu, ram)                       ↺ bù: Release
+3. Runtime      tạo container, cấp IP (qua interface)   ↺ bù: xóa container, thu hồi IP
+4. Compute API  RUNNING · Billing bắt đầu đếm usage
+   lỗi hoặc timeout ở bước nào → chạy các bước bù theo thứ tự ngược lại → FAILED
+```
+
+Mọi consumer phải **idempotent** theo `instance_id`, vì một sự kiện có thể tới hai lần.
+
+### Viết trước trên đồ có sẵn, đổi sang nền sau
+
+Theo `PROGRESS.md`, nền chỉ đủ để chở lớp dịch vụ sau Phase 7 (27/02/2028).
+BTL HK2 2026–2027 cần chạy trước đó, nên mỗi chỗ lớp dịch vụ chạm xuống nền
+đi qua một **interface do mình định nghĩa**. Hôm nay cắm đồ có sẵn, khi phase
+tương ứng xong thì cắm đồ tự viết, code service không đổi.
+
+| Interface | Bản BTL (HK2 2026–2027) | Đổi sang | Khi nào |
+|---|---|---|---|
+| `StateStore` (DB của từng service) | PostgreSQL | `ouro-store` + `ouro-dist` | sau Phase 5 |
+| `Runtime` (tạo/xóa container, cấp IP) | Docker Engine API | `ouro-run` | sau Phase 6 |
+| `Deployer` (đặt các service xuống máy) | Docker Compose | `ouroctl apply -f ouro-cloud.yaml` | sau Phase 7 |
+| `EventBus` (Publish, Subscribe) | Kafka | log tự viết trên `ouro-dist` | sau Phase 5 |
+| `BlobBackend` (byte của object) | file trên đĩa local | `ouro-store` | sau Phase 2 |
+| `Metrics`, tracing | Prometheus, OpenTelemetry | `ouro-scope` | dần dần |
+
+Đây không phải đi đường tắt: dùng PostgreSQL trước cho bạn **một bản chuẩn để
+so**. Lúc đổi sang `ouro-store`, chạy cùng bộ test và cùng benchmark trên cả hai.
+
+### Ngôn ngữ (chưa chốt)
+
+Nền giữ nguyên như kế hoạch gốc (C rồi Go). Lớp dịch vụ có hai cách, tối đa hai ngôn ngữ:
+
+- **Toàn bộ Go:** một bộ công cụ, khớp Phase 4–7 và hướng VDT.
+- **Go + Java/Spring Boot:** IAM, Billing, Quota viết Spring Boot nếu nhóm quen Java;
+  Gateway, Compute API, Object API viết Go.
+
+Dù chọn cách nào: hợp đồng chung viết bằng file `.proto` (gRPC) và schema sự kiện,
+đặt trong một thư mục `contracts/` dùng chung; tracing bằng OpenTelemetry để một
+request đi xuyên hai ngôn ngữ vẫn nhìn thấy trọn.
+
+### Mỗi môn chấm phần nào
+
+| Môn | Thể hiện ở đâu |
+|---|---|
+| Kiến trúc và thiết kế phần mềm (INT1427) | Sơ đồ C4, ADR; State (vòng đời instance), Strategy (chọn máy), Adapter (các interface ở trên), Chain of Responsibility (middleware Gateway) |
+| Hướng dịch vụ (INT1448) | Database per service, API Gateway, Saga, Transactional Outbox, idempotent consumer, circuit breaker, hợp đồng OpenAPI/protobuf, versioning `/v1` |
+| Đảm bảo chất lượng (INT1416) | Kiểm thử chuyển trạng thái (vòng đời instance), bảng quyết định (quyền IAM), giá trị biên (quota), load test k6, tiêm lỗi vào Saga |
+
+Mỗi người trong nhóm nhận trọn một hoặc hai service để tự bảo vệ phần cá nhân.
+
+### Xong khi
+
+**Bản BTL (tuần 13 HK2 2026–2027):**
+- [ ] Đăng ký → tạo project → thuê container qua API → container chạy, có IP → upload object → xem hóa đơn, chạy trọn trên máy thật
+- [ ] Giết Runtime giữa bước 3 của Saga → hoàn tác sạch: quota trả lại, không còn container mồ côi
+- [ ] Không service nào mở kết nối tới DB của service khác (kiểm bằng cấu hình mạng, không chỉ bằng lời hứa)
+- [ ] Load test k6 với tốc độ đến cố định: có bảng p50 / p95 / p99 cho thuê container và cho PUT object
+- [ ] Mỗi interface ở bảng trên có ít nhất một bản giả (fake) để test service không cần Docker hay PostgreSQL
+
+**Bản khép vòng (sau Phase 7):**
+- [ ] `ouroctl apply -f ouro-cloud.yaml` dựng cả sáu service trên `ouro-run`
+- [ ] Trạng thái của các service nằm trong cluster `ouro-store` 🐍
+- [ ] Chạy lại đúng bộ test và benchmark của bản BTL, so số với bản PostgreSQL + Docker
+
+### Rủi ro riêng của lớp này
+
+| Rủi ro | Mức | Cách chống |
+|---|---|---|
+| Lớp dịch vụ ăn hết giờ của nền (Phase 1–3 đang chạy cùng lúc) | **Cao** | Giờ BTL tính vào giờ học trên lớp, không lấy từ 15–20 giờ/tuần của Ouroboros |
+| Service gọi thẳng Docker/PostgreSQL, sau không đổi được | Cao | Chỉ gọi qua interface; test bằng bản fake |
+| Nhóm viết khác ngôn ngữ, hợp đồng lệch nhau | Trung bình | Sinh code từ `contracts/*.proto`, CI build cả hai phía |
+
+---
+
 ## Rủi ro đã biết
 
 | Rủi ro | Mức | Cách chống |

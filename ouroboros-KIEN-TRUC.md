@@ -17,6 +17,7 @@ nhưng chưa build gì ở tầng hệ thống, chưa rành Linux, C mới dùng
 - [Phần IV — Mỗi chương sách phục vụ dòng code nào](#phần-iv)
 - [Phần V — Những thứ bạn chưa biết mà bắt buộc phải biết](#phần-v)
 - [Phần VI — Dòng code đầu tiên](#phần-vi)
+- [Phần VII — Lớp dịch vụ: từ nền thành đám mây cho thuê](#phần-vii) ← *thêm 13/12/2026*
 
 ---
 
@@ -1187,3 +1188,125 @@ tuần 6. Nấc 5 chạy được ở tuần 13. Không bao giờ có giai đo�
 theo mô-đun.
 
 Mở [PROGRESS.md](ouroboros-PROGRESS.md), tick ô đầu tiên, bắt đầu.
+
+---
+
+<a name="phần-vii"></a>
+# Phần VII — Lớp dịch vụ: từ nền thành đám mây cho thuê
+
+> Phần này **thêm vào** ngày 13/12/2026, không thay đổi Phần 0–VI. Thiết kế kỹ
+> thuật chi tiết nằm ở mục *Lớp dịch vụ — `ouro-cloud`* trong [SPEC.md](ouroboros-SPEC.md).
+
+## Nền chưa phải đám mây
+
+Sáu thành phần ở Phần I trả lời câu *"làm sao chạy và cất dữ liệu cho chính mình"*.
+Một đám mây thật còn phải trả lời thêm ba câu nữa:
+
+| # | Câu hỏi | Thành phần mới |
+|---|---|---|
+| 7 | **Ai** đang gọi, và người đó được làm gì? | Gateway, IAM/tenant |
+| 8 | Người đó được dùng **bao nhiêu**, đã dùng bao nhiêu? | Quota, Billing |
+| 9 | Người lạ thuê máy, cất file **qua API** thế nào? | Compute API, Object API |
+
+AWS EC2 không phải là runc. EC2 là runc *cộng* tài khoản, hạn mức, hóa đơn và
+một API công khai. Lớp dịch vụ chính là phần *cộng* đó.
+
+## Sơ đồ tổng thể, thêm một tầng trên cùng
+
+```
+                        NGƯỜI DÙNG (nhiều tenant)
+                            │  ouroctl / web console / curl
+                            ▼
+╔═══════════════════════════════════════════════════════════════════╗
+║  ouro-cloud — lớp dịch vụ                       [BTL HK2 2026–27] ║
+║  ┌─────────┐                                                      ║
+║  │ Gateway │ token · rate limit · định tuyến                     ║
+║  └────┬────┘                                                      ║
+║       ▼                                                           ║
+║  ┌──────┐ ┌───────────┐ ┌──────────┐ ┌───────┐ ┌─────────┐       ║
+║  │ IAM  │ │Compute API│ │Object API│ │ Quota │ │ Billing │       ║
+║  │  DB  │ │ DB+outbox │ │    DB    │ │  DB   │ │   DB    │       ║
+║  └──────┘ └─────┬─────┘ └────┬─────┘ └───────┘ └─────────┘       ║
+║        ◀── gRPC đồng bộ · sự kiện bất đồng bộ (EventBus) ──▶      ║
+╚═════════════════╪════════════╪════════════════════════════════════╝
+                  │ Runtime    │ BlobBackend      ← interface tự định nghĩa
+                  ▼            ▼
+        hôm nay: Docker,  file local, PostgreSQL, Kafka, Compose
+        sau P7:  ouro-run, ouro-store, ouro-dist, ouro-ctl
+                  │
+╔═════════════════╪═════════════════════════════════════════════════╗
+║  NỀN: ouro-ctl · ouro-run · ouro-dist · ouro-net · ouro-store      ║
+╚═══════════════════════════════════════════════════════════════════╝
+          🐍 các service ouro-cloud cũng là container do ouro-ctl
+             đặt xuống, và lưu state vào ouro-store
+```
+
+## Luật vàng vẫn giữ nguyên
+
+> **Mỗi lớp chỉ được biết lớp ngay dưới nó.**
+
+Lớp dịch vụ không biết `pivot_root` hay B-Tree tồn tại. Compute API chỉ biết gọi
+`Runtime.Create(spec)`. Object API chỉ biết gọi `BlobBackend.Put(key, bytes)`.
+Nhờ vậy, hôm nay `Runtime` là Docker, năm 2028 là `ouro-run`, và Compute API
+không sửa một dòng.
+
+Thêm một luật cho riêng tầng này:
+
+> **Service không đọc DB của service khác.**
+
+Billing muốn biết container nào đang chạy thì nghe sự kiện `InstanceStarted`,
+không `SELECT` vào bảng của Compute. Đây là thứ biến "nhiều chương trình" thành
+"microservice".
+
+## Đi theo một request: thuê một container
+
+Giống Phần II đi theo một byte, đây là một request đi qua hệ thống:
+
+```
+curl -X POST /v1/instances  {"image":"nginx","cpu":0.5,"mem":"256Mi"}
+  │
+  ├─▶ Gateway       kiểm token, đếm rate limit, gắn request_id, chuyển tiếp
+  ├─▶ IAM           (gRPC) token này thuộc project nào, có quyền tạo không?
+  ├─▶ Compute API   INSERT instance(PENDING) + INSERT outbox  ← CÙNG 1 transaction
+  │                 trả 202 Accepted ngay, kèm instance_id
+  │
+  │   ── từ đây là Saga, chạy nền ──
+  ├─▶ Quota         Reserve(project, 0.5 CPU, 256Mi)
+  ├─▶ Runtime       Create(spec) → container chạy, có IP
+  ├─▶ Compute API   UPDATE RUNNING, phát InstanceStarted
+  └─▶ Billing       nghe InstanceStarted, bắt đầu đếm usage
+
+  Runtime lỗi? → Quota.Release → Compute ghi FAILED. Không còn gì mồ côi.
+```
+
+Ba câu phải tự trả lời được trước khi viết Compute API:
+
+1. Vì sao trả `202` chứ không chờ container chạy xong rồi trả `201`?
+2. Nếu ghi DB xong rồi mới gửi sự kiện, server chết ở giữa hai bước thì sao? (→ Outbox)
+3. Sự kiện `InstanceStarted` tới Billing hai lần thì hóa đơn có bị nhân đôi không? (→ idempotent)
+
+## Mỗi chương sách phục vụ dòng code nào (lớp dịch vụ)
+
+| Viết gì | Đọc gì |
+|---|---|
+| Ranh giới service, database per service | Microservices Patterns Ch1–2 |
+| Saga, bước bù, Outbox | Microservices Patterns Ch3–4 |
+| Gateway, rate limit | Microservices Patterns Ch8; HTTP: The Definitive Guide Ch6 |
+| Token, khóa API, TLS | Network Security, phần xác thực |
+| Consumer idempotent, dead letter | Enterprise Integration Patterns; Kafka: The Definitive Guide, phần consumer |
+| Test hợp đồng, test tích hợp | Microservices Patterns Ch9–10; Continuous Delivery Phần I–II |
+| Tracing xuyên service | Observability Engineering |
+
+## Lịch: lớp dịch vụ chạy song song với nền
+
+```
+2026 ─────────── 2027 ─────────────────────────── 2028 ─────────
+Nền:  P0  P1 │ P2  P3 │ P4 │ P5 │ P6 │ P7 │ P8
+             │◀ BTL HK2 ▶│              │
+Dịch vụ:     │ ouro-cloud trên         │ đổi sang ouro-* qua
+             │ PostgreSQL + Docker     │ interface, so số liệu 2 bản
+```
+
+Lớp dịch vụ **không được** ăn vào 15–20 giờ/tuần của nền. Giờ làm BTL là giờ
+học trên lớp. Nếu phải chọn, nền thắng: bản BTL dùng PostgreSQL và Docker vẫn
+là một BTL tốt, còn `ouro-store` trễ thì cả 87 tuần trễ theo.
