@@ -388,8 +388,11 @@ func indexOf(p string) int {
 	return len(parts)
 }
 
-// scanRequires gom mọi chuỗi trong các lời gọi todotest.Requires(…) và
-// cluster.Require(…) ở tệp _test.go: đó là các hàm đã có test đo.
+// scanRequires gom mọi chuỗi hằng dạng "thư mục:Hàm" trong các tệp _test.go: đó
+// là tên các hàm đã có test đo (truyền vào todotest.Requires trực tiếp, qua biến
+// danh sách khai báo ở tệp khác như store/testfuncs_test.go, hay qua hằng như
+// ctl/registry). Chỉ những chuỗi trùng tên một hàm có thật mới được tính, vì bảng
+// chỉ đối chiếu chúng với danh sách hàm còn trống.
 func scanRequires(root string) (map[string]bool, error) {
 	req := map[string]bool{}
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
@@ -402,7 +405,7 @@ func scanRequires(root string) (map[string]bool, error) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") {
+		if !strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
 		fset := token.NewFileSet()
@@ -411,55 +414,14 @@ func scanRequires(root string) (map[string]bool, error) {
 			return err
 		}
 		ast.Inspect(f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			var name string
-			switch fn := call.Fun.(type) {
-			case *ast.SelectorExpr:
-				name = fn.Sel.Name
-			case *ast.Ident:
-				name = fn.Name
-			}
-			if name != "Requires" {
-				return true
-			}
-			for _, a := range call.Args {
-				collectStrings(a, req)
+			if x, ok := n.(*ast.BasicLit); ok && x.Kind == token.STRING {
+				if s, err := strconv.Unquote(x.Value); err == nil && strings.Contains(s, ":") && !strings.ContainsAny(s, " \t\n") {
+					req[s] = true
+				}
 			}
 			return true
 		})
 		return nil
 	})
 	return req, err
-}
-
-// collectStrings lấy chuỗi hằng trực tiếp hoặc trong biến danh sách khai báo cùng
-// tệp dạng []string{"a", "b"} được truyền kèm "...".
-func collectStrings(e ast.Expr, req map[string]bool) {
-	switch x := e.(type) {
-	case *ast.BasicLit:
-		if x.Kind == token.STRING {
-			if s, err := strconv.Unquote(x.Value); err == nil && strings.Contains(s, ":") {
-				req[s] = true
-			}
-		}
-	case *ast.Ident:
-		if x.Obj != nil {
-			if vs, ok := x.Obj.Decl.(*ast.ValueSpec); ok {
-				for _, v := range vs.Values {
-					collectStrings(v, req)
-				}
-			}
-		}
-	case *ast.CompositeLit:
-		for _, el := range x.Elts {
-			collectStrings(el, req)
-		}
-	case *ast.CallExpr: // append(a, "x", …)
-		for _, a := range x.Args {
-			collectStrings(a, req)
-		}
-	}
 }
