@@ -118,7 +118,14 @@ func (r *Route) Current() []*Backend {
 // một Backend (đọc Current mỗi request vì Watcher có thể vừa đổi danh sách), gọi
 // Done khi xong; dùng httputil.ReverseProxy với
 // Transport có timeout (dial, header, idle); ErrorHandler trả 502/504 dạng JSON;
-// mỗi backend một resilience.Breaker.
+// mỗi backend một resilience.Breaker (Backend.Breaker nil thì gọi thẳng, không qua
+// breaker; test của Router dùng cách này để không phụ thuộc Breaker.Do).
+//
+// Hợp đồng mà test kiểm (gateway_test.go): không route nào khớp → 404; khớp theo
+// đoạn đường dẫn ("/v1/instance" khớp "/v1/instance/x", không khớp
+// "/v1/instances-admin"); giữ nguyên path và query khi chuyển tiếp; Pick trả
+// ErrNoBackend → 503; backend không nghe → 502 JSON {"error": …}; luôn gọi Done
+// nên InFlight về 0 khi request xong, kể cả khi lỗi.
 //
 // Lỗi phải bắt: tiền tố "/v1/instance" khớp nhầm "/v1/instances-admin"; header
 // hop-by-hop (Connection, Upgrade) — ReverseProxy đã lo, đọc mã nguồn để biết;

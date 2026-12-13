@@ -46,6 +46,10 @@ func Dial(ctx context.Context, addr string) (*Client, error) {
 // ReadFrame, tra pending theo ReqID, gửi vào kênh. readLoop gặp lỗi: đặt c.err,
 // đóng mọi kênh đang chờ.
 //
+// Hợp đồng mà test kiểm (netgo_test.go): ctx hết hạn → trả đúng ctx.Err(); kết nối
+// chết → Do đang chờ và mọi Do sau đó trả lỗi khác nil, không treo; trả lời tới
+// muộn của request đã bỏ cuộc không làm kẹt các Do khác.
+//
 // Lỗi phải bắt: trả lời tới SAU khi Do đã bỏ cuộc vì timeout (kênh không còn ai
 // đọc — vì sao kênh phải có buffer 1?); kết nối chết giữa chừng.
 //

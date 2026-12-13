@@ -138,6 +138,9 @@ func (s *Server) handleConn(conn net.Conn) {
 // đọc ngắn cho mọi conn đang rảnh để chúng thoát; chờ wg.Wait() hoặc ctx hết hạn;
 // hết hạn thì đóng cứng mọi conn còn lại.
 //
+// Hợp đồng mà test kiểm (netgo_test.go): xong êm → trả nil và Serve trả nil; ctx
+// hết hạn trước → đóng cứng rồi trả ctx.Err(); gọi lần hai không panic, không treo.
+//
 // Đọc:
 //   - TLPI (Kerrisk), Ch20 “Signals: Fundamental Concepts”, §20.1 Concepts and
 //     Overview và §20.2 Signal Types and Default Actions → SIGTERM, SIGINT và
