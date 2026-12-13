@@ -6,11 +6,13 @@ const pageTmpl = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ouroboros · hàm nào đọc sách nào</title>
+<title>Ouroboros: tra sách và sơ đồ</title>
+<meta name="claude:search" content="Trang tra cứu cho khung code Go Ouroboros: mỗi hàm còn để trống được nối với sách, chương, mục và ý chính cần đọc. Có ô tìm kiếm, xem theo phần hoặc theo sách, cùng sơ đồ trạng thái, sơ đồ luồng và thiết kế cơ sở dữ liệu vẽ bằng Mermaid. Giống một mục lục tham khảo kiểu bảng tra cho đồ án hệ thống phân tán.">
 <!-- Tệp này do "go run ./tools/docsach" sinh ra. Đừng sửa tay: sửa dòng "Đọc:" trong .go hoặc docs/*.md rồi sinh lại. -->
 <style>
-:root{--bg:#fbfaf7;--fg:#1d1d1b;--muted:#6b6a64;--line:#e4e1d8;--card:#fff;--acc:#2f5d8a;--tag:#eef2f6;--warn:#9a5b00}
-@media (prefers-color-scheme:dark){:root{--bg:#161616;--fg:#e8e6e1;--muted:#9a978f;--line:#2e2d2a;--card:#1e1e1d;--acc:#8ab4dd;--tag:#243040;--warn:#e0a84f}}
+:root{color-scheme:light dark;--bg:light-dark(#fbfaf7,#161616);--fg:light-dark(#1d1d1b,#e8e6e1);--muted:light-dark(#6b6a64,#9a978f);--line:light-dark(#e4e1d8,#2e2d2a);--card:light-dark(#fff,#1e1e1d);--acc:light-dark(#2f5d8a,#8ab4dd);--tag:light-dark(#eef2f6,#243040);--warn:light-dark(#9a5b00,#e0a84f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{min-width:0}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line);padding:14px 20px}
@@ -55,7 +57,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 <header>
 <h1>Ouroboros · hàm nào đọc sách nào</h1>
 <div class="bar">
-<input id="q" type="search" placeholder="Tìm hàm, tệp, sách, chương hay ý chính… (ví dụ: WAL, Raft §5.4, fsync)" autofocus>
+<input id="q" type="search" placeholder="Tìm hàm, tệp, sách, chương hay ý chính… (ví dụ: WAL, Raft §5.4, fsync)">
 <div class="tabs"><button data-v="part" class="on">Theo phần</button><button data-v="book">Theo sách</button><button data-v="dia">Sơ đồ và CSDL</button></div>
 </div>
 <div id="count" class="muted" style="font-size:13px;margin-top:6px"></div>
@@ -72,6 +74,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 const FNS = JSON.parse(document.getElementById('data').textContent);
 const PARTS = {{PARTS}}, NAMES = {{NAMES}}, BLOB = "{{BLOB}}";
 let view = 'part';
+const LOCAL = location.protocol === 'file:';
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const words = q => q.toLowerCase().split(/\s+/).filter(Boolean);
 const match = (h, q) => words(q).every(w => h.includes(w));
@@ -86,7 +89,7 @@ function refHTML(r, q){
 function fnHTML(f, q, only){
   const refs = only ? f.refs.filter(only) : f.refs;
   return '<div class="fn"><div class="head"><span class="name"><a href="'+BLOB+f.file+'#L'+f.line+'" target="_blank" rel="noopener">'+hl(f.name,q)+'</a></span>'+
-    '<span class="muted" style="font-size:13px">'+hl(f.file,q)+':'+f.line+' · <a href="../'+f.file+'">mở tệp</a></span></div>'+
+    '<span class="muted" style="font-size:13px">'+hl(f.file,q)+':'+f.line+(LOCAL?' · <a href="../'+f.file+'">mở tệp</a>':'')+'</span></div>'+
     (f.desc?'<div class="desc">'+hl(f.desc,q)+'</div>':'')+refs.map(r=>refHTML(r,q)).join('')+'</div>';
 }
 function draw(){
@@ -128,11 +131,12 @@ document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
   view = b.dataset.v; draw(); if (view==='dia') drawMermaid();
 });
 let mermaidDone = false;
+function dark(){ const t = document.documentElement.dataset.theme; return t ? t === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches; }
 async function drawMermaid(){
   if (mermaidDone) return; mermaidDone = true;
   try {
-    const m = (await import('https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs')).default;
-    m.initialize({startOnLoad:false, securityLevel:'strict', theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default'});
+    const m = (await import('https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs')).default;
+    m.initialize({startOnLoad:false, securityLevel:'strict', theme: dark() ? 'dark' : 'default'});
     document.querySelectorAll('details.diafile').forEach(d => d.open = true);
     await m.run({querySelector:'pre.mermaid'});
   } catch (e) { console.warn('Không tải được Mermaid, hiện mã nguồn sơ đồ:', e); }
