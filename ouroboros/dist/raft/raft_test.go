@@ -8,7 +8,7 @@ import "testing"
 //   - TestFigure8: tái hiện Hình 8, kiểm entry đã commit không bao giờ mất.
 //   - TestUnreliableNetwork: transport rớt 10% và đảo thứ tự gói, 1000 lệnh.
 //
-// Cần một transport trong bộ nhớ có thể chèn lỗi: viết ở memtransport_test.go.
+// Mạng giả có thể chèn lỗi: dist/raft/memnet. Storage cho test: NewMemStorage().
 func TestInitialElection(t *testing.T) {
-	t.Skip("TODO(Quân): cần memTransport và memStorage trước")
+	t.Skip("TODO(Quân): cần memnet.Network và MemStorage viết xong trước")
 }

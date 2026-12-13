@@ -11,7 +11,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net/http"
-	"net/url"
 
 	"github.com/lyhaiquan/documentation-tu-hoc/ouroboros/cloud/contracts"
 	"github.com/lyhaiquan/documentation-tu-hoc/ouroboros/cloud/httpx"
@@ -83,17 +82,20 @@ func Auth(auth contracts.AuthClient) Middleware {
 	}
 }
 
-// Route ánh xạ tiền tố đường dẫn tới địa chỉ service.
+// Route ánh xạ tiền tố đường dẫn tới các bản (replica) của một service.
 type Route struct {
-	Prefix  string   // ví dụ "/v1/instances"
-	Backend *url.URL // ví dụ http://compute:8080
+	Prefix   string     // ví dụ "/v1/instances"
+	Backends []*Backend // ví dụ compute-1:8080, compute-2:8080
+	Balancer Balancer   // chọn bản nào cho mỗi request (balancer.go)
 }
 
-// Router chuyển tiếp request tới backend theo tiền tố dài nhất khớp.
+// Router chuyển tiếp request tới backend theo tiền tố dài nhất khớp, chọn bản bằng
+// Route.Balancer.
 //
 // TODO(Quân): Router
 //
-// Làm gì: chọn Route khớp tiền tố dài nhất; dùng httputil.ReverseProxy với
+// Làm gì: chọn Route khớp tiền tố dài nhất; Balancer.Pick ra một Backend, gọi
+// Done khi xong; dùng httputil.ReverseProxy với
 // Transport có timeout (dial, header, idle); ErrorHandler trả 502/504 dạng JSON;
 // mỗi backend một resilience.Breaker.
 //

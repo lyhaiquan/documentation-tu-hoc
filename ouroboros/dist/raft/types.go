@@ -49,9 +49,30 @@ type AppendEntriesReply struct {
 
 // Transport gửi RPC tới node khác. Bản test dùng transport trong bộ nhớ có thể
 // chèn lỗi (rớt gói, trễ, chia mạng); bản thật dùng ouro-net/netgo.
+//
+// Bản test có sẵn khung: dist/raft/memnet (mạng giả trong bộ nhớ).
 type Transport interface {
 	RequestVote(to string, args RequestVoteArgs) (RequestVoteReply, error)
 	AppendEntries(to string, args AppendEntriesArgs) (AppendEntriesReply, error)
+	InstallSnapshot(to string, args InstallSnapshotArgs) (InstallSnapshotReply, error)
+}
+
+// InstallSnapshotArgs/Reply — Hình 13 của bài báo (§7). Khung gửi cả snapshot trong
+// một lần (bỏ offset/done của bài báo); muốn chia khúc thì thêm hai trường đó.
+type InstallSnapshotArgs struct {
+	Term     uint64
+	LeaderID string
+	Snapshot Snapshot
+}
+
+type InstallSnapshotReply struct {
+	Term uint64
+}
+
+// Snapshot là ảnh chụp FSM tới LastIndex. Log trước LastIndex có thể xóa.
+type Snapshot struct {
+	LastIndex, LastTerm uint64
+	Data                []byte // FSM.Snapshot()
 }
 
 // Storage giữ trạng thái BỀN VỮNG (Hình 2, "Persistent state on all servers"):
@@ -60,10 +81,19 @@ type Storage interface {
 	SaveState(term uint64, votedFor string) error
 	LoadState() (term uint64, votedFor string, err error)
 	Append(entries []Entry) error
+	// Entry trả ErrCompacted nếu index đã bị cắt vào snapshot.
 	Entry(index uint64) (Entry, error)
-	LastIndex() uint64
-	TruncateFrom(index uint64) error // xóa mọi entry có Index >= index
+	FirstIndex() uint64              // index nhỏ nhất còn trong log (sau snapshot)
+	LastIndex() uint64               // 0 nếu log rỗng và chưa có snapshot
+	TruncateFrom(index uint64) error // xóa mọi entry có Index >= index (xung đột)
+	// CompactTo xóa mọi entry có Index <= index (đã nằm trong snapshot).
+	CompactTo(index uint64) error
+	SaveSnapshot(s Snapshot) error
+	LoadSnapshot() (Snapshot, error) // chưa có thì trả Snapshot{} và nil
 }
+
+// Có sẵn hai khung cài Storage: MemStorage (storage_mem.go, cho test) và
+// FileStorage (storage_file.go, ghi đĩa có fsync).
 
 // FSM là máy trạng thái được nhân bản (ở đây: ouro-store).
 type FSM interface {

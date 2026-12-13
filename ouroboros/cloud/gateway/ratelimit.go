@@ -58,7 +58,8 @@ func NewLimiter(rate, burst float64) *Limiter {
 //     (đúng 1 token, 0,999 token, Burst đầy, Δt = 0) và viết test bằng đồng hồ giả.
 //     Đáp:
 func (l *Limiter) Allow(key string) bool {
-	return true // TODO(Quân): hiện luôn cho qua
+	// Hiện luôn cho qua tới khi viết xong.
+	return true // TODO(Quân)
 }
 
 // Middleware áp Allow theo ProjectID của Principal; hết token → 429 + Retry-After.

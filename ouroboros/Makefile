@@ -23,8 +23,8 @@ bench:            ## Chạy benchmark, ví dụ: make bench PKG=./store/...
 	$(GO) test -run=^$$ -bench=. -benchmem $(PKG)
 
 todo:             ## Đếm hàm còn trống (dòng thân hàm có "// TODO(Quân)"), theo từng tệp
-	@grep -rnE '^	.*// TODO\(Quân\)' --include=*.go . | grep -v "_test.go" | wc -l
-	@grep -rnE '^	.*// TODO\(Quân\)' --include=*.go . | grep -v "_test.go" | cut -d: -f1 | sort | uniq -c
+	@grep -rnE '^	.*// TODO\(Quân\)$$' --include=*.go . | grep -v "_test.go" | wc -l
+	@grep -rnE '^	.*// TODO\(Quân\)$$' --include=*.go . | grep -v "_test.go" | cut -d: -f1 | sort | uniq -c
 
 cover:
 	$(GO) test -coverprofile=cover.out $(PKG) && $(GO) tool cover -func=cover.out | tail -1

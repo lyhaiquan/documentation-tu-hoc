@@ -17,7 +17,8 @@ ouroboros/
 ├── internal/todo/    ErrNotImplemented và SkipIfNotImpl (test SKIP tới khi viết xong)
 ├── store/            ouro-store: WAL, trang slotted, buffer pool CLOCK, B-Tree, LSM, recovery
 ├── netgo/            ouro-net bản Go: giao thức nhị phân, server, client
-├── dist/             ouro-dist: raft/ (bầu chọn, nhân bản log, snapshot), gossip/ (SWIM)
+├── dist/             ouro-dist: raft/ (bầu chọn, nhân bản log, snapshot, InstallSnapshot,
+│                     Storage RAM và đĩa), raft/memnet/ (mạng giả chèn lỗi), gossip/ (SWIM)
 ├── run/              ouro-run: namespaces, cgroup v2, overlayfs + pivot_root, seccomp, veth
 ├── ctl/              ouro-ctl: API server, scheduler, controller (reconcile), node agent
 ├── scope/            ouro-scope: bench/ (vòng mở, histogram), procstat/ (/proc), metrics/
@@ -27,7 +28,8 @@ ouroboros/
 │   ├── fakes/        Runtime, Blobs, Bus giả trong bộ nhớ để test (viết đầy đủ)
 │   ├── resilience/   circuit breaker, retry
 │   ├── outbox/       Transactional Outbox relay, consumer idempotent
-│   ├── gateway/      request ID, xác thực, rate limit token bucket, định tuyến
+│   ├── gateway/      request ID, xác thực, rate limit token bucket, định tuyến,
+│   │                 cân bằng tải (round-robin, least-conn), health check
 │   ├── iam/          tài khoản, project, token HMAC, khóa API, phân quyền
 │   ├── compute/      máy trạng thái instance, tạo instance, Saga có bù trừ
 │   ├── object/       lưu tệp theo bucket/khóa, URL ký sẵn
@@ -103,20 +105,40 @@ xem hơn một chỗ trống.
 
 ## Tiến độ
 
-Khung: **xong** cả 8 phần. Hàm lõi: **113 hàm để trống**, chưa viết hàm nào.
+Khung: **xong** cả 8 phần. Hàm lõi: **139 hàm để trống**, chưa viết hàm nào.
 
 | Module | Khung | Hàm để trống | Quân đã viết |
 |---|---|---|---|
 | `store/` | ✅ | 33 | 0 |
 | `netgo/` | ✅ | 7 | 0 |
-| `dist/` | ✅ | 10 | 0 |
+| `dist/` | ✅ | 33 | 0 |
 | `run/` | ✅ | 13 | 0 |
 | `ctl/` | ✅ | 5 | 0 |
 | `scope/` | ✅ | 9 | 0 |
-| `cloud/` | ✅ | 36 | 0 |
+| `cloud/` | ✅ | 39 | 0 |
 | `cmd/` | ✅ | 0 (chỉ nối dây) | — |
 
 Sửa bảng này mỗi khi xong một hàm, hoặc chạy `make todo` để xem số còn lại.
+
+## Chịu lỗi và chịu tải nằm ở đâu
+
+| Việc | Tệp |
+|---|---|
+| Raft bầu leader, heartbeat, term | `dist/raft/raft.go`: `Run`, `startElection`, `HandleRequestVote` |
+| Raft nhân bản log, commit | `dist/raft/raft.go`: `HandleAppendEntries`, `broadcastAppend`, `advanceCommit`, `Propose` |
+| Raft snapshot | `dist/raft/raft.go`: `TakeSnapshot`; `dist/raft/snapshot.go`: `sendSnapshot`, `HandleInstallSnapshot` |
+| Raft lưu bền | `dist/raft/storage_mem.go` (cho test), `dist/raft/storage_file.go` (fsync, torn write) |
+| Mạng giả chèn lỗi | `dist/raft/memnet`: `deliver` (rớt, trễ, đảo thứ tự), `Partition`; `Crash`/`Restart`/`Heal` viết sẵn |
+| Phát hiện node chết | `dist/gossip` (SWIM), `ctl/agent.go`, `ctl/controller.go` |
+| Khôi phục sau crash | `store/recovery.go`, `store/wal.go` (`Replay`) |
+| Gọi lại, ngắt mạch | `cloud/resilience` (`Retry`, `Breaker.Do`) |
+| Bù trừ, không mất sự kiện | `cloud/compute/saga.go`, `cloud/outbox` |
+| Giới hạn tốc độ, chặn quá tải | `cloud/gateway/ratelimit.go`, `netgo/server.go` (MaxConns, MaxInFlight) |
+| Cân bằng tải, health check | `cloud/gateway/balancer.go`: `RoundRobin.Pick`, `LeastConn.Pick`, `HealthChecker.Run` |
+| Đo tải, p99 | `scope/bench` (`RunOpenLoop`, `Histogram`) |
+
+Chưa có trong khung, làm thêm sau: PreVote, ReadIndex (đọc tuyến tính), thay đổi
+thành viên cụm, tự bỏ bớt request khi quá tải.
 
 ## Các điểm Quân cần quyết
 

@@ -219,7 +219,7 @@ func (n *Node) Propose(ctx context.Context, cmd []byte) ([]byte, error) {
 
 // TakeSnapshot chụp FSM tới lastApplied và cắt log trước đó (§7).
 //
-// TODO(Quân): TakeSnapshot (và InstallSnapshot RPC cho follower tụt quá xa)
+// TODO(Quân): TakeSnapshot (gửi snapshot cho follower: snapshot.go)
 //
 // Câu hỏi:
 //  1. [phương pháp] SPEC: node chết 10 phút rồi sống lại phải tự bắt kịp qua
