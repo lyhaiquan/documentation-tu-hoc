@@ -106,7 +106,7 @@ Cái giá: thêm một bước mạng và một lần mã hóa. Bù lại bằng
 
 Tải việc tương đối cân: phía Rust có parser và giao diện (nhiều code), phía Quân có
 giao thức, introspection và pooler (nhiều chi tiết hệ thống). Số hàm lõi để trống
-lúc dựng khung: xem `make todo` ở `engine/`, `cargo test` ở `app/`, `make todo` ở `pool/`.
+lúc dựng khung: xem `make todo` ở `engine/`, `make grade` ở `app/`, `make todo` ở `pool/`.
 
 Cách làm việc chung:
 

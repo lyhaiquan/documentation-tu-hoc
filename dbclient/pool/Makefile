@@ -4,7 +4,7 @@ CFLAGS  ?= -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Wshadow -Wconversion -Ii
 SRC      = src/buf.c src/pgproto.c src/route.c src/net.c src/loop.c
 OBJ      = $(SRC:src/%.c=build/%.o)
 
-.PHONY: all test test-strict asan clean grade
+.PHONY: all test test-strict asan clean grade todo
 
 all: bin/dbc-pool
 
@@ -31,7 +31,7 @@ asan:
 	$(MAKE) clean
 	$(MAKE) test CFLAGS="$(CFLAGS) -O1 -fsanitize=address,undefined -fno-omit-frame-pointer"
 
-grade:
+grade todo:
 	@grep -c "TODO(Quân)" src/*.c | sed 's/^/hàm còn trống  /'
 
 clean:
