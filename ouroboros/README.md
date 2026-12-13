@@ -12,7 +12,7 @@ khi xong tất cả module.
 | `netgo/` | ✅ xong |
 | `dist/` | ✅ xong |
 | `run/` | ✅ xong |
-| `ctl/` | ⬜ chưa |
-| `scope/` | ⬜ chưa |
+| `ctl/` | ✅ xong |
+| `scope/` | ✅ xong |
 | `cloud/` | ⬜ chưa |
 | `cmd/` | ⬜ chưa |

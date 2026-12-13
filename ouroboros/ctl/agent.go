@@ -1,0 +1,33 @@
+package ctl
+
+import (
+	"context"
+
+	"github.com/lyhaiquan/documentation-tu-hoc/ouroboros/internal/todo"
+)
+
+// NodeAgent chạy trên mỗi node (giống kubelet): nhận lệnh, gọi ouro-run, báo
+// trạng thái thực tế và heartbeat về.
+type NodeAgent struct {
+	Name  string
+	store Store
+}
+
+// Run gửi heartbeat định kỳ (PutNode), quét container đang chạy trên máy
+// (run.Runtime.List) và cập nhật Instance.Healthy/LastSeen.
+//
+// TODO(Quân): Run
+//
+// Đọc: Kubernetes Up & Running (phần node, kubelet, health check: liveness và
+// readiness probe); DB Internals Ch9 (heartbeat, failure detection).
+//
+// Câu hỏi:
+//  1. [luồng] Healthy nghĩa là "tiến trình còn sống" hay "dịch vụ trả lời được"?
+//     Liveness vs readiness khác nhau gì, mỗi cái dẫn tới hành động nào?
+//     Đáp:
+//  2. [bug] Đồng hồ node lệch 30 s so với controller → LastSeen bị coi là quá hạn
+//     hoặc mãi còn mới. Dùng thời gian của ai để so? (DDIA Ch8 về đồng hồ)
+//     Đáp:
+func (a *NodeAgent) Run(ctx context.Context) error {
+	return todo.ErrNotImplemented // TODO(Quân)
+}
