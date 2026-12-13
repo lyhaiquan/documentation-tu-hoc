@@ -29,8 +29,10 @@ todo:             ## Đếm hàm còn trống (dòng thân hàm có "// TODO(Qu�
 	@grep -rnE '^	.*// TODO\(Quân\)$$' --include=*.go . | grep -v "_test.go" | cut -d: -f1 | sort | uniq -c
 
 # ---- Bộ chấm điểm (kiểu MIT 6.5840) ----
-SEEDS ?= 20       # số seed cho chaos-raft
-ITERS ?= 100      # số lần kill -9 cho crash-store (SPEC đòi 1000: make crash-store ITERS=1000)
+# SEEDS: số seed cho chaos-raft. ITERS: số lần kill -9 cho crash-store
+# (SPEC đòi 1000: make crash-store ITERS=1000).
+SEEDS ?= 20
+ITERS ?= 100
 
 test-strict:      ## Như test nhưng hàm còn trống là FAIL: xem còn bao nhiêu việc
 	OURO_STRICT=1 $(GO) test $(PKG)
