@@ -11,7 +11,7 @@ khi xong tất cả module.
 | `store/` | ✅ xong |
 | `netgo/` | ✅ xong |
 | `dist/` | ✅ xong |
-| `run/` | ⬜ chưa |
+| `run/` | ✅ xong |
 | `ctl/` | ⬜ chưa |
 | `scope/` | ⬜ chưa |
 | `cloud/` | ⬜ chưa |
