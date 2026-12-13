@@ -1,9 +1,10 @@
 // Package contracts là hợp đồng giữa các service: interface xuống nền và kiểu sự
 // kiện. Mọi service chỉ import package này, KHÔNG import package của service khác.
 //
-// Ghi chú: SPEC định hợp đồng bằng .proto (gRPC). Khung này dùng interface Go và
-// JSON để chỉ cần thư viện chuẩn; đổi sang gRPC là một quyết định cần Quân chốt
-// (cần thêm google.golang.org/grpc và protoc).
+// ĐÃ CHỐT (13/12/2026): gọi giữa các service bằng JSON qua HTTP trước. Khi giao
+// diện của Quota đã ổn định thì đổi phần gọi nội bộ (QuotaClient) sang gRPC: thêm
+// quota.proto, protoc và google.golang.org/grpc. Compute không phải sửa vì chỉ
+// thấy interface. API cho người dùng (qua Gateway) luôn là JSON.
 package contracts
 
 import (
@@ -56,7 +57,8 @@ type BlobBackend interface {
 	Delete(ctx context.Context, key string) error
 }
 
-// EventBus: hôm nay Kafka (hoặc fakes.Bus), sau Phase 5 là log tự viết trên dist/.
+// EventBus: ĐÃ CHỐT Kafka một node (adapters/kafka, chưa viết); máy yếu thì NATS
+// JetStream. Test dùng fakes.Bus. Sau Phase 5 có thể thay bằng log tự viết trên dist/.
 // Giao hàng ÍT NHẤT MỘT LẦN — consumer phải idempotent.
 type EventBus interface {
 	Publish(ctx context.Context, e Event) error
@@ -129,7 +131,8 @@ type (
 
 // ───────────────────────── Gọi đồng bộ giữa service ─────────────────────────
 
-// QuotaClient là cách Compute/Object gọi Quota (SPEC: gRPC Reserve/Release/Get).
+// QuotaClient là cách Compute/Object gọi Quota. Hôm nay JSON qua HTTP, sau đổi
+// sang gRPC Reserve/Release/Get (xem ghi chú đầu tệp).
 type QuotaClient interface {
 	Reserve(ctx context.Context, r Reservation) error
 	Release(ctx context.Context, reservationID string) error

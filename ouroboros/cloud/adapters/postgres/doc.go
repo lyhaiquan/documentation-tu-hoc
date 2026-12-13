@@ -1,10 +1,12 @@
 // Package postgres sẽ cài các Repo (iam.Repo, compute.Repo, quota.Store,
 // billing.Repo, object.Repo, outbox.Store, outbox.Dedup) bằng PostgreSQL.
 //
-// CHƯA CÓ CODE — cần Quân quyết trước:
-//   - Driver: database/sql + github.com/jackc/pgx/v5/stdlib, hay pgx thuần
-//     (pgxpool)? Đây sẽ là phụ thuộc ngoài ĐẦU TIÊN của module (hiện chỉ dùng thư
-//     viện chuẩn). Chạy `go get github.com/jackc/pgx/v5` khi đã chọn.
+// ĐÃ CHỐT (13/12/2026): PostgreSQL với driver pgx (github.com/jackc/pgx/v5). Chưa
+// thêm vào go.mod: Quân chạy `go get github.com/jackc/pgx/v5` khi bắt đầu viết
+// package này. Đây sẽ là phụ thuộc ngoài đầu tiên của module.
+//
+// CHƯA CÓ CODE. Còn để Quân quyết khi viết:
+//   - Dùng pgx qua database/sql (pgx/v5/stdlib) hay pgx thuần (pgxpool)?
 //   - Migration: tệp .sql đánh số trong migrations/ chạy bằng tay, hay công cụ
 //     (golang-migrate, goose)?
 //   - Mỗi service một database (SPEC: DB per service) — trong docker-compose là

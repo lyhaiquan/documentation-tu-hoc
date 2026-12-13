@@ -189,6 +189,12 @@ func Authorize(p contracts.Principal, action, projectID string) error {
 
 // hashPassword / verifyPassword.
 //
+// ĐÃ CHỐT (13/12/2026): argon2id, golang.org/x/crypto/argon2 (hàm IDKey), mức OWASP
+// tối thiểu m=19 MiB (19456 KiB), t=2, p=1; salt ngẫu nhiên 16 byte; khóa 32 byte.
+// Lưu dạng chuỗi PHC: $argon2id$v=19$m=19456,t=2,p=1$<salt b64>$<hash b64> để sau
+// này đổi tham số mà hash cũ vẫn kiểm được. Chưa thêm x/crypto vào go.mod.
+// Nhớ giới hạn số lần băm chạy đồng thời (semaphore): 100 lần × 19 MiB ≈ 1,9 GB.
+//
 // TODO(Quân): hashPassword / verifyPassword — chọn thuật toán, ghi ADR vào docs/.
 func hashPassword(pw string) ([]byte, error) {
 	return nil, todo.ErrNotImplemented // TODO(Quân)

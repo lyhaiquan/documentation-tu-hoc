@@ -33,7 +33,7 @@ ouroboros/
 │   ├── object/       lưu tệp theo bucket/khóa, URL ký sẵn
 │   ├── quota/        Reserve/Release idempotent, chặn write skew
 │   ├── billing/      tính tiền theo sự kiện (VND int64), hóa đơn
-│   └── adapters/     docker (Engine API qua unix socket), localblob, postgres (chưa có code)
+│   └── adapters/     docker (Engine API qua unix socket), localblob, postgres và kafka (chưa có code)
 └── cmd/              ouro-store, ouro-run, ouro-scope, ouroctl, ouro-cloud
 ```
 
@@ -123,17 +123,20 @@ Sửa bảng này mỗi khi xong một hàm, hoặc chạy `make todo` để xem
 1. **store và net bằng Go hay C?** SPEC ghi Phase 1–2 (store) và Phase 3 (net) viết
    bằng C. Khung này dựng bằng Go theo yêu cầu. Có thể giữ Go làm bản tham chiếu
    rồi viết lại bằng C, hoặc viết luôn bằng C và chỉ dùng khung Go để đọc thiết kế.
-2. **Giao tiếp giữa service: gRPC hay JSON qua HTTP?** SPEC nói gRPC. Khung dùng
-   interface Go + JSON (thư viện chuẩn) để không kéo phụ thuộc. Nếu chọn gRPC thì
-   cần `.proto` và `google.golang.org/grpc`.
-3. **Phụ thuộc ngoài đầu tiên:** Postgres (pgx), Kafka hoặc NATS cho bus sự kiện.
-   Xem `cloud/adapters/postgres/doc.go`.
-4. **Băm mật khẩu:** pbkdf2 hay argon2id? Vì giữ Go 1.22 nên cả hai đều lấy từ
-   `golang.org/x/crypto` (`crypto/pbkdf2` chỉ có trong thư viện chuẩn từ Go 1.24).
-   Ghi quyết định thành ADR trong `docs/`.
 
-## Đã chốt
+## Đã chốt (13/12/2026)
 
-- **Phiên bản Go: giữ 1.22** (Quân chốt ngày 13/12/2026). `go.mod` ghi `go 1.22`.
-  Code chỉ dùng tính năng có từ 1.22 trở xuống (ví dụ route `"POST /v1/x"` và
-  `r.PathValue` của `net/http` có từ 1.22). Không dùng `testing.B.Loop` (1.24).
+- **Phiên bản Go: giữ 1.22.** `go.mod` ghi `go 1.22`, khung build/vet/test qua
+  bằng Go 1.22.12. Code chỉ dùng tính năng có từ 1.22 trở xuống (ví dụ route
+  `"POST /v1/x"` và `r.PathValue` của `net/http`). Không dùng `testing.B.Loop` (1.24).
+- **Gọi giữa các service: JSON trước, gRPC sau.** Hôm nay JSON qua HTTP, chỉ cần
+  thư viện chuẩn. Khi giao diện của Quota đã ổn định thì đổi phần gọi nội bộ sang
+  gRPC (thêm `.proto` và `google.golang.org/grpc`); Compute không phải sửa vì chỉ
+  thấy `contracts.QuotaClient`. Xem `cloud/contracts/contracts.go`.
+- **Phụ thuộc ngoài: PostgreSQL (driver pgx) và Kafka một node.** Máy yếu thì đổi
+  Kafka sang NATS JetStream. Chưa thêm vào `go.mod`; chạy `go get` khi bắt đầu viết
+  `cloud/adapters/postgres` và `cloud/adapters/kafka` (hai package này mới có
+  `doc.go` ghi các việc còn phải chọn).
+- **Băm mật khẩu: argon2id** từ `golang.org/x/crypto/argon2`, m=19 MiB, t=2, p=1
+  (mức tối thiểu OWASP), lưu dạng chuỗi PHC. Nhớ giới hạn số lần băm đồng thời.
+  Xem `cloud/iam/iam.go`.
