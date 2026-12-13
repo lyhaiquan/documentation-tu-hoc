@@ -92,8 +92,21 @@ func Auth(auth contracts.AuthClient) Middleware {
 // Route ánh xạ tiền tố đường dẫn tới các bản (replica) của một service.
 type Route struct {
 	Prefix   string     // ví dụ "/v1/instances"
-	Backends []*Backend // ví dụ compute-1:8080, compute-2:8080
+	Backends []*Backend // danh sách cố định, ví dụ compute-1:8080, compute-2:8080
 	Balancer Balancer   // chọn bản nào cho mỗi request (balancer.go)
+	// Live, nếu khác nil, là danh sách đổi được lúc chạy do Watcher (discovery.go)
+	// cập nhật từ sổ đăng ký; khi đó Backends bị bỏ qua.
+	Live *BackendSet
+}
+
+// Current trả danh sách backend đang dùng của route: Live nếu có, không thì
+// Backends. Router và HealthChecker gọi hàm này mỗi lần cần, KHÔNG giữ slice lại lâu.
+// Viết sẵn.
+func (r *Route) Current() []*Backend {
+	if r.Live != nil {
+		return r.Live.Load()
+	}
+	return r.Backends
 }
 
 // Router chuyển tiếp request tới backend theo tiền tố dài nhất khớp, chọn bản bằng
@@ -101,7 +114,8 @@ type Route struct {
 //
 // TODO(Quân): Router
 //
-// Làm gì: chọn Route khớp tiền tố dài nhất; Balancer.Pick ra một Backend, gọi
+// Làm gì: chọn Route khớp tiền tố dài nhất; Balancer.Pick(route.Current()) ra
+// một Backend (đọc Current mỗi request vì Watcher có thể vừa đổi danh sách), gọi
 // Done khi xong; dùng httputil.ReverseProxy với
 // Transport có timeout (dial, header, idle); ErrorHandler trả 502/504 dạng JSON;
 // mỗi backend một resilience.Breaker.

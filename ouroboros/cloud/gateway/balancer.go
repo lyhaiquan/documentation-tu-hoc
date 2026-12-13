@@ -130,6 +130,7 @@ func (LeastConn) Done(b *Backend, err error) { b.InFlight.Add(-1) }
 // HealthChecker kiểm sức khỏe chủ động từng backend.
 type HealthChecker struct {
 	Backends  []*Backend
+	Live      *BackendSet   // nếu khác nil: mỗi vòng đọc Live.Load() thay cho Backends
 	Interval  time.Duration // ví dụ 2 s
 	Timeout   time.Duration // ví dụ 500 ms
 	FailAfter int           // số lần lỗi liên tiếp mới đánh dấu chết, ví dụ 3
@@ -140,7 +141,8 @@ type HealthChecker struct {
 //
 // TODO(Quân): HealthChecker.Run
 //
-// Làm gì: mỗi Interval, GET <URL>/healthz với Timeout cho từng backend (song song);
+// Làm gì: mỗi Interval, lấy danh sách (Live.Load() nếu có, không thì Backends),
+// GET <URL>/healthz với Timeout cho từng backend (song song);
 // đếm lỗi/ổn liên tiếp; vượt ngưỡng thì đổi Healthy. Ghi log mỗi lần đổi trạng thái.
 //
 // Lỗi phải bắt: một lần lỗi mạng đã đánh dấu chết → bản nhấp nháy sống/chết liên

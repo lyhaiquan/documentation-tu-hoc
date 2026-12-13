@@ -20,10 +20,14 @@ type Service struct {
 
 // Instance là một replica THỰC TẾ trên một node.
 type Instance struct {
-	ID       string
-	Service  string
-	Node     string
-	Image    string
+	ID      string
+	Service string
+	Node    string
+	Image   string
+	// Addr là "host:port" để gọi tới bản này (IP của node + cổng container đã
+	// publish). NodeAgent điền sau khi container chạy; Keeper trong service hoặc
+	// NodeAgent (đăng ký hộ) ghi nó vào ctl/registry.
+	Addr     string
 	Healthy  bool
 	LastSeen time.Time
 }

@@ -21,6 +21,7 @@ ouroboros/
 │                     Storage RAM và đĩa), raft/memnet/ (mạng giả chèn lỗi), gossip/ (SWIM)
 ├── run/              ouro-run: namespaces, cgroup v2, overlayfs + pivot_root, seccomp, veth
 ├── ctl/              ouro-ctl: API server, scheduler, controller (reconcile), node agent
+│   └── registry/     sổ đăng ký service: lease có hạn, Watch, Keeper tự đăng ký
 ├── scope/            ouro-scope: bench/ (vòng mở, histogram), procstat/ (/proc), metrics/
 ├── cloud/            ouro-cloud, lớp dịch vụ
 │   ├── contracts/    interface và sự kiện chung (Runtime, BlobBackend, EventBus, Quota…)
@@ -29,7 +30,8 @@ ouroboros/
 │   ├── resilience/   circuit breaker, retry
 │   ├── outbox/       Transactional Outbox relay, consumer idempotent
 │   ├── gateway/      request ID, xác thực, rate limit token bucket, định tuyến,
-│   │                 cân bằng tải (round-robin, least-conn), health check
+│   │                 cân bằng tải (round-robin, least-conn), health check,
+│   │                 Watcher lấy backend từ sổ đăng ký (discovery.go)
 │   ├── iam/          tài khoản, project, token HMAC, khóa API, phân quyền
 │   ├── compute/      máy trạng thái instance, tạo instance, Saga có bù trừ
 │   ├── object/       lưu tệp theo bucket/khóa, URL ký sẵn
@@ -128,7 +130,7 @@ xem hơn một chỗ trống.
 
 ## Tiến độ
 
-Khung: **xong** cả 8 phần. Hàm lõi: **139 hàm để trống**, chưa viết hàm nào.
+Khung: **xong** cả 8 phần. Hàm lõi: **149 hàm để trống**, chưa viết hàm nào.
 
 | Module | Khung | Hàm để trống | Quân đã viết |
 |---|---|---|---|
@@ -136,12 +138,37 @@ Khung: **xong** cả 8 phần. Hàm lõi: **139 hàm để trống**, chưa vi�
 | `netgo/` | ✅ | 7 | 0 |
 | `dist/` | ✅ | 33 | 0 |
 | `run/` | ✅ | 13 | 0 |
-| `ctl/` | ✅ | 5 | 0 |
+| `ctl/` | ✅ | 13 | 0 |
 | `scope/` | ✅ | 9 | 0 |
-| `cloud/` | ✅ | 39 | 0 |
+| `cloud/` | ✅ | 41 | 0 |
 | `cmd/` | ✅ | 0 (chỉ nối dây) | — |
 
 Sửa bảng này mỗi khi xong một hàm, hoặc chạy `make todo` để xem số còn lại.
+
+## Service discovery: các service tìm nhau thế nào
+
+Trước đây Gateway nhận danh sách backend cố định lúc khởi động (`Route.Backends`),
+và chưa có cách nào để một service biết địa chỉ service khác. Giờ có sổ đăng ký:
+
+```
+service (Keeper) ──Register/Renew mỗi TTL/3──▶ ctl/registry ──Watch──▶ gateway.Watcher
+                                                  │ Sweep: lease quá hạn bị xóa      │ syncBackends
+                                                  ▼                                  ▼
+                                              báo thay đổi               BackendSet → Router, HealthChecker
+```
+
+| Việc | Tệp | Trạng thái |
+|---|---|---|
+| Sổ trong bộ nhớ: Register, Renew, Deregister, Resolve, Watch, Sweep, notifyLocked | `ctl/registry/registry.go` | để trống |
+| Service tự đăng ký và gia hạn | `ctl/registry/keeper.go`: `Keeper.Run` | để trống |
+| Gateway theo dõi sổ, giữ lại Backend cũ khi danh sách đổi | `cloud/gateway/discovery.go`: `Watcher.Run`, `syncBackends` | để trống |
+| `BackendSet` (thay danh sách không khóa), `Route.Current`, `WatchAddrs`, `AddrsOf` | như trên | viết sẵn |
+| `ctl.Instance.Addr` để NodeAgent điền địa chỉ thật | `ctl/types.go` | viết sẵn |
+
+Việc sau, chưa có hàm: lưu lease vào ouro-store qua Raft để sổ không mất khi
+ouro-ctl chết, và mở API HTTP của sổ cho tiến trình khác gọi (client HTTP thỏa
+`registry.API` và `gateway.Source`). Lúc tách Compute và Quota thành hai tiến trình,
+Compute sẽ tìm Quota theo kiểu phía client: `Watch("quota")` rồi tự chọn bản.
 
 ## Chịu lỗi và chịu tải nằm ở đâu
 

@@ -14,7 +14,9 @@ type NodeAgent struct {
 }
 
 // Run gửi heartbeat định kỳ (PutNode), quét container đang chạy trên máy
-// (run.Runtime.List) và cập nhật Instance.Healthy/LastSeen.
+// (run.Runtime.List) và cập nhật Instance.Healthy/LastSeen/Addr. Nếu chọn kiểu
+// "bên thứ ba đăng ký" (ctl/registry, doc.go) thì cũng chính Run đăng ký và gia hạn
+// lease cho các bản khỏe trên node này.
 //
 // TODO(Quân): Run
 //
