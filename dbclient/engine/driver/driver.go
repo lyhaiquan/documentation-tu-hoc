@@ -87,8 +87,8 @@ const (
 
 // Notice là thông báo không phải lỗi (NOTICE, WARNING) server gửi kèm.
 type Notice struct {
-	Severity string
-	Message  string
+	Severity string `json:"severity"`
+	Message  string `json:"message"`
 }
 
 // Conn là một kết nối. Không an toàn khi gọi đồng thời, trừ Cancel và Close.
@@ -126,12 +126,12 @@ type Driver interface {
 
 // DBError là lỗi do server trả (ErrorResponse), giữ đủ trường để app chỉ đúng chỗ.
 type DBError struct {
-	Severity string
-	Code     string // SQLSTATE, ví dụ "42P01" bảng không tồn tại
-	Message  string
-	Detail   string
-	Hint     string
-	Position int // vị trí ký tự (bắt đầu từ 1) trong câu SQL, 0 nếu không có
+	Severity string `json:"severity"`
+	Code     string `json:"code"` // SQLSTATE, ví dụ "42P01" bảng không tồn tại
+	Message  string `json:"message"`
+	Detail   string `json:"detail,omitempty"`
+	Hint     string `json:"hint,omitempty"`
+	Position int    `json:"position,omitempty"` // vị trí ký tự (bắt đầu từ 1) trong câu SQL, 0 nếu không có
 }
 
 func (e *DBError) Error() string {
