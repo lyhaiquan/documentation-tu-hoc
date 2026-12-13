@@ -52,6 +52,18 @@ link tới đúng dòng của từng hàm trên GitHub. Trang được sinh từ
 `Đọc:` trong code, nên sửa trích dẫn ở tệp `.go` rồi chạy `make docs`, đừng
 sửa tay tệp HTML.
 
+Sơ đồ và thiết kế CSDL nằm trong `docs/` (GitHub vẽ được Mermaid):
+
+- `docs/so-do-trang-thai.md`: vai trò Raft, vòng đời instance, Saga có bù trừ,
+  circuit breaker, trạng thái gossip, một dòng outbox.
+- `docs/so-do-luong.md`: tạo instance, tải object, outbox → Kafka → Billing, ghi
+  khóa qua WAL, Raft bầu leader và nhân bản log, khôi phục sau crash.
+- `docs/csdl.md`: bảng, khóa, chỉ mục, ràng buộc và ERD cho IAM, Compute, Quota,
+  Billing, Object và outbox.
+
+Mỗi sơ đồ có 1 đến 2 câu hỏi tự kiểm tra. Chỗ nào ghi "(đề xuất mới)" là thứ
+khung chưa có, Quân quyết giữ hay bỏ.
+
 ## Build, test, đo
 
 Cần Go 1.22 trở lên. Chỉ dùng thư viện chuẩn, không cần tải gì.

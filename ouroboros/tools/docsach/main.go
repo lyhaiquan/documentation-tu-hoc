@@ -254,7 +254,22 @@ func loadDiagrams(dir string) ([]Diagram, error) {
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(paths)
+	// Trạng thái trước, rồi luồng, rồi CSDL; tệp khác xếp theo tên.
+	rank := map[string]int{"so-do-trang-thai.md": 0, "so-do-luong.md": 1, "csdl.md": 2}
+	sort.Slice(paths, func(i, j int) bool {
+		ri, ok := rank[filepath.Base(paths[i])]
+		if !ok {
+			ri = len(rank)
+		}
+		rj, ok := rank[filepath.Base(paths[j])]
+		if !ok {
+			rj = len(rank)
+		}
+		if ri != rj {
+			return ri < rj
+		}
+		return paths[i] < paths[j]
+	})
 	var ds []Diagram
 	for _, p := range paths {
 		b, err := os.ReadFile(p)
@@ -368,7 +383,11 @@ func mdToHTML(md string) (title, out string) {
 		case strings.HasPrefix(l, "  ") && list != "" && strings.TrimSpace(l) != "":
 			// dòng nối của mục danh sách: gắn vào <li> trước.
 			s := b.String()
-			s = strings.TrimSuffix(s, "</li>\n") + " " + inline(strings.TrimSpace(l)) + "</li>\n"
+			sep := " "
+			if strings.HasPrefix(strings.TrimSpace(l), "Đáp:") {
+				sep = "<br>"
+			}
+			s = strings.TrimSuffix(s, "</li>\n") + sep + inline(strings.TrimSpace(l)) + "</li>\n"
 			b.Reset()
 			b.WriteString(s)
 		case strings.HasPrefix(l, "> "):
