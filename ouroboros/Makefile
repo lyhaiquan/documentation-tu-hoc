@@ -6,7 +6,7 @@ PKG ?= ./...
 
 all: build vet test
 
-build:            ## Biên dịch mọi package và 4 chương trình trong cmd/
+build:            ## Biên dịch mọi package và 5 chương trình trong cmd/
 	$(GO) build $(PKG)
 	$(GO) build -o bin/ ./cmd/...
 
@@ -22,9 +22,9 @@ race:             ## Bật race detector — bắt buộc trước khi tick "xon
 bench:            ## Chạy benchmark, ví dụ: make bench PKG=./store/...
 	$(GO) test -run=^$$ -bench=. -benchmem $(PKG)
 
-todo:             ## Đếm và liệt kê các hàm còn để trống
-	@grep -rn "TODO(Quân)" --include=*.go . | grep -v "_test.go" | wc -l
-	@grep -rln "TODO(Quân)" --include=*.go . | grep -v "_test.go" | sort
+todo:             ## Đếm hàm còn trống (dòng thân hàm có "// TODO(Quân)"), theo từng tệp
+	@grep -rnE '^	.*// TODO\(Quân\)' --include=*.go . | grep -v "_test.go" | wc -l
+	@grep -rnE '^	.*// TODO\(Quân\)' --include=*.go . | grep -v "_test.go" | cut -d: -f1 | sort | uniq -c
 
 cover:
 	$(GO) test -coverprofile=cover.out $(PKG) && $(GO) tool cover -func=cover.out | tail -1
