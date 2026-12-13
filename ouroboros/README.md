@@ -14,11 +14,15 @@ Tài liệu thiết kế vẫn ở nhánh `main`, không sửa gì: `ouroboros-S
 ouroboros/
 ├── go.mod            module github.com/lyhaiquan/documentation-tu-hoc/ouroboros
 ├── Makefile          build, vet, test, race, bench, todo, cover
-├── internal/todo/    ErrNotImplemented và SkipIfNotImpl (test SKIP tới khi viết xong)
+├── internal/todo/    ErrNotImplemented (hàm còn trống trả lỗi này)
+├── internal/todotest/ Requires: test của hàm còn trống báo CHƯA LÀM (SKIP), OURO_STRICT=1 thì FAIL
+├── internal/linz/    bộ kiểm linearizable kiểu Porcupine (thuật toán WGL), viết sẵn
+├── internal/perf/    đo p99 và thông lượng, so với ngưỡng (chỉ chạy khi OURO_PERF=1)
 ├── store/            ouro-store: WAL, trang slotted, buffer pool CLOCK, B-Tree, LSM, recovery
 ├── netgo/            ouro-net bản Go: giao thức nhị phân, server, client
 ├── dist/             ouro-dist: raft/ (bầu chọn, nhân bản log, snapshot, InstallSnapshot,
-│                     Storage RAM và đĩa), raft/memnet/ (mạng giả chèn lỗi), gossip/ (SWIM)
+│                     Storage RAM và đĩa), raft/memnet/ (mạng giả chèn lỗi), gossip/ (SWIM),
+│                     raft/rafttest/ (cụm thử nghiệm, kiểm Election Safety, viết sẵn)
 ├── run/              ouro-run: namespaces, cgroup v2, overlayfs + pivot_root, seccomp, veth
 ├── ctl/              ouro-ctl: API server, scheduler, controller (reconcile), node agent
 │   └── registry/     sổ đăng ký service: lease có hạn, Watch, Keeper tự đăng ký
@@ -40,7 +44,10 @@ ouroboros/
 │   └── adapters/     docker (Engine API qua unix socket), localblob, postgres và kafka (chưa có code)
 ├── cmd/              ouro-store, ouro-run, ouro-scope, ouroctl, ouro-cloud
 ├── docs/             doc-sach.html (tra hàm → sách, chương, mục), sơ đồ Mermaid, thiết kế CSDL
-└── tools/docsach/    công cụ sinh doc-sach.html (không phải phần Quân tự viết)
+├── tools/docsach/    công cụ sinh doc-sach.html (không phải phần Quân tự viết)
+└── tools/grade/      chạy test và in bảng tiến độ Đạt / Chưa làm / Sai
+
+.github/workflows/ouroboros.yml   (ở gốc repo) CI chạy mỗi lần đẩy
 ```
 
 Mỗi package có `doc.go` (hoặc chú thích đầu tệp) với sơ đồ luồng và
@@ -81,6 +88,8 @@ make todo         # đếm hàm còn trống, theo từng tệp
 make docs         # sinh lại docs/doc-sach.html sau khi sửa dòng Đọc: hay docs/*.md
 make cover
 ```
+
+Các lệnh chạy bộ test và chấm điểm ở mục **Kiểm thử và chấm điểm** bên dưới.
 
 Chạy thử lớp dịch vụ (trả 501 cho tới khi các hàm được viết):
 
@@ -128,22 +137,80 @@ Test đang SKIP sẽ tự chạy thật.
 Chưa chắc thì cứ viết điều mình nghĩ; một câu trả lời sai mà có lập luận vẫn đáng
 xem hơn một chỗ trống.
 
+## Kiểm thử và chấm điểm
+
+Bộ test làm thước đo, giống bài lab MIT 6.5840: phần kiểm tra trong test đã viết
+thật, còn hàm lõi vẫn để Quân viết. Mỗi test khai báo nó đo hàm nào bằng
+`todotest.Requires(t, "store:WAL.Append", …)`. Khi một hàm trong danh sách còn
+dòng `// TODO(Quân)`, test báo **CHƯA LÀM** và SKIP, nên build và `make test`
+vẫn xanh. Viết xong hàm, xóa dòng TODO, test tự chạy thật: đỏ cho tới khi đúng.
+
+```
+hàm còn TODO ──▶ test SKIP "CHƯA LÀM: cần store:WAL.Append"   (CI xanh)
+hàm đã viết  ──▶ test chạy thật ──▶ đúng: Đạt  /  sai: FAIL     (CI đỏ, đúng ý)
+OURO_STRICT=1 ──▶ hàm còn TODO cũng FAIL: xem còn bao nhiêu việc
+```
+
+| Lệnh | Làm gì |
+|---|---|
+| `make test` | mọi test; hàm còn trống thì SKIP |
+| `make test-strict` | như trên nhưng hàm còn trống là FAIL |
+| `make grade` | chạy mọi test, in bảng tiến độ theo phần |
+| `make todo-list` | liệt kê hàm còn trống, đánh dấu hàm đã có test đo |
+| `make test-store` (và `-netgo`, `-dist`, `-run`, `-ctl`, `-scope`, `-cloud`) | test riêng một phần |
+| `make test-raft` | Raft: bầu chọn, đồng thuận, bền vững, Figure 8 |
+| `make chaos-raft SEEDS=50` | hỗn loạn trên memnet: giết leader, chia mạng, rớt và trễ gói, mỗi seed một kịch bản; cuối cùng kiểm linearizable |
+| `make linz` | tự kiểm bộ kiểm linearizable |
+| `make crash-store ITERS=1000` | `kill -9` tiến trình đang ghi WAL, mở lại, kiểm không mất dữ liệu đã ack (mặc định 100 lần; SPEC đòi 1000) |
+| `make perf PKG=./store/...` | ngưỡng p99 và thông lượng |
+| `make race` | bật race detector |
+
+Biến môi trường:
+
+| Biến | Ý nghĩa |
+|---|---|
+| `OURO_STRICT=1` | hàm còn trống là FAIL thay vì SKIP |
+| `OURO_SEEDS`, `OURO_SEED_BASE` | số seed và seed bắt đầu cho test hỗn loạn (lặp lại một lần chạy hỏng bằng đúng seed in ra) |
+| `OURO_CHAOS_SECONDS` | mỗi kịch bản hỗn loạn chạy bao lâu |
+| `OURO_FIG8_ITERS`, `OURO_CHURN_ITERS` | số vòng của test Figure 8 và test đổi leader liên tục |
+| `OURO_CRASH_ITERS` | số lần kill -9 trong test sập máy |
+| `OURO_PERF=1` | bật test hiệu năng |
+| `OURO_PERF_<TÊN>_P99_MS`, `OURO_PERF_<TÊN>_OPS` | đổi ngưỡng; tên: `STORE_PUT`, `STORE_GET`, `REGISTRY_RENEW`, `NET_ECHO`, `RAFT_COMMIT` |
+
+**CI.** `.github/workflows/ouroboros.yml` chạy mỗi lần đẩy hoặc mở PR có sửa
+`ouroboros/`: gofmt, `make build`, `make vet`, rồi `go run ./tools/grade` (bảng
+tiến độ hiện ở trang tóm tắt của lần chạy), rồi `go test -race` cho các phần đa
+luồng. Grade chỉ báo đỏ khi có test **Sai** hoặc không build được; **Chưa làm**
+không làm đỏ cả nhánh. Đọc: *Software Engineering at Google*, Ch23 "Continuous
+Integration".
+
+Bộ test đã được thử với một bản cài đặt riêng (không đưa vào repo) để chắc test
+qua khi code đúng và bắt được các lỗi cố tình cài vào (bỏ fsync, không kiểm
+magic, không giữ Backend cũ, lease hết hạn mà vẫn sống lại…).
+
 ## Tiến độ
 
 Khung: **xong** cả 8 phần. Hàm lõi: **149 hàm để trống**, chưa viết hàm nào.
+Bảng dưới là kết quả `make grade` ngày 13/12/2026; chạy lại lệnh đó để có số mới.
 
-| Module | Khung | Hàm để trống | Quân đã viết |
-|---|---|---|---|
-| `store/` | ✅ | 33 | 0 |
-| `netgo/` | ✅ | 7 | 0 |
-| `dist/` | ✅ | 33 | 0 |
-| `run/` | ✅ | 13 | 0 |
-| `ctl/` | ✅ | 13 | 0 |
-| `scope/` | ✅ | 9 | 0 |
-| `cloud/` | ✅ | 41 | 0 |
-| `cmd/` | ✅ | 0 (chỉ nối dây) | — |
+| Phần | Hàm còn trống | Hàm trống đã có test | Test Đạt | Chưa làm | Sai | Bỏ qua |
+|---|---:|---:|---:|---:|---:|---:|
+| `store/` | 33 | 32 | 0 | 18 | 0 | 2 |
+| `netgo/` | 7 | 7 | 0 | 15 | 0 | 1 |
+| `dist/` | 33 | 31 | 1 | 37 | 0 | 1 |
+| `run/` | 13 | 2 | 0 | 2 | 0 | 0 |
+| `ctl/` | 13 | 9 | 0 | 19 | 0 | 1 |
+| `scope/` | 9 | 4 | 0 | 5 | 0 | 0 |
+| `cloud/` | 41 | 15 | 1 | 38 | 0 | 0 |
+| `internal/` | 0 | 0 | 9 | 0 | 0 | 0 |
+| **Tổng** | **149** | **100** | **11** | **134** | **0** | **5** |
 
-Sửa bảng này mỗi khi xong một hàm, hoặc chạy `make todo` để xem số còn lại.
+Còn **49 hàm** chưa có test nào đo (`make todo-list` liệt kê): `run/` 11 hàm cần
+quyền root (namespace, cgroup, rootfs, mạng), `ctl/` 4 (`APIServer.Apply`,
+`Controller.Run`, `Controller.Reconcile`, `NodeAgent.Run`), `dist/gossip` 2,
+`store:Checkpoint`, `scope/` 5 (`RunOpenLoop`, `WriteText`, procstat 3), và
+`cloud/` 26 (iam 7, compute 4, object 3, docker 3, localblob 3, billing 2,
+outbox 2, quota 2).
 
 ## Service discovery: các service tìm nhau thế nào
 
@@ -164,6 +231,10 @@ service (Keeper) ──Register/Renew mỗi TTL/3──▶ ctl/registry ──Wa
 | Gateway theo dõi sổ, giữ lại Backend cũ khi danh sách đổi | `cloud/gateway/discovery.go`: `Watcher.Run`, `syncBackends` | để trống |
 | `BackendSet` (thay danh sách không khóa), `Route.Current`, `WatchAddrs`, `AddrsOf` | như trên | viết sẵn |
 | `ctl.Instance.Addr` để NodeAgent điền địa chỉ thật | `ctl/types.go` | viết sẵn |
+
+Test: `ctl/registry/registry_test.go` (lease hết hạn, không hồi sinh, Watch gộp
+thông báo, Keeper đăng ký lại khi mất lease) và `cloud/gateway/discovery_test.go`
+(giữ Backend cũ, Watcher nối lại khi luồng Watch đứt).
 
 Việc sau, chưa có hàm: lưu lease vào ouro-store qua Raft để sổ không mất khi
 ouro-ctl chết, và mở API HTTP của sổ cho tiến trình khác gọi (client HTTP thỏa
