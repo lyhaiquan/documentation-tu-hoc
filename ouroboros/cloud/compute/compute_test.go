@@ -3,10 +3,11 @@ package compute
 import (
 	"testing"
 
-	"github.com/lyhaiquan/documentation-tu-hoc/ouroboros/internal/todo"
+	"github.com/lyhaiquan/documentation-tu-hoc/ouroboros/internal/todotest"
 )
 
 func TestTransitionTable(t *testing.T) {
+	todotest.Requires(t, "cloud/compute:Transition")
 	cases := []struct {
 		from, to State
 		ok       bool
@@ -18,7 +19,6 @@ func TestTransitionTable(t *testing.T) {
 	}
 	for _, c := range cases {
 		err := Transition(c.from, c.to)
-		todo.SkipIfNotImpl(t, err)
 		if (err == nil) != c.ok {
 			t.Errorf("%s→%s: hợp lệ=%v, kỳ vọng %v", c.from, c.to, err == nil, c.ok)
 		}

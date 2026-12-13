@@ -4,13 +4,13 @@ import (
 	"os"
 	"testing"
 
-	"github.com/lyhaiquan/documentation-tu-hoc/ouroboros/internal/todo"
+	"github.com/lyhaiquan/documentation-tu-hoc/ouroboros/internal/todotest"
 )
 
 // Đọc chính tiến trình test: chắc chắn tồn tại, có nhiều thread (runtime Go).
 func TestReadSelf(t *testing.T) {
+	todotest.Requires(t, "scope/procstat:ReadProc")
 	s, err := ReadProc(os.Getpid())
-	todo.SkipIfNotImpl(t, err)
 	if err != nil {
 		t.Fatal(err)
 	}
