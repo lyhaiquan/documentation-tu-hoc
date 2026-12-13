@@ -101,6 +101,10 @@ func (bp *BufferPool) Fetch(id PageID) (*Page, error) {
 //
 // TODO(Quân): NewPage
 //
+// Hợp đồng mà test dựa vào: trang trả về là slotted page RỖNG đã có header (0 slot,
+// vùng trống là cả phần sau header), InsertCell dùng được ngay. Bộ test
+// page_test.go và bufpool_test.go dựng trang bằng hàm này.
+//
 // Đọc:
 //   - Database Internals (Petrov), Ch5, mục Buffer Management › Caching
 //     Semantics → trang trên đĩa được nạp vào khung RAM, mọi truy cập đi qua bộ
