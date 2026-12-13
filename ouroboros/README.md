@@ -36,11 +36,21 @@ ouroboros/
 │   ├── quota/        Reserve/Release idempotent, chặn write skew
 │   ├── billing/      tính tiền theo sự kiện (VND int64), hóa đơn
 │   └── adapters/     docker (Engine API qua unix socket), localblob, postgres và kafka (chưa có code)
-└── cmd/              ouro-store, ouro-run, ouro-scope, ouroctl, ouro-cloud
+├── cmd/              ouro-store, ouro-run, ouro-scope, ouroctl, ouro-cloud
+├── docs/             doc-sach.html (tra hàm → sách, chương, mục), sơ đồ Mermaid, thiết kế CSDL
+└── tools/docsach/    công cụ sinh doc-sach.html (không phải phần Quân tự viết)
 ```
 
 Mỗi package có `doc.go` (hoặc chú thích đầu tệp) với sơ đồ luồng và
 **CÂU HỎI CẤP MODULE**.
+
+## Tra cứu sách và sơ đồ
+
+Mở `docs/doc-sach.html` bằng trình duyệt (bấm đúp là được, không cần server).
+Trang có ô tìm kiếm, ba cách xem (theo phần, theo sách, sơ đồ và CSDL) và
+link tới đúng dòng của từng hàm trên GitHub. Trang được sinh từ chính các dòng
+`Đọc:` trong code, nên sửa trích dẫn ở tệp `.go` rồi chạy `make docs`, đừng
+sửa tay tệp HTML.
 
 ## Build, test, đo
 
@@ -54,6 +64,7 @@ make test         # test của hàm chưa viết sẽ SKIP, không FAIL
 make race         # bật race detector — chạy trước khi coi phần đa luồng là xong
 make bench PKG=./store/...
 make todo         # đếm hàm còn trống, theo từng tệp
+make docs         # sinh lại docs/doc-sach.html sau khi sửa dòng Đọc: hay docs/*.md
 make cover
 ```
 

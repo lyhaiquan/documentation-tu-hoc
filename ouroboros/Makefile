@@ -2,7 +2,7 @@
 GO ?= go
 PKG ?= ./...
 
-.PHONY: all build vet test race bench todo cover clean
+.PHONY: all build vet test race bench todo docs cover clean
 
 all: build vet test
 
@@ -25,6 +25,9 @@ bench:            ## Chạy benchmark, ví dụ: make bench PKG=./store/...
 todo:             ## Đếm hàm còn trống (dòng thân hàm có "// TODO(Quân)"), theo từng tệp
 	@grep -rnE '^	.*// TODO\(Quân\)$$' --include=*.go . | grep -v "_test.go" | wc -l
 	@grep -rnE '^	.*// TODO\(Quân\)$$' --include=*.go . | grep -v "_test.go" | cut -d: -f1 | sort | uniq -c
+
+docs:             ## Sinh lại docs/doc-sach.html từ các dòng "Đọc:" và docs/*.md
+	$(GO) run ./tools/docsach
 
 cover:
 	$(GO) test -coverprofile=cover.out $(PKG) && $(GO) tool cover -func=cover.out | tail -1
