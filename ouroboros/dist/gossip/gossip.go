@@ -59,9 +59,19 @@ type Memberlist struct {
 // gửi ping kèm các cập nhật cần lan truyền; hết ProbeTimeout → gửi ping-req tới
 // IndirectK node; vẫn không ack → markSuspect.
 //
-// Đọc: SWIM paper §3–4; DB Internals Ch9 (Failure detection: heartbeat, phi-accrual,
-// gossip-style, SWIM), Ch12 (Anti-entropy and dissemination: gossip);
-// Tanenbaum & van Steen Ch8 (Fault tolerance).
+// Đọc:
+//   - Bài báo SWIM (Das, Gupta, Motivala 2002), §3.1 SWIM Failure Detector →
+//     ping trực tiếp, nếu im lặng thì ping-req qua k nút khác.
+//   - Bài báo SWIM (Das, Gupta, Motivala 2002), §4.3 Round-Robin Probe Target
+//     Selection → duyệt danh sách xáo trộn để mọi nút được ping trong thời gian
+//     giới hạn.
+//   - Database Internals (Petrov), Ch9 “Failure Detection”, mục Heartbeats and
+//     Pings › Outsourced Heartbeats → nhờ nút khác ping hộ trước khi kết luận
+//     nút chết.
+//   - Database Internals (Petrov), Ch9, mục Phi-Accural Failure Detector → nghi
+//     ngờ theo xác suất thay vì một ngưỡng timeout cứng.
+//   - Distributed Systems 2e (Tanenbaum, van Steen), Ch8 “Fault Tolerance”,
+//     §8.2.4 Failure Detection → phát hiện lỗi bằng ping và timeout.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao cần ping-req gián tiếp? Kịch bản nào ping trực tiếp thất bại
@@ -84,6 +94,19 @@ func (m *Memberlist) Run(ctx context.Context) error {
 // Làm gì: quy tắc ưu tiên của SWIM: incarnation cao hơn thắng; cùng incarnation
 // thì Dead > Suspect > Alive. Tin "suspect về chính mình" → tăng incarnation và
 // phát lại Alive.
+//
+// Đọc:
+//   - Bài báo SWIM (Das, Gupta, Motivala 2002), §4.2 Suspicion Mechanism →
+//     Alive, Suspect, Dead và số incarnation để tự minh oan.
+//   - Bài báo SWIM (Das, Gupta, Motivala 2002), §3.2 Dissemination Component và
+//     §4.1 Infection-Style Dissemination → gắn cập nhật thành viên vào gói
+//     ping, ack.
+//   - Database Internals (Petrov), Ch12 “Anti-Entropy and Dissemination”, mục
+//     Gossip Dissemination › Gossip Mechanics → fanout, số vòng lan cỡ log(N),
+//     thông tin dư thừa.
+//   - Distributed Services with Go (Jeffery), Ch7 “Server-to-Server Service
+//     Discovery”, mục Discover Services with Serf → Serf dùng giao thức họ
+//     SWIM.
 //
 // Câu hỏi:
 //  1. [bug] Cho Alive cùng incarnation thắng Suspect → node chết thật sẽ không bao

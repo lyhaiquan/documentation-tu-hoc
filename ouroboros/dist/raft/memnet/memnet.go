@@ -64,6 +64,16 @@ func (n *Network) Heal() { n.mu.Lock(); n.group = map[string]int{}; n.mu.Unlock(
 // Làm gì: Partition([]string{"a","b"}, []string{"c"}) → group[a]=group[b]=1,
 // group[c]=2. Node không nằm trong nhóm nào thì bị cô lập hoàn toàn.
 //
+// Đọc:
+//   - DDIA (Kleppmann), Ch8 “The Trouble with Distributed Systems”, mục
+//     Unreliable Networks › Network Faults in Practice → mất gói, chậm, chia
+//     mạng xảy ra thật.
+//   - Database Internals (Petrov), Ch8 “Introduction and Overview” (Phần II),
+//     mục Network Partitions and Partial Failures → mạng chia đôi, hai bên đều
+//     nghĩ bên kia đã chết.
+//   - Tài liệu ngoài kho, Các bài phân tích trên jepsen.io → chia mạng là cách
+//     tìm lỗi hệ phân tán hiệu quả nhất.
+//
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Cụm 5 node chia 2|3: nhóm nào bầu được leader? Leader cũ ở nhóm 2
 //     làm gì với Propose mới?
@@ -93,9 +103,18 @@ func (n *Network) Partition(groups ...[]string) {
 // Hiệu năng: 5 node, 1000 lệnh, DropRate 0.1 phải chạy xong dưới vài giây để chạy
 // được với -race và -count=50.
 //
-// Đọc: MIT 6.5840 labrpc (Quân đã dùng — giờ tự viết lại); DDIA Ch8 (Unreliable
-// networks); Jepsen (jepsen.io) các bài phân tích etcd, Consul; Tanenbaum & van
-// Steen Ch8 (fault tolerance, failure models).
+// Đọc:
+//   - Tài liệu ngoài kho, MIT 6.5840 labrpc → mạng giả có thể làm mất, trễ, đảo
+//     gói để kiểm thử Raft.
+//   - Database Internals (Petrov), Ch8, mục Distributed Systems Abstractions ›
+//     Links → fair-loss link, stubborn link, perfect link: mất, lặp, đảo thứ tự
+//     gói.
+//   - OSTEP, Ch47 “Distributed Systems”, §47.2 Unreliable Communication Layers
+//     → mạng làm mất, lặp, đảo thứ tự gói.
+//   - DDIA (Kleppmann), Ch8, mục Unreliable Networks › Timeouts and Unbounded
+//     Delays → timeout ngắn thì báo nhầm, dài thì phát hiện chậm.
+//   - Learning Go 2e (Bodner), Ch12, mục Time Out Code → select với ctx.Done()
+//     để đặt hạn.
 //
 // Câu hỏi:
 //  1. [luồng] Vì sao phải mô phỏng rớt TRẢ LỜI riêng với rớt YÊU CẦU? Node đích thấy

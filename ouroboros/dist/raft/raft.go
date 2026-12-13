@@ -65,9 +65,22 @@ func NewNode(cfg Config, tr Transport, st Storage, fsm FSM) (*Node, error) {
 // Hiệu năng: SPEC "Xong khi": giết leader → bầu lại dưới 1 giây. Đo thời gian từ
 // lúc kill tới lúc có leader mới, lặp 100 lần, vẽ phân phối.
 //
-// Đọc: Raft paper §5.1–5.2 và Hình 2; DB Internals Ch14 (Raft), Ch10 (leader
-// election); DDIA Ch8 (đồng hồ, timeout không đáng tin), Ch9 (consensus);
-// Distributed Services with Go Ch8 (Raft trong Go, đọc ở scratch/).
+// Đọc:
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.1 Raft basics và
+//     Hình 2 → ba vai trò, term, hai RPC.
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.2 Leader election
+//     → timeout ngẫu nhiên, mỗi term mỗi nút bầu một phiếu.
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.6 Timing and
+//     availability → broadcastTime ≪ electionTimeout ≪ MTBF.
+//   - Database Internals (Petrov), Ch14 “Consensus”, mục Raft › Leader Role in
+//     Raft → term, bầu leader, nhân bản log tóm tắt.
+//   - DDIA (Kleppmann), Ch8, mục Unreliable Clocks › Monotonic Versus
+//     Time-of-Day Clocks → đo khoảng thời gian bằng đồng hồ đơn điệu.
+//   - Learning Go 2e (Bodner), Ch13, mục Time (Timers and Timeouts) →
+//     time.Ticker, time.Timer và đồng hồ đơn điệu.
+//   - Distributed Services with Go (Jeffery), Ch8 “Coordinate Your Services
+//     with Consensus”, mục What Is Raft and How Does It Work? → bầu leader và
+//     nhân bản log bằng ví dụ Go.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao election timeout phải ngẫu nhiên? Đặt cố định 200 ms cho cả
@@ -98,7 +111,15 @@ func (n *Node) Run(ctx context.Context) error {
 // Lỗi phải bắt: phiếu về trễ của term CŨ được đếm cho term mới; thắng rồi vẫn tiếp
 // tục đếm và gọi becomeLeader lần nữa.
 //
-// Đọc: Raft §5.2 (Leader election), §5.4.1 (Election restriction).
+// Đọc:
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.2 Leader election
+//     → timeout ngẫu nhiên, mỗi term mỗi nút bầu một phiếu.
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.4.1 Election
+//     restriction → chỉ bầu cho ứng viên có log ít nhất mới bằng mình.
+//   - DDIA (Kleppmann), Ch8, mục Knowledge, Truth, and Lies › The Truth Is
+//     Defined by the Majority → quyết định theo đa số, fencing token.
+//   - Database Internals (Petrov), Ch10 “Leader Election”, phần mở đầu và mục
+//     Bully Algorithm → so sánh bầu theo hạng với bầu theo term của Raft.
 //
 // Câu hỏi:
 //  1. [luồng] Một node vừa thua bầu cử ở term 5, rồi nhận AppendEntries term 5 từ
@@ -119,6 +140,16 @@ func (n *Node) startElection() {
 // currentTerm → becomeFollower(args.Term). Cấp phiếu nếu (votedFor rỗng hoặc ==
 // candidate) VÀ log của candidate "ít nhất mới bằng" log mình (§5.4.1: so term
 // cuối trước, bằng thì so index cuối). Cấp phiếu thì lưu votedFor + đặt lại timer.
+//
+// Đọc:
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.2 Leader election
+//     → timeout ngẫu nhiên, mỗi term mỗi nút bầu một phiếu.
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.4.1 Election
+//     restriction → chỉ bầu cho ứng viên có log ít nhất mới bằng mình.
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.5 Follower and
+//     candidate crashes → lưu currentTerm, votedFor, log trước khi trả lời RPC.
+//   - Database Internals (Petrov), Ch14, mục Raft › Failure Scenarios → leader
+//     cũ bị cô lập, log lệch, bầu lại.
 //
 // Câu hỏi:
 //  1. [bug] So "log mới hơn" chỉ bằng độ dài log (bỏ qua term cuối) → vẽ kịch bản
@@ -144,8 +175,17 @@ func (n *Node) HandleRequestVote(args RequestVoteArgs) RequestVoteReply {
 // Lỗi phải bắt: TruncateFrom khi entry KHÔNG xung đột (RPC cũ tới trễ, đến sau
 // RPC mới) → xóa nhầm entry đã nhận. Chỉ cắt khi THẬT SỰ khác term.
 //
-// Đọc: Raft §5.3 (Log replication), Hình 2, Hình 7 (các tình huống log lệch);
-// DB Internals Ch11 (replication), DDIA Ch5.
+// Đọc:
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.3 Log
+//     replication, Hình 2 (AppendEntries RPC) và Hình 7 → kiểm prevLogIndex,
+//     prevLogTerm; xóa đoạn xung đột rồi nối.
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.5 Follower and
+//     candidate crashes → lưu currentTerm, votedFor, log trước khi trả lời RPC.
+//   - DDIA (Kleppmann), Ch5 “Replication”, mục Leaders and Followers ›
+//     Implementation of Replication Logs → gửi log cho follower và follower áp
+//     dụng theo thứ tự.
+//   - Database Internals (Petrov), Ch14, mục Raft › Failure Scenarios → leader
+//     cũ bị cô lập, log lệch, bầu lại.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Heartbeat (Entries rỗng) có cần kiểm PrevLogIndex không? Vì sao?
@@ -170,6 +210,17 @@ func (n *Node) HandleAppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 // từ nextIndex; gửi; Success → matchIndex = prevIndex+len(entries), nextIndex =
 // matchIndex+1; thất bại → lùi nextIndex (dùng Conflict*); term cao hơn → step down.
 //
+// Đọc:
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.3 Log
+//     replication, Hình 2 (AppendEntries RPC) và Hình 7 → kiểm prevLogIndex,
+//     prevLogTerm; xóa đoạn xung đột rồi nối.
+//   - DDIA (Kleppmann), Ch5, mục Leaders and Followers › Synchronous Versus
+//     Asynchronous Replication → chờ bao nhiêu bản sao xác nhận thì trả lời
+//     client.
+//   - Distributed Services with Go (Jeffery), Ch8 “Coordinate Your Services
+//     with Consensus”, mục What Is Raft and How Does It Work? → bầu leader và
+//     nhân bản log bằng ví dụ Go.
+//
 // Câu hỏi:
 //  1. [bug] Trả lời Success về TRỄ, sau một RPC khác đã nâng matchIndex cao hơn →
 //     matchIndex bị kéo lùi. Chống bằng max().
@@ -185,7 +236,12 @@ func (n *Node) broadcastAppend() {
 //
 // TODO(Quân): advanceCommit
 //
-// Đọc: Raft §5.4.2 và Hình 8 — đây là chỗ tinh tế nhất bài báo.
+// Đọc:
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.4.2 Committing
+//     entries from previous terms và Hình 8 → chỉ đếm bản sao để commit mục của
+//     term hiện tại.
+//   - DDIA (Kleppmann), Ch9, mục Distributed Transactions and Consensus ›
+//     Fault-Tolerant Consensus → epoch, quorum, vì sao cần đa số.
 //
 // Câu hỏi:
 //  1. [bug] Bỏ điều kiện "log[N].Term == currentTerm" → Hình 8 xảy ra: entry đã
@@ -209,6 +265,17 @@ func (n *Node) advanceCommit() {
 // Lỗi phải bắt: leader bị hạ bệ trong lúc chờ → entry có thể bị ghi đè; waiter
 // phải được báo lỗi (khi apply thấy entry ở index đó có term KHÁC term đã propose).
 //
+// Đọc:
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §8 Client
+//     interaction → chỉ leader nhận lệnh, client gắn số thứ tự để bỏ lệnh lặp.
+//   - DDIA (Kleppmann), Ch9, mục Ordering Guarantees › Total Order Broadcast →
+//     log nhân bản chính là phát quảng bá có thứ tự toàn phần.
+//   - DDIA (Kleppmann), Ch9 “Consistency and Consensus”, mục Linearizability ›
+//     Implementing Linearizable Systems → đọc từ leader vẫn có thể cũ nếu
+//     leader đã bị thay.
+//   - Database Internals (Petrov), Ch11 “Replication and Consistency”, mục
+//     Linearizability → đọc sau ghi phải thấy giá trị mới nhất trên toàn cụm.
+//
 // Câu hỏi:
 //  1. [bug] Client timeout rồi retry Put → lệnh có thể được apply HAI lần. Cần gì
 //     để chống (session + số thứ tự client, luận án Raft §6.3)?
@@ -220,6 +287,16 @@ func (n *Node) Propose(ctx context.Context, cmd []byte) ([]byte, error) {
 // TakeSnapshot chụp FSM tới lastApplied và cắt log trước đó (§7).
 //
 // TODO(Quân): TakeSnapshot (gửi snapshot cho follower: snapshot.go)
+//
+// Đọc:
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §7 Log compaction và
+//     Hình 12 → snapshot thay đoạn đầu log, nhớ lastIncludedIndex và
+//     lastIncludedTerm.
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), Luận án Ongaro 2014,
+//     Ch5 “Log compaction” (cần kiểm lại số chương, không có trong kho) →
+//     snapshot song song, copy-on-write.
+//   - Distributed Services with Go (Jeffery), Ch8, mục Implement Raft in Our
+//     Service → gắn Raft vào dịch vụ log, lưu log và snapshot.
 //
 // Câu hỏi:
 //  1. [phương pháp] SPEC: node chết 10 phút rồi sống lại phải tự bắt kịp qua

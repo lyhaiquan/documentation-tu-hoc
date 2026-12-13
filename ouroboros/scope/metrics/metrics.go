@@ -43,9 +43,14 @@ func (r *Registry) Counter(name, help string) *Counter {
 //
 // TODO(Quân): WriteText (thêm Gauge, Histogram với label khi cần)
 //
-// Đọc: tài liệu Prometheus "Exposition formats"; Observability Engineering (phần
-// metrics vs structured events — vì sao metric mất ngữ cảnh); Microservices
-// Patterns Ch11 (Observable services: health check, metrics, tracing, log).
+// Đọc:
+//   - Tài liệu ngoài kho, Prometheus “Exposition formats” → định dạng văn bản
+//     của counter, gauge, histogram.
+//   - Network Programming with Go (Woodbeck), Ch13 “Logging and Metrics”, mục
+//     Gauges và Histograms and Summaries → kiểu metric và cách đo độ trễ.
+//   - Observability Engineering 2e, Ch5 “Structured Events Are the Building
+//     Blocks of Observability”, mục The Limitations of Metrics → metric gộp sẵn
+//     mất chi tiết từng yêu cầu.
 //
 // Câu hỏi:
 //  1. [bug] Gắn label user_id vào metric → "cardinality explosion". Vì sao nó giết

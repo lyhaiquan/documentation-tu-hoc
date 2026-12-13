@@ -87,9 +87,16 @@ type CreateRequest struct {
 // Hiệu năng: chỉ một transaction ngắn, mục tiêu p99 < 20 ms với Postgres cục bộ.
 // Đo bằng scope/bench vào POST /v1/instances.
 //
-// Đọc: Microservices Patterns Ch4 (Managing transactions with sagas — 4.2
-// coordinating sagas, 4.3 countermeasures), Ch3 (transactional outbox); DDIA Ch7
-// (transactions, isolation); Stripe "Idempotent requests" (tài liệu API).
+// Đọc:
+//   - Microservices Patterns (Richardson), Ch4 “Managing transactions with
+//     sagas”, §4.1 Transaction management in a microservice architecture → vì
+//     sao không dùng 2PC, saga là chuỗi giao dịch cục bộ.
+//   - Microservices Patterns (Richardson), Ch4, §4.2 Coordinating sagas
+//     (Orchestration-based sagas) → bộ điều phối saga là một máy trạng thái.
+//   - Microservices Patterns (Richardson), Ch3, §3.3.7 Transactional messaging
+//     → transactional outbox, polling publisher, transaction log tailing.
+//   - Cloud Native Go (Titmus), Ch5 “Building a Cloud Native Service”, mục What
+//     Is Idempotence and Why Does It Matter? → gọi nhiều lần cho cùng kết quả.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao trả 202 mà không 201? Client biết instance chạy xong bằng cách
@@ -126,6 +133,13 @@ func (s *Service) GetInstance(ctx context.Context, p contracts.Principal, id str
 // quota, rồi STOPPED.
 //
 // TODO(Quân): DeleteInstance
+//
+// Đọc:
+//   - Microservices Patterns (Richardson), Ch4, §4.3 Handling the lack of
+//     isolation (4.3.1 Overview of anomalies, 4.3.2 Countermeasures) → semantic
+//     lock, giao dịch bù, pivot, retriable.
+//   - Microservices Patterns (Richardson), Ch4, §4.2 Coordinating sagas
+//     (Orchestration-based sagas) → bộ điều phối saga là một máy trạng thái.
 //
 // Câu hỏi:
 //  1. [bug] Xóa hai lần liên tiếp: lần hai trả gì (204, 404, 409)? Theo HTTP DELETE

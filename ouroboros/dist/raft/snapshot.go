@@ -21,8 +21,14 @@ package raft
 // Hiệu năng: đo thời gian một node trống bắt kịp cụm có 1 triệu entry: chỉ log
 // (không snapshot) so với snapshot + phần log sau. SPEC: bắt kịp tự động.
 //
-// Đọc: Raft paper §7 và Hình 13; Raft thesis (Ongaro 2014) Ch5 Log compaction;
-// Database Internals Ch14 (Raft: log compaction); Distributed Services with Go Ch8.
+// Đọc:
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §7 và Hình 13
+//     (InstallSnapshot RPC) → leader gửi snapshot cho follower tụt quá xa.
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §7 Log compaction và
+//     Hình 12 → snapshot thay đoạn đầu log, nhớ lastIncludedIndex và
+//     lastIncludedTerm.
+//   - Distributed Services with Go (Jeffery), Ch8, mục Implement Raft in Our
+//     Service → gắn Raft vào dịch vụ log, lưu log và snapshot.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Khi nào leader gửi snapshot thay vì log? Viết điều kiện bằng
@@ -50,6 +56,12 @@ func (n *Node) sendSnapshot(peer string) {
 // Lỗi phải bắt: Restore xong rồi mới SaveSnapshot, crash ở giữa → khởi động lại
 // với FSM cũ và log đã mất; quên đặt lại election timer → follower nhận snapshot
 // lâu tự bầu cử, quấy rối cụm.
+//
+// Đọc:
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §7 và Hình 13
+//     (InstallSnapshot RPC) → leader gửi snapshot cho follower tụt quá xa.
+//   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §5.5 Follower and
+//     candidate crashes → lưu currentTerm, votedFor, log trước khi trả lời RPC.
 //
 // Câu hỏi:
 //  1. [bug] Thứ tự đúng giữa SaveSnapshot, CompactTo và FSM.Restore là gì để crash ở

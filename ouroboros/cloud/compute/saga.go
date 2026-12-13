@@ -44,10 +44,16 @@ type Saga struct {
 // Hiệu năng: đo thời gian từ POST tới RUNNING (p50/p99) với Runtime giả và với
 // Docker thật; phần lớn nằm ở đâu?
 //
-// Đọc: Microservices Patterns Ch4 (toàn chương: 4.1–4.4, đặc biệt 4.3 Handling the
-// lack of isolation: semantic lock, countermeasures); DDIA Ch9 (Distributed
-// transactions and consensus — vì sao không dùng 2PC ở đây); Garcia-Molina &
-// Salem 1987 "Sagas".
+// Đọc:
+//   - Microservices Patterns (Richardson), Ch4, §4.2 Coordinating sagas
+//     (Orchestration-based sagas) → bộ điều phối saga là một máy trạng thái.
+//   - Microservices Patterns (Richardson), Ch4, §4.3 Handling the lack of
+//     isolation (4.3.1 Overview of anomalies, 4.3.2 Countermeasures) → semantic
+//     lock, giao dịch bù, pivot, retriable.
+//   - Enterprise Integration Patterns, chương Message Routing, mẫu Process
+//     Manager → một thành phần giữ trạng thái và điều phối nhiều bước.
+//   - Microservices Patterns (Richardson), Ch3, §3.3.6 Handling duplicate
+//     messages → consumer idempotent hoặc ghi lại ID tin đã xử lý.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Liệt kê mọi lời gọi mạng trong hàm này. Mỗi cái lỗi thì instance kết
@@ -70,6 +76,13 @@ func (sg *Saga) OnInstanceRequested(ctx context.Context, e contracts.Event) erro
 // OnInstanceStopping dọn container và nhả quota, rồi STOPPED + InstanceStopped.
 //
 // TODO(Quân): OnInstanceStopping
+//
+// Đọc:
+//   - Microservices Patterns (Richardson), Ch4, §4.3 Handling the lack of
+//     isolation (4.3.1 Overview of anomalies, 4.3.2 Countermeasures) → semantic
+//     lock, giao dịch bù, pivot, retriable.
+//   - Microservices Patterns (Richardson), Ch4, §4.2 Coordinating sagas
+//     (Orchestration-based sagas) → bộ điều phối saga là một máy trạng thái.
 func (sg *Saga) OnInstanceStopping(ctx context.Context, e contracts.Event) error {
 	return todo.ErrNotImplemented // TODO(Quân)
 }

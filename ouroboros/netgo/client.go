@@ -22,6 +22,17 @@ type Client struct {
 // Dial mở kết nối và khởi động goroutine đọc nền.
 //
 // TODO(Quân): Dial
+//
+// Đọc:
+//   - Network Programming with Go (Woodbeck), Ch3, mục Establishing a
+//     Connection with a Server → DialTimeout, DialContext và hủy khi kết nối.
+//   - UNP Vol1 3e (Stevens), Ch4 “Elementary TCP Sockets”, §4.3 connect
+//     Function → các lỗi ECONNREFUSED, ETIMEDOUT, EHOSTUNREACH.
+//   - TCP/IP Illustrated Vol1 bản 1 (Stevens), Ch18 “TCP Connection
+//     Establishment and Termination”, §18.3 Timeout of Connection Establishment
+//     → kết nối tới máy không trả lời mất bao lâu mới báo lỗi.
+//   - Cloud Native Go (Titmus), Ch9, mục Play It Again: Retrying Requests ›
+//     Backoff Algorithms → backoff mũ có jitter tránh dồn tải.
 func Dial(ctx context.Context, addr string) (*Client, error) {
 	return nil, todo.ErrNotImplemented // TODO(Quân)
 }
@@ -38,8 +49,17 @@ func Dial(ctx context.Context, addr string) (*Client, error) {
 // Lỗi phải bắt: trả lời tới SAU khi Do đã bỏ cuộc vì timeout (kênh không còn ai
 // đọc — vì sao kênh phải có buffer 1?); kết nối chết giữa chừng.
 //
-// Đọc: Learning Go (chương Context, chương Concurrency: select, buffered channel),
-// Distributed Services with Go Ch9 (client: tìm server, retry).
+// Đọc:
+//   - High Performance Browser Networking, Ch12 “HTTP 2.0”, mục Streams,
+//     Messages, and Frames và Request and Response Multiplexing → gắn ID cho
+//     từng yêu cầu để chạy chung một kết nối.
+//   - Learning Go 2e (Bodner), Ch12, mục Time Out Code → select với ctx.Done()
+//     để đặt hạn.
+//   - Learning Go 2e (Bodner), Ch14 “The Context”, mục Cancellation và Contexts
+//     with Deadlines → WithCancel, WithTimeout, kiểm tra ctx.Err().
+//   - Distributed Systems 2e (Tanenbaum, van Steen), Ch8, §8.3 Reliable
+//     Client-Server Communication → năm kiểu lỗi của RPC, at-most-once và
+//     at-least-once.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vẽ hai goroutine gọi Do cùng lúc, trả lời về ngược thứ tự.

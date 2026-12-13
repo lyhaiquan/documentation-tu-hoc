@@ -15,6 +15,14 @@ var _ index = (*BTree)(nil)
 // OpenBTree đọc PageID gốc từ trang 0 (header file); file mới thì tạo một lá rỗng làm gốc.
 //
 // TODO(Quân): OpenBTree
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch4 “Implementing B-Trees”, mục Page Header
+//     → magic number, sibling link, rightmost pointer trong đầu trang.
+//   - Database Internals (Petrov), Ch3, mục Versioning → ghi phiên bản định
+//     dạng vào file để đọc được dữ liệu cũ.
+//   - Database Internals (Petrov), Ch2, mục B-Tree Lookup Complexity → số lần
+//     đọc trang bằng chiều cao cây, cỡ log theo hệ số phân nhánh.
 func OpenBTree(pool *BufferPool) (*BTree, error) {
 	return nil, todo.ErrNotImplemented // TODO(Quân)
 }
@@ -34,8 +42,14 @@ func OpenBTree(pool *BufferPool) (*BTree, error) {
 // Hiệu năng: chiều cao cây h = log_fanout(N). 10 triệu key, fanout ~200 → h ≈ 3–4.
 // Mỗi Lookup ≈ h lần Fetch. Đo BenchmarkGet với cache ấm và cache lạnh.
 //
-// Đọc: DB Internals Ch2 (B-Tree basics, lookup), Ch4 (Implementing B-Trees),
-// OSTEP Ch26–28 nếu làm latch crabbing ở Phase 2.
+// Đọc:
+//   - Database Internals (Petrov), Ch2 “B-Tree Basics”, mục B-Tree Lookup
+//     Algorithm và Separator Keys → khóa phân cách dẫn đường từ gốc xuống lá.
+//   - Database Internals (Petrov), Ch2, mục B-Tree Lookup Complexity → số lần
+//     đọc trang bằng chiều cao cây, cỡ log theo hệ số phân nhánh.
+//   - Database Internals (Petrov), Ch4, mục Binary Search › Binary Search with
+//     Indirection Pointers → tìm nhị phân trên mảng con trỏ ô chứ không trên dữ
+//     liệu thô.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Với 10 triệu key, mỗi Lookup chạm bao nhiêu trang? Trang nào gần như
@@ -67,11 +81,20 @@ func (t *BTree) Lookup(key []byte) ([]byte, error) {
 // cập nhật root trong header trang 0.
 //
 // Hiệu năng: chèn tuần tự luôn split lá phải nhất → lá chỉ đầy 50%. Mẹo "split
-// lệch phải" khi chèn ở cuối (Postgres làm thế, DB Internals Ch6 phần B+-Tree
-// right-only appends). Đo kích thước file sau 1 triệu key tuần tự vs ngẫu nhiên.
+// lệch phải" khi chèn ở cuối (Postgres làm thế, DB Internals Ch4 mục Right-Only
+// Appends). Đo kích thước file sau 1 triệu key tuần tự vs ngẫu nhiên.
 //
-// Đọc: DB Internals Ch2 (node splits), Ch4 (propagating splits, rebalancing),
-// Ch6 (B-Tree variants: copy-on-write, lazy, Bw-Tree — đọc để biết, chưa làm).
+// Đọc:
+//   - Database Internals (Petrov), Ch2, mục B-Tree Node Splits → tách nút đầy,
+//     đẩy khóa giữa lên cha, có thể tách đến tận gốc.
+//   - Database Internals (Petrov), Ch4, mục Propagating Splits and Merges ›
+//     Breadcrumbs → nhớ đường đi từ gốc để đẩy tách nút ngược lên.
+//   - DDIA (Kleppmann), Ch3, mục B-Trees (phần Making B-trees reliable) → WAL
+//     để sống sót khi tách trang dở dang, latch cho truy cập song song.
+//   - OSTEP, Ch29 “Lock-based Concurrent Data Structures”, §29.2 Concurrent
+//     Linked Lists → khóa nối tay (hand-over-hand), nền của latch crabbing.
+//   - Database Internals (Petrov), Ch6 “B-Tree Variants”, mục Copy-on-Write →
+//     thay vì sửa tại chỗ thì ghi trang mới, không cần WAL cho cấu trúc cây.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vẽ cây trước và sau khi chèn làm split cả lá lẫn gốc.
@@ -92,6 +115,14 @@ func (t *BTree) Insert(key, val []byte) error {
 // split tách trang đầy làm hai, trả key tách và PageID trang phải mới.
 //
 // TODO(Quân): split
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch2, mục B-Tree Node Splits → tách nút đầy,
+//     đẩy khóa giữa lên cha, có thể tách đến tận gốc.
+//   - Database Internals (Petrov), Ch4, mục Right-Only Appends → khóa tăng dần
+//     thì tách lệch phải để trang đầy hơn.
+//   - Database Internals (Petrov), Ch4, mục Propagating Splits and Merges ›
+//     Breadcrumbs → nhớ đường đi từ gốc để đẩy tách nút ngược lên.
 func (t *BTree) split(p *Page) (sepKey []byte, right PageID, err error) {
 	return nil, 0, todo.ErrNotImplemented // TODO(Quân)
 }
@@ -100,6 +131,12 @@ func (t *BTree) split(p *Page) (sepKey []byte, right PageID, err error) {
 // trong docs/ là chọn vậy và đo hậu quả.
 //
 // TODO(Quân): Remove
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch2, mục B-Tree Node Merges → gộp nút thiếu
+//     khóa với anh em, khóa phân cách ở cha bị kéo xuống.
+//   - Database Internals (Petrov), Ch4, mục Rebalancing → chuyển bớt khóa sang
+//     anh em thay vì tách hoặc gộp ngay.
 //
 // Câu hỏi:
 //  1. [phương pháp] Không merge thì sau khi xóa 90% key, file và chiều cao cây ra
@@ -112,6 +149,12 @@ func (t *BTree) Remove(key []byte) error {
 // Range trả iterator đi ngang các lá từ from tới trước to.
 //
 // TODO(Quân): Range (và kiểu btreeIter cài Iterator)
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch4, mục Page Header › Sibling Links → liên
+//     kết lá kề nhau để quét khoảng không phải đi lại từ gốc.
+//   - Database Internals (Petrov), Ch2 “B-Tree Basics”, mục B-Tree Lookup
+//     Algorithm và Separator Keys → khóa phân cách dẫn đường từ gốc xuống lá.
 //
 // Câu hỏi:
 //  1. [bug] Iterator giữ pin một lá trong khi người gọi chậm rãi xử lý → writer

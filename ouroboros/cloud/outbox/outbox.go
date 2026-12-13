@@ -56,10 +56,17 @@ type Relay struct {
 // publish. Đo p50/p99. Thay polling bằng LISTEN/NOTIFY của Postgres hoặc đọc WAL
 // (CDC, Debezium) giảm được bao nhiêu?
 //
-// Đọc: Microservices Patterns Ch3 (3.3.7 Transactional messaging: outbox, polling
-// publisher, transaction log tailing); DDIA Ch11 (Change data capture);
-// Enterprise Integration Patterns (Guaranteed Delivery, Idempotent Receiver);
-// PostgreSQL 14 Internals (Part I: snapshot, row lock — hiểu SKIP LOCKED).
+// Đọc:
+//   - Microservices Patterns (Richardson), Ch3, §3.3.7 Transactional messaging
+//     → transactional outbox, polling publisher, transaction log tailing.
+//   - Enterprise Integration Patterns, chương Messaging Channels, mẫu
+//     Guaranteed Delivery → lưu tin xuống đĩa trước khi báo đã gửi.
+//   - DDIA (Kleppmann), Ch11 “Stream Processing”, mục Databases and Streams ›
+//     Change Data Capture → đọc thay đổi từ log của CSDL để phát sự kiện.
+//   - Kafka TDG 2e, Ch7 “Reliable Data Delivery” (toàn chương) → acks,
+//     min.insync.replicas, ít nhất một lần.
+//   - Kafka TDG 2e, Ch8 “Exactly-Once Semantics”, mục Idempotent Producer →
+//     producer ID và số thứ tự để broker bỏ bản lặp.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao không Publish thẳng trong handler HTTP sau khi COMMIT? Vẽ hai
@@ -96,8 +103,17 @@ type Dedup interface {
 // và Mark → lần giao lại làm h lần hai (tính tiền hai lần). Giao diện Dedup ở đây
 // chưa diễn tả được transaction — Quân quyết: truyền tx vào h, hay để h tự Mark?
 //
-// Đọc: Microservices Patterns Ch3 (3.3.6 Handling duplicate messages); Kafka: The
-// Definitive Guide Ch8 (exactly-once semantics) — so cách Kafka làm với cách này.
+// Đọc:
+//   - Microservices Patterns (Richardson), Ch3, §3.3.6 Handling duplicate
+//     messages → consumer idempotent hoặc ghi lại ID tin đã xử lý.
+//   - Enterprise Integration Patterns, chương Messaging Endpoints, mẫu
+//     Idempotent Receiver → nhận lặp mà kết quả không đổi.
+//   - Enterprise Integration Patterns, chương Messaging Endpoints, mẫu
+//     Transactional Client → gói nhận tin và ghi CSDL trong cùng giao dịch.
+//   - Kafka TDG 2e, Ch8, mục Transactions và Transactional IDs and Fencing →
+//     ghi nhiều partition và commit offset nguyên tử.
+//   - DDIA (Kleppmann), Ch11, mục Processing Streams › Fault Tolerance → xử lý
+//     đúng một lần dựa trên idempotence.
 //
 // Câu hỏi:
 //  1. [luồng] Bảng processed_events lớn dần. Khi nào xóa được một dòng?

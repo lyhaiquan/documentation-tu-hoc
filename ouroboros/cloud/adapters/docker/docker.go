@@ -43,9 +43,14 @@ var _ contracts.Runtime = (*Client)(nil)
 // đường idempotent — Inspect container cũ thay vì báo lỗi; create xong mà start lỗi →
 // container rác.
 //
-// Đọc: Docker Deep Dive (chương Containers, Docker Engine); Docker Engine API
-// reference (docs.docker.com/engine/api); Container Security Ch3–Ch6 (cái mà
-// NanoCpus/Memory thật sự đặt vào cgroup — so với run/cgroup.go của Quân).
+// Đọc:
+//   - Docker Deep Dive 2020 (Poulton), Ch5 “The Docker Engine”, mục Docker
+//     Engine - The Deep Dive (runc, containerd, shim) → daemon chỉ điều phối,
+//     runc mới tạo container.
+//   - Docker Deep Dive 2020 (Poulton), Ch7 “Containers”, mục Running containers
+//     và Container lifecycle → tạo, chạy, dừng, xóa container.
+//   - Tài liệu ngoài kho, Docker Engine API reference → POST
+//     /containers/create, /start, /stop, DELETE /containers/{id}.
 //
 // Câu hỏi:
 //  1. [luồng] NanoCpus = 1.5 CPU thì là số nào? Nó thành dòng gì trong cpu.max của
@@ -60,12 +65,24 @@ func (c *Client) Create(ctx context.Context, spec contracts.ContainerSpec) (cont
 
 // Delete: DELETE /containers/ouro-<id>?force=true; 404 coi như thành công.
 // TODO(Quân): Delete
+//
+// Đọc:
+//   - Docker Deep Dive 2020 (Poulton), Ch7, mục Stopping containers gracefully
+//     → SIGTERM rồi chờ 10 giây mới SIGKILL.
+//   - Tài liệu ngoài kho, Docker Engine API reference → POST
+//     /containers/create, /start, /stop, DELETE /containers/{id}.
 func (c *Client) Delete(ctx context.Context, instanceID string) error {
 	return todo.ErrNotImplemented // TODO(Quân)
 }
 
 // Inspect: GET /containers/ouro-<id>/json → State.Running, NetworkSettings.IPAddress.
 // TODO(Quân): Inspect
+//
+// Đọc:
+//   - Docker Deep Dive 2020 (Poulton), Ch7, mục Inspecting containers → đọc
+//     trạng thái container từ engine.
+//   - Tài liệu ngoài kho, Docker Engine API reference → POST
+//     /containers/create, /start, /stop, DELETE /containers/{id}.
 func (c *Client) Inspect(ctx context.Context, instanceID string) (contracts.ContainerInfo, error) {
 	return contracts.ContainerInfo{}, todo.ErrNotImplemented // TODO(Quân)
 }

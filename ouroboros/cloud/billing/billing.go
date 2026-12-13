@@ -65,9 +65,15 @@ type Service struct {
 // chối để bus giao lại?; dùng thời điểm nhận sự kiện thay vì thời điểm xảy ra → tính
 // sai khi consumer bị chậm 1 giờ.
 //
-// Đọc: Microservices Patterns Ch3 (idempotent consumer), Ch7 (CQRS — billing là một
-// view dựng từ sự kiện); DDIA Ch11 (event time vs processing time); Kafka: The
-// Definitive Guide Ch4 (consumer, commit offset).
+// Đọc:
+//   - Microservices Patterns (Richardson), Ch3, §3.3.6 Handling duplicate
+//     messages → consumer idempotent hoặc ghi lại ID tin đã xử lý.
+//   - Microservices Patterns (Richardson), Ch7 “Implementing queries”, §7.2
+//     Using the CQRS pattern → dựng view đọc từ sự kiện.
+//   - Enterprise Integration Patterns, chương Messaging Endpoints, mẫu
+//     Idempotent Receiver → nhận lặp mà kết quả không đổi.
+//   - Kafka TDG 2e, Ch4 “Kafka Consumers”, mục Commits and Offsets → commit
+//     offset trước hay sau xử lý quyết định mất hay lặp.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vẽ đường đi của một InstanceStarted từ Compute tới bảng usage_records.
@@ -91,8 +97,9 @@ func (s *Service) OnEvent(ctx context.Context, e contracts.Event) error {
 // — tính thử giới hạn); làm tròn từng dòng rồi cộng ≠ cộng rồi làm tròn; múi giờ khi
 // cắt kỳ "2026-12" (UTC hay Asia/Ho_Chi_Minh?).
 //
-// Đọc: CSAPP Ch2 (Representing and manipulating information: số nguyên, tràn, số
-// thực IEEE 754); kiểm thử phân hoạch tương đương + giá trị biên (INT1416).
+// Đọc:
+//   - CSAPP 3e, Ch2, §2.3 Integer Arithmetic → tràn số khi cộng, nhân.
+//   - CSAPP 3e, Ch2, §2.4 Floating Point → vì sao không dùng float cho tiền.
 //
 // Câu hỏi:
 //  1. [phương pháp] Liệt kê các lớp tương đương của (Start, End) so với (from, to):
@@ -109,6 +116,12 @@ func (s *Service) Price(r UsageRecord, from, to time.Time) (int64, error) {
 //
 // TODO(Quân): IssueInvoice — chạy hai lần cho cùng kỳ phải ra cùng một hóa đơn
 // (ID hóa đơn = projectID + kỳ).
+//
+// Đọc:
+//   - DDIA (Kleppmann), Ch11, mục Processing Streams › Reasoning About Time →
+//     thời điểm sự kiện khác thời điểm xử lý, cửa sổ thời gian.
+//   - Microservices Patterns (Richardson), Ch7, §7.3 Designing CQRS views → cập
+//     nhật view idempotent, xử lý sự kiện đến trễ hoặc lặp.
 func (s *Service) IssueInvoice(ctx context.Context, projectID, period string) (Invoice, error) {
 	return Invoice{}, todo.ErrNotImplemented // TODO(Quân)
 }

@@ -59,10 +59,13 @@ type CgroupStat struct {
 // Hiệu năng: đọc /proc tốn syscall (open/read/close) mỗi file. Đo: quét 1000 tiến
 // trình × 3 file mất bao lâu? Mục tiêu một vòng quét toàn máy < 50 ms để chạy mỗi giây.
 //
-// Đọc: man 5 proc (mục /proc/pid/stat — bảng các trường); TLPI Ch12 (System and
-// process information: /proc), Ch36 (getrusage); Linux Kernel Development Ch3
-// (Process management: task_struct, thread là task dùng chung mm), Ch4 (CFS);
-// OSTEP Ch4–7 (process, scheduling); CSAPP Ch8 (process).
+// Đọc:
+//   - TLPI (Kerrisk), Ch12 “System and Process Information”, §12.1 The /proc
+//     File System → cấu trúc /proc/PID và /proc/PID/task.
+//   - TLPI (Kerrisk), Ch36 “Process Resources”, §36.1 Process Resource Usage →
+//     getrusage và các trường thời gian, bộ nhớ.
+//   - Tài liệu ngoài kho, man 5 proc, mục /proc/pid/stat → bảng số thứ tự các
+//     trường.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Một tiến trình Go có 1 goroutine nhưng /proc thấy 6–10 thread. Các
@@ -85,6 +88,12 @@ func ReadProc(pid int) (ProcStat, error) {
 //
 // TODO(Quân): ReadThreads
 //
+// Đọc:
+//   - TLPI (Kerrisk), Ch12 “System and Process Information”, §12.1 The /proc
+//     File System → cấu trúc /proc/PID và /proc/PID/task.
+//   - Linux Kernel Development 3e (Love), Ch3 “Process Management”, mục The
+//     Linux Implementation of Threads → luồng là task chia sẻ tài nguyên.
+//
 // Câu hỏi:
 //  1. [luồng] Thread trong Linux có PID riêng (TID). Thread chính có TID == PID.
 //     Nhìn vào đâu để biết thread nào là của GC Go, thread nào chạy code của bạn?
@@ -100,8 +109,13 @@ func ReadThreads(pid int) ([]ProcStat, error) {
 //
 // TODO(Quân): ReadCgroup
 //
-// Đọc: Documentation/admin-guide/cgroup-v2.rst (cpu.stat, memory.events);
-// Documentation/accounting/psi.rst (PSI); Container Security Ch3.
+// Đọc:
+//   - Container Security 2e (Rice), Ch3 “Control Groups”, mục Control Group
+//     Controllers → memory, cpu, pids và các file điều khiển.
+//   - Tài liệu ngoài kho, Linux Documentation/admin-guide/cgroup-v2.rst, mục
+//     Memory và CPU → memory.max, cpu.max, pids.max, cgroup.events.
+//   - Tài liệu ngoài kho, Linux Documentation/accounting/psi.rst → áp lực tài
+//     nguyên (PSI) đo thời gian bị chặn.
 //
 // Câu hỏi:
 //  1. [luồng] nr_throttled tăng đều nghĩa là gì với container cho thuê 0,5 lõi?
@@ -117,6 +131,12 @@ func ReadCgroup(dir string) (CgroupStat, error) {
 // CPUPercent tính % CPU giữa hai lần chụp: (Δutime+Δstime)/CLK_TCK / Δthời_gian × 100.
 //
 // TODO(Quân): CPUPercent
+//
+// Đọc:
+//   - TLPI (Kerrisk), Ch10 “Time”, §10.7 Process Time → thời gian CPU user và
+//     system, đơn vị clock tick.
+//   - TLPI (Kerrisk), Ch36 “Process Resources”, §36.1 Process Resource Usage →
+//     getrusage và các trường thời gian, bộ nhớ.
 //
 // Câu hỏi:
 //  1. [bug] Tiến trình 4 thread chạy đủ 4 lõi → 400%. Có sai không? `top` hiển thị

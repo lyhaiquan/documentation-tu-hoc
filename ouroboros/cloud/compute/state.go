@@ -25,9 +25,12 @@ const (
 // Lỗi phải bắt: chuyển "về chính nó" (RUNNING→RUNNING) — hợp lệ (idempotent) hay
 // lỗi? Saga nhận sự kiện trùng sẽ gặp đúng ca này.
 //
-// Đọc: kiểm thử chuyển trạng thái trong giáo trình INT1416 (state transition
-// testing: phủ mọi cạnh hợp lệ + vài cạnh không hợp lệ); Microservices Patterns Ch4
-// (saga và trạng thái "pending" của aggregate).
+// Đọc:
+//   - Microservices Patterns (Richardson), Ch4, §4.3 Handling the lack of
+//     isolation (4.3.1 Overview of anomalies, 4.3.2 Countermeasures) → semantic
+//     lock, giao dịch bù, pivot, retriable.
+//   - Tài liệu ngoài kho, Giáo trình kiểm thử INT1416 (không có trong kho
+//     sach/) → kiểm thử chuyển trạng thái: phủ mọi cạnh hợp lệ và vài cạnh cấm.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vẽ sơ đồ trạng thái đầy đủ. Ai gây ra mỗi cạnh (người dùng, Saga,

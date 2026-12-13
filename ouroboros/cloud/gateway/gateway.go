@@ -60,9 +60,16 @@ func RequestID(next http.Handler) http.Handler {
 // Hiệu năng: mỗi request thêm một lần gọi IAM. Đo độ trễ thêm vào; nếu token là
 // JWT tự kiểm được bằng chữ ký thì Gateway khỏi gọi IAM — đổi lại mất gì?
 //
-// Đọc: Microservices Patterns Ch11 (Developing secure services: access token, JWT,
-// API Gateway làm xác thực); HTTP: The Definitive Guide Ch12 (Basic
-// authentication), Ch14 (Secure HTTP); Network Security (phần xác thực, token).
+// Đọc:
+//   - Microservices Patterns (Richardson), Ch11 “Developing production-ready
+//     services”, §11.1 Developing secure services → access token, JWT, gateway
+//     xác thực còn dịch vụ phân quyền.
+//   - HTTP: The Definitive Guide, Ch12 “Basic Authentication” → header
+//     Authorization, mã 401 và WWW-Authenticate.
+//   - Network Security 3e (Kaufman), Ch5, §5.4.10 Computing a MAC with a Hash
+//     và §5.4.11 HMAC → vì sao không dùng hash(key || msg), HMAC đúng cách.
+//   - Tài liệu ngoài kho, RFC 7519 (JWT) và RFC 7515 (JWS) → cấu trúc
+//     header.payload.chữ ký, các claim exp, iat.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Service phía sau tin header X-Ouro-Project từ đâu? Nếu một service bị
@@ -103,9 +110,17 @@ type Route struct {
 // hop-by-hop (Connection, Upgrade) — ReverseProxy đã lo, đọc mã nguồn để biết;
 // backend trả chậm → Gateway giữ kết nối mở → cạn goroutine.
 //
-// Đọc: HTTP: The Definitive Guide Ch6 (Proxies), Ch4 (Connection management);
-// Microservices Patterns Ch8 (External API patterns: API gateway); High Performance
-// Browser Networking Ch2 (TCP building blocks: vì sao giữ kết nối keep-alive).
+// Đọc:
+//   - HTTP: The Definitive Guide, Ch6 “Proxies” (toàn chương) → proxy ngược,
+//     header Via và X-Forwarded-For, hop-by-hop.
+//   - HTTP: The Definitive Guide, Ch4 “Connection Management”, mục Persistent
+//     Connections → dùng lại kết nối tới backend.
+//   - Microservices Patterns (Richardson), Ch8 “External API patterns”, §8.2
+//     The API gateway pattern → định tuyến, xác thực, giới hạn tốc độ ở cổng.
+//   - Microservices Patterns (Richardson), Ch8, §8.3 Implementing an API
+//     gateway → tự viết gateway và các vấn đề hiệu năng, độ tin cậy.
+//   - Network Programming with Go (Woodbeck), Ch9 “Building HTTP Services”, mục
+//     Timing Out Slow Clients → ReadTimeout, WriteTimeout, http.TimeoutHandler.
 //
 // Câu hỏi:
 //  1. [luồng] Vì sao Gateway nên giữ pool kết nối keep-alive tới backend? Đo độ trễ

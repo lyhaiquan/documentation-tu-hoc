@@ -45,10 +45,19 @@ type Result struct {
 // Hiệu năng: bộ đo phải gửi được ≥ 50k req/s với Op rỗng. Kiểm bằng
 // BenchmarkHarnessOverhead.
 //
-// Đọc: CSAPP Ch5 (đo trước tối ưu sau, cycles per element), Ch1.9 (định luật
-// Amdahl); Observability Engineering (phần SLO và phân phối độ trễ); Continuous
-// Delivery Phần II (kiểm thử hiệu năng trong pipeline); Mastering Go (phần
-// benchmark và pprof).
+// Đọc:
+//   - DDIA (Kleppmann), Ch1 “Reliable, Scalable, and Maintainable
+//     Applications”, mục Describing Performance → dùng phân vị p50, p99 chứ
+//     không dùng trung bình; không lấy trung bình của phân vị.
+//   - CSAPP 3e, Ch5 “Optimizing Program Performance”, §5.2 Expressing Program
+//     Performance và §5.14 Identifying and Eliminating Performance Bottlenecks
+//     → đo trước, tối ưu sau, dùng profiler.
+//   - CSAPP 3e, Ch1 “A Tour of Computer Systems”, §1.9.1 Amdahl’s Law → tăng
+//     tốc một phần chỉ giúp tỉ lệ của phần đó.
+//   - Observability Engineering 2e, Ch20 “Performance Engineering with
+//     Observability” → đo độ trễ dưới tải thật.
+//   - Learning Go 2e (Bodner), Ch15 “Writing Tests”, mục Using Benchmarks →
+//     viết benchmark, b.ReportAllocs.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vòng mở và vòng đóng khác nhau ở đâu? Người dùng thật của một dịch vụ

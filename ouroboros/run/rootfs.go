@@ -10,8 +10,16 @@ import "github.com/lyhaiquan/documentation-tu-hoc/ouroboros/internal/todo"
 // Làm gì: đọc manifest OCI của image (layer theo thứ tự), giải nén từng layer tar
 // vào lower/<n> (xử lý file whiteout ".wh.*" của OCI), tạo upper/, work/, merged/.
 //
-// Đọc: Container Security Ch6 (Container images: layer, manifest); OCI image spec
-// (image-layout, layer: whiteouts); Docker Deep Dive (chương Images).
+// Đọc:
+//   - Container Security 2e (Rice), Ch6 “Container Images”, mục Image Layers và
+//     Root Filesystem and Image Configuration → image là chồng lớp, rootfs ghép
+//     bằng overlay.
+//   - Container Security 2e (Rice), Ch6, mục OCI Standards → image spec và
+//     runtime spec.
+//   - Docker Deep Dive 2020 (Poulton), Ch6 “Images”, mục Images and layers và
+//     Sharing image layers → lớp chỉ đọc dùng chung giữa image.
+//   - Tài liệu ngoài kho, Linux Documentation/filesystems/overlayfs.rst →
+//     lowerdir, upperdir, workdir, whiteout.
 //
 // Câu hỏi:
 //  1. [luồng] Hai container cùng image alpine dùng chung lower nhưng upper riêng.
@@ -37,9 +45,18 @@ func PrepareRootfs(stateRoot string, spec Spec) (string, error) {
 // Lỗi phải bắt: EINVAL từ pivot_root (new_root không phải mount point, hoặc "/" đang
 // shared propagation); quên MNT_DETACH → còn đường thoát ra rootfs của host.
 //
-// Đọc: man 2 pivot_root (đọc kỹ phần NOTES), man 7 mount_namespaces (shared
-// subtrees), TLPI Ch14 (mount, filesystem), Ch18 (thư mục, chroot), Container
-// Security Ch4 phần mount namespace và Ch5 (container image root filesystem).
+// Đọc:
+//   - Container Security 2e (Rice), Ch4, mục Changing the Root Directory và
+//     Combine Namespacing and Changing the Root → chroot dễ thoát, pivot_root
+//     trong mount namespace.
+//   - Container Security 2e (Rice), Ch4, mục Mount Namespace → mount trong
+//     container không lộ ra máy chủ.
+//   - TLPI (Kerrisk), Ch14 “File Systems”, §14.8 Mounting and Unmounting File
+//     Systems → mount, umount2 và cờ MNT_DETACH.
+//   - TLPI (Kerrisk), Ch14, §14.9 Advanced Mount Features → bind mount, cờ lan
+//     truyền mount.
+//   - Tài liệu ngoài kho, man 2 pivot_root, phần NOTES → new_root phải là điểm
+//     mount, old_root nằm dưới new_root.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao không dùng chroot cho gọn? Một tiến trình root thoát khỏi
@@ -58,6 +75,12 @@ func SetupRootfs(rootfs string) error {
 // CleanupRootfs umount overlay và xóa upper/work.
 //
 // TODO(Quân): CleanupRootfs
+//
+// Đọc:
+//   - TLPI (Kerrisk), Ch14 “File Systems”, §14.8 Mounting and Unmounting File
+//     Systems → mount, umount2 và cờ MNT_DETACH.
+//   - Tài liệu ngoài kho, Linux Documentation/filesystems/overlayfs.rst →
+//     lowerdir, upperdir, workdir, whiteout.
 func CleanupRootfs(rootfs string) error {
 	return todo.ErrNotImplemented // TODO(Quân)
 }

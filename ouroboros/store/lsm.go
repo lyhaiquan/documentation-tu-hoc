@@ -23,6 +23,15 @@ type sstable struct{}  // TODO(Quân): data block + index block + bloom + footer
 // OpenLSM liệt kê các SSTable trong dir, mở chúng theo thứ tự.
 //
 // TODO(Quân): OpenLSM
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch7 “Log-Structured Storage”, mục LSM Trees
+//     › LSM Tree Structure → memtable trong RAM, đầy thì xả thành bảng bất biến
+//     trên đĩa.
+//   - Database Internals (Petrov), Ch7, mục Implementation Details › Sorted
+//     String Tables → bố cục SSTable: khối dữ liệu, chỉ mục, footer.
+//   - DDIA (Kleppmann), Ch3 “Storage and Retrieval”, mục SSTables and LSM-Trees
+//     → memtable, xả SSTable, trộn và compaction.
 func OpenLSM(dir string, opts Options) (*LSM, error) {
 	return nil, todo.ErrNotImplemented // TODO(Quân)
 }
@@ -31,8 +40,14 @@ func OpenLSM(dir string, opts Options) (*LSM, error) {
 //
 // TODO(Quân): Insert / Remove (Remove = Insert một tombstone)
 //
-// Đọc: DB Internals Ch7 (LSM Trees: memtable, SSTable, tombstones), DDIA Ch3
-// (SSTables and LSM-Trees).
+// Đọc:
+//   - Database Internals (Petrov), Ch7 “Log-Structured Storage”, mục LSM Trees
+//     › LSM Tree Structure → memtable trong RAM, đầy thì xả thành bảng bất biến
+//     trên đĩa.
+//   - Database Internals (Petrov), Ch7, mục Implementation Details › Skiplist →
+//     cấu trúc sắp xếp thường dùng cho memtable.
+//   - DDIA (Kleppmann), Ch3 “Storage and Retrieval”, mục SSTables and LSM-Trees
+//     → memtable, xả SSTable, trộn và compaction.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao xóa trong LSM lại là GHI thêm? Tombstone bị bỏ khi nào?
@@ -47,6 +62,12 @@ func (l *LSM) Insert(key, val []byte) error {
 	return todo.ErrNotImplemented // TODO(Quân)
 }
 
+// Remove xóa một khóa bằng cách ghi tombstone vào memtable. Xem ghi chú chung ở
+// Insert.
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch7, mục Updates and Deletes → xóa là ghi
+//     tombstone, dữ liệu thật chỉ mất khi compaction.
 func (l *LSM) Remove(key []byte) error {
 	return todo.ErrNotImplemented // TODO(Quân)
 }
@@ -54,6 +75,13 @@ func (l *LSM) Remove(key []byte) error {
 // Lookup tìm memtable → SSTable mới tới cũ.
 //
 // TODO(Quân): Lookup
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch7, mục LSM Tree Lookups → đọc từ memtable
+//     rồi từ bảng mới nhất đến cũ nhất, bản mới thắng.
+//   - Database Internals (Petrov), Ch7, mục Implementation Details › Bloom
+//     Filters → bỏ qua bảng chắc chắn không chứa khóa, chấp nhận dương tính
+//     giả.
 //
 // Câu hỏi:
 //  1. [phương pháp] Bloom filter 10 bit/key cho tỉ lệ dương tính giả ~1%. Tính số
@@ -66,6 +94,10 @@ func (l *LSM) Lookup(key []byte) ([]byte, error) {
 // Range gộp (merge) iterator của memtable và mọi SSTable, bản mới thắng.
 //
 // TODO(Quân): Range — dùng container/heap cho k-way merge.
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch7, mục Merge-Iteration và Reconciliation →
+//     trộn nhiều nguồn đã sắp xếp bằng heap, gộp các phiên bản cùng khóa.
 func (l *LSM) Range(from, to []byte) (Iterator, error) {
 	return nil, todo.ErrNotImplemented // TODO(Quân)
 }
@@ -76,6 +108,15 @@ func (l *LSM) Range(from, to []byte) (Iterator, error) {
 //
 // Hiệu năng: đo write amplification = byte ghi ra đĩa / byte người dùng Put.
 // Leveled thường 10–30x, size-tiered thấp hơn nhưng tốn chỗ hơn. Đo cả hai.
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch7, mục Maintenance in LSM Trees →
+//     compaction theo tầng (leveled) hay theo kích thước (size-tiered).
+//   - Database Internals (Petrov), Ch7, mục Read, Write, and Space
+//     Amplification và RUM Conjecture → không tối ưu được cả đọc, ghi và chỗ
+//     chứa cùng lúc.
+//   - DDIA (Kleppmann), Ch3, mục Comparing B-Trees and LSM-Trees → khuếch đại
+//     ghi và thông lượng của hai cách.
 //
 // Câu hỏi:
 //  1. [bug] Compaction xong, xóa SSTable cũ TRƯỚC khi ghi xong và fsync bảng mới

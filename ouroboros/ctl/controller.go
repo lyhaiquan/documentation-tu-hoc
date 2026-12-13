@@ -24,6 +24,15 @@ func NewController(st Store, sc *Scheduler, ag AgentClient, resync time.Duration
 //
 // TODO(Quân): Run
 //
+// Đọc:
+//   - Kubernetes Up & Running 3e bản Early Release, Ch8 “ReplicaSets”, mục
+//     Reconciliation Loops và Relating Pods and ReplicaSets → so trạng thái
+//     mong muốn với hiện tại rồi sửa dần.
+//   - Learning Go 2e (Bodner), Ch12 “Concurrency in Go”, mục Use the Context to
+//     Terminate Goroutines → dừng goroutine khi context bị hủy.
+//   - Cloud Native Go (Titmus), Ch9, mục Play It Again: Retrying Requests ›
+//     Backoff Algorithms → backoff mũ có jitter tránh dồn tải.
+//
 // Câu hỏi:
 //  1. [luồng] Có Watch rồi sao vẫn cần resync định kỳ? (gợi ý: thông báo bị mất,
 //     thực tế thay đổi mà không ai ghi vào store — container tự chết)
@@ -50,9 +59,15 @@ func (c *Controller) Run(ctx context.Context) error {
 // Hiệu năng: SPEC "Xong khi": giết container bằng tay → tạo lại trong 10 giây. Đo:
 // thời gian phát hiện (heartbeat + resync) + thời gian tạo.
 //
-// Đọc: Kubernetes Up & Running Ch9 (ReplicaSets: reconciliation loop), Ch10
-// (Deployments: rolling update, maxSurge, maxUnavailable); Cloud Native Go Ch4
-// (retry, timeout); Tanenbaum & van Steen Ch8 (fault tolerance).
+// Đọc:
+//   - Kubernetes Up & Running 3e bản Early Release, Ch8 “ReplicaSets”, mục
+//     Reconciliation Loops và Relating Pods and ReplicaSets → so trạng thái
+//     mong muốn với hiện tại rồi sửa dần.
+//   - Kubernetes Up & Running 3e bản Early Release, Ch9 “Deployments”, mục
+//     RollingUpdate Strategy (maxUnavailable, maxSurge) → thay dần, không làm
+//     sập toàn bộ.
+//   - Cloud Native Go (Titmus), Ch5 “Building a Cloud Native Service”, mục What
+//     Is Idempotence and Why Does It Matter? → gọi nhiều lần cho cùng kết quả.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] "Level-triggered" khác "edge-triggered" thế nào? Vì sao K8s chọn

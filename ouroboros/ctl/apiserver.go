@@ -29,9 +29,15 @@ func NewAPIServer(st Store) *APIServer { return &APIServer{store: st} }
 // Lỗi phải bắt: hai `ouroctl apply` đồng thời ghi đè nhau (lost update); validate
 // thiếu → controller gặp spec rác rồi lặp lỗi mãi.
 //
-// Đọc: Kubernetes Up & Running Ch17 (Extending Kubernetes: CRD, operator, API
-// server); DDIA Ch7 (lost update, compare-and-set); Microservices Patterns Ch3
-// (API design, versioning).
+// Đọc:
+//   - DDIA (Kleppmann), Ch7 “Transactions”, mục Weak Isolation Levels ›
+//     Preventing Lost Updates → compare-and-set, khóa tường minh, cập nhật
+//     nguyên tử.
+//   - Kubernetes Up & Running 3e bản Early Release, Ch3 “Common kubectl
+//     Commands”, mục Kubernetes Objects → apply gửi trạng thái mong muốn, máy
+//     chủ lưu và báo lỗi xung đột.
+//   - Learning Go 2e (Bodner), Ch13, mục encoding/json → mã hóa và giải mã
+//     JSON, DisallowUnknownFields.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao Apply trả về NGAY sau khi ghi, không chờ container chạy?

@@ -37,8 +37,14 @@ type BufferPoolStats struct {
 //
 // Lỗi phải bắt: pageSize trong file khác opts.PageSize; magic sai (mở nhầm file).
 //
-// Đọc: OSTEP Ch22 (Beyond physical memory: policies), Rogov Part II (Buffer cache),
-// TLPI Ch49 (mmap — nếu chọn hướng mmap thay vì tự quản frame).
+// Đọc:
+//   - Database Internals (Petrov), Ch5, mục Buffer Management › Caching
+//     Semantics → trang trên đĩa được nạp vào khung RAM, mọi truy cập đi qua bộ
+//     đệm.
+//   - OSTEP, Ch22 “Beyond Physical Memory: Policies”, §22.1 Cache Management →
+//     tỉ lệ trúng cache và thời gian truy cập trung bình.
+//   - PostgreSQL 14 Internals (Rogov), Ch9 “Buffer Cache”, §9.2 Buffer Cache
+//     Design → bảng băm, mảng bộ đệm, usage count.
 func NewBufferPool(path string, pageSize, nFrames int) (*BufferPool, error) {
 	return nil, todo.ErrNotImplemented // TODO(Quân)
 }
@@ -60,8 +66,19 @@ func NewBufferPool(path string, pageSize, nFrames int) (*BufferPool, error) {
 // Hiệu năng: hit phải O(1) và không syscall. Đo BenchmarkFetchHit (mục tiêu
 // < 100 ns) và tỉ lệ hit với workload Zipf (key nóng) vs đều.
 //
-// Đọc: OSTEP Ch21–22 (FIFO, LRU, CLOCK), DB Internals Ch5 (Buffer management:
-// pinning, page replacement), CSAPP Ch6 (locality).
+// Đọc:
+//   - Database Internals (Petrov), Ch5, mục Buffer Management › Caching
+//     Semantics → trang trên đĩa được nạp vào khung RAM, mọi truy cập đi qua bộ
+//     đệm.
+//   - Database Internals (Petrov), Ch5, mục Buffer Management › Locking Pages
+//     in Cache → pin count: trang đang được dùng thì không được đuổi.
+//   - PostgreSQL 14 Internals (Rogov), Ch9, §9.3 Cache Hits → pin bộ đệm khi
+//     đang dùng.
+//   - PostgreSQL 14 Internals (Rogov), Ch9, §9.4 Cache Misses (mục Buffer
+//     Search and Eviction) → clock-sweep giảm usage count, trang bẩn phải ghi
+//     trước khi dùng lại.
+//   - Learning Go 2e (Bodner), Ch12, mục When to Use Mutexes Instead of
+//     Channels → khi nào dùng khóa thay cho kênh.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao phải pin? Không pin thì kịch bản nào làm BTree đọc nhầm trang?
@@ -83,6 +100,14 @@ func (bp *BufferPool) Fetch(id PageID) (*Page, error) {
 // NewPage cấp một trang mới ở cuối file, đã pin.
 //
 // TODO(Quân): NewPage
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch5, mục Buffer Management › Caching
+//     Semantics → trang trên đĩa được nạp vào khung RAM, mọi truy cập đi qua bộ
+//     đệm.
+//   - PostgreSQL 14 Internals (Rogov), Ch9, §9.4 Cache Misses (mục Buffer
+//     Search and Eviction) → clock-sweep giảm usage count, trang bẩn phải ghi
+//     trước khi dùng lại.
 func (bp *BufferPool) NewPage() (*Page, error) {
 	return nil, todo.ErrNotImplemented // TODO(Quân)
 }
@@ -90,6 +115,14 @@ func (bp *BufferPool) NewPage() (*Page, error) {
 // Unpin giảm pin; dirty=true nghĩa là người gọi đã sửa trang.
 //
 // TODO(Quân): Unpin
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch5, mục Buffer Management › Locking Pages
+//     in Cache → pin count: trang đang được dùng thì không được đuổi.
+//   - OSTEP, Ch22, §22.9 Considering Dirty Pages → ưu tiên đuổi trang sạch vì
+//     không phải ghi xuống đĩa.
+//   - PostgreSQL 14 Internals (Rogov), Ch9, §9.3 Cache Hits → pin bộ đệm khi
+//     đang dùng.
 //
 // Câu hỏi:
 //  1. [bug] Unpin hai lần cho một lần Fetch → pin âm. Thêm kiểm tra gì để bắt sớm
@@ -104,6 +137,17 @@ func (bp *BufferPool) Unpin(p *Page, dirty bool) {
 //
 // TODO(Quân): evict
 //
+// Đọc:
+//   - Database Internals (Petrov), Ch5, mục Buffer Management › Page
+//     Replacement → FIFO, LRU, CLOCK và vì sao CLOCK rẻ hơn LRU.
+//   - OSTEP, Ch22, §22.8 Approximating LRU → thuật toán CLOCK với bit tham
+//     chiếu.
+//   - OSTEP, Ch22, §22.9 Considering Dirty Pages → ưu tiên đuổi trang sạch vì
+//     không phải ghi xuống đĩa.
+//   - PostgreSQL 14 Internals (Rogov), Ch9, §9.4 Cache Misses (mục Buffer
+//     Search and Eviction) → clock-sweep giảm usage count, trang bẩn phải ghi
+//     trước khi dùng lại.
+//
 // Câu hỏi:
 //  1. [luồng] Kim quay tối đa mấy vòng trước khi kết luận "không có nạn nhân"?
 //     Đáp:
@@ -116,6 +160,14 @@ func (bp *BufferPool) evict() (int, error) {
 // FlushAll ghi mọi trang dirty xuống đĩa rồi fsync (dùng cho checkpoint).
 //
 // TODO(Quân): FlushAll
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch5, mục Recovery › Steal and Force Policies
+//     → khi nào trang bẩn được ghi xuống, quyết định log cần redo hay undo.
+//   - PostgreSQL 14 Internals (Rogov), Ch10, §10.3 Checkpoint → checkpoint xả
+//     trang bẩn và ghi điểm bắt đầu khôi phục.
+//   - TLPI (Kerrisk), Ch13 “File I/O Buffering”, §13.3 Controlling Kernel
+//     Buffering of File I/O → fsync và fdatasync khác nhau ở metadata.
 func (bp *BufferPool) FlushAll() error {
 	return todo.ErrNotImplemented // TODO(Quân)
 }

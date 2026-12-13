@@ -17,9 +17,21 @@ import "github.com/lyhaiquan/documentation-tu-hoc/ouroboros/internal/todo"
 // trước, nếu không x32 ABI lách được); chặn nhầm syscall mà Go runtime cần
 // (futex, mmap, rt_sigreturn...) → tiến trình chết bí ẩn.
 //
-// Đọc: Container Security Ch2 (syscall, capability, quyền), Ch8 (Strengthening
-// isolation: seccomp, AppArmor, SELinux); TLPI Ch39 (Capabilities), Ch38 (Writing
-// secure privileged programs); man 2 seccomp; man 7 capabilities.
+// Đọc:
+//   - Container Security 2e (Rice), Ch2 “Linux System Calls, Permissions, and
+//     Capabilities”, mục Linux Capabilities → bỏ hết capability không cần.
+//   - Container Security 2e (Rice), Ch10 “Strengthening Container Isolation”,
+//     mục Seccomp và AppArmor → lọc syscall, hồ sơ mặc định của Docker.
+//   - Container Security 2e (Rice), Ch11 “Breaking Container Isolation”, mục No
+//     New Privileges, Rootless Containers và The --privileged Flag and
+//     Capabilities → những cấu hình làm container thoát được.
+//   - TLPI (Kerrisk), Ch39 “Capabilities”, §39.2 The Linux Capabilities và
+//     §39.3 Process and File Capabilities → chia quyền root thành từng
+//     capability.
+//   - TLPI (Kerrisk), Ch38 “Writing Secure Privileged Programs”, §38.2 Operate
+//     with Least Privilege → bỏ quyền càng sớm càng tốt.
+//   - Tài liệu ngoài kho, man 2 seccomp, man 2 prctl (PR_SET_NO_NEW_PRIVS) →
+//     phải bật no_new_privs trước khi nạp bộ lọc.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Root trong container có CAP_SYS_ADMIN thì nguy hiểm thế nào? Kể 2 cách

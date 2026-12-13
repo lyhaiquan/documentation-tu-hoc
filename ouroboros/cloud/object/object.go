@@ -61,9 +61,15 @@ type Service struct {
 // Hiệu năng: throughput MB/s với tệp 1 MB và 100 MB; RAM của tiến trình không được
 // tăng theo cỡ tệp (đo bằng pprof heap). Mục tiêu: gần tốc độ ghi đĩa.
 //
-// Đọc: TLPI Ch5 (File I/O: rename, O_TMPFILE), Ch13 (File I/O buffering, fsync);
-// Database Internals Ch1–2 (vì sao tách metadata và dữ liệu lớn); DDIA Ch3; tài
-// liệu Amazon S3 "consistency model".
+// Đọc:
+//   - TLPI (Kerrisk), Ch18, §18.4 Changing the Name of a File: rename() →
+//     rename nguyên tử trong cùng hệ thống file.
+//   - TLPI (Kerrisk), Ch13 “File I/O Buffering”, §13.3 Controlling Kernel
+//     Buffering of File I/O → fsync và fdatasync khác nhau ở metadata.
+//   - OSTEP, Ch39, §39.7 Renaming Files → ghi file tạm, fsync, rename để thay
+//     nguyên tử.
+//   - OSTEP, Ch44 “Data Integrity and Protection”, §44.3 Detecting Corruption:
+//     The Checksum → chọn hàm checksum và lưu ở đâu.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao không đọc toàn bộ thân request vào []byte rồi mới ghi?
@@ -82,6 +88,12 @@ func (s *Service) PutObject(ctx context.Context, p contracts.Principal, bucket, 
 //
 // TODO(Quân): GetObject — hỗ trợ header Range (HTTP: The Definitive Guide Ch15
 // Range requests) là phần làm thêm.
+//
+// Đọc:
+//   - HTTP: The Definitive Guide, Ch15 “Entities and Encodings”, mục
+//     Content-Length và Range Requests → trả một phần file, độ dài nội dung.
+//   - TLPI (Kerrisk), Ch4, §4.4 Reading from a File: read() → read có thể trả
+//     ít byte hơn yêu cầu.
 func (s *Service) GetObject(ctx context.Context, p contracts.Principal, bucket, key string) (Meta, io.ReadCloser, error) {
 	return Meta{}, nil, todo.ErrNotImplemented // TODO(Quân)
 }
@@ -89,6 +101,12 @@ func (s *Service) GetObject(ctx context.Context, p contracts.Principal, bucket, 
 // Presign tạo URL tải có hạn, ký HMAC (bucket, key, exp) để chia sẻ không cần token.
 //
 // TODO(Quân): Presign / VerifyPresigned
+//
+// Đọc:
+//   - Network Security 3e (Kaufman), Ch5, §5.4.10 Computing a MAC with a Hash
+//     và §5.4.11 HMAC → vì sao không dùng hash(key || msg), HMAC đúng cách.
+//   - DDIA (Kleppmann), Ch8, mục Unreliable Clocks › Relying on Synchronized
+//     Clocks → lệch đồng hồ làm hạn token, hạn lease sai.
 //
 // Câu hỏi:
 //  1. [bug] Ký chỉ (key, exp) mà quên projectID và bucket → URL của project A mở

@@ -18,10 +18,15 @@ import (
 //	                         └──────── Done(b, err) ◀────────────┘
 //	HealthChecker chạy nền: GET /healthz từng Backend, đặt Healthy.
 //
-// Đọc chung: Microservices Patterns Ch3 (3.2.4 Service discovery, client-side vs
-// server-side discovery); DDIA Ch6 (Request routing); "The Power of Two Choices in
-// Randomized Load Balancing" (Mitzenmacher); High Performance Browser Networking
-// Ch2 (TCP, vì sao kết nối mới đắt).
+// Đọc chung cho cả tệp:
+//   - Microservices Patterns (Richardson), Ch3 “Interprocess communication”,
+//     §3.2.4 Using service discovery → client-side và server-side discovery.
+//   - DDIA (Kleppmann), Ch6 “Partitioning”, mục Request Routing → ai biết
+//     request phải đi tới nút nào.
+//   - High Performance Browser Networking, Ch2 “Building Blocks of TCP”, mục
+//     Three-Way Handshake và Slow-Start → vì sao mở kết nối mới tới backend đắt.
+//   - Tài liệu ngoài kho, Mitzenmacher, “The Power of Two Choices in Randomized
+//     Load Balancing” → chọn ngẫu nhiên hai rồi lấy cái ít tải hơn.
 
 // ErrNoBackend: không còn bản nào khỏe → Router trả 503.
 var ErrNoBackend = errors.New("gateway: không còn backend nào khỏe")
@@ -59,6 +64,15 @@ type RoundRobin struct {
 //
 // Hiệu năng: Pick < 50 ns, không khóa (chỉ atomic). Đo BenchmarkRoundRobinParallel.
 //
+// Đọc:
+//   - Distributed Services with Go (Jeffery), Ch9 “Discover Servers and Load
+//     Balance from the Client”, mục Route and Balance Requests with Pickers →
+//     chọn backend phía client theo vòng tròn.
+//   - System Design Interview Vol1 (Alex Xu), Ch1 “Scale From Zero to Millions
+//     of Users”, mục Load balancer → bộ chia tải trước nhiều máy chủ web.
+//   - HTTP: The Definitive Guide, Ch20 “Redirection and Load Balancing” → các
+//     cách chia tải giữa nhiều máy chủ.
+//
 // Câu hỏi (dễ → khó):
 //  1. [luồng] 3 bản, bản 2 chết. Viết ra 6 lần Pick liên tiếp chọn bản nào.
 //     Đáp:
@@ -89,6 +103,15 @@ type LeastConn struct{}
 //
 // Hiệu năng: so p99 của RoundRobin và LeastConn khi một bản cố ý chậm 200 ms (đo
 // bằng scope/bench vòng mở). LeastConn phải thắng rõ — đo xem bao nhiêu.
+//
+// Đọc:
+//   - Distributed Services with Go (Jeffery), Ch9 “Discover Servers and Load
+//     Balance from the Client”, mục Route and Balance Requests with Pickers →
+//     chọn backend phía client theo vòng tròn.
+//   - Cloud Native Go (Titmus), Ch9, mục Service Redundancy → nhiều bản sao sau
+//     bộ chia tải.
+//   - Tài liệu ngoài kho, Mitzenmacher, “The Power of Two Choices in Randomized
+//     Load Balancing” → chọn ngẫu nhiên hai backend rồi lấy cái ít tải hơn.
 //
 // Câu hỏi:
 //  1. [phương pháp] Vì sao least-connections tốt hơn round-robin khi thời gian xử
@@ -125,8 +148,15 @@ type HealthChecker struct {
 // của service đã chết (health "nông" và "sâu" khác nhau thế nào?); kiểm tra tuần tự
 // một bản treo 500 ms làm trễ cả vòng.
 //
-// Đọc: Kubernetes Up & Running Ch5 (liveness vs readiness probe); Observability
-// Engineering (phần SLO, health); Microservices Patterns Ch11 (Health check API).
+// Đọc:
+//   - Cloud Native Go (Titmus), Ch9, mục Healthy Health Checks (The Three Types
+//     of Health Checks, Failing Open) → liveness, shallow, deep; khi mọi nút
+//     đều lỗi thì mở hết.
+//   - Kubernetes Up & Running 3e bản Early Release, Ch4 “Pods”, mục Health
+//     Checks (Liveness Probe, Readiness Probe) → liveness để khởi động lại,
+//     readiness để thôi nhận tải.
+//   - Microservices Patterns (Richardson), Ch11, §11.3 Designing observable
+//     services → health check API, log, metric.
 //
 // Câu hỏi:
 //  1. [luồng] Một bản chết lúc t=0. Với Interval 2 s, FailAfter 3, bao lâu sau nó

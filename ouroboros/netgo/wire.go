@@ -59,9 +59,19 @@ type Frame struct {
 // Hiệu năng: 0 cấp phát cho header (mảng [HeaderSize]byte trên stack). Payload
 // lấy từ sync.Pool theo lớp kích thước. Đo BenchmarkReadFrame -benchmem.
 //
-// Đọc: Network Programming with Go Ch3 (TCP: deadline, đọc đủ byte) và Ch4
-// (gửi dữ liệu TCP: mã hóa kiểu TLV, binary.Read), CSAPP Ch2.1 (byte order),
-// UNP Ch3 (readn/writen — cùng ý với io.ReadFull), TCP/IP Illustrated Ch12–13.
+// Đọc:
+//   - Network Programming with Go (Woodbeck), Ch4 “Sending TCP Data”, mục
+//     Reading Data into a Fixed Buffer → io.ReadFull đọc đủ số byte.
+//   - Network Programming with Go (Woodbeck), Ch4, mục Dynamically Allocating
+//     the Buffer Size → mã hóa kiểu-độ dài-giá trị và giới hạn kích thước.
+//   - TLPI (Kerrisk), Ch61 “Sockets: Advanced Topics”, §61.1 Partial Reads and
+//     Writes on Stream Sockets → TCP là dòng byte, phải lặp đến khi đủ.
+//   - UNP Vol1 3e (Stevens), Ch3 “Sockets Introduction”, §3.9 readn, writen,
+//     and readline → hàm đọc ghi đủ n byte.
+//   - CSAPP 3e, Ch10 “System-Level I/O”, §10.5 Robust Reading and Writing with
+//     the Rio Package → đọc ghi đủ byte, xử lý short count.
+//   - UNP Vol1 3e (Stevens), Ch5, §5.18 Data Format → gửi số nhị phân qua mạng:
+//     thứ tự byte, kích thước kiểu.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] TCP là dòng byte, không có "thông điệp". Vì sao trường len là thứ
@@ -87,8 +97,16 @@ func ReadFrame(r io.Reader) (Frame, error) {
 // Lỗi phải bắt: short write; hai goroutine cùng WriteFrame lên một conn → byte hai
 // frame đan xen nhau (cần mutex hoặc một goroutine ghi duy nhất).
 //
-// Đọc: TCP/IP Illustrated Ch19 phần Nagle; net.TCPConn.SetNoDelay; writev
-// (net.Buffers) để gửi header và payload không cần copy.
+// Đọc:
+//   - TCP/IP Illustrated Vol1 bản 1 (Stevens), Ch19 “TCP Interactive Data
+//     Flow”, §19.3 Delayed Acknowledgments và §19.4 Nagle Algorithm → Nagle
+//     cộng ACK trễ làm gói nhỏ chậm cỡ 40 ms.
+//   - UNP Vol1 3e (Stevens), Ch7 “Socket Options”, §7.9 TCP Socket Options →
+//     TCP_NODELAY tắt Nagle.
+//   - TLPI (Kerrisk), Ch61 “Sockets: Advanced Topics”, §61.1 Partial Reads and
+//     Writes on Stream Sockets → TCP là dòng byte, phải lặp đến khi đủ.
+//   - Network Programming with Go (Woodbeck), Ch4, mục Handling Errors While
+//     Reading and Writing Data → phân biệt lỗi tạm thời và lỗi hết hạn.
 //
 // Câu hỏi:
 //  1. [bug] Gọi Write hai lần (header rồi payload) với Nagle bật và delayed ACK ở

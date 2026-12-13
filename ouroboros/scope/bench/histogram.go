@@ -27,6 +27,13 @@ func NewHistogram() *Histogram { return &Histogram{} }
 // panic); nhiều goroutine cùng Record (mỗi goroutine một histogram rồi Merge, hay
 // atomic?).
 //
+// Đọc:
+//   - DDIA (Kleppmann), Ch1 “Reliable, Scalable, and Maintainable
+//     Applications”, mục Describing Performance → dùng phân vị p50, p99 chứ
+//     không dùng trung bình; không lấy trung bình của phân vị.
+//   - Network Programming with Go (Woodbeck), Ch13 “Logging and Metrics”, mục
+//     Gauges và Histograms and Summaries → kiểu metric và cách đo độ trễ.
+//
 // Câu hỏi:
 //  1. [phương pháp] Lưu mọi mẫu rồi sort khi xong thì đơn giản. Đo 10 triệu mẫu
 //     tốn bao nhiêu RAM? Histogram bucket tốn bao nhiêu? Đổi lại mất gì?
@@ -39,6 +46,14 @@ func (h *Histogram) Record(d time.Duration) {
 //
 // TODO(Quân): Quantile
 //
+// Đọc:
+//   - DDIA (Kleppmann), Ch1 “Reliable, Scalable, and Maintainable
+//     Applications”, mục Describing Performance → dùng phân vị p50, p99 chứ
+//     không dùng trung bình; không lấy trung bình của phân vị.
+//   - Observability Engineering 2e, Ch11 “Using Service Level Objectives for
+//     Reliability” → đặt mục tiêu theo phân vị, cảnh báo theo tốc độ đốt ngân
+//     sách lỗi.
+//
 // Câu hỏi:
 //  1. [bug] Lấy trung bình p99 của 3 máy để ra "p99 cả cụm" — sai thế nào? Gộp
 //     đúng thì làm gì (Merge histogram)?
@@ -50,6 +65,11 @@ func (h *Histogram) Quantile(q float64) (time.Duration, error) {
 // Merge cộng histogram khác vào h.
 //
 // TODO(Quân): Merge
+//
+// Đọc:
+//   - DDIA (Kleppmann), Ch1 “Reliable, Scalable, and Maintainable
+//     Applications”, mục Describing Performance → dùng phân vị p50, p99 chứ
+//     không dùng trung bình; không lấy trung bình của phân vị.
 func (h *Histogram) Merge(o *Histogram) {
 	// TODO(Quân)
 }

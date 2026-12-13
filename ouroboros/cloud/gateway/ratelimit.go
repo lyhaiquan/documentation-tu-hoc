@@ -42,9 +42,15 @@ func NewLimiter(rate, burst float64) *Limiter {
 // Hiệu năng: Allow < 200 ns, 0 cấp phát khi bucket đã có. Đo
 // BenchmarkAllowParallel với 1, 100, 10.000 project.
 //
-// Đọc: Cloud Native Go Ch4 (Throttle — token bucket); Microservices Patterns Ch8
-// (API gateway: rate limiting); RFC 6585 mục 4 (429 Too Many Requests) và header
-// Retry-After.
+// Đọc:
+//   - Cloud Native Go (Titmus), Ch4, mục Stability Patterns › Throttle → giới
+//     hạn tốc độ bằng token bucket.
+//   - System Design Interview Vol1 (Alex Xu), Ch4 “Design a Rate Limiter” (mục
+//     Token bucket algorithm) → token bucket: dung lượng thùng và tốc độ nạp.
+//   - Cloud Native Go (Titmus), Ch9 “Resilience”, mục Preventing Overload →
+//     throttling và load shedding.
+//   - Microservices Patterns (Richardson), Ch8 “External API patterns”, §8.2
+//     The API gateway pattern → định tuyến, xác thực, giới hạn tốc độ ở cổng.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Rate=10, Burst=20. Client im lặng 1 phút rồi bắn 50 request trong

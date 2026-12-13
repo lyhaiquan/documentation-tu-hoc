@@ -11,8 +11,17 @@
 //     tự theo instance.
 //   - Commit offset sau khi xử lý xong (at-least-once) — khớp với outbox.Idempotent.
 //
-// Đọc: Kafka: The Definitive Guide 2e Ch3 (producer: khóa và partition), Ch4
-// (consumer group, commit offset), Ch7 (reliable data delivery), Ch8 (exactly-once).
+// Đọc:
+//   - Kafka TDG 2e, Ch3 “Kafka Producers” (toàn chương) → khóa phân vùng, acks,
+//     retries.
+//   - Kafka TDG 2e, Ch4 “Kafka Consumers”, mục Commits and Offsets → commit
+//     offset trước hay sau xử lý quyết định mất hay lặp.
+//   - Kafka TDG 2e, Ch7 “Reliable Data Delivery” (toàn chương) → acks,
+//     min.insync.replicas, ít nhất một lần.
+//   - Kafka TDG 2e, Ch8 “Exactly-Once Semantics”, mục Idempotent Producer →
+//     producer ID và số thứ tự để broker bỏ bản lặp.
+//   - Kafka TDG 2e, Ch8, mục Transactions và Transactional IDs and Fencing →
+//     ghi nhiều partition và commit offset nguyên tử.
 //
 // Câu hỏi:
 //  1. [luồng] Một InstanceStarted đi từ outbox của Compute tới Billing qua những

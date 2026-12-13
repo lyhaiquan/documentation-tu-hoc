@@ -49,8 +49,13 @@ type Page struct {
 // Hiệu năng: dời slot bằng copy() (memmove), O(nSlots). Đo BenchmarkInsertCell:
 // trang 4 KB, key 16 B, value 100 B — mục tiêu < 200 ns/lần.
 //
-// Đọc: DB Internals Ch3 (Slotted pages, Cell layout), Ch4 (Binary search trong
-// trang), CSAPP Ch6 (vì sao dồn dữ liệu vào một khối liền nhau lại nhanh).
+// Đọc:
+//   - Database Internals (Petrov), Ch3, mục Page Structure › Slotted Pages →
+//     mảng con trỏ ô ở đầu trang, dữ liệu dồn từ cuối trang lên.
+//   - Database Internals (Petrov), Ch3, mục Cell Layout và Combining Cells into
+//     Slotted Pages → bố cục một ô khóa, giá trị và cách ghép ô vào trang.
+//   - CSAPP 3e, Ch6 “The Memory Hierarchy”, §6.2 Locality → dữ liệu liền nhau
+//     thì đọc nhanh hơn.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao slot giữ thứ tự key mà cell thì không cần?
@@ -72,7 +77,12 @@ func (p *Page) InsertCell(idx int, key, val []byte) error {
 // Làm gì: tìm nhị phân trên slot (so sánh bytes.Compare với key của từng cell).
 // Trả (idx, true) nếu thấy; (idx chèn, false) nếu không.
 //
-// Đọc: DB Internals Ch4 (Binary search, Indirection pointers).
+// Đọc:
+//   - Database Internals (Petrov), Ch4, mục Binary Search › Binary Search with
+//     Indirection Pointers → tìm nhị phân trên mảng con trỏ ô chứ không trên dữ
+//     liệu thô.
+//   - Database Internals (Petrov), Ch3, mục Page Structure › Slotted Pages →
+//     mảng con trỏ ô ở đầu trang, dữ liệu dồn từ cuối trang lên.
 //
 // Câu hỏi:
 //  1. [bug] Lỗi "off-by-one" kinh điển của tìm nhị phân: (lo+hi)/2 tràn số khi nào
@@ -89,6 +99,12 @@ func (p *Page) SearchSlot(key []byte) (int, bool) {
 //
 // TODO(Quân): Cell
 //
+// Đọc:
+//   - Database Internals (Petrov), Ch3, mục Cell Layout và Combining Cells into
+//     Slotted Pages → bố cục một ô khóa, giá trị và cách ghép ô vào trang.
+//   - Database Internals (Petrov), Ch3 “File Formats”, mục Binary Encoding →
+//     kiểu nguyên thủy, chuỗi độ dài thay đổi, thứ tự byte.
+//
 // Câu hỏi:
 //  1. [bug] Trả slice trỏ vào p.Data rồi người gọi giữ slice sau khi Unpin trang.
 //     Trang bị đá ra, nạp trang khác vào cùng frame — người gọi đọc phải gì?
@@ -101,6 +117,13 @@ func (p *Page) Cell(idx int) (key, val []byte, err error) {
 // DeleteCell gỡ slot idx (cell để lại lỗ, Compact dọn sau).
 //
 // TODO(Quân): DeleteCell
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch3, mục Managing Variable-Size Data → xóa ô
+//     để lại chỗ trống, cần danh sách chỗ trống hoặc dồn trang.
+//   - Database Internals (Petrov), Ch4, mục Vacuum and Maintenance ›
+//     Fragmentation Caused by Updates and Deletes → vì sao trang bị phân mảnh
+//     sau khi xóa.
 func (p *Page) DeleteCell(idx int) error {
 	return todo.ErrNotImplemented // TODO(Quân)
 }
@@ -111,6 +134,12 @@ func (p *Page) DeleteCell(idx int) error {
 //
 // Làm gì: copy các cell sống sang trang tạm theo thứ tự slot, ghi lại offset, copy
 // trang tạm về. Dùng một trang tạm tái sử dụng (sync.Pool) để không cấp phát.
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch4, mục Vacuum and Maintenance › Page
+//     Defragmentation → viết lại trang để gom chỗ trống liền nhau.
+//   - PostgreSQL 14 Internals (Rogov), Ch5 “Page Pruning and HOT Updates”, §5.1
+//     Page Pruning → dồn trang để lấy lại chỗ trống.
 //
 // Câu hỏi:
 //  1. [phương pháp] Compact mỗi lần xóa hay chỉ khi InsertCell thiếu chỗ? Đo cả hai.
@@ -124,6 +153,14 @@ func (p *Page) Compact() {
 //
 // TODO(Quân): SealChecksum / VerifyChecksum
 //
+// Đọc:
+//   - Database Internals (Petrov), Ch3, mục Checksumming → checksum theo trang
+//     hoặc theo bản ghi để phát hiện dữ liệu hỏng.
+//   - OSTEP, Ch44 “Data Integrity and Protection”, §44.3 Detecting Corruption:
+//     The Checksum → chọn hàm checksum và lưu ở đâu.
+//   - PostgreSQL 14 Internals (Rogov), Ch3 “Pages and Tuples”, §3.1 Page
+//     Structure → header trang, con trỏ dòng, checksum trang.
+//
 // Câu hỏi:
 //  1. [bug] Đĩa ghi được 2 KB đầu của trang 4 KB thì mất điện (torn page). CRC
 //     phát hiện được không? Phát hiện rồi thì sửa bằng gì? (gợi ý: WAL, hoặc
@@ -133,6 +170,16 @@ func (p *Page) SealChecksum() {
 	// TODO(Quân)
 }
 
+// VerifyChecksum tính lại checksum và so với giá trị trong đầu trang. Xem ghi
+// chú chung ở SealChecksum.
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch3, mục Checksumming → checksum theo trang
+//     hoặc theo bản ghi để phát hiện dữ liệu hỏng.
+//   - OSTEP, Ch44 “Data Integrity and Protection”, §44.3 Detecting Corruption:
+//     The Checksum → chọn hàm checksum và lưu ở đâu.
+//   - OSTEP, Ch44, §44.5 Misdirected Writes và §44.6 Lost Writes → ghi đúng dữ
+//     liệu nhưng sai chỗ, hoặc báo xong mà không ghi.
 func (p *Page) VerifyChecksum() error {
 	return todo.ErrNotImplemented // TODO(Quân)
 }

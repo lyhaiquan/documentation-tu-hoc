@@ -21,9 +21,14 @@ type Scheduler struct {
 //
 // Hiệu năng: O(số node). Với 3 node không đáng lo; ghi lại độ phức tạp.
 //
-// Đọc: Kubernetes Up & Running (phần scheduling, affinity); bài Borg (EuroSys'15)
-// §3.2 (scheduling: feasibility checking, scoring, packing); OSTEP Ch8–9 (lập
-// lịch — cùng bài toán ở quy mô khác).
+// Đọc:
+//   - Bài báo Borg (Verma và cộng sự, EuroSys 2015), §3.2 Scheduling → lọc nút
+//     khả thi rồi chấm điểm, tránh dồn tải vào một nút.
+//   - Kubernetes Up & Running 3e bản Early Release, Ch4, mục Resource
+//     Management (Resource Requests: Minimum Required Resources) → request dùng
+//     để xếp lịch, limit để chặn.
+//   - Kubernetes Up & Running 3e bản Early Release, Ch10 “DaemonSets”, mục Node
+//     Selectors → lọc nút theo nhãn trước khi xếp lịch.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] 3 replica của ouro-store mà xếp cả 3 vào một node thì Raft còn ý

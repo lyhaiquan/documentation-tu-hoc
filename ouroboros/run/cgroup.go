@@ -20,9 +20,13 @@ import "github.com/lyhaiquan/documentation-tu-hoc/ouroboros/internal/todo"
 //
 // Hiệu năng: ghi file trong /sys/fs/cgroup chỉ vài µs. Không đáng tối ưu.
 //
-// Đọc: Container Security Ch3 (Cgroups); tài liệu kernel
-// Documentation/admin-guide/cgroup-v2.rst (mục Memory, CPU, PIDs, "no internal
-// process constraint"); OSTEP Ch9 (lập lịch tỉ lệ — nền của cpu.weight).
+// Đọc:
+//   - Container Security 2e (Rice), Ch3, mục Creating and Configuring Cgroups
+//     và Preventing a Fork Bomb → tạo thư mục cgroup, ghi giới hạn, pids.max.
+//   - Container Security 2e (Rice), Ch3 “Control Groups”, mục Control Group
+//     Controllers → memory, cpu, pids và các file điều khiển.
+//   - Tài liệu ngoài kho, Linux Documentation/admin-guide/cgroup-v2.rst, mục
+//     Memory và CPU → memory.max, cpu.max, pids.max, cgroup.events.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] SPEC "Xong khi": giới hạn 256 MB, cấp phát 512 MB → bị kill. Ai giết
@@ -41,6 +45,12 @@ func CreateCgroup(cgroupRoot, id string, res Resources) (string, error) {
 // AddToCgroup ghi pid vào cgroup.procs.
 //
 // TODO(Quân): AddToCgroup
+//
+// Đọc:
+//   - Container Security 2e (Rice), Ch3, mục Assigning a Process to a Cgroup →
+//     ghi PID vào cgroup.procs.
+//   - Tài liệu ngoài kho, Linux Documentation/admin-guide/cgroup-v2.rst, mục
+//     Memory và CPU → memory.max, cpu.max, pids.max, cgroup.events.
 func AddToCgroup(dir string, pid int) error {
 	return todo.ErrNotImplemented // TODO(Quân)
 }
@@ -48,6 +58,12 @@ func AddToCgroup(dir string, pid int) error {
 // RemoveCgroup xóa thư mục cgroup (chỉ xóa được khi không còn tiến trình).
 //
 // TODO(Quân): RemoveCgroup
+//
+// Đọc:
+//   - Container Security 2e (Rice), Ch3, mục Cgroups for Containers → runtime
+//     tạo cgroup cho từng container.
+//   - Tài liệu ngoài kho, Linux Documentation/admin-guide/cgroup-v2.rst, mục
+//     Memory và CPU → memory.max, cpu.max, pids.max, cgroup.events.
 //
 // Câu hỏi:
 //  1. [bug] rmdir trả EBUSY vì còn tiến trình con mồ côi. Ghi "1" vào cgroup.kill

@@ -15,8 +15,16 @@
 // Gợi ý thứ tự viết: compute.Repo.InTx (BEGIN/COMMIT/ROLLBACK + outbox) trước, vì
 // mọi service khác chép mẫu này.
 //
-// Đọc: PostgreSQL 14 Internals Part I (MVCC, isolation), Part III (locks);
-// hướng dẫn database/sql trên go.dev/doc/database; DDIA Ch7.
+// Đọc:
+//   - PostgreSQL 14 Internals (Rogov), Ch2 “Isolation”, §2.3 Isolation Levels
+//     in PostgreSQL → Read Committed, Repeatable Read, Serializable trong PG.
+//   - PostgreSQL 14 Internals (Rogov), Ch13 “Row-Level Locks”, §13.2 Row-Level
+//     Locking Modes → SELECT ... FOR UPDATE khóa dòng.
+//   - DDIA (Kleppmann), Ch7 “Transactions”, mục Weak Isolation Levels ›
+//     Preventing Lost Updates → compare-and-set, khóa tường minh, cập nhật
+//     nguyên tử.
+//   - DDIA (Kleppmann), Ch7, mục Weak Isolation Levels › Write Skew and
+//     Phantoms → hai giao dịch cùng đọc rồi cùng ghi, ví dụ bác sĩ trực ca.
 //
 // Câu hỏi:
 //  1. [phương pháp] Test Repo thật bằng gì: Postgres trong docker-compose khởi động

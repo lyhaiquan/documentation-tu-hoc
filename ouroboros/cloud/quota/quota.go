@@ -63,9 +63,16 @@ var _ contracts.QuotaClient = (*Service)(nil)
 // Hiệu năng: mọi lần tạo instance đều qua đây và khóa hàng của project → một project
 // tạo 100 instance/s thì xếp hàng. Đo throughput Reserve theo số goroutine.
 //
-// Đọc: DDIA Ch7 (Preventing lost updates, Write skew and phantoms — ví dụ bác sĩ
-// trực ca giống hệt bài này); PostgreSQL 14 Internals Part I (Isolation, SSI) và
-// Part III (Locks: row-level locks).
+// Đọc:
+//   - DDIA (Kleppmann), Ch7 “Transactions”, mục Weak Isolation Levels ›
+//     Preventing Lost Updates → compare-and-set, khóa tường minh, cập nhật
+//     nguyên tử.
+//   - DDIA (Kleppmann), Ch7, mục Weak Isolation Levels › Write Skew and
+//     Phantoms → hai giao dịch cùng đọc rồi cùng ghi, ví dụ bác sĩ trực ca.
+//   - PostgreSQL 14 Internals (Rogov), Ch13 “Row-Level Locks”, §13.2 Row-Level
+//     Locking Modes → SELECT ... FOR UPDATE khóa dòng.
+//   - PostgreSQL 14 Internals (Rogov), Ch2 “Isolation”, §2.3 Isolation Levels
+//     in PostgreSQL → Read Committed, Repeatable Read, Serializable trong PG.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao Reservation cần ID do bên gọi đặt, không để Quota tự sinh?
@@ -83,6 +90,13 @@ func (s *Service) Reserve(ctx context.Context, r contracts.Reservation) error {
 // Release nhả chỗ. Không có reservation → nil (idempotent).
 //
 // TODO(Quân): Release
+//
+// Đọc:
+//   - DDIA (Kleppmann), Ch7 “Transactions”, mục Weak Isolation Levels ›
+//     Preventing Lost Updates → compare-and-set, khóa tường minh, cập nhật
+//     nguyên tử.
+//   - Cloud Native Go (Titmus), Ch5 “Building a Cloud Native Service”, mục What
+//     Is Idempotence and Why Does It Matter? → gọi nhiều lần cho cùng kết quả.
 //
 // Câu hỏi:
 //  1. [bug] Release tới TRƯỚC Reserve (sự kiện bù trừ đến sớm do lệch thứ tự) → nil,

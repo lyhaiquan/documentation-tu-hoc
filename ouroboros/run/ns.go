@@ -43,10 +43,17 @@ func (c *Child) Kill() error {
 // Hiệu năng: clone + execve của /proc/self/exe tốn vài ms vì nạp lại binary Go.
 // Đo và ghi lại; so với runc.
 //
-// Đọc: man 7 namespaces, man 2 clone, man 7 pid_namespaces, man 7
-// user_namespaces; Container Security Ch4 (Container isolation: namespaces);
-// TLPI Ch24 và Ch28 (fork, clone), Ch27 (execve); Linux Kernel Development Ch3
-// (task_struct: thread và process đều là task).
+// Đọc:
+//   - Container Security 2e (Rice), Ch4 “Container Isolation”, mục Linux
+//     Namespaces và Isolating Process IDs → PID namespace, tiến trình đầu tiên
+//     là PID 1.
+//   - Container Security 2e (Rice), Ch4, mục User Namespace → root trong
+//     container ánh xạ ra người dùng thường ở máy chủ.
+//   - TLPI (Kerrisk), Ch28 “Process Creation and Program Execution in More
+//     Detail”, §28.2 The clone() System Call và §28.2.1 The clone() flags
+//     Argument → cờ CLONE_NEW* tạo namespace mới.
+//   - Tài liệu ngoài kho, man 7 namespaces, man 7 pid_namespaces, man 7
+//     user_namespaces → quy tắc PID 1, uid_map.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao Go không cho gọi fork() trực tiếp như C? (gợi ý: Go runtime
@@ -72,6 +79,17 @@ func SpawnInit(spec Spec, rootfs string) (*Child, error) {
 //
 // Lỗi phải bắt: lỗi ở bất kỳ bước nào phải được báo về cha (ghi vào một pipe lỗi
 // thứ hai) chứ không chỉ in ra stderr của container.
+//
+// Đọc:
+//   - Container Security 2e (Rice), Ch4, mục Changing the Root Directory và
+//     Combine Namespacing and Changing the Root → chroot dễ thoát, pivot_root
+//     trong mount namespace.
+//   - TLPI (Kerrisk), Ch27 “Program Execution”, §27.1 Executing a New Program:
+//     execve() → execve không trở về nếu thành công.
+//   - TLPI (Kerrisk), Ch26 “Monitoring Child Processes”, §26.2 Orphans and
+//     Zombies → PID 1 phải thu dọn tiến trình con mồ côi.
+//   - OSTEP, Ch5 “Interlude: Process API”, §5.3 Finally, The exec() System Call
+//     → exec thay chương trình trong tiến trình hiện có.
 //
 // Câu hỏi:
 //  1. [luồng] Vì sao phải mount /proc MỚI sau khi vào PID namespace? Dùng /proc cũ

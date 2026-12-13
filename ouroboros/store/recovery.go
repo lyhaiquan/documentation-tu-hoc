@@ -23,8 +23,14 @@ import "github.com/lyhaiquan/documentation-tu-hoc/ouroboros/internal/todo"
 // không mất dữ liệu đã ack, không hỏng file. Viết tests/crash: tiến trình con ghi
 // và in ra key đã ack, tiến trình cha giết nó ngẫu nhiên rồi mở lại và đối chiếu.
 //
-// Đọc: DB Internals Ch5 (Recovery, ARIES, checkpoint), OSTEP Ch42 (crash
-// consistency, journaling), Rogov Part II (WAL, checkpoint trong Postgres).
+// Đọc:
+//   - Database Internals (Petrov), Ch5, mục Recovery › ARIES → ba pha analysis,
+//     redo, undo; redo phải lặp lại được nhiều lần.
+//   - OSTEP, Ch42 “Crash Consistency: FSCK and Journaling”, §42.3 Journaling
+//     (or Write-Ahead Logging) → ghi log trước, checkpoint sau, replay khi khởi
+//     động.
+//   - PostgreSQL 14 Internals (Rogov), Ch10, §10.4 Recovery → đọc từ
+//     checkpoint, phát lại WAL tới hết.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Replay cùng một bản ghi hai lần có sao không? "Redo idempotent"
@@ -45,6 +51,16 @@ func Recover(w *WAL, idx index) error {
 // cắt phần WAL trước LSN đó.
 //
 // TODO(Quân): Checkpoint
+//
+// Đọc:
+//   - PostgreSQL 14 Internals (Rogov), Ch10, §10.3 Checkpoint → checkpoint xả
+//     trang bẩn và ghi điểm bắt đầu khôi phục.
+//   - Database Internals (Petrov), Ch5, mục Recovery › ARIES → ba pha analysis,
+//     redo, undo; redo phải lặp lại được nhiều lần.
+//   - OSTEP, Ch43 “Log-structured File Systems”, §43.6 The Checkpoint Region →
+//     con trỏ checkpoint ghi ở chỗ cố định, cập nhật nguyên tử.
+//   - TLPI (Kerrisk), Ch18, §18.4 Changing the Name of a File: rename() →
+//     rename nguyên tử trong cùng hệ thống file.
 func Checkpoint(w *WAL, pool *BufferPool) (LSN, error) {
 	return 0, todo.ErrNotImplemented // TODO(Quân)
 }

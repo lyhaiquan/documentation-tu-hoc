@@ -73,8 +73,13 @@ func NewService(repo Repo, bus contracts.EventBus, secret []byte, ttl time.Durat
 // đã đăng ký" không? — user enumeration); mật khẩu 10 MB (giới hạn độ dài TRƯỚC khi
 // hash, vì hash cố ý chậm).
 //
-// Đọc: Network Security (phần mật khẩu: salt, hash chậm, tấn công từ điển);
-// OWASP Password Storage Cheat Sheet.
+// Đọc:
+//   - Network Security 3e (Kaufman), Ch5 “Cryptographic Hashes”, §5.4.2
+//     Password Database → chỉ lưu hash của mật khẩu, kèm salt.
+//   - Network Security 3e (Kaufman), Ch9, §9.8 Off-line Password Guessing → lộ
+//     CSDL thì kẻ tấn công đoán ngoại tuyến, cần hash chậm và salt.
+//   - DDIA (Kleppmann), Ch7, mục Weak Isolation Levels › Write Skew and
+//     Phantoms → hai giao dịch cùng đọc rồi cùng ghi, ví dụ bác sĩ trực ca.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao lưu hash mà không lưu mật khẩu mã hóa (có thể giải mã)?
@@ -98,6 +103,12 @@ func (s *Service) Signup(ctx context.Context, email, password string) (User, err
 // crypto/subtle.ConstantTimeCompare; email không tồn tại trả lỗi NHANH hơn email
 // đúng mật khẩu sai → lộ email nào có tài khoản (hash giả để thời gian bằng nhau).
 //
+// Đọc:
+//   - Network Security 3e (Kaufman), Ch9 “Authentication of People”, §9.1.2
+//     Verifying Passwords → máy chủ so mật khẩu với bản băm đã lưu.
+//   - Network Security 3e (Kaufman), Ch9, §9.7 On-line Password Guessing → giới
+//     hạn số lần thử, khóa tạm.
+//
 // Câu hỏi:
 //  1. [bug] Không giới hạn số lần Login sai → dò mật khẩu. Giới hạn theo IP hay
 //     theo tài khoản? Mỗi cách bị lợi dụng ra sao?
@@ -114,8 +125,14 @@ func (s *Service) Login(ctx context.Context, email, password string) (token stri
 // Lỗi phải bắt: so chữ ký không constant-time; không kiểm exp; chấp nhận thuật toán
 // "none" (lỗi kinh điển của thư viện JWT); token hết hạn đúng giây biên.
 //
-// Đọc: crypto/hmac trong thư viện chuẩn; RFC 7519 (JWT), RFC 7515 (JWS);
-// Network Security (phần MAC, toàn vẹn thông điệp).
+// Đọc:
+//   - Network Security 3e (Kaufman), Ch5, §5.4.10 Computing a MAC with a Hash
+//     và §5.4.11 HMAC → vì sao không dùng hash(key || msg), HMAC đúng cách.
+//   - Microservices Patterns (Richardson), Ch11 “Developing production-ready
+//     services”, §11.1 Developing secure services → access token, JWT, gateway
+//     xác thực còn dịch vụ phân quyền.
+//   - Tài liệu ngoài kho, RFC 7519 (JWT) và RFC 7515 (JWS) → cấu trúc
+//     header.payload.chữ ký, các claim exp, iat.
 //
 // Câu hỏi:
 //  1. [luồng] Token ký bằng HMAC: ai kiểm được chữ ký? Muốn Gateway tự kiểm mà không
@@ -128,6 +145,16 @@ func (s *Service) IssueToken(p contracts.Principal) (string, error) {
 	return "", todo.ErrNotImplemented // TODO(Quân)
 }
 
+// VerifyToken kiểm chữ ký và hạn của token. Cặp với IssueToken, xem ghi chú
+// chung ở đó.
+//
+// Đọc:
+//   - Network Security 3e (Kaufman), Ch5, §5.4.10 Computing a MAC with a Hash
+//     và §5.4.11 HMAC → vì sao không dùng hash(key || msg), HMAC đúng cách.
+//   - DDIA (Kleppmann), Ch8, mục Unreliable Clocks › Relying on Synchronized
+//     Clocks → lệch đồng hồ làm hạn token, hạn lease sai.
+//   - Tài liệu ngoài kho, RFC 7519 (JWT) và RFC 7515 (JWS) → cấu trúc
+//     header.payload.chữ ký, các claim exp, iat.
 func (s *Service) VerifyToken(token string) (contracts.Principal, error) {
 	return contracts.Principal{}, todo.ErrNotImplemented // TODO(Quân)
 }
@@ -135,6 +162,14 @@ func (s *Service) VerifyToken(token string) (contracts.Principal, error) {
 // CreateProject tạo project, người tạo thành admin, phát ProjectCreated.
 //
 // TODO(Quân): CreateProject
+//
+// Đọc:
+//   - DDIA (Kleppmann), Ch7, mục The Slippery Concept of a Transaction ›
+//     Single-Object and Multi-Object Operations → khi nào cần giao dịch nhiều
+//     dòng.
+//   - Microservices Patterns (Richardson), Ch11 “Developing production-ready
+//     services”, §11.1 Developing secure services → access token, JWT, gateway
+//     xác thực còn dịch vụ phân quyền.
 //
 // Câu hỏi:
 //  1. [bug] Ghi DB thành công, Publish ProjectCreated lỗi → Quota không biết project
@@ -149,6 +184,12 @@ func (s *Service) CreateProject(ctx context.Context, owner contracts.Principal, 
 //
 // TODO(Quân): CreateAPIKey / RevokeAPIKey
 //
+// Đọc:
+//   - Network Security 3e (Kaufman), Ch5 “Cryptographic Hashes”, §5.4.2
+//     Password Database → chỉ lưu hash của mật khẩu, kèm salt.
+//   - Network Security 3e (Kaufman), Ch9, §9.16 Authentication Tokens → token
+//     xác thực thay cho mật khẩu.
+//
 // Câu hỏi:
 //  1. [phương pháp] Khóa API ngẫu nhiên 256 bit thì hash bằng SHA-256 là đủ, không
 //     cần hàm chậm như mật khẩu. Vì sao?
@@ -161,6 +202,15 @@ func (s *Service) CreateAPIKey(ctx context.Context, p contracts.Principal) (plai
 // khóa API (tra DB), còn lại là token (VerifyToken).
 //
 // TODO(Quân): Authenticate
+//
+// Đọc:
+//   - HTTP: The Definitive Guide, Ch12 “Basic Authentication” → header
+//     Authorization, mã 401 và WWW-Authenticate.
+//   - Microservices Patterns (Richardson), Ch11 “Developing production-ready
+//     services”, §11.1 Developing secure services → access token, JWT, gateway
+//     xác thực còn dịch vụ phân quyền.
+//   - Network Security 3e (Kaufman), Ch9, §9.16 Authentication Tokens → token
+//     xác thực thay cho mật khẩu.
 func (s *Service) Authenticate(ctx context.Context, bearer string) (contracts.Principal, error) {
 	return contracts.Principal{}, todo.ErrNotImplemented // TODO(Quân)
 }
@@ -173,8 +223,14 @@ func (s *Service) Authenticate(ctx context.Context, bearer string) (contracts.Pr
 // "project.delete", "invoice.read". admin làm được tất cả trong project của mình;
 // member không tạo/xóa khóa, không xóa project. Mọi hành động phải trùng project.
 //
-// Đọc: Microservices Patterns Ch11 (authorization); bảng quyết định trong giáo
-// trình kiểm thử của INT1416.
+// Đọc:
+//   - Microservices Patterns (Richardson), Ch11 “Developing production-ready
+//     services”, §11.1 Developing secure services → access token, JWT, gateway
+//     xác thực còn dịch vụ phân quyền.
+//   - Distributed Systems 2e (Tanenbaum, van Steen), Ch9 “Security”, §9.3
+//     Access Control → ma trận quyền, ACL, capability.
+//   - Tài liệu ngoài kho, Giáo trình kiểm thử INT1416 (không có trong kho
+//     sach/) → kiểm thử chuyển trạng thái: phủ mọi cạnh hợp lệ và vài cạnh cấm.
 //
 // Câu hỏi:
 //  1. [phương pháp] Kiểm thử bảng quyết định (INT1416): 2 role × 5 hành động × (cùng/
@@ -196,10 +252,26 @@ func Authorize(p contracts.Principal, action, projectID string) error {
 // Nhớ giới hạn số lần băm chạy đồng thời (semaphore): 100 lần × 19 MiB ≈ 1,9 GB.
 //
 // TODO(Quân): hashPassword / verifyPassword — chọn thuật toán, ghi ADR vào docs/.
+//
+// Đọc:
+//   - Network Security 3e (Kaufman), Ch5 “Cryptographic Hashes”, §5.4.2
+//     Password Database → chỉ lưu hash của mật khẩu, kèm salt.
+//   - Network Security 3e (Kaufman), Ch9, §9.8 Off-line Password Guessing → lộ
+//     CSDL thì kẻ tấn công đoán ngoại tuyến, cần hash chậm và salt.
+//   - Tài liệu ngoài kho, RFC 9106 (Argon2) và OWASP Password Storage Cheat
+//     Sheet → argon2id m=19 MiB, t=2, p=1 như đã chốt.
 func hashPassword(pw string) ([]byte, error) {
 	return nil, todo.ErrNotImplemented // TODO(Quân)
 }
 
+// verifyPassword băm lại mật khẩu với salt đã lưu rồi so sánh thời gian hằng.
+// Cặp với hashPassword.
+//
+// Đọc:
+//   - Network Security 3e (Kaufman), Ch9 “Authentication of People”, §9.1.2
+//     Verifying Passwords → máy chủ so mật khẩu với bản băm đã lưu.
+//   - Tài liệu ngoài kho, RFC 9106 (Argon2) và OWASP Password Storage Cheat
+//     Sheet → argon2id m=19 MiB, t=2, p=1 như đã chốt.
 func verifyPassword(hash []byte, pw string) error {
 	return todo.ErrNotImplemented // TODO(Quân)
 }

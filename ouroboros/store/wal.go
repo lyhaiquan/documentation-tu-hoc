@@ -62,8 +62,19 @@ type WAL struct {
 // Hiệu năng: quét tuần tự một lần, O(kích thước log). Mục tiêu: mở log 1 GB dưới 3 s
 // trên SSD. Đo bằng BenchmarkOpenWAL với log sinh sẵn.
 //
-// Đọc: DB Internals Ch5 (Recovery: log semantics), TLPI Ch4–5 (open, flags,
-// O_APPEND), TLPI Ch13.3 (fsync/fdatasync), OSTEP Ch42.
+// Đọc:
+//   - Database Internals (Petrov), Ch5 “Transaction Processing and Recovery”,
+//     mục Recovery › Log Semantics → log chỉ ghi nối đuôi, mỗi bản ghi có LSN;
+//     đuôi ghi dở sau crash là bình thường.
+//   - TLPI (Kerrisk), Ch4 “File I/O: The Universal I/O Model”, §4.3 Opening a
+//     File: open() → các cờ O_CREAT, O_EXCL, O_APPEND.
+//   - TLPI (Kerrisk), Ch5, §5.8 Truncating a File: truncate() and ftruncate() →
+//     cắt đuôi file về một độ dài.
+//   - OSTEP, Ch42 “Crash Consistency: FSCK and Journaling”, §42.3 Journaling
+//     (or Write-Ahead Logging) → ghi log trước, checkpoint sau, replay khi khởi
+//     động.
+//   - OSTEP, Ch44 “Data Integrity and Protection”, §44.3 Detecting Corruption:
+//     The Checksum → chọn hàm checksum và lưu ở đâu.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao phải quét cả log mới biết nextLSN, không lưu sẵn một con số ở
@@ -103,8 +114,19 @@ func OpenWAL(path string, opts Options) (*WAL, error) {
 // AppendRecord/giây khi chưa fsync, đo bằng BenchmarkWALAppend với -benchmem
 // (allocs/op phải là 0 khi buf đủ lớn).
 //
-// Đọc: DB Internals Ch5 (WAL, LSN), Rogov PG14 Internals Part II (WAL record
-// structure), CSAPP Ch2.1 (endianness khi mã hóa số nguyên), TLPI Ch5 (write ngắn).
+// Đọc:
+//   - Database Internals (Petrov), Ch5 “Transaction Processing and Recovery”,
+//     mục Recovery › Log Semantics → log chỉ ghi nối đuôi, mỗi bản ghi có LSN;
+//     đuôi ghi dở sau crash là bình thường.
+//   - Database Internals (Petrov), Ch5, mục Recovery › Operation Versus Data
+//     Log → ghi thao tác logic hay ghi ảnh trang vật lý, mỗi cách đổi lại điều
+//     gì.
+//   - PostgreSQL 14 Internals (Rogov), Ch10 “Write-Ahead Log”, §10.2 WAL
+//     Structure → bản ghi WAL có header, LSN, CRC.
+//   - TLPI (Kerrisk), Ch4, §4.5 Writing to a File: write() → write có thể ghi
+//     một phần.
+//   - CSAPP 3e, Ch2 “Representing and Manipulating Information”, §2.1.3
+//     Addressing and Byte Ordering → little endian và big endian.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] AppendRecord trả về rồi mà máy mất điện: bản ghi còn không? Còn nếu
@@ -143,8 +165,18 @@ func (w *WAL) AppendRecord(rec Record) (LSN, error) {
 // nhóm: mục tiêu ≥ 50k Put/s với 64 goroutine. Đo BenchmarkPutParallel, vẽ biểu đồ
 // throughput theo GroupCommitMax (1, 8, 64, 256) và độ trễ p99 tương ứng.
 //
-// Đọc: DB Internals Ch5 (group commit), TLPI Ch13.3 (fsync vs fdatasync),
-// OSTEP Ch42 (crash consistency), OSTEP Ch30 (condition variable — dùng sync.Cond).
+// Đọc:
+//   - Database Internals (Petrov), Ch5, mục Recovery › Steal and Force Policies
+//     → khi nào trang bẩn được ghi xuống, quyết định log cần redo hay undo.
+//   - TLPI (Kerrisk), Ch13 “File I/O Buffering”, §13.3 Controlling Kernel
+//     Buffering of File I/O → fsync và fdatasync khác nhau ở metadata.
+//   - OSTEP, Ch39 “Interlude: Files and Directories”, §39.6 Writing Immediately
+//     with fsync() → write() chỉ vào page cache, fsync mới xuống đĩa.
+//   - PostgreSQL 14 Internals (Rogov), Ch11 “WAL Modes”, §11.1 Performance →
+//     commit đồng bộ, commit_delay, đánh đổi độ bền lấy tốc độ.
+//   - Linux Kernel Development 3e (Love), Ch16 “The Page Cache and Page
+//     Writeback”, mục The Flusher Threads → trang bẩn được ghi xuống theo chu
+//     kỳ, không phải ngay.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vẽ thời gian cho 3 goroutine cùng Put: ai gọi fsync, ai chờ, ai trả
@@ -178,8 +210,16 @@ func (w *WAL) Sync() error {
 //
 // Hiệu năng: đọc tuần tự bằng bufio.Reader 64 KB+. Mục tiêu ≥ 500 MB/s trên SSD.
 //
-// Đọc: DB Internals Ch5 (ARIES: analysis/redo/undo), OSTEP Ch42 (journaling,
-// redo log), DDIA Ch3 (phần hash index + log).
+// Đọc:
+//   - Database Internals (Petrov), Ch5, mục Recovery › ARIES → ba pha analysis,
+//     redo, undo; redo phải lặp lại được nhiều lần.
+//   - OSTEP, Ch42 “Crash Consistency: FSCK and Journaling”, §42.3 Journaling
+//     (or Write-Ahead Logging) → ghi log trước, checkpoint sau, replay khi khởi
+//     động.
+//   - PostgreSQL 14 Internals (Rogov), Ch10, §10.4 Recovery → đọc từ
+//     checkpoint, phát lại WAL tới hết.
+//   - DDIA (Kleppmann), Ch3, mục Hash Indexes → log chỉ nối đuôi cộng chỉ mục
+//     trong RAM, dựng lại khi khởi động.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Replay từ đầu log mỗi lần mở thì sao? Checkpoint giúp gì?
@@ -208,8 +248,15 @@ func (w *WAL) Replay(from LSN, fn func(Record) error) error {
 // Hiệu năng: encode không cấp phát khi dst đủ cap. Fuzz test: FuzzDecodeRecord —
 // mọi chuỗi byte ngẫu nhiên đều không được làm panic.
 //
-// Đọc: CSAPP Ch2.1 (byte order), encoding/binary trong Learning Go (chương thư
-// viện chuẩn), Network Programming with Go Ch4 (mã hóa kiểu TLV).
+// Đọc:
+//   - Database Internals (Petrov), Ch3 “File Formats”, mục Binary Encoding →
+//     kiểu nguyên thủy, chuỗi độ dài thay đổi, thứ tự byte.
+//   - CSAPP 3e, Ch2 “Representing and Manipulating Information”, §2.1.3
+//     Addressing and Byte Ordering → little endian và big endian.
+//   - Network Programming with Go (Woodbeck), Ch4, mục Dynamically Allocating
+//     the Buffer Size → mã hóa kiểu-độ dài-giá trị và giới hạn kích thước.
+//   - Learning Go 2e (Bodner), Ch13 “The Standard Library”, mục io and Friends
+//     → io.Reader, io.ReadFull, io.LimitReader.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao CRC đặt ĐẦU bản ghi chứ không ở cuối? Đặt cuối có lợi gì?
@@ -223,6 +270,17 @@ func encodeRecord(dst []byte, rec Record) []byte {
 	return dst // TODO(Quân)
 }
 
+// decodeRecord làm ngược encodeRecord: đọc một bản ghi từ b, trả số byte đã
+// dùng. Xem ghi chú chung ở encodeRecord.
+//
+// Đọc:
+//   - Database Internals (Petrov), Ch3 “File Formats”, mục Binary Encoding →
+//     kiểu nguyên thủy, chuỗi độ dài thay đổi, thứ tự byte.
+//   - Database Internals (Petrov), Ch3, mục Checksumming → checksum theo trang
+//     hoặc theo bản ghi để phát hiện dữ liệu hỏng.
+//   - OSTEP, Ch44 “Data Integrity and Protection”, §44.3 Detecting Corruption:
+//     The Checksum → chọn hàm checksum và lưu ở đâu.
+//   - CSAPP 3e, Ch2, §2.3 Integer Arithmetic → tràn số khi cộng, nhân.
 func decodeRecord(b []byte) (Record, int, error) {
 	return Record{}, 0, todo.ErrNotImplemented // TODO(Quân)
 }

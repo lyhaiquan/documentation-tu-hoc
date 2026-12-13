@@ -18,8 +18,15 @@ type NodeAgent struct {
 //
 // TODO(Quân): Run
 //
-// Đọc: Kubernetes Up & Running (phần node, kubelet, health check: liveness và
-// readiness probe); DB Internals Ch9 (heartbeat, failure detection).
+// Đọc:
+//   - Kubernetes Up & Running 3e bản Early Release, Ch4 “Pods”, mục Health
+//     Checks (Liveness Probe, Readiness Probe) → liveness để khởi động lại,
+//     readiness để thôi nhận tải.
+//   - Database Internals (Petrov), Ch9 “Failure Detection”, mục Heartbeats and
+//     Pings › Outsourced Heartbeats → nhờ nút khác ping hộ trước khi kết luận
+//     nút chết.
+//   - DDIA (Kleppmann), Ch8, mục Unreliable Networks › Detecting Faults → không
+//     nhận trả lời không có nghĩa là nút đã chết.
 //
 // Câu hỏi:
 //  1. [luồng] Healthy nghĩa là "tiến trình còn sống" hay "dịch vụ trả lời được"?

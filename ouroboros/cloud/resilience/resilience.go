@@ -36,9 +36,16 @@ type Breaker struct {
 // Lỗi phải bắt: đếm cả lỗi "do người dùng" (400, 404) là thất bại → mạch mở vì
 // người dùng gõ sai. Chỉ đếm lỗi hạ tầng (timeout, 5xx, ErrUnavailable).
 //
-// Đọc: Cloud Native Go Ch4 (Stability patterns: Circuit Breaker, Retry, Timeout);
-// Microservices Patterns Ch3 (Handling partial failure using the Circuit breaker
-// pattern); Release It! (Nygard) nếu có — sách gốc của mẫu này.
+// Đọc:
+//   - Cloud Native Go (Titmus), Ch4, mục Stability Patterns › Circuit Breaker →
+//     bộ ngắt mạch bọc một hàm, mở khi lỗi liên tiếp.
+//   - Cloud Native Go (Titmus), Ch9, mục Circuit Breaking và Timeouts → ngắt
+//     mạch trong cả hệ thống.
+//   - Microservices Patterns (Richardson), Ch3 “Interprocess communication”,
+//     §3.2.3 Handling partial failure using the Circuit breaker pattern →
+//     timeout, giới hạn yêu cầu đang chờ, ngắt mạch.
+//   - DDIA (Kleppmann), Ch8, mục Unreliable Networks › Detecting Faults → không
+//     nhận trả lời không có nghĩa là nút đã chết.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Quota chết. Không có breaker: mỗi request tạo container chờ timeout
@@ -57,6 +64,16 @@ func (b *Breaker) Do(ctx context.Context, fn func(context.Context) error) error 
 // Retry gọi fn tối đa attempts lần, chờ lùi dần theo hàm mũ có jitter.
 //
 // TODO(Quân): Retry
+//
+// Đọc:
+//   - Cloud Native Go (Titmus), Ch4, mục Stability Patterns › Retry → thử lại
+//     có giới hạn số lần.
+//   - Cloud Native Go (Titmus), Ch9, mục Play It Again: Retrying Requests ›
+//     Backoff Algorithms → backoff mũ có jitter tránh dồn tải.
+//   - Cloud Native Go (Titmus), Ch9, mục Idempotence → chỉ thử lại thao tác
+//     idempotent.
+//   - DDIA (Kleppmann), Ch8, mục Unreliable Networks › Timeouts and Unbounded
+//     Delays → timeout ngắn thì báo nhầm, dài thì phát hiện chậm.
 //
 // Câu hỏi:
 //  1. [bug] Retry không jitter: 1000 client cùng lỗi lúc 0 s, cùng thử lại lúc 1 s,

@@ -58,8 +58,19 @@ func NewServer(cfg Config, h Handler) *Server {
 // Hiệu năng: SPEC "Xong khi": giữ 10.000 kết nối đồng thời ổn định. Viết tool
 // sinh 10k kết nối (cmd/ouro-bench sau này) và đo RAM, độ trễ p99 lúc đó.
 //
-// Đọc: UNP Ch30 (các kiến trúc server — bản Go tương ứng kiến trúc nào?),
-// Network Programming with Go Ch3, TLPI Ch36 (giới hạn tài nguyên, RLIMIT_NOFILE).
+// Đọc:
+//   - Network Programming with Go (Woodbeck), Ch3 “Reliable TCP Data Streams”,
+//     mục Binding, Listening for, and Accepting Connections → vòng accept và
+//     goroutine cho mỗi kết nối.
+//   - UNP Vol1 3e (Stevens), Ch4, §4.5 listen Function → hàng đợi backlog của
+//     kết nối chưa accept.
+//   - UNP Vol1 3e (Stevens), Ch30 “Client/Server Design Alternatives”, §30.10
+//     TCP Concurrent Server, One Thread per Client → gần nhất với mô hình một
+//     goroutine mỗi kết nối.
+//   - TLPI (Kerrisk), Ch60 “Sockets: Server Design”, §60.1 Iterative and
+//     Concurrent Servers → phục vụ tuần tự hay mỗi kết nối một luồng xử lý.
+//   - TLPI (Kerrisk), Ch61, §61.10 The SO_REUSEADDR Socket Option → khởi động
+//     lại server khi cổng còn TIME_WAIT.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vẽ đường đi của một kết nối từ SYN tới lúc handleConn chạy. Hàng
@@ -91,9 +102,17 @@ func (s *Server) Serve() error {
 // Hiệu năng: pipelining — client gửi nhiều request không chờ trả lời. Đo req/s
 // với độ sâu pipeline 1, 8, 64.
 //
-// Đọc: Learning Go (chương Concurrency: goroutine, channel, select; chương
-// Context), Cloud Native Go Ch4 (timeout), TCP/IP Illustrated Ch15–16 (cửa sổ TCP,
-// vì sao client đọc chậm làm server ghi bị chặn).
+// Đọc:
+//   - Learning Go 2e (Bodner), Ch12 “Concurrency in Go”, mục Use the Context to
+//     Terminate Goroutines → dừng goroutine khi context bị hủy.
+//   - Learning Go 2e (Bodner), Ch12, mục Implement Backpressure → kênh có bộ
+//     đệm giới hạn số việc đang chạy.
+//   - Network Programming with Go (Woodbeck), Ch3, mục Implementing Deadlines →
+//     SetDeadline, heartbeat để giữ kết nối.
+//   - Cloud Native Go (Titmus), Ch4, mục Stability Patterns › Timeout → không
+//     đợi mãi một lời gọi chậm.
+//   - High Performance Browser Networking, Ch2 “Building Blocks of TCP”, mục
+//     Head-of-Line Blocking → một gói mất làm chậm mọi thứ phía sau.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Xử lý request tuần tự trên một conn thì trả lời đúng thứ tự. Xử lý
@@ -119,8 +138,20 @@ func (s *Server) handleConn(conn net.Conn) {
 // đọc ngắn cho mọi conn đang rảnh để chúng thoát; chờ wg.Wait() hoặc ctx hết hạn;
 // hết hạn thì đóng cứng mọi conn còn lại.
 //
-// Đọc: TLPI Ch20–22 (signal), CSAPP Ch8 (signal, luồng điều khiển ngoại lệ),
-// os/signal.NotifyContext, net/http.Server.Shutdown (đọc mã nguồn — rất đáng).
+// Đọc:
+//   - TLPI (Kerrisk), Ch20 “Signals: Fundamental Concepts”, §20.1 Concepts and
+//     Overview và §20.2 Signal Types and Default Actions → SIGTERM, SIGINT và
+//     hành vi mặc định.
+//   - CSAPP 3e, Ch8 “Exceptional Control Flow”, §8.5 Signals → tín hiệu đến bất
+//     đồng bộ, xử lý an toàn.
+//   - Network Programming with Go (Woodbeck), Ch3, mục Gracefully Terminating
+//     TCP Sessions và Handling Less Graceful Terminations → FIN, RST và đóng
+//     kết nối đúng cách.
+//   - Network Programming with Go (Woodbeck), Ch4, mục Solving Common Go TCP
+//     Network Problems › Sockets Stuck in the CLOSE_WAIT State → quên đóng kết
+//     nối sau khi bên kia đóng.
+//   - Learning Go 2e (Bodner), Ch12, mục Use WaitGroups → chờ mọi goroutine
+//     xong trước khi thoát.
 //
 // Câu hỏi:
 //  1. [bug] Gọi Shutdown hai lần → close(closing) lần hai panic. Chống bằng gì?
