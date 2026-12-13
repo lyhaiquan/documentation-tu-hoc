@@ -361,17 +361,14 @@ tương ứng xong thì cắm đồ tự viết, code service không đổi.
 Đây không phải đi đường tắt: dùng PostgreSQL trước cho bạn **một bản chuẩn để
 so**. Lúc đổi sang `ouro-store`, chạy cùng bộ test và cùng benchmark trên cả hai.
 
-### Ngôn ngữ (chưa chốt)
+### Ngôn ngữ (đã chốt 13/12/2026: toàn bộ Go)
 
-Nền giữ nguyên như kế hoạch gốc (C rồi Go). Lớp dịch vụ có hai cách, tối đa hai ngôn ngữ:
+Nền giữ nguyên như kế hoạch gốc (C rồi Go). Cả sáu service của lớp dịch vụ viết bằng Go:
+một bộ công cụ, khớp Phase 4–7 và hướng VDT.
 
-- **Toàn bộ Go:** một bộ công cụ, khớp Phase 4–7 và hướng VDT.
-- **Go + Java/Spring Boot:** IAM, Billing, Quota viết Spring Boot nếu nhóm quen Java;
-  Gateway, Compute API, Object API viết Go.
-
-Dù chọn cách nào: hợp đồng chung viết bằng file `.proto` (gRPC) và schema sự kiện,
+Hợp đồng giữa các service vẫn viết bằng file `.proto` (gRPC) và schema sự kiện,
 đặt trong một thư mục `contracts/` dùng chung; tracing bằng OpenTelemetry để một
-request đi xuyên hai ngôn ngữ vẫn nhìn thấy trọn.
+request đi xuyên nhiều service vẫn nhìn thấy trọn.
 
 ### Mỗi môn chấm phần nào
 
