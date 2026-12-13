@@ -83,8 +83,8 @@ func NewService(repo Repo, bus contracts.EventBus, secret []byte, ttl time.Durat
 //     mới INSERT → cả hai qua. Chặn bằng gì ở tầng DB?
 //     Đáp:
 //  3. [phương pháp] SHA-256(salt+mật khẩu) có đủ không? Vì sao cần hàm cố ý chậm
-//     (bcrypt, scrypt, argon2id)? Thư viện chuẩn Go có cái nào? (crypto/pbkdf2 từ
-//     Go 1.24; argon2 ở golang.org/x/crypto)
+//     (bcrypt, scrypt, argon2id)? Thư viện chuẩn Go có cái nào? (giữ Go 1.22 thì cả
+//     pbkdf2 lẫn argon2 đều lấy từ golang.org/x/crypto)
 //     Đáp:
 func (s *Service) Signup(ctx context.Context, email, password string) (User, error) {
 	return User{}, todo.ErrNotImplemented // TODO(Quân)

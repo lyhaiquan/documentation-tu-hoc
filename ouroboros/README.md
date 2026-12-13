@@ -128,7 +128,12 @@ Sửa bảng này mỗi khi xong một hàm, hoặc chạy `make todo` để xem
    cần `.proto` và `google.golang.org/grpc`.
 3. **Phụ thuộc ngoài đầu tiên:** Postgres (pgx), Kafka hoặc NATS cho bus sự kiện.
    Xem `cloud/adapters/postgres/doc.go`.
-4. **Băm mật khẩu:** `crypto/pbkdf2` của thư viện chuẩn (Go 1.24) hay argon2id từ
-   `golang.org/x/crypto`? Ghi quyết định thành ADR trong `docs/`.
-5. **Phiên bản Go:** `go.mod` ghi 1.22; máy dựng khung dùng 1.24. Nâng lên 1.24 thì
-   dùng được `crypto/pbkdf2` và `testing.B.Loop`.
+4. **Băm mật khẩu:** pbkdf2 hay argon2id? Vì giữ Go 1.22 nên cả hai đều lấy từ
+   `golang.org/x/crypto` (`crypto/pbkdf2` chỉ có trong thư viện chuẩn từ Go 1.24).
+   Ghi quyết định thành ADR trong `docs/`.
+
+## Đã chốt
+
+- **Phiên bản Go: giữ 1.22** (Quân chốt ngày 13/12/2026). `go.mod` ghi `go 1.22`.
+  Code chỉ dùng tính năng có từ 1.22 trở xuống (ví dụ route `"POST /v1/x"` và
+  `r.PathValue` của `net/http` có từ 1.22). Không dùng `testing.B.Loop` (1.24).
