@@ -265,6 +265,10 @@ func (n *Node) advanceCommit() {
 // Lỗi phải bắt: leader bị hạ bệ trong lúc chờ → entry có thể bị ghi đè; waiter
 // phải được báo lỗi (khi apply thấy entry ở index đó có term KHÁC term đã propose).
 //
+// Bộ chấm (dist/raft/rafttest) dựa vào hai điều: ErrNotLeader chỉ trả khi lệnh CHƯA
+// vào log (client đổi node mà không sợ lặp), và trả kết quả thành công chỉ khi lệnh
+// đã được áp vào FSM của chính node này.
+//
 // Đọc:
 //   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §8 Client
 //     interaction → chỉ leader nhận lệnh, client gắn số thứ tự để bỏ lệnh lặp.

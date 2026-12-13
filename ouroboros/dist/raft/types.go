@@ -81,7 +81,10 @@ type Storage interface {
 	SaveState(term uint64, votedFor string) error
 	LoadState() (term uint64, votedFor string, err error)
 	Append(entries []Entry) error
-	// Entry trả ErrCompacted nếu index đã bị cắt vào snapshot.
+	// Entry trả ErrCompacted nếu index < FirstIndex()-1 (đã bị cắt vào snapshot).
+	// Riêng index == FirstIndex()-1 trả entry giả mang term cuối của snapshot
+	// (Entry(0) của log mới là {0, 0}). Bộ test dist/raft/storage_test.go kiểm
+	// đúng hợp đồng này cho cả MemStorage lẫn FileStorage.
 	Entry(index uint64) (Entry, error)
 	FirstIndex() uint64              // index nhỏ nhất còn trong log (sau snapshot)
 	LastIndex() uint64               // 0 nếu log rỗng và chưa có snapshot
@@ -105,7 +108,7 @@ type FSM interface {
 // Config các con số thời gian. §5.2: election timeout ngẫu nhiên 150–300 ms.
 type Config struct {
 	ID                 string
-	Peers              []string
+	Peers              []string      // ID các node KHÁC, không gồm chính mình
 	HeartbeatInterval  time.Duration // ví dụ 50 ms
 	ElectionTimeoutMin time.Duration // ví dụ 150 ms
 	ElectionTimeoutMax time.Duration // ví dụ 300 ms

@@ -57,7 +57,10 @@ func (m *MemStorage) Append(entries []Entry) error {
 	return todo.ErrNotImplemented // TODO(Quân)
 }
 
-// TODO(Quân): Entry — index <= snap.LastIndex → ErrCompacted; > LastIndex → lỗi.
+// TODO(Quân): Entry — index < snap.LastIndex → ErrCompacted; index == snap.LastIndex
+// → entry giả log[0] = {Index: snap.LastIndex, Term: snap.LastTerm} (Entry(0) của log
+// mới là {0, 0}, nhờ vậy PrevLogTerm ở biên snapshot không cần trường hợp riêng);
+// > LastIndex → lỗi.
 //
 // Đọc:
 //   - Bài báo Raft (Ongaro, Ousterhout 2014, bản mở rộng), §7 Log compaction và
