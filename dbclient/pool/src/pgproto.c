@@ -49,7 +49,7 @@
 //   - PostgreSQL docs, Ch54 “Frontend/Backend Protocol”, §54.7 Message Formats, mục
 //     StartupMessage, SSLRequest, CancelRequest.
 //   - The Linux Programming Interface (Kerrisk), Ch61 “Sockets: Advanced Topics”, §61.1
-//     Partial Reads and Writes on Stream Sockets (cần kiểm lại số mục).
+//     Partial Reads and Writes on Stream Sockets.
 //
 // Câu hỏi (dễ → khó):
 //  1. [luồng] Vì sao phải trả DBC_EAGAIN chứ không coi gói thiếu byte là lỗi?

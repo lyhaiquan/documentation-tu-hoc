@@ -5,7 +5,7 @@
 //     Sockets” (socket, bind, listen, accept) và Ch16 “Nonblocking I/O”, §16.3
 //     Nonblocking connect.
 //   - The Linux Programming Interface (Kerrisk), Ch59 “Sockets: Internet Domains”
-//     → getaddrinfo (số mục cần kiểm lại).
+//     → getaddrinfo.
 #include "dbc_pool.h"
 
 // net_listen mở socket TCP lắng nghe, không chặn.

@@ -57,7 +57,7 @@ type Health struct {
 
 // Error là thân của mọi phản hồi lỗi (4xx, 5xx).
 type Error struct {
-	Code    string          `json:"code"` // "bad_request", "not_found", "busy", "unauthorized", "db_error", "internal"
+	Code    string          `json:"code"` // "bad_request", "unauthorized", "not_found", "busy", "gone", "db_error", "not_implemented", "internal" (HOP-DONG.md mục 2)
 	Message string          `json:"message"`
 	DB      *driver.DBError `json:"db,omitempty"` // khi Code = db_error: SQLSTATE, vị trí…
 }

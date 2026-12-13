@@ -7,8 +7,8 @@
 //
 // Đọc:
 //   - The Linux Programming Interface (Kerrisk), Ch20 “Signals: Fundamental Concepts” và
-//     Ch21 “Signals: Signal Handlers” → SIGHUP để nạp lại cấu hình, chỉ đặt cờ trong
-//     handler (số mục cần kiểm lại).
+//     Ch21 “Signals: Signal Handlers”, §21.1 Designing Signal Handlers → SIGHUP để nạp lại
+//     cấu hình, chỉ đặt cờ trong handler.
 #include <stdlib.h>
 
 #include "dbc_pool.h"
@@ -26,8 +26,9 @@
 // Đọc:
 //   - The Linux Programming Interface (Kerrisk), Ch13 “File I/O Buffering” → stdio.
 //   - Computer Systems: A Programmer's Perspective (Bryant, O'Hallaron), Ch3 “Machine-
-//     Level Representation of Programs”, mục Out-of-Bounds Memory References and Buffer
-//     Overflow → vì sao "%s" không giới hạn là lỗ hổng (cần kiểm lại số mục).
+//     Level Representation of Programs”, §3.10 Combining Control and Data in Machine-Level
+//     Programs, mục Out-of-Bounds Memory References and Buffer Overflow → vì sao "%s"
+//     không giới hạn là lỗ hổng.
 //
 // Câu hỏi (dễ → khó):
 //  1. [bug] sscanf với "%s" vào char[128] khi dòng có tên 300 ký tự. Chuyện gì xảy ra?

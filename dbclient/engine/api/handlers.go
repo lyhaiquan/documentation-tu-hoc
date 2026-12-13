@@ -19,7 +19,7 @@ func writeErr(w http.ResponseWriter, code int, kind, msg string) {
 }
 
 func notYet(w http.ResponseWriter) {
-	writeErr(w, http.StatusNotImplemented, "internal", "CHƯA LÀM")
+	writeErr(w, http.StatusNotImplemented, "not_implemented", "CHƯA LÀM")
 }
 
 // health không cần token. (Viết sẵn.)

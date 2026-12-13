@@ -6,8 +6,8 @@
 // SIGPIPE → bỏ qua.
 //
 // Đọc:
-//   - The Linux Programming Interface (Kerrisk), Ch21 “Signals: Signal Handlers”, mục
-//     hàm an toàn trong handler (async-signal-safe) (số mục cần kiểm lại).
+//   - The Linux Programming Interface (Kerrisk), Ch21 “Signals: Signal Handlers”, §21.1
+//     Designing Signal Handlers (hàm async-signal-safe).
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
