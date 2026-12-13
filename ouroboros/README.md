@@ -9,8 +9,8 @@ khi xong tất cả module.
 |---|---|
 | `internal/todo` | ✅ xong |
 | `store/` | ✅ xong |
-| `net/` | ⬜ chưa |
-| `dist/` | ⬜ chưa |
+| `netgo/` | ✅ xong |
+| `dist/` | ✅ xong |
 | `run/` | ⬜ chưa |
 | `ctl/` | ⬜ chưa |
 | `scope/` | ⬜ chưa |
