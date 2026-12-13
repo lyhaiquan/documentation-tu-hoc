@@ -31,7 +31,9 @@ BOOKS = [
     ('MLS2', 'AI-ML/Machine Learning Systems Vol 2.pdf'),
     ('BOJIE', 'AI-ML/Understanding AI Infra v1.0 EN (Bojie Li).pdf'),
 ]
-out = {}
+# Giữ các sách không nằm trong D:\Documentation (thêm bằng them_sach_toc.py), chỉ ghi đè sách có trong BOOKS
+_tp = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'toc.json')
+out = json.load(open(_tp, encoding='utf-8')) if os.path.exists(_tp) else {}
 for code, rel in BOOKS:
     p = D + rel.replace('/', '\\')
     if not os.path.exists(p):

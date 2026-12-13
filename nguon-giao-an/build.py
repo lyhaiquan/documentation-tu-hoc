@@ -17,6 +17,7 @@ COL = {  # sáng / tối
     'NET': ('#0c6e9c', '#6cc4ee'), 'GOL': ('#7a7a00', '#d8d85a'), 'CON': ('#a8324a', '#f08a9e'),
     'K8S': ('#3a54b4', '#8fa4f5'), 'DIS': ('#107a7a', '#5fd0d0'),
     'DBS': ('#8a5a00', '#e0b040'), 'AIS': ('#9b2d86', '#e08ad0'),
+    'PRO': ('#2f6f3e', '#7fd39a'), 'MSA': ('#5a4fb0', '#a9a0f2'),
 }
 TAGTXT = {
     'root': ('cần sudo', 'Cần quyền root (sudo). Chỉ làm trong máy của bạn.'),
@@ -283,7 +284,7 @@ details.wk>summary .pc{margin-left:auto;color:var(--mute);font-weight:400;font-s
 <body>
 <div class="wrap">
 <h1>Giáo án tự học theo môn</h1>
-<p class="sub">Linux · mạng · Go · container · Kubernetes · database internals · hệ phân tán · AI infrastructure. __ND__ ngày học trong __NW__ tuần, __NS__ môn, khoảng __NP__ trang đọc có chỉ rõ chương và trang. Lập ngày 22/11/2026 cho máy cài Linux thật (dual-boot, SSD 500 GB riêng, RAM 16 GB).</p>
+<p class="sub">Linux · mạng · liên kết, HTTP và bảo mật mạng · Go · container · Kubernetes · database internals · hệ phân tán · microservice và tích hợp · AI infrastructure. __ND__ ngày học trong __NW__ tuần, __NS__ môn, khoảng __NP__ trang đọc có chỉ rõ chương và trang. Lập ngày 22/11/2026 cho máy cài Linux thật (dual-boot, SSD 500 GB riêng, RAM 16 GB).</p>
 
 <div class="box">
 <p><b>Cách dùng.</b> Mỗi tuần 6 ngày học và Chủ nhật ôn. Mỗi ngày 2–3 giờ đọc và 1–2 giờ thực hành (nhịp giống <a href="lo-trinh-tong-52-tuan.html">lộ trình tổng 52 tuần</a>). Mỗi ngày ghi rõ: <b>môn</b>, <b>chủ đề</b>, <b>đọc sách nào, chương nào, trang nào</b> (bấm vào tên sách để mở đúng trang), <b>nắm được gì</b> khi đọc xong, <b>bài thực hành</b> với lệnh cụ thể, và <b>một câu tự kiểm</b> để trả lời miệng. Chọn ngày bắt đầu bên dưới, trang tự tính ngày cho từng buổi.</p>
@@ -303,14 +304,14 @@ details.wk>summary .pc{margin-left:auto;color:var(--mute);font-weight:400;font-s
 
 <h2>Quan hệ với các lộ trình khác</h2>
 <div class="box">
-<p>Tệp này <b>thay thế thứ tự</b> của <a href="lo-trinh-tong-52-tuan.html">lộ trình tổng 52 tuần</a> cho các mảng: Linux, mạng, Go, container/Docker, Kubernetes, database internals, hệ phân tán, AI infrastructure. Tệp 52 tuần chưa bị sửa; nếu dùng tệp này làm lịch chính, bỏ qua các giai đoạn tương ứng bên đó. <a href="lo-trinh-aws.html">AWS</a> và <a href="ke-hoach-vdt.html">kế hoạch VDT</a> vẫn theo tệp riêng của chúng, làm sau hoặc song song tuỳ mục tiêu. <a href="lo-trinh-ai-infrastructure.html">Lộ trình AI infrastructure chi tiết</a> (60 đơn vị) là phần đào sâu của môn AIS: dùng khi muốn thêm bài, không thay lịch.</p>
+<p>Tệp này <b>thay thế thứ tự</b> của <a href="lo-trinh-tong-52-tuan.html">lộ trình tổng 52 tuần</a> cho các mảng: Linux, mạng, HTTP và bảo mật mạng, Go, container/Docker, Kubernetes, database internals, hệ phân tán, microservice, AI infrastructure. Tệp 52 tuần chưa bị sửa; nếu dùng tệp này làm lịch chính, bỏ qua các giai đoạn tương ứng bên đó. <a href="lo-trinh-aws.html">AWS</a> và <a href="ke-hoach-vdt.html">kế hoạch VDT</a> vẫn theo tệp riêng của chúng, làm sau hoặc song song tuỳ mục tiêu. <a href="lo-trinh-ai-infrastructure.html">Lộ trình AI infrastructure chi tiết</a> (60 đơn vị) là phần đào sâu của môn AIS: dùng khi muốn thêm bài, không thay lịch.</p>
 <p>Các bài thực hành C tham chiếu thẳng vào đơn vị của <a href="lo-trinh-c.html">lộ trình C</a> (ví dụ G3, H2, J4) thay vì làm lại. <a href="ke-hoach-he-thong.html">Kế hoạch 71 buổi</a> dùng khi bạn muốn thêm chiều sâu hoặc số trang bổ sung.</p>
-<p><b>Không có trong giáo án này:</b> học máy nền tảng (mô hình, toán, huấn luyện mô hình từ đầu), lập trình SQL và ứng dụng CSDL, bảo mật ứng dụng web, an ninh mạng chuyên sâu, hạ tầng cloud cụ thể (AWS có lộ trình riêng), lập trình CUDA. Môn AIS chỉ dạy hạ tầng của AI.</p>
+<p><b>Không có trong giáo án này:</b> học máy nền tảng (mô hình, toán, huấn luyện mô hình từ đầu), lập trình SQL và ứng dụng CSDL, bảo mật ứng dụng web (OWASP), kiểm thử xâm nhập (mật mã và giao thức an toàn thì có, ở môn PRO), hạ tầng cloud cụ thể (AWS có lộ trình riêng), lập trình CUDA. Môn AIS chỉ dạy hạ tầng của AI.</p>
 </div>
 
 <h2>__NS__ môn học</h2>
 <div class="cards">__CARDS__</div>
-<p class="sub">Thứ tự môn đi theo phụ thuộc: Linux → lập trình hệ thống → kernel; Linux → mạng (cùng lúc, mạng dùng namespace cho môn container); Go đi sớm vì mọi môn sau đều viết mã Go; container cần mạng và hệ thống; Kubernetes cần container, Go và mạng; database internals cần hệ thống, kernel (page cache, fsync) và Go, và đứng trước hệ phân tán vì các ngày cuối của hệ phân tán dùng lại kho khoá-giá trị, WAL và giao dịch bạn dựng ở DBS; hệ phân tán cần Go, mạng và kernel, và kết thúc bằng một hệ thống chạy trên Kubernetes; AI infrastructure đứng cuối vì dùng mọi thứ trước (bộ nhớ, mạng, chịu lỗi, lập lịch, container).</p>
+<p class="sub">Thứ tự môn đi theo phụ thuộc: Linux → lập trình hệ thống → kernel; Linux → mạng (cùng lúc, mạng dùng namespace cho môn container); Go đi sớm vì mọi môn sau đều viết mã Go; container cần mạng và hệ thống; Kubernetes cần container, Go và mạng; database internals cần hệ thống, kernel (page cache, fsync) và Go, và đứng trước hệ phân tán vì các ngày cuối của hệ phân tán dùng lại kho khoá-giá trị, WAL và giao dịch bạn dựng ở DBS; hệ phân tán cần Go, mạng và kernel, và kết thúc bằng một hệ thống chạy trên Kubernetes; AI infrastructure đứng cuối vì dùng mọi thứ trước (bộ nhớ, mạng, chịu lỗi, lập lịch, container). Hai môn thêm ngày 13/12/2026: PRO (liên kết, HTTP, bảo mật mạng) chạy ba tuần riêng ngay khi NET xong vì đào sâu đúng phần SYS và NET vừa học; MSA (microservice, Kafka, triển khai liên tục, observability) cần hệ phân tán, Kubernetes và PRO nên chạy xen với AIS ở cuối. Các tuần 1–14 không đổi.</p>
 
 <h2>Thời khoá biểu theo tuần</h2>
 <p class="sub">Mỗi ô là số ngày học của môn đó trong tuần (tối đa 6). Mỗi tuần chạy song song hai môn xen kẽ để đổi không khí và để môn này củng cố môn kia.</p>
@@ -330,6 +331,12 @@ __LIB__
 <li><b>Distributed Systems (Tanenbaum, 2007):</b> không có Raft và thiết kế hiện đại; dùng làm khung, DDIA và paper Raft bù phần mới.</li>
 <li><b>Docker Deep Dive (2020):</b> sách theo công cụ, chỉ để tham khảo; lệnh hiện hành tra tài liệu chính thức.</li>
 <li><b>Kubernetes Up and Running (bản Early Release):</b> thiếu một số chương (ConfigMap/Secret, StatefulSet): bài K8S-07 và K8S-10 trỏ sang tài liệu chính thức và sách khác.</li>
+<li><b>HTTP: The Definitive Guide (2002):</b> viết cho HTTP/1.1 theo RFC 2616, chưa có HTTP/2, HTTP/3, <code>SameSite</code>. Ngữ nghĩa (phương thức, mã trạng thái, cache, proxy) vẫn đúng; chuẩn hiện hành là RFC 9110 (ngữ nghĩa), 9111 (cache), 9112 (HTTP/1.1). Phần HTTP/2 và HTTP/3 đã có ở NET-17, NET-18.</li>
+<li><b>Linkers and Loaders (1999):</b> nhiều ví dụ dùng định dạng cũ (a.out, COFF, OMF); phần ELF, thư viện chia sẻ và liên kết động vẫn đúng với Linux hiện nay. Lab PRO-01…03 chạy bằng <code>gcc</code>, <code>readelf</code>, <code>objdump</code> trên máy bạn.</li>
+<li><b>Enterprise Integration Patterns (2003):</b> ví dụ dùng JMS, MSMQ, TIBCO; các mẫu không đổi và là từ vựng chung của Kafka, RabbitMQ, Camel. Lab MSA dùng Kafka.</li>
+<li><b>Kafka: The Definitive Guide, 2nd Ed (2021):</b> có chỗ còn ZooKeeper; Kafka từ bản 4.0 chỉ chạy KRaft. Lab chạy image <code>apache/kafka</code> (KRaft). Bản dịch tiếng Việt chỉ gồm ch.1, 3, 4, 6, 7, 8 (đúng các ngày MSA-08…14); nút VI tự mở đúng trang trong bản dịch.</li>
+<li><b>Continuous Delivery (2010):</b> nguyên tắc vẫn đúng; công cụ nêu trong sách (Cruise, Hudson) đã cũ, lab dùng GitHub Actions và Kubernetes. Bản dịch chỉ có phần I–II (tr.1–308); giáo án chỉ đọc trong khoảng đó.</li>
+<li><b>Network Security 3rd Ed (2022)</b> và <b>Observability Engineering 2nd Ed (2026)</b>: bản mới, dùng nguyên văn. Network Security bỏ qua ch.3 (bên trong DES/AES), ch.7–8 (máy tính lượng tử, mật mã hậu lượng tử) và ch.14–17.</li>
 <li><b>Mạng máy tính (giáo trình tiếng Việt)</b> trong kho: file chỉ có 9 trang, nên giáo án không dùng.</li>
 <li><b>PostgreSQL 14 Internals:</b> viết cho PostgreSQL 14; cấu trúc và khái niệm (MVCC, WAL, khoá, kế hoạch truy vấn) vẫn đúng ở bản mới; tên cột/hàm và mặc định có thể đổi, đối chiếu <a href="https://www.postgresql.org/docs/current/" target="_blank" rel="noopener">tài liệu hiện hành</a>. Bài DBS chạy PostgreSQL bằng Docker, nên phiên bản bạn kéo về có thể mới hơn 14.</li>
 <li><b>Machine Learning Systems Vol 1/2 (mlsysbook)</b> và <b>Understanding AI Infra (Bojie Li, v1.0 EN)</b>: các bản PDF trong kho (Bojie Li ghi ngày 1/10/2026). Sách mở nguồn cập nhật liên tục nên số trang có thể khác bản hiện hành; kiểm tên chương trước khi tin số trang nếu bạn dùng bản khác.</li>
@@ -362,6 +369,7 @@ __WEEKS__
 <h2>Nếu trễ lịch thì cắt ở đâu</h2>
 <div class="box">
 <p>Không cắt các nền: LIN, SYS, KER-01…KER-12, KER-14…KER-18, NET-01…NET-15, NET-19…NET-23, DBS-01…DBS-10, DIS-04…DIS-14, AIS-01…AIS-09. Khi buộc phải cắt, theo thứ tự: bài tham khảo Docker (CON-05, CON-10) → NET-16…NET-18 (HTTP) → KER-13 (thời gian) và KER-20 (VFS và lớp block) → AIS-24 và AIS-25 → DBS-17…DBS-19 (một phần truy vấn) → DIS-15 và DIS-17. Không cắt các ngày tổng kết cuối môn (có bài làm ghép nhiều môn).</p>
+<p>Hai môn thêm sau: không cắt PRO-04…PRO-08 (HTTP lõi), PRO-12…PRO-17 (mật mã và thiết lập phiên), MSA-03, MSA-07…MSA-13, MSA-15…MSA-18. Khi cần cắt: PRO-01…PRO-03 (đã có CSAPP ch.7) → PRO-10, PRO-11 → MSA-05, MSA-06 → MSA-19, MSA-20 → MSA-23, MSA-24.</p>
 </div>
 
 <p class="foot">Dữ liệu và trang kiểm tự động từ mục lục PDF; chưa chạy lab trên máy bạn. Khi sách và máy khác nhau, lấy máy làm chuẩn rồi ghi lại sự khác biệt vào sổ ghi (đó cũng là kiến thức).</p>

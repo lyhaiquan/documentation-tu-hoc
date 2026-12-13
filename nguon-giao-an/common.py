@@ -4,11 +4,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 SP = os.path.dirname(os.path.abspath(__file__))
 TOC = json.load(open(os.path.join(SP, 'toc.json'), encoding='utf-8'))
 
-SUBJECTS = ['LIN', 'SYS', 'KER', 'NET', 'GOL', 'CON', 'K8S', 'DBS', 'DIS', 'AIS']
-MODS = {'LIN': 's_lin', 'SYS': 's_sys', 'KER': 's_ker', 'NET': 's_net', 'GOL': 's_gol', 'CON': 's_con', 'K8S': 's_k8s', 'DBS': 's_dbs', 'DIS': 's_dis', 'AIS': 's_ais'}
+SUBJECTS = ['LIN', 'SYS', 'KER', 'NET', 'PRO', 'GOL', 'CON', 'K8S', 'DBS', 'DIS', 'MSA', 'AIS']
+MODS = {'LIN': 's_lin', 'SYS': 's_sys', 'KER': 's_ker', 'NET': 's_net', 'PRO': 's_pro', 'GOL': 's_gol', 'CON': 's_con', 'K8S': 's_k8s', 'DBS': 's_dbs', 'DIS': 's_dis', 'MSA': 's_msa', 'AIS': 's_ais'}
 
 # nặng (đọc chậm) hay nhẹ
-DENSE = {'CSAPP', 'TLPI', 'STEVENS', 'UNP', 'DS', 'DDIA', 'DBI', 'LKD', 'APUE', 'PG14', 'BOJIE'}
+DENSE = {'CSAPP', 'TLPI', 'STEVENS', 'UNP', 'DS', 'DDIA', 'DBI', 'LKD', 'APUE', 'PG14', 'BOJIE', 'LL', 'NETSEC'}
 SPECIAL = {'WEB', 'MAN', 'HW'}
 LOAD_CAP = 40.0
 
@@ -36,6 +36,14 @@ META = {
  'MLS1': ('Machine Learning Systems Vol 1: Introduction to Machine Learning Systems (mlsysbook)', 'Vijay Janapa Reddi và cộng sự', '2025–2026', 'AI-ML'),
  'MLS2': ('Machine Learning Systems Vol 2: ML Systems at Scale (mlsysbook)', 'Vijay Janapa Reddi và cộng sự', '2025–2026', 'AI-ML'),
  'BOJIE': ('Understanding AI Infra: Quantitative Analysis and System Design, v1.0 EN', 'Bojie Li', '10/2026', 'AI-ML'),
+ 'LL': ('Linkers and Loaders', 'John R. Levine', '1999', 'OS-Linux-Networking'),
+ 'HTTPG': ('HTTP: The Definitive Guide', 'Gourley, Totty', '2002', 'OS-Linux-Networking'),
+ 'NETSEC': ('Network Security: Private Communication in a Public World, 3rd Ed', 'Kaufman, Perlman, Speciner, Perlner', '2022', 'OS-Linux-Networking'),
+ 'EIP': ('Enterprise Integration Patterns', 'Hohpe, Woolf', '2003', 'System-Design-Architecture'),
+ 'KAFKA': ('Kafka: The Definitive Guide, 2nd Ed', 'Shapira, Palino, Sivaram, Petty', '2021', 'System-Design-Architecture'),
+ 'MSP': ('Microservices Patterns', 'Chris Richardson', '2018', 'System-Design-Architecture'),
+ 'CD': ('Continuous Delivery', 'Humble, Farley', '2010', 'System-Design-Architecture'),
+ 'OBS': ('Observability Engineering, 2nd Ed', 'Majors, Fong-Jones, Miranda', '2026', 'System-Design-Architecture'),
 }
 
 
@@ -64,12 +72,15 @@ def _seq(*codes):
 
 
 # LIN 5 và KER 22 ngày (đã rút gọn cho người có nền); tổng 185 ngày, 31 tuần
+# 13/12/2026: thêm PRO (18 ngày, 3 tuần riêng ngay sau khi NET xong) và MSA (31 ngày, xen với AIS
+# ở cuối). Các tuần 1–14 giữ nguyên để tiến độ đã đánh dấu không lệch.
 _w(1, 'LIN', 3, 'GOL', 3)
 _w(1, 'LIN', 2, 'GOL', 4)
 _w(4, 'SYS', 3, 'GOL', 3)
 _w(3, 'SYS', 3, 'NET', 3)
 _w(1, 'SYS', 2, 'NET', 4)
 _w(4, 'KER', 3, 'NET', 3)
+_w(3, 'PRO', 6, None, 0)
 _w(3, 'KER', 3, 'CON', 3)
 _seq('KER', 'CON', 'CON', 'CON', 'K8S', 'K8S')
 _w(2, 'K8S', 3, 'DBS', 3)
@@ -77,8 +88,9 @@ _w(1, 'K8S', 4, 'DBS', 2)
 _w(4, 'DBS', 3, 'DIS', 3)
 _w(1, 'DBS', 2, 'DIS', 4)
 _seq('DIS', 'DIS', 'DIS', 'AIS', 'AIS', 'AIS')
-_w(3, 'AIS', 6, None, 0)
-_w(1, 'AIS', 5, None, 0)
+_w(7, 'AIS', 3, 'MSA', 3)
+_w(1, 'AIS', 2, 'MSA', 4)
+_w(1, 'MSA', 6, None, 0)
 
 
 def interleave(A, a, B, b):

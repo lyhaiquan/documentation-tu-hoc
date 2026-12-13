@@ -2,6 +2,7 @@
 // Bản mono (chỉ tiếng Việt) và dual (Anh | Việt) trùng số trang với bản gốc,
 // nên giữ nguyên #page=N của link gốc.
 // Thêm sách mới: thêm một dòng vào VI, khoá là tên file gốc.
+// Bản dịch chỉ một phần: "max" (bỏ nút sau trang đó) hoặc "map" (đổi số trang).
 (function () {
   "use strict";
   var VI = {
@@ -45,7 +46,36 @@
       dual: "sach/Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.dual.pdf" },
     "Learning Go 2nd Ed (Jon Bodner).pdf": {
       mono: "sach/Learning Go 2nd Ed (Jon Bodner).vi.mono.pdf",
-      dual: "sach/Learning Go 2nd Ed (Jon Bodner).vi.dual.pdf" }
+      dual: "sach/Learning Go 2nd Ed (Jon Bodner).vi.dual.pdf" },
+    "Linkers and Loaders (John Levine).pdf": {
+      mono: "sach/Linkers and Loaders (John Levine).vi.mono.pdf",
+      dual: "sach/Linkers and Loaders (John Levine).vi.dual.pdf" },
+    "HTTP The Definitive Guide (Gourley, Totty).pdf": {
+      mono: "sach/HTTP The Definitive Guide (Gourley, Totty).vi.mono.pdf",
+      dual: "sach/HTTP The Definitive Guide (Gourley, Totty).vi.dual.pdf" },
+    "Network Security 3rd Ed (Kaufman, Perlman, Speciner, Perlner).pdf": {
+      mono: "sach/Network Security 3rd Ed (Kaufman, Perlman, Speciner, Perlner).vi.mono.pdf",
+      dual: "sach/Network Security 3rd Ed (Kaufman, Perlman, Speciner, Perlner).vi.dual.pdf" },
+    "Enterprise Integration Patterns (Hohpe, Woolf).pdf": {
+      mono: "sach/Enterprise Integration Patterns (Hohpe, Woolf).vi.mono.pdf",
+      dual: "sach/Enterprise Integration Patterns (Hohpe, Woolf).vi.dual.pdf" },
+    "Microservices Patterns (Chris Richardson).pdf": {
+      mono: "sach/Microservices Patterns (Chris Richardson).vi.mono.pdf",
+      dual: "sach/Microservices Patterns (Chris Richardson).vi.dual.pdf" },
+    "Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).pdf": {
+      mono: "sach/Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).vi.mono.pdf",
+      dual: "sach/Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).vi.dual.pdf" },
+    // Chỉ dịch phần I–II (tr.1–308): trang sau đó không gắn nút
+    "Continuous Delivery (Humble, Farley).pdf": {
+      mono: "sach/Continuous Delivery (Humble, Farley).vi.mono.pdf",
+      dual: "sach/Continuous Delivery (Humble, Farley).vi.dual.pdf",
+      max: 308 },
+    // Bản dịch chỉ gồm tr.1–6 và ch.1, 3, 4, 6, 7, 8 ghép liền (236 trang): đổi số trang theo map
+    "Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).pdf": {
+      mono: "sach/Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.mono.pdf",
+      dual: "sach/Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.dual.pdf",
+      // [trang gốc đầu, trang gốc cuối, trang bản dịch tương ứng với trang gốc đầu]
+      map: [[1, 6, 1], [22, 47, 7], [91, 188, 33], [221, 326, 131]] }
   };
 
   var css = document.createElement("style");
@@ -60,6 +90,20 @@
   function target(href) {
     var file = decodeURIComponent(href.split("#")[0].split("?")[0]).split("/").pop();
     return VI[file];
+  }
+
+  // Đổi #page=N của bản gốc sang trang của bản dịch; null nếu bản dịch không có trang đó
+  function viHash(t, hash) {
+    var m = /^#page=(\d+)/.exec(hash);
+    if (!m) return hash;
+    var p = +m[1];
+    if (t.max && p > t.max) return null;
+    if (!t.map) return hash;
+    for (var i = 0; i < t.map.length; i++) {
+      var r = t.map[i];
+      if (p >= r[0] && p <= r[1]) return "#page=" + (r[2] + p - r[0]) + hash.slice(m[0].length);
+    }
+    return null;
   }
 
   function make(base, path, label, title, page) {
@@ -81,6 +125,8 @@
       if (!t) continue;
       a.setAttribute("data-vi", "1");
       var hash = raw.indexOf("#") >= 0 ? raw.slice(raw.indexOf("#")) : "";
+      hash = viHash(t, hash);
+      if (hash === null) continue;  // trang này không có trong bản dịch
       // Giữ phần thư mục gốc (ROOT/PDFBASE) mà trang đang dùng trước "sach/..."
       var dir = raw.split("#")[0];
       var base = dir.slice(0, Math.max(0, dir.lastIndexOf("sach/")));

@@ -87,6 +87,10 @@ EXT_OK = {
     'https://www.rfc-editor.org/rfc/rfc8446', 'https://www.kernel.org/doc/html/latest/networking/index.html',
     'https://raft.github.io/raft.pdf', 'https://pdos.csail.mit.edu/6.824/',
     'https://www.postgresql.org/docs/current/',
+    # thêm 13/12/2026 cho PRO và MSA (đã mở được, HTTP 200)
+    'https://www.rfc-editor.org/rfc/rfc9110', 'https://www.rfc-editor.org/rfc/rfc9111', 'https://www.rfc-editor.org/rfc/rfc6265',
+    'https://kafka.apache.org/documentation/', 'https://github.com/twmb/franz-go',
+    'https://opentelemetry.io/docs/languages/go/getting-started/',
 }
 import html as H
 ext = set()
