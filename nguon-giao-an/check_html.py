@@ -91,6 +91,9 @@ EXT_OK = {
     'https://www.rfc-editor.org/rfc/rfc9110', 'https://www.rfc-editor.org/rfc/rfc9111', 'https://www.rfc-editor.org/rfc/rfc6265',
     'https://kafka.apache.org/documentation/', 'https://github.com/twmb/franz-go',
     'https://opentelemetry.io/docs/languages/go/getting-started/',
+    # thêm 14/12/2026 cho PRF (đã mở được, HTTP 200)
+    'https://www.brendangregg.com/usemethod.html', 'https://www.brendangregg.com/flamegraphs.html',
+    'https://github.com/bpftrace/bpftrace',
 }
 import html as H
 ext = set()

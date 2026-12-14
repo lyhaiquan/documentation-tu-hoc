@@ -17,6 +17,7 @@ BOOKS = [
     ('MSP', 'System-Design-Architecture/Microservices Patterns (Chris Richardson).pdf'),
     ('CD', 'System-Design-Architecture/Continuous Delivery (Humble, Farley).pdf'),
     ('OBS', 'System-Design-Architecture/Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).pdf'),
+    ('SP', 'OS-Linux-Networking/Systems Performance 2nd Ed (Brendan Gregg).pdf'),
 ]
 MANUAL = {
     'LL': [(1, 'Chapter 1: Linking and Loading', 16), (1, 'Chapter 2: Architectural Issues', 36),

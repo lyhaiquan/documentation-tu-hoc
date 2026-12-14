@@ -80,6 +80,7 @@ PRE = {
     'AIS': [('KER', L(days['KER'])), ('NET', L(days['NET']))],
     'PRO': [('SYS', L(days['SYS'])), ('NET', L(days['NET']))],
     'MSA': [('DIS', L(days['DIS'])), ('K8S', L(days['K8S'])), ('PRO', L(days['PRO']))],
+    'PRF': [('KER', L(days['KER'])), ('NET', L(days['NET'])), ('CON', L(days['CON'])), ('K8S', L(days['K8S']))],
 }
 for c, lst in PRE.items():
     for (p, k) in lst:

@@ -6,6 +6,9 @@
 (function () {
   "use strict";
   var VI = {
+    "Systems Performance 2nd Ed (Brendan Gregg).pdf": {
+      mono: "sach/Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf",
+      dual: "sach/Systems Performance 2nd Ed (Brendan Gregg).vi.dual.pdf" },
     "CSAPP_2016.pdf": { mono: "sach/CSAPP_2016.vi.mono.pdf", dual: "sach/CSAPP_2016.vi.dual.pdf" },
     "Distributed Systems Principles and Paradigms 2nd Ed (Tanenbaum, van Steen).pdf": {
       mono: "sach/Distributed Systems Principles and Paradigms 2nd Ed (Tanenbaum, van Steen).vi.mono.pdf",

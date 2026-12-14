@@ -4,11 +4,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 SP = os.path.dirname(os.path.abspath(__file__))
 TOC = json.load(open(os.path.join(SP, 'toc.json'), encoding='utf-8'))
 
-SUBJECTS = ['LIN', 'SYS', 'KER', 'NET', 'PRO', 'GOL', 'CON', 'K8S', 'DBS', 'DIS', 'MSA', 'AIS']
-MODS = {'LIN': 's_lin', 'SYS': 's_sys', 'KER': 's_ker', 'NET': 's_net', 'PRO': 's_pro', 'GOL': 's_gol', 'CON': 's_con', 'K8S': 's_k8s', 'DBS': 's_dbs', 'DIS': 's_dis', 'MSA': 's_msa', 'AIS': 's_ais'}
+SUBJECTS = ['LIN', 'SYS', 'KER', 'NET', 'PRO', 'GOL', 'CON', 'K8S', 'DBS', 'DIS', 'MSA', 'AIS', 'PRF']
+MODS = {'LIN': 's_lin', 'SYS': 's_sys', 'KER': 's_ker', 'NET': 's_net', 'PRO': 's_pro', 'GOL': 's_gol', 'CON': 's_con', 'K8S': 's_k8s', 'DBS': 's_dbs', 'DIS': 's_dis', 'MSA': 's_msa', 'AIS': 's_ais', 'PRF': 's_prf'}
 
 # nặng (đọc chậm) hay nhẹ
-DENSE = {'CSAPP', 'TLPI', 'STEVENS', 'UNP', 'DS', 'DDIA', 'DBI', 'LKD', 'APUE', 'PG14', 'BOJIE', 'LL', 'NETSEC'}
+DENSE = {'CSAPP', 'TLPI', 'STEVENS', 'UNP', 'DS', 'DDIA', 'DBI', 'LKD', 'APUE', 'PG14', 'BOJIE', 'LL', 'NETSEC', 'SP'}
 SPECIAL = {'WEB', 'MAN', 'HW'}
 LOAD_CAP = 40.0
 
@@ -44,6 +44,7 @@ META = {
  'MSP': ('Microservices Patterns', 'Chris Richardson', '2018', 'System-Design-Architecture'),
  'CD': ('Continuous Delivery', 'Humble, Farley', '2010', 'System-Design-Architecture'),
  'OBS': ('Observability Engineering, 2nd Ed', 'Majors, Fong-Jones, Miranda', '2026', 'System-Design-Architecture'),
+ 'SP': ('Systems Performance: Enterprise and the Cloud, 2nd Ed', 'Brendan Gregg', '2020', 'OS-Linux-Networking'),
 }
 
 
@@ -91,6 +92,8 @@ _seq('DIS', 'DIS', 'DIS', 'AIS', 'AIS', 'AIS')
 _w(7, 'AIS', 3, 'MSA', 3)
 _w(1, 'AIS', 2, 'MSA', 4)
 _w(1, 'MSA', 6, None, 0)
+# 14/12/2026: thêm PRF (Systems Performance, 24 ngày) ở cuối để không tuần nào đã có bị xê dịch.
+_w(4, 'PRF', 6, None, 0)
 
 
 def interleave(A, a, B, b):
