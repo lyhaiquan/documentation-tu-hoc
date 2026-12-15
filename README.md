@@ -23,6 +23,7 @@ Mọi thứ nằm ở cấp ngoài cùng: các trang HTML mở thẳng bằng tr
 |---|---|
 | [ouroboros.html](ouroboros.html) | Dự án ouroboros |
 | `ouroboros-*.html`, `ouroboros-*.md` | Tài liệu kiến trúc, sơ đồ, lộ trình, đặc tả, tiến độ của ouroboros |
+| [ouroboros-TOM-TAT.md](ouroboros-TOM-TAT.md) | Tóm tắt một trang: hệ thống là gì, đầu ra, kiến trúc, kiến thức cần cho từng phần |
 | [ouroboros-kien-truc-ai.html](ouroboros-kien-truc-ai.html) | Sơ đồ kiến trúc tổng, gồm cả phần AI đề xuất 15/12/2026 |
 | [datagrip-mini-SPEC.md](datagrip-mini-SPEC.md) | Thiết kế DataGrip mini (bản nháp, mới có phần đề xuất AI) |
 | `iot-bai1/` | Bài thực hành IoT (Wokwi): mã nguồn, mô phỏng, phiếu lab |
