@@ -6,6 +6,9 @@
 (function () {
   "use strict";
   var VI = {
+    "Distributed Services with Go (Travis Jeffery).pdf": {
+      mono: "sach/Distributed Services with Go (Travis Jeffery).vi.mono.pdf",
+      dual: "sach/Distributed Services with Go (Travis Jeffery).vi.dual.pdf" },
     "Systems Performance 2nd Ed (Brendan Gregg).pdf": {
       mono: "sach/Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf",
       dual: "sach/Systems Performance 2nd Ed (Brendan Gregg).vi.dual.pdf" },
