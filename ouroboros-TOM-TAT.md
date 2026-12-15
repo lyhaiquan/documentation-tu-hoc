@@ -1,4 +1,4 @@
-# Ouroboros — Tóm tắt một trang
+# Ouroboros — Tóm tắt hệ thống
 
 > Bản tóm tắt ngày 15/12/2026, gom từ `README`, `SPEC`, `KIEN-TRUC` và các trao đổi gần đây.
 > Mục nào ghi *(đề xuất)* là chưa chốt.
@@ -12,7 +12,7 @@ do chính nó quản lý.
 Có hai phần, ranh giới là một bộ interface:
 
 - **Core (nền):** một mình bạn viết, 09/2026 → 05/2028. Viết lại những thứ tương đương RocksDB, etcd, runc và Kubernetes.
-- **Service nghiệp vụ (`ouro-cloud`):** cả nhóm viết, làm BTL HK2 2026–2027. Biến phần nền thành dịch vụ cho thuê: tài khoản, hạn mức, tính tiền.
+- **Service nghiệp vụ (ouro-cloud):** cả nhóm viết, làm BTL HK2 2026–2027. Biến phần nền thành dịch vụ cho thuê: tài khoản, hạn mức, tính tiền.
 
 ## 2. Mục đích
 
