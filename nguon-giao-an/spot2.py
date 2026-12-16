@@ -5,11 +5,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common
 from common import TOC, SPECIAL
 import fitz
-D = 'D:/Documentation/'
+D = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/sach/'  # Linux: PDF nằm phẳng trong sach/
 subj, days = common.all_data()
 docs = {}
 def doc(c):
-    if c not in docs: docs[c] = fitz.open(D + TOC[c]['path'])
+    if c not in docs: docs[c] = fitz.open(D + TOC[c]['path'].split('/')[-1])
     return docs[c]
 def norm(s):
     return re.sub(r'[^a-z0-9]+', ' ', unicodedata.normalize('NFKD', s.lower()).encode('ascii','ignore').decode())

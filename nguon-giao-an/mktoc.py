@@ -2,7 +2,7 @@ import sys, os, json
 sys.stdout.reconfigure(encoding='utf-8')
 import fitz
 
-D = 'D:\\Documentation\\'
+D = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'sach')  # Linux: PDF nằm phẳng trong sach/
 BOOKS = [
     ('TLCL', 'OS-Linux-Networking/The Linux Command Line 7th Internet Ed (William Shotts) - free.pdf'),
     ('CSAPP', 'OS-Linux-Networking/CSAPP_2016.pdf'),
@@ -35,7 +35,7 @@ BOOKS = [
 _tp = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'toc.json')
 out = json.load(open(_tp, encoding='utf-8')) if os.path.exists(_tp) else {}
 for code, rel in BOOKS:
-    p = D + rel.replace('/', '\\')
+    p = os.path.join(D, rel.split('/')[-1])
     if not os.path.exists(p):
         print('MISSING', code, p)
         continue

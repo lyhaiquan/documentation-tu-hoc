@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common
 from common import TOC
 
-FLAT = os.environ.get('GA_FLAT_OUT')
+FLAT = os.environ.get('GA_FLAT_OUT') or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOC = (FLAT.rstrip('/') + '/') if FLAT else 'D:/Documentation/'
 PATH = DOC + 'giao-an-theo-mon.html'
 t = open(PATH, encoding='utf-8').read()

@@ -6,7 +6,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common
 from common import TOC, META, DENSE, SPECIAL
 
-FLAT = os.environ.get('GA_FLAT_OUT')  # thư mục xuất kiểu phẳng cho repo; để trống = bố cục thư mục trên máy
+# Linux: mặc định ghi thẳng vào gốc repo (bố cục phẳng, sách trong sach/)
+FLAT = os.environ.get('GA_FLAT_OUT') or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = (FLAT.rstrip('/') + '/giao-an-theo-mon.html') if FLAT else 'D:/Documentation/giao-an-theo-mon.html'
 subj, days = common.all_data()
 weeks, ptr = common.schedule(days)

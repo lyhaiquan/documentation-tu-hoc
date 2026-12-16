@@ -6,14 +6,14 @@ import common
 from common import TOC, SPECIAL
 import fitz
 
-D = 'D:/Documentation/'
+D = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/sach/'  # Linux: PDF nằm phẳng trong sach/
 subj, days = common.all_data()
 docs = {}
 
 
 def doc(code):
     if code not in docs:
-        docs[code] = fitz.open(D + TOC[code]['path'])
+        docs[code] = fitz.open(D + TOC[code]['path'].split('/')[-1])
     return docs[code]
 
 
