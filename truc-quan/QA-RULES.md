@@ -20,6 +20,13 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Chữ trong cảnh tự phóng to khi khung hẹp để không nhỏ hơn `MINPX` (12,5 px); `fit()` tính cả phần phóng này.
 - Nhãn trên sàn dùng `valign` ("top"/"bottom") để khi chữ phóng to thì phóng **ra xa** khối, không đè lên khối.
 
+## Tình trạng `phan-tan/ch01-nen-tang.html` (2026-12-18)
+
+- Chưa chạy được `qa-check.js` trong trình duyệt thật: phiên làm trang không có trình duyệt. **Cần chạy lại** theo mục "Cách kiểm" cho 7 bước có cảnh.
+- Đã kiểm thay bằng mô phỏng hình học trong Node, chép logic R1/R2/R4 của `qa-check.js` (khối, nhãn, khung, chú thích, viên trạng thái, cả tin nhắn và viên nhãn đang bay),
+  lấy mẫu 5 điểm mỗi lần chuyển cảnh, ở 4 khung: pane 595×686, 1024×768, 1280×800 (sân khấu cao 460 và 524). Kết quả 0 vi phạm, kể cả khi giả định chữ rộng hơn 15%.
+- Bộ điều khiển chung `phan-tan/pt-ui.js` tính khung nhìn **một lần cho cả vòng chạy** (`everyFrame`), nên cảnh đổi chế độ không tràn khung.
+
 ## Quy tắc
 
 ### R1. Không khối nào chồng lên khối nào (kể cả giữa chừng animation)
