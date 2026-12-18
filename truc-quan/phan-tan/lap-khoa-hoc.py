@@ -14,7 +14,10 @@ SRC = os.path.join(HERE, 'GIAO-TRINH.md')
 OUT = os.path.join(HERE, 'index.html')
 
 # Chương đã làm xong: số chương -> file trang
-DONE = {1: 'ch01-nen-tang.html'}
+DONE = {1: 'ch01-nen-tang.html', 2: 'ch02-giao-tiep.html'}
+# Số bước của trang và bước mở cho đơn vị thứ k. Từ Chương 2 mỗi đơn vị có 2 bước (khái niệm, lỗi và cách sửa).
+NSTEPS = {1: 8, 2: 17}
+STEP_OF = {2: lambda k: 2*k - 1}
 
 md = open(SRC, encoding='utf-8').read()
 want = re.search(r'\*\*(\d+) chương · (\d+) đơn vị', md)
@@ -38,9 +41,9 @@ for num, title, goal, units in chapters:
     rows = []
     for k, (uid, name, what, src) in enumerate(units, 1):
         label = f'<b>{uid}</b> {e(name)}'
-        inner = f'<a href="{page}#/{k}">{label}</a>' if page else f'<span>{label}</span>'
+        inner = f'<a href="{page}#/{STEP_OF.get(num, lambda k: k)(k)}">{label}</a>' if page else f'<span>{label}</span>'
         rows.append(f'<li title="{e(what)} · Nguồn chính: {e(src)}">{inner}</li>')
-    badge = f'<a class="badge on" href="{page}">Đã có trang · {len(units)} bước</a>' if page else '<span class="badge">Chưa làm</span>'
+    badge = f'<a class="badge on" href="{page}">Đã có trang · {NSTEPS.get(num, len(units))} bước</a>' if page else '<span class="badge">Chưa làm</span>'
     cards.append(f'''<section class="ch{' done' if page else ''}">
   <div class="chhead"><span class="no">{num}</span><h2>{e(title)}</h2>{badge}</div>
   <p>{e(goal)}</p>

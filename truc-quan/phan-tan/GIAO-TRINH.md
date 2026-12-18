@@ -26,6 +26,18 @@
 
 Số trang: DDIA, DBI, DSGO, KAFKA, MSP, SDI1 là **số trang PDF bản tiếng Anh** (khớp `toc.json` và thanh trang của trình xem). DS dẫn theo **số mục** (trang in + 19 = trang PDF).
 
+## Quy ước trang chương: lỗi, nguyên nhân, cách sửa (từ Chương 2)
+
+Chương 1 là chương nền tảng nên mỗi đơn vị chỉ có một bước. **Từ Chương 2 trở đi**, mỗi đơn vị chuyên sâu có hai bước liền nhau:
+
+1. **Bước khái niệm**: cơ chế hoặc mô hình, có animation như Chương 1.
+2. **Bước "Lỗi và cách sửa"** (nhãn đỏ): với từng lỗi hay gặp của đơn vị đó
+   - animation cho thấy lỗi xảy ra thế nào (màn đỏ),
+   - **nguyên nhân gốc**,
+   - **các cách khắc phục**, liệt kê nhiều cách nếu có; mỗi cách cũng có màn animation riêng (màn xanh) và ghi **cái giá** của cách đó.
+
+Thẻ bên phải của bước lỗi luôn theo thứ tự: Biểu hiện, Nguyên nhân, Cách khắc phục (đánh số, kèm cái giá). Nguồn vẫn dẫn đủ 3 bản (gốc, Việt, song ngữ) với chương và trang. Mục lục mở đơn vị N.k ở bước khái niệm của nó.
+
 ---
 
 ## Chương 1. Nền tảng và mô hình hệ thống

@@ -26,6 +26,14 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Đã kiểm thay bằng mô phỏng hình học trong Node, chép logic R1/R2/R4 của `qa-check.js` (khối, nhãn, khung, chú thích, viên trạng thái, cả tin nhắn và viên nhãn đang bay),
   lấy mẫu 5 điểm mỗi lần chuyển cảnh, ở 4 khung: pane 595×686, 1024×768, 1280×800 (sân khấu cao 460 và 524). Kết quả 0 vi phạm, kể cả khi giả định chữ rộng hơn 15%.
 - Bộ điều khiển chung `phan-tan/pt-ui.js` tính khung nhìn **một lần cho cả vòng chạy** (`everyFrame`), nên cảnh đổi chế độ không tràn khung.
+- Lỗi trang trắng đã sửa: `ch01.js` khai báo `const top` ở cấp ngoài cùng, trùng `window.top` nên cả file không chạy. Đổi tên thành `crown`.
+
+## Tình trạng `phan-tan/ch02-giao-tiep.html` (2026-12-18)
+
+- 17 bước: 8 đơn vị × (khái niệm + "Lỗi và cách sửa") và bài ôn tập. 16 bước có cảnh.
+- Cũng **chưa chạy `qa-check.js` trong trình duyệt thật**. Mô phỏng Node như Chương 1, 4 khung, giả định độ rộng chữ 0,60, 0,62 và 0,70 em: 0 vi phạm R1/R2/R4.
+- Tên cấp ngoài cùng của `ch02.js` đã kiểm: không trùng `pt-core.js`, `pt-ui.js` hay thuộc tính không ghi được của `window` (`top`, `window`, `document`, `location`…).
+- Tiêu đề màn và viên nhãn giữ ngắn (khoảng 25 ký tự): ở khung pane, tiêu đề dài tràn mép phải khi chữ rộng 0,70 em.
 
 ## Quy tắc
 
