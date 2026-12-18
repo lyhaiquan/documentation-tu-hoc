@@ -14,7 +14,7 @@ const pad = (id, x, y, w, d, o = {}) => ({id, kind:"block", ground:true, pos:[x,
 const label = (id, x, y, lines, o = {}) => ({id, kind:"label", ground:true, pos:[x, y, 0], anchor: o.anchor || "middle", valign: o.valign || "top", gap: o.gap || 18,
   lines: lines.map((l, i) => typeof l === "string" ? {text:l, size: i ? 13 : 15} : l)});
 // tin nhắn: khối nhỏ bay ở lớp fx từ đỉnh nút này tới đỉnh nút kia
-const top = (n, dz = 14) => [n.pos[0] + (n.w - 18)/2, n.pos[1] + (n.d - 18)/2, (n.pos[2] || 0) + n.h + dz];
+const crown = (n, dz = 14) => [n.pos[0] + (n.w - 18)/2, n.pos[1] + (n.d - 18)/2, (n.pos[2] || 0) + n.h + dz];
 const msg = (id, from, to, text, pal = "accent", o = {}) => ({id, kind:"block", fx:true, from, pos:to, w:18, d:18, h:8, r:3, pal, opacity: o.opacity,
   top: text ? {text, size:12, color: pal === "rose" ? "#5c2a23" : pal === "green" ? "#1f3a22" : "#5a2410"} : undefined});
 const mid = (a, b, t = .5) => a.map((v, i) => v + (b[i] - v) * t);
@@ -52,14 +52,14 @@ function sceneWhat(){
       out.push(C1, label("tc1", 70 + 23 + 52, 170 + 23 + 52, ["Khách"]));
       if (k === 3) out.push({...C2, appear:"fade"});
       if (k >= 0){
-        const tgt = S(st.to), sTop = top({pos:tgt.pos, w:NW, d:NW, h:NH});
+        const tgt = S(st.to), sTop = crown({pos:tgt.pos, w:NW, d:NW, h:NH});
         if (ph === 0){
-          out.push(msg("rq" + k, top(C1), sTop, "?"));
-          if (st.both) out.push(msg("rq2" + k, top(C2), sTop, "?"));
-          if (st.crash !== undefined) out.push(pill("pc" + k, top({pos:S(2).pos, w:NW, d:NW, h:NH}), "S3 sập", "red", 30));
+          out.push(msg("rq" + k, crown(C1), sTop, "?"));
+          if (st.both) out.push(msg("rq2" + k, crown(C2), sTop, "?"));
+          if (st.crash !== undefined) out.push(pill("pc" + k, crown({pos:S(2).pos, w:NW, d:NW, h:NH}), "S3 sập", "red", 30));
         } else {
-          out.push(msg("rp" + k, sTop, top(C1), "✓", "green"));
-          if (st.both) out.push(msg("rp2" + k, sTop, top(C2), "✓", "green"));
+          out.push(msg("rp" + k, sTop, crown(C1), "✓", "green"));
+          if (st.both) out.push(msg("rp2" + k, sTop, crown(C2), "✓", "green"));
         }
       }
       return out;
@@ -83,7 +83,7 @@ function scenePartial(){
     {k:"part",  t:"Đứt mạng", cap:"Đường nối bị cắt (phân vùng). Cả A lẫn B vẫn chạy. A lại chỉ thấy <b>hết giờ</b>."},
   ];
   let k = -1;
-  const aTop = top(A), bTop = top(B);
+  const aTop = crown(A), bTop = crown(B);
   return {
     phases: 3, seg: 700, tick: 2900,
     reset(){ k = -1; }, step(){ if (k >= CASES.length - 1) return false; k++; return true; },
@@ -148,19 +148,19 @@ function sceneArch(){
         if (s >= 0){
           const n = s + 1;
           for (let i = 0; i < n; i++){
-            const c = top(node("", ...cl[i], "")), t = top(srv);
+            const c = crown(node("", ...cl[i], "")), t = crown(srv);
             if (ph === 0) out.push(msg(`q${k}_${i}`, c, mid(c, t, .5), "?"));
             if (ph === 1) out.push(msg(`q${k}_${i}`, c, t, "?"));
             if (ph === 2) out.push(msg(`r${k}_${i}`, t, c, "✓", "green"));
           }
-          if (s === 2 && ph === 1) out.push(pill("pb" + k, top(srv), "nút cổ chai", "red", 30));
+          if (s === 2 && ph === 1) out.push(pill("pb" + k, crown(srv), "nút cổ chai", "red", 30));
         }
       } else if (m === 1){
         const T = [node("t0", -20, 120, "Khách"), node("t1", 110, 40, "App", {pal:"accent"}), node("t2", 240, -40, "DB", {pal:"dark"})];
         out.push(...T);
         out.push(label("lt0", -20 + 23 + 52, 120 + 23 + 52, ["Trình bày"]), label("lt1", 110 + 23 + 52, 40 + 23 + 52, ["Xử lý nghiệp vụ"]), label("lt2", 240 + 23 + 52, -40 + 23 + 52, ["Dữ liệu"]));
         if (s >= 0){
-          const a = top(T[0]), b = top(T[1]), c = top(T[2]);
+          const a = crown(T[0]), b = crown(T[1]), c = crown(T[2]);
           if (ph === 0) out.push(msg("m" + k, a, b, "?"));
           if (ph === 1) out.push(msg("m" + k, b, c, "SQL"));
           if (ph === 2) out.push(msg("m" + k, c, a, "✓", "green"));
@@ -174,7 +174,7 @@ function sceneArch(){
         }
         out.push(label("tring", ...W(78, 232), ["6 peer trên vòng id 0–63", "mỗi peer nhớ vài finger"]));
         if (s >= 0){
-          const L = LOOK[s], p = j => top({pos:[...ring(j), 8], w:PS, d:PS, h:22});
+          const L = LOOK[s], p = j => crown({pos:[...ring(j), 8], w:PS, d:PS, h:22});
           if (ph === 0) out.push(pill("pk" + k, p(L[0]), `tìm khoá ${[40, 50, 20][s]}`, "dark", 24));
           if (ph === 1) out.push(msg("h" + k, p(L[0]), p(L[1]), "→"));
           if (ph === 2) out.push(msg("h" + k, p(L[1]), p(L[2]), "→"), pill("pf" + k, p(L[2]), "giữ khoá", "green", 24));
@@ -205,7 +205,7 @@ function sceneSync(){
   ];
   const flat = []; PLAN.forEach((p, mi) => p.d.forEach((d, i) => flat.push({mi, i, d, gst: mi === 2 && i >= 2})));
   let k = -1, wrong = 0;
-  const aTop = top(A), bTop = top(B);
+  const aTop = crown(A), bTop = crown(B);
   return {
     phases: 3, seg: 700, tick: 2800,
     reset(){ k = -1; wrong = 0; }, step(){ if (k >= flat.length - 1) return false; k++; if (flat[k].d > DELTA) wrong++; return true; },
@@ -261,14 +261,14 @@ function sceneFaults(){
     reset(){ k = -1; }, step(){ if (k >= STORY.length - 1) return false; k++; return true; },
     ents(ph){
       const st = STORY[k] || {}, out = [C, label("tC", -10 + 23 + 52, 110 + 23 + 52, ["Khách"])];
-      const cTop = top(C);
+      const cTop = crown(C);
       R.forEach(([x, y], i) => {
         const down = (st.down || []).includes(i) && !(st.back || []).includes(i);
         const pal = down ? "dark" : (st.byz || []).includes(i) ? "rose" : (st.back || []).includes(i) ? "green" : (st.omit || []).includes(i) ? "amber" : "cream";
         const n = node("r" + i, x, y, down ? "R" + (i + 1) + " ✕" : "R" + (i + 1), {pal, size:15});
         out.push(n, label("lr" + i, ...W((x - y)*Math.cos(Math.PI/6) + 54, (x + y)/2 + 14), [{text: KIND[i], size:13, weight:700, color: k >= i + 1 || (i === 0 && k >= 1) ? "--accent" : "--muted"}], {anchor:"start", valign:""}));
         if (k < 0) return;
-        const t = top(n);
+        const t = crown(n);
         if (ph === 0) out.push(msg(`q${k}_${i}`, cTop, mid(cTop, t, .85), "x?"));
         else if (ph === 1){
           if (down) out.push(msg(`q${k}_${i}`, cTop, t, "x?", "accent", {opacity:0}));
@@ -310,7 +310,7 @@ function sceneGenerals(){
         label("tB", 300 + 23 + 58, 23 + 58, ["Tướng B", `biết chắc: ${k < 2 ? "chưa" : "A đã nhận ACK"}`]),
         label("tcity", ...W(178, -24), [{text:"Thành địch", size:15}, {text:"chỉ thắng nếu hai bên cùng đánh", size:13}], {valign:"bottom"})];
       if (!s) return out;
-      const a = top(GA), b = top(GB), from = s.from === "A" ? a : b, to = s.from === "A" ? b : a;
+      const a = crown(GA), b = crown(GB), from = s.from === "A" ? a : b, to = s.from === "A" ? b : a;
       if (ph === 0) out.push(msg("m" + k, from, VALLEY, s.t));
       else if (ph === 1) out.push(s.ok ? msg("m" + k, VALLEY, to, s.t) : msg("m" + k, VALLEY, VALLEY, s.t, "rose"));
       else {
@@ -361,7 +361,7 @@ function sceneLatency(){
         BACK.forEach(([x, y], i) => out.push(node("be" + i, x, y, "B" + (i + 1), {pal: i === f.slow ? "amber" : "cream", hl: i === f.slow && ph === 1 ? "amber" : null})));
         out.push(label("tval", ...W(0, -90), [{text: f.slow < 0 ? "Gọi song song 5 backend" : "Đuôi khuếch đại", size:16}], {valign:"bottom"}));
         BACK.forEach(([x, y], i) => {
-          const t = top(node("", x, y, "")), s = top(F);
+          const t = crown(node("", x, y, "")), s = crown(F);
           if (ph === 0) out.push(msg(`q${k}_${i}`, s, t, "?"));
           else if (i !== f.slow) out.push(msg(`r${k}_${i}`, t, s, "✓", "green"));
           else out.push(msg(`r${k}_${i}`, t, mid(t, s, .3), "…", "accent"), pill("pw" + k, t, "chờ 310 ms", "amber", 26));
