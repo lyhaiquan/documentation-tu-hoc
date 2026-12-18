@@ -35,6 +35,13 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Tên cấp ngoài cùng của `ch02.js` đã kiểm: không trùng `pt-core.js`, `pt-ui.js` hay thuộc tính không ghi được của `window` (`top`, `window`, `document`, `location`…).
 - Tiêu đề màn và viên nhãn giữ ngắn (khoảng 25 ký tự): ở khung pane, tiêu đề dài tràn mép phải khi chữ rộng 0,70 em.
 
+## Tình trạng `phan-tan/ch03-thoi-gian.html` (2026-12-18)
+
+- 15 bước: 7 đơn vị × (khái niệm + "Lỗi và cách sửa") và bài ôn tập. 14 bước có cảnh, tất cả dùng chung khung ba nút một hàng (`row()` trong `ch03.js`): trạng thái nút mang từ nhịp này sang nhịp sau, màn có thể đổi tên nút.
+- **Chưa chạy `qa-check.js` trong trình duyệt thật.** Mô phỏng Node, giả định độ rộng chữ 0,60, 0,62 và 0,70 em: 0 vi phạm R1/R2/R4. Đã xem ảnh vẽ lại từng khung ở cỡ pane.
+- Tên cấp ngoài cùng của `ch03.js` đã kiểm như Chương 2.
+- Viên nhãn trên nút bên trái giữ dưới khoảng 18 ký tự: dài hơn thì tràn mép trái ở khung pane.
+
 ## Quy tắc
 
 ### R1. Không khối nào chồng lên khối nào (kể cả giữa chừng animation)
