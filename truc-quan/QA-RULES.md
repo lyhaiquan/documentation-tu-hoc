@@ -77,6 +77,17 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Nhãn `tg` của nút đồ thị nằm sát đáy: không dùng `dy` dương lớn vì bị cắt ở mép dưới; đặt nhãn phía trên hoặc đổi chỗ nút.
 - Nguồn mỏng ghi trên trang: Porcupine, Lowe và Jepsen/Knossos (chỉ có tài liệu dẫn); PACELC (một đoạn ở DBI và DDIA bản Việt); ABD (một câu ở DDIA); mục thứ tự nhân quả bị bỏ ở DDIA ấn bản 2 (bản Việt).
 
+## Tình trạng `phan-tan/ch08-nhat-quan-cuoi-cung.html` (2026-12-18)
+
+- 11 bước: 5 đơn vị (sửa khi đọc, cây Merkle, vector bitmap, CRDT, KV kiểu Dynamo) × (khái niệm + "Lỗi và cách sửa") và bài ôn tập 12 câu.
+- Mô phỏng `qa3.js`: 0 lỗi ở cả 800x560, 360x520, 390x520, 535x520; kiểm phạm vi tên toàn cục trong trình duyệt: không xung đột.
+- Nhãn của gói tin `pk` đè tên nút lúc gói đi ra hoặc tới: để nhãn gói rỗng, ghi số bước bằng `tg` trên nút.
+- Cây (Merkle): lá đặt ở y ≤ 210; giá trị băm ghi bằng `t` của nút thay cho `sub` để không bị cắt ở mép dưới.
+- Bảng có nhiều cột hẹp: đưa số vào ô thay vì tiêu đề cột vì tiêu đề sát nhau bị đẩy lệch; ô dài dùng chữ số mũ (10³) cho gọn.
+- Biểu đồ có dải `vband` và vạch `vl` gần nhau: bỏ nhãn của dải, ghi bằng `pt` ở đáy dải.
+- Chú thích dài đẩy hộp chú thích lên đè nhãn trục x: rút chú thích, hoặc chuyển nhãn đường sang `pt`.
+- Nguồn mỏng ghi trên trang: vector bitmap (chỉ DBI, bài Gonçalves không có); tính kết hợp và luỹ đẳng của phép gộp (bài Shapiro không có); OR-Set (chỉ nhắc tên).
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.
