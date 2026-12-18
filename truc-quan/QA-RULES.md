@@ -66,6 +66,17 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Chú thích dài ở bước có sơ đồ thời gian 4 làn đè nhãn "thời gian →": giữ chú thích dưới khoảng 200 ký tự.
 - Đồ thị dạng chuỗi: đừng xếp các nút trên một hàng ngang vì tên nút chồng nhau ở khung hẹp; xếp chéo.
 
+## Tình trạng `phan-tan/ch07-mo-hinh-nhat-quan.html` (2026-12-18)
+
+- 17 bước: 8 đơn vị (phổ nhất quán, tuyến tính hoá, khi nào cần, cách triển khai, CAP và PACELC, tuần tự và nhân quả, phiên và cuối cùng, kiểm tự động) × (khái niệm + "Lỗi và cách sửa") và bài ôn tập 12 câu.
+- Mô phỏng `qa3.js`: 0 lỗi ở cả 800x560, 360x520, 390x520, 535x520; kiểm phạm vi tên toàn cục trong trình duyệt: không xung đột.
+- Bảng: hàng có tên hoặc ô dài đặt ở các hàng gần (dưới) vì hàng xa bị co; tăng `X0` lên 195–215 để nới khoảng giữa tên hàng và ô.
+- Sơ đồ thời gian có khách nói với hai bên: đặt làn khách ở giữa, tin nhắn hai phía không cắt nhau.
+- Biểu đồ nhiều đường hội tụ về một điểm: bỏ nhãn cuối đường (để chú thích nói), nhãn cuối đường nào còn giữ thì ngắn.
+- Tiêu đề màn chờ và tiêu đề từng màn giữ khoảng 34–36 ký tự để không xuống dòng ở 360px.
+- Nhãn `tg` của nút đồ thị nằm sát đáy: không dùng `dy` dương lớn vì bị cắt ở mép dưới; đặt nhãn phía trên hoặc đổi chỗ nút.
+- Nguồn mỏng ghi trên trang: Porcupine, Lowe và Jepsen/Knossos (chỉ có tài liệu dẫn); PACELC (một đoạn ở DBI và DDIA bản Việt); ABD (một câu ở DDIA); mục thứ tự nhân quả bị bỏ ở DDIA ấn bản 2 (bản Việt).
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.
