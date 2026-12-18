@@ -88,6 +88,19 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Chú thích dài đẩy hộp chú thích lên đè nhãn trục x: rút chú thích, hoặc chuyển nhãn đường sang `pt`.
 - Nguồn mỏng ghi trên trang: vector bitmap (chỉ DBI, bài Gonçalves không có); tính kết hợp và luỹ đẳng của phép gộp (bài Shapiro không có); OR-Set (chỉ nhắc tên).
 
+## Tình trạng `phan-tan/ch09-phan-vung.html` (2026-12-18)
+
+- 17 bước: 8 đơn vị (theo khoá, băm nhất quán, chỉ mục phụ, cân bằng lại, định tuyến, Chord, sinh ID, KV chia shard) × (khái niệm + "Lỗi và cách sửa") và bài ôn tập 12 câu.
+- Mô phỏng `qa3.js`: 0 lỗi ở cả 800x560, 360x520, 390x520, 535x520; kiểm phạm vi tên toàn cục trong trình duyệt: không xung đột.
+- Bảng tự co theo bề rộng nên tăng `cw` không cứu được ô tràn: rút chữ trong ô (≤ 9–10 ký tự khi có 2 cột trở lên ở 360px), đặt hàng có ô dài ở gần.
+- Bảng nhiều cột (5 cột bố cục bit) tràn ở 360px: xoay thành nhiều hàng × 2 cột.
+- Sơ đồ thời gian: tin nhắn đầu tiên đi ra từ làn trên cùng đè tên làn nếu bắt đầu sớm; cho bắt đầu từ t ≈ 1.8; hai tin nhắn ngược chiều trên cùng cặp làn cách nhau ≥ 2 đơn vị.
+- Hai tin nhắn cùng nhãn tỏa ra hai phía từ làn giữa: bỏ nhãn tin nhắn, ghi một `ev` trên làn giữa.
+- Dải `vband` dù nhãn rỗng vẫn bị tính là nhãn đè chú thích ở 360px; bỏ dải, dùng `pt`.
+- Vòng nhiều nút (Chord, 9 nút): đặt trên elip tâm (250, 145), rx 185, ry 100, bán kính nút 18; tách tay hai nút sát nhau (20 và 21).
+- `pk` chạy giữa hai nút bất kỳ, không cần cạnh; mặc định 3 pha nên một nhịp chỉ chạy được 2 chặng nối tiếp, chia đường dài ra nhiều nhịp.
+- Nguồn mỏng ghi trên trang: cách 2 ở 9.5 và toàn bộ 9.8 (lab shardkv MIT 6.5840, không có trong sách); cách xử lý đồng hồ lùi, tràn số thứ tự, cấp mã máy tập trung ở 9.7 (suy luận). Ghi rõ chỗ hai ấn bản DDIA lệch nhau về băm nhất quán và số phân vùng mặc định của Cassandra.
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.
