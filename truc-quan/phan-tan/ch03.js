@@ -5,98 +5,6 @@
    Giao kèo cảnh giống ch01: reset(), step(), ents(phase), caption(phase).
    Không đặt tên toàn cục trùng thuộc tính của window (top, name, status, parent, self, location…). */
 
-/* ---------- Vật thể dùng chung (giống ch01) ---------- */
-const NW = 46, NH = 28;
-const TOPC = {dark:"#f6efe8", rose:"#5c2a23", green:"#1f3a22", accent:"#5a2410", amber:"#3a2a0c"};
-const node = (id, x, y, text, o = {}) => ({id, kind:"block", pos:[x, y, o.z ?? 0], w: o.w || NW, d: o.d || NW, h: o.h || NH, r:7,
-  pal: o.pal || "cream", hl: o.hl || null, opacity: o.opacity, appear: o.appear,
-  top:{text, size: o.size || 15, color: TOPC[o.pal] || "#2a221d"}});
-const pad = (id, x, y, w, d, o = {}) => ({id, kind:"block", ground:true, pos:[x, y, 0], w, d, h: o.h || 8, pal: o.pal || "pad", r: o.r ?? 7, opacity: o.opacity});
-const label = (id, x, y, lines, o = {}) => ({id, kind:"label", ground:true, pos:[x, y, 0], anchor: o.anchor || "middle", valign: o.valign || "top", gap: o.gap || 18,
-  lines: lines.map((l, i) => typeof l === "string" ? {text:l, size: i ? 13 : 15} : l)});
-const crown = (n, dz = 14) => [n.pos[0] + (n.w - 18)/2, n.pos[1] + (n.d - 18)/2, (n.pos[2] || 0) + n.h + dz];
-const msg = (id, from, to, text, pal = "accent", o = {}) => ({id, kind:"block", fx:true, from, pos:to, w: o.w || 18, d:18, h:8, r:3, pal, opacity: o.opacity,
-  top: text ? {text, size:12, color: pal === "rose" ? "#5c2a23" : pal === "green" ? "#1f3a22" : pal === "amber" ? "#3a2a0c" : "#5a2410"} : undefined});
-const mid = (a, b, t = .5) => a.map((v, i) => v + (b[i] - v) * t);
-const pill = (id, at, text, tone = "accent", dz = 34) => ({id, kind:"pill", pos:[at[0], at[1], at[2] + dz], text, tone});
-const W = (X, Y) => [(X/C + 2*Y)/2, (2*Y - X/C)/2];
-const gone = m => ({...m, opacity:0});
-
-/* Cảnh nhiều màn. Mỗi màn (act) có tên và vài nhịp (beat); màn lỗi tô đỏ, màn sửa tô xanh.
-   o.draw(f, ph) trả các vật thể; f = {a: màn, b: nhịp, n: số thứ tự nhịp} hoặc null lúc đứng yên. */
-function story(o){
-  const F = [];
-  o.acts.forEach((a, ai) => a.beats.forEach((b, bi) => F.push({a, ai, b, bi, n: F.length})));
-  let k = -1;
-  const lines = f => {
-    if (!f) return [{text:o.idleTitle, size:15}].concat(o.idleSub ? [{text:o.idleSub, size:13}] : []);
-    const col = f.a.fail ? "--red" : f.a.fix ? "--green" : "--ink-strong", sub = f.b.sub ?? f.a.sub;
-    return [{text:f.a.t, size:15, color:col}].concat(sub ? [{text:sub, size:13}] : []);
-  };
-  return {
-    phases: o.phases || 3, seg: o.seg || 680, tick: o.tick || 2800,
-    reset(){ k = -1; }, step(){ if (k >= F.length - 1) return false; k++; return true; },
-    ents(ph){
-      const f = F[k] || null, out = o.draw(f, ph);
-      if (o.at) out.push(label("tAct", ...o.at, lines(f), {valign:"bottom", anchor: o.anchor || "middle", gap:19}));
-      return out;
-    },
-    caption(){ const f = F[k]; return f ? f.b.cap : o.idle; },
-  };
-}
-
-/* Bố cục hai nút trên một đường (đã kiểm QA ở ch01): A (0,0), B (250,0), dây nối ở giữa. */
-const LINK = pad("link", 58, 6, 180, 34, {h:5});
-const TITLE_AT = W(222, -52);
-/* Bố cục ba nút: A (0,0), M (125,0), B (250,0); hai đoạn dây. */
-const LINK3 = [pad("l1", 58, 6, 55, 34, {h:5}), pad("l2", 183, 6, 55, 34, {h:5})];
-
-/* =====================================================================
-   Khung cảnh chung của chương: ba nút trên một hàng, A (0,0), M (125,0), B (250,0).
-   Mỗi nhịp (beat) khai báo:
-     n:  [A, M, B] chữ trên đỉnh khối (chuỗi hoặc {t, pal, hl, size}); null = giữ như nhịp trước
-     s:  [A, M, B] dòng phụ dưới tên nút; null = giữ
-     m:  tin bay [từ, tới, chữ, màu, pha bắt đầu]: pha bắt đầu → giữa đường, pha sau → tới nơi, rồi biến mất
-     p:  viên nhãn [nút, chữ, tông, từ pha] (mặc định hiện ở pha 2)
-   Trạng thái nút và dòng phụ được mang sang nhịp sau, nên mỗi nhịp chỉ ghi phần đổi.
-   ===================================================================== */
-const ROW = [[0, 0], [125, 0], [250, 0]];
-const LABS = [[81, 81], [206, 81], [331, 81]];
-function row(o){
-  let nCarry = o.n0.slice(), sCarry = o.s0.slice();
-  for (const a of o.acts){
-    if (a.n0) nCarry = a.n0.slice();
-    if (a.s0) sCarry = a.s0.slice();
-    for (const b of a.beats){
-      nCarry = nCarry.map((v, i) => b.n && b.n[i] != null ? b.n[i] : v);
-      sCarry = sCarry.map((v, i) => b.s && b.s[i] != null ? b.s[i] : v);
-      b._n = nCarry.slice(); b._s = sCarry.slice(); b._names = a.names || o.names;
-    }
-  }
-  return story({
-    at: o.at || TITLE_AT, idleTitle: o.idleTitle, idleSub: o.idleSub, idle: o.idle, tick: o.tick || 3000, seg: o.seg, acts: o.acts,
-    draw(f, ph){
-      const b = f ? f.b : null, n = f ? f.n : 0, nn = b ? b._n : o.n0, ss = b ? b._s : o.s0;
-      const names = b ? b._names : o.names;
-      const blocks = ROW.map(([x, y], i) => {
-        const v = typeof nn[i] === "string" ? {t: nn[i]} : nn[i];
-        return node("N" + i, x, y, v.t, {pal: v.pal, hl: v.hl, size: v.size || (String(v.t).length > 5 ? 13 : 15)});
-      });
-      const tops = blocks.map(B => crown(B));
-      const out = [...LINK3, ...blocks, ...LABS.map(([x, y], i) => label("tN" + i, x, y, [names[i], ss[i]].filter(s => s !== "")))];
-      if (!b) return out;
-      (b.m || []).forEach(([from, to, text, pal = "accent", s = 0], k) => {
-        const id = `m${n}_${k}`, a = tops[from], z = tops[to];
-        if (ph === s) out.push(msg(id, a, mid(a, z, .5), text, pal, {w: String(text).length > 2 ? 30 : 18}));
-        else if (ph === s + 1) out.push(msg(id, a, z, text, pal, {w: String(text).length > 2 ? 30 : 18}));
-        else if (ph > s + 1) out.push(gone(msg(id, a, z, text, pal, {w: String(text).length > 2 ? 30 : 18})));
-      });
-      (b.p || []).forEach(([i, text, tone = "dark", from = 2], k) => { if (ph >= from) out.push(pill(`p${n}_${k}`, tops[i], text, tone)); });
-      return out;
-    },
-  });
-}
-
 /* =====================================================================
    3.1 Đồng hồ vật lý và đồng bộ: biểu đồ độ trôi, rồi sơ đồ thời gian NTP và Berkeley
    ===================================================================== */
@@ -450,61 +358,64 @@ const sceneSnapFail = () => seq3({
   ]});
 
 /* =====================================================================
-   3.3, 3.4 Lỗi và cách sửa: giữ cảnh ba nút (khối 3D) cho hai bài lỗi này
+   3.3, 3.4 Lỗi và cách sửa: sơ đồ thời gian hai bản sao, và biểu đồ kích thước vector
    ===================================================================== */
-const sceneLamportFail = () => row({
-  names:["Bản sao NY", "Mạng", "Bản sao SF"], n0:["$1000", "WAN", "$1000"], s0:["", "", ""],
+const sceneLamportFail = () => seq3({
+  lanes:[["Bản sao NY", "$1000"], ["Mạng", "WAN"], ["Bản sao SF", "$1000"]], T:10, X0:126, gap:84,
   idleTitle:"Một tài khoản, hai bản", tick: 3100,
   idle:"Tài khoản $1000 có hai bản sao, ở New York và San Francisco. Hai cập nhật đến gần như cùng lúc.",
   acts:[
     {fail:true, t:"Lỗi · khác thứ tự", beats:[
-      {n:["$1010", null, "$1100"], s:["+1% lãi trước", "", "+$100 trước"], p:[[0, "+1% lãi", "dark", 0], [2, "+$100", "dark", 0]],
+      {ev:[[0, 1, "+1% lãi: $1010"], [2, 1, "+$100: $1100", "accent", 0, false]],
        cap:`Nhân viên ở NY cộng <b>1% lãi</b>; khách ở SF <b>gửi $100</b>. Mỗi bản sao làm cập nhật của mình trước.`},
-      {m:[[0, 2, "1%"], [2, 0, "+100"]], cap:`Rồi mỗi bên gửi cập nhật của mình cho bên kia.`},
-      {n:[{t:"$1110", pal:"rose", hl:"red"}, null, {t:"$1111", pal:"rose", hl:"red"}], s:["1000·1.01 + 100", "", "(1000 + 100)·1.01"],
-       p:[[1, "hai bản sao lệch nhau $1", "red", 0]],
+      {msg:[[0, 1.8, 2, 4, "1%"], [2, 3.2, 0, 5.4, "+100"]], cap:`Rồi mỗi bên gửi cập nhật của mình cho bên kia.`},
+      {ev:[[0, 5.4, "$1110", "red"], [2, 4, "$1111", "red", 0, false]], tg:[[1, 7.6, "hai bản sao lệch nhau $1", "red", 0, -40]],
        cap:`Thứ tự áp dụng khác nhau nên NY còn <b>$1110</b>, SF còn <b>$1111</b>. Không ai sai một mình, nhưng hai bản sao không còn giống nhau.`}]},
-    {fix:true, t:"Cách 1 · multicast", n0:["$1000", "WAN", "$1000"], s0:["xếp (ts, id)", "", "xếp (ts, id)"], beats:[
-      {m:[[0, 2, "1%·5"], [2, 0, "+100·4"]], p:[[0, "(5, NY) 1%", "dark", 0], [2, "(4, SF) +100", "dark", 0]],
+    {fix:true, t:"Cách 1 · multicast", lanes:[["Bản sao NY", "xếp (ts, id)"], ["Mạng", "WAN"], ["Bản sao SF", "xếp (ts, id)"]], beats:[
+      {ev:[[0, 1, "(5, NY) 1%"], [2, 2, "(4, SF) +100", "accent", 0, false]], msg:[[0, 1, 2, 3, "1%·5"], [2, 2, 0, 4, "+100·4"]],
        cap:`Mỗi cập nhật mang <b>timestamp Lamport</b> và được gửi cho mọi bản sao, kể cả chính mình. Mỗi bên xếp vào hàng đợi theo (ts, id).`},
-      {m:[[0, 2, "ack"], [2, 0, "ack"]], cap:`Mỗi bên gửi xác nhận (ack). Chỉ áp dụng tin đầu hàng khi <b>mọi bên</b> đã xác nhận nó.`},
-      {n:[{t:"$1111", pal:"green"}, null, {t:"$1111", pal:"green"}], s:["+100 rồi 1%", "", "+100 rồi 1%"], p:[[1, "cùng thứ tự, cùng số", "green", 0]],
+      {msg:[[0, 4.6, 2, 6.2, "ack", "accent", "dash"], [2, 5.6, 0, 7.2, "ack", "accent", "dash"]],
+       cap:`Mỗi bên gửi xác nhận (ack). Chỉ áp dụng tin đầu hàng khi <b>mọi bên</b> đã xác nhận nó.`},
+      {ev:[[0, 8, "$1111", "green"], [2, 8, "$1111", "green", 0, false]], tg:[[1, 9.2, "cùng thứ tự, cùng số", "green", 0, -40]],
        cap:`Cả hai áp dụng (4, SF) rồi (5, NY): cùng ra <b>$1111</b>. Cái giá: mỗi cập nhật cần nhận ack của mọi bên, một bên chậm hay chết là cả nhóm đứng.`}]},
-    {fix:true, t:"Cách 2 · nút xếp thứ tự", n0:["$1000", {t:"xếp", pal:"amber"}, "$1000"], s0:["", "", ""], beats:[
-      {m:[[0, 1, "1%"], [2, 1, "+100"]], cap:`Mọi cập nhật gửi về một nút <b>xếp thứ tự</b> (sequencer), thường là leader.`},
-      {m:[[1, 0, "#1 #2"], [1, 2, "#1 #2"]], p:[[1, "#1 +100, #2 1%", "dark", 0]], cap:`Nút này gán số thứ tự liên tục rồi phát cho mọi bản sao.`},
-      {n:[{t:"$1111", pal:"green"}, null, {t:"$1111", pal:"green"}],
+    {fix:true, t:"Cách 2 · nút xếp thứ tự", lanes:[["Bản sao NY", ""], ["Nút xếp", "sequencer"], ["Bản sao SF", ""]], beats:[
+      {msg:[[0, 1, 1, 2.6, "1%"], [2, 1.6, 1, 3.2, "+100"]], cap:`Mọi cập nhật gửi về một nút <b>xếp thứ tự</b> (sequencer), thường là leader.`},
+      {ev:[[1, 4, "#1 +100, #2 1%", "accent", 0]], msg:[[1, 4.4, 0, 6, "#1 #2"], [1, 4.4, 2, 6, "#1 #2"]], cap:`Nút này gán số thứ tự liên tục rồi phát cho mọi bản sao.`},
+      {ev:[[0, 7.4, "$1111", "green"], [2, 7.4, "$1111", "green", 0, false]],
        cap:`Mọi bản sao áp dụng theo số thứ tự nên giống nhau. Cái giá: mọi cập nhật đi qua một nút, nút đó là nút cổ chai và khi nó chết phải chọn nút mới (Chương 11).`}]},
-  ],
-});
+  ]});
 
-const sceneVectorFail = () => row({
-  names:["Khách 1", "Bản sao", "Khách 2"], n0:["giỏ", "[ ]", "giỏ"], s0:["", "giỏ hàng", ""],
-  idleTitle:"Hai người, một giỏ hàng", tick: 3100,
-  idle:"Hai thiết bị cùng sửa một giỏ hàng gần như cùng lúc. Nếu chỉ giữ một bản, một món sẽ mất.",
-  acts:[
-    {fail:true, t:"Lỗi 1 · ghi bị đè", beats:[
-      {m:[[0, 1, "sữa"], [2, 1, "trứng"]], cap:`Khách 1 thêm <b>sữa</b>, Khách 2 thêm <b>trứng</b>, cả hai dựa trên giỏ rỗng.`},
-      {n:[null, {t:"[trứng]", pal:"rose", hl:"red"}], p:[[1, "giữ một bản: mất sữa", "red", 0]],
-       cap:`Bản sao xếp theo timestamp và giữ một bản: <b>[trứng]</b>. Sữa biến mất, không ai được báo.`}]},
-    {fail:true, t:"Lỗi 2 · vector phình to", n0:["giỏ", "1000 ô", "giỏ"], s0:["", "vector", ""], beats:[
-      {n:[null, {t:"1000 ô", pal:"amber"}], p:[[1, "mỗi khách một ô", "amber", 0]],
-       cap:`Nếu mỗi <b>khách</b> có một ô trong vector, vector phình theo số thiết bị từng ghi, và mang theo mọi bản ghi.`}]},
-    {fix:true, t:"Cách 1 · giữ, rồi gộp", n0:["giỏ", "[ ]", "giỏ"], s0:["", "giỏ hàng", ""], beats:[
-      {m:[[0, 1, "sữa"], [2, 1, "trứng"]], cap:`Mỗi lần ghi mang <b>version vector</b> của bản đã đọc.`},
-      {n:[null, {t:"2 bản", pal:"amber"}], s:[null, "[sữa] | [trứng]"], p:[[1, "đồng thời: giữ cả hai", "amber", 0]],
-       cap:`Hai vector đồng thời nên bản sao <b>giữ cả hai</b> (gọi là siblings) thay vì chọn một.`},
-      {n:[null, {t:"2 món", pal:"green"}], s:[null, "sữa, trứng"], m:[[1, 0, "2 bản"]], p:[[0, "gộp: hợp hai giỏ", "green"]],
-       cap:`Lần đọc sau nhận cả hai bản và <b>gộp</b> (với giỏ hàng là lấy hợp). Cái giá: ứng dụng phải tự viết hàm gộp, và món bị xoá cần dấu xoá (tombstone).`}]},
-    {fix:true, t:"Cách 2 · ô theo bản sao", n0:["giỏ", "3 ô", "giỏ"], s0:["", "vector", ""], beats:[
-      {n:[null, {t:"3 ô", pal:"green"}], p:[[1, "mỗi bản sao một ô", "green", 0]],
-       cap:`Dùng <b>version vector</b> theo bản sao, không theo khách: vector chỉ dài bằng số bản sao (3 hoặc 5). Riak dùng dotted version vector cho việc này.`}]},
-    {fix:true, t:"Cách 3 · CRDT tự gộp", n0:["giỏ", "[ ]", "giỏ"], s0:["", "CRDT", ""], beats:[
-      {m:[[0, 1, "+sữa"], [2, 1, "+trứng"]], cap:`Lưu giỏ bằng một <b>CRDT</b>, ví dụ tập hợp cho thêm và xoá (OR-set).`},
-      {n:[null, {t:"2 món", pal:"green"}], s:[null, "sữa, trứng"], p:[[1, "tự gộp, không cần hỏi", "green", 0]],
-       cap:`Bản sao tự gộp theo luật của kiểu dữ liệu. Cái giá: chỉ có cho một số kiểu (bộ đếm, tập hợp, danh sách), và tốn thêm siêu dữ liệu.`}]},
-  ],
-});
+function sceneVectorFail(){
+  const SQ = V3("seq", {lanes:[["Khách 1", ""], ["Bản sao", "giỏ hàng"], ["Khách 2", ""]], T:10, X0:126, gap:84});
+  const lg = v => Math.log10(v), NS = [3, 10, 100, 1000];
+  const CH = V3("chart", {x:[0, 6], y:[0, 3.4], X1:640, xl:"số khách từng ghi →", yl:"↑ số ô trong vector (thang log)",
+    xt: NS.map((n, i) => [i + 1, `${n}`]), yt:[[0, "1"], [1, "10"], [2, "100"], [3, "1000"]]});
+  const grow = (tone, dx, w) => { const b = {}; NS.forEach((n, i) => b["k" + i] = [i + 1 + dx, lg(n), tone(i), dx ? "" : `${n}`, w]); return b; };
+  const flat = () => { const b = {}; NS.forEach((n, i) => b["r" + i] = [i + 1.2, lg(3), "green", "", 16]); return b; };
+  return mix3({
+    idleTitle:"Hai người, một giỏ hàng", tick: 3100, idleView: SQ,
+    idle:"Hai thiết bị cùng sửa một giỏ hàng gần như cùng lúc. Nếu chỉ giữ một bản, một món sẽ mất.",
+    acts:[
+      {view: SQ, fail:true, t:"Lỗi 1 · ghi bị đè", beats:[
+        {msg:[[0, 1, 1, 2.8, "sữa"], [2, 1.4, 1, 3.2, "trứng"]], cap:`Khách 1 thêm <b>sữa</b>, Khách 2 thêm <b>trứng</b>, cả hai dựa trên giỏ rỗng.`},
+        {ev:[[1, 4.4, "[trứng]", "red"]], span:[[1, 3.2, 7, "", "red"]], tg:[[1, 7.6, "giữ một bản: mất sữa", "red", 0, -40]],
+         cap:`Bản sao xếp theo timestamp và giữ một bản: <b>[trứng]</b>. Sữa biến mất, không ai được báo.`}]},
+      {view: CH, fail:true, t:"Lỗi 2 · vector phình to", bar0: grow(i => i === 3 ? "red" : "amber", 0, 22), beats:[
+        {sub:"mỗi khách một ô", cap:`Nếu mỗi <b>khách</b> có một ô trong vector, vector phình theo số thiết bị từng ghi, và mang theo mọi bản ghi.`}]},
+      {view: SQ, fix:true, t:"Cách 1 · giữ, rồi gộp", beats:[
+        {msg:[[0, 1, 1, 2.8, "sữa"], [2, 1.4, 1, 3.2, "trứng"]], cap:`Mỗi lần ghi mang <b>version vector</b> của bản đã đọc.`},
+        {ev:[[1, 4.2, "[sữa] | [trứng]", "amber"]], tg:[[1, 6.2, "đồng thời: giữ cả hai", "amber", 0, -40]],
+         cap:`Hai vector đồng thời nên bản sao <b>giữ cả hai</b> (gọi là siblings) thay vì chọn một.`},
+        {msg:[[1, 7, 0, 8.6, "2 bản"]], ev:[[0, 8.6, "gộp: sữa, trứng", "green", 1]],
+         cap:`Lần đọc sau nhận cả hai bản và <b>gộp</b> (với giỏ hàng là lấy hợp). Cái giá: ứng dụng phải tự viết hàm gộp, và món bị xoá cần dấu xoá (tombstone).`}]},
+      {view: CH, fix:true, t:"Cách 2 · ô theo bản sao", bar0: {...grow(() => "base", -.2, 16), ...flat()}, hl0:{r:[lg(3), "mỗi bản sao một ô", "green"]}, beats:[
+        {sub:"vector dài bằng số bản sao", cap:`Dùng <b>version vector</b> theo bản sao, không theo khách: vector chỉ dài bằng số bản sao (3 hoặc 5). Riak dùng dotted version vector cho việc này.`}]},
+      {view: SQ, fix:true, t:"Cách 3 · CRDT tự gộp", beats:[
+        {msg:[[0, 1, 1, 2.8, "+sữa"], [2, 1.4, 1, 3.2, "+trứng"]], cap:`Lưu giỏ bằng một <b>CRDT</b>, ví dụ tập hợp cho thêm và xoá (OR-set).`},
+        {ev:[[1, 4.4, "sữa, trứng", "green"]], tg:[[1, 6.6, "tự gộp, không cần hỏi", "green", 0, -40]],
+         cap:`Bản sao tự gộp theo luật của kiểu dữ liệu. Cái giá: chỉ có cho một số kiểu (bộ đếm, tập hợp, danh sách), và tốn thêm siêu dữ liệu.`}]},
+    ]});
+}
 
 /* =====================================================================
    Câu hỏi ôn tập

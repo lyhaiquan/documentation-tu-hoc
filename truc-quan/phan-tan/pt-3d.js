@@ -28,6 +28,25 @@ const G3 = (() => {
   const norm = v => { const l = Math.hypot(...v) || 1; return v.map(x => x / l); };
 
   /* máy quay: nhìn vào tâm c.at; f là hệ số phóng để khối cầu bán kính c.R vừa vùng nhìn */
+  /* khung gần vuông hoặc dọc (điện thoại): giãn khoảng cách giữa các vật theo chiều sâu sàn (hoặc chiều cao tường của biểu đồ),
+     không giãn hình dạng vật, để dùng phần cao còn trống và nới các nhãn ra */
+  function stretchOf(c, W, H, ins = {}){
+    const vw = Math.max(40, W - 2 * (ins.side || 0)), vh = Math.max(40, H - (ins.top || 0) - (ins.bot || 0));
+    const tall = Math.min(1, Math.max(0, (vh / vw - .6) / .4)), wf = Math.min(1, Math.max(0, ((c.pitch ?? .9) - .3) / .5));
+    return [1 + .8 * tall * (1 - wf), 1 + 1.7 * tall * wf];
+  }
+  function stretch(objs, k){
+    const [ky, kz] = k; if (ky === 1 && kz === 1) return objs;
+    const P = p => p && [p[0], p[1] * ky, p[2] * kz];
+    return objs.map(o => {
+      if (!o) return o;
+      if (o.k === "box") return {...o, c: P(o.c), s: [o.s[0], o.s[1] * ky, o.floor ? o.s[2] * kz : o.s[2]]};
+      if (o.k === "cyl") return {...o, c: P(o.c)};
+      if (o.k === "dot" || o.k === "label") return {...o, p: P(o.p), from: o.from ? P(o.from) : o.from, under: o.under ? {...o.under, c: P(o.under.c), s: [o.under.s[0], o.under.s[1] * ky, o.under.s[2]]} : o.under};
+      if (o.k === "line") return {...o, pts: o.pts.map(P)};
+      return o;
+    });
+  }
   function camera(c, W, H, ins = {}){
     const top = ins.top || 0, bot = ins.bot || 0, side = ins.side || 0;
     const vw = Math.max(40, W - 2 * side), vh = Math.max(40, H - top - bot);
@@ -213,8 +232,9 @@ const G3 = (() => {
 
   /* một khung: lưới sàn, vật nằm sàn, vật thể từ xa tới gần, nhãn, tiêu đề */
   function frame(objs, c, W, H, ins){
+    objs = stretch(objs, stretchOf(c, W, H, ins));
     const cam = camera(c, W, H, ins), back = [], mid = [], labels = [], tops = [];
-    TS = Math.min(1, Math.max(.8, W / 620)); FOLD = W < 480;
+    TS = Math.min(1, Math.max(.92, W / 560)); FOLD = W < 480;
     for (const o of objs){
       if (!o || (o.op ?? 1) <= .01) continue;
       if (o.k === "label"){ labels.push(o); continue; }
@@ -247,6 +267,7 @@ const G3 = (() => {
   /* chọn tâm nhìn và bán kính để toàn bộ điểm nằm gọn giữa vùng vẽ (trừ dải tiêu đề, chú thích) ở góc c */
   function fitCam(P, c, W, H, ins = {}){
     if (!P.length) return {at: c.at || [0, 0, 0], R: c.R || 5};
+    const [ky, kz] = stretchOf(c, W, H, ins); P = P.map(p => [p[0], p[1] * ky, p[2] * kz]);
     const b = [1e9, 1e9, 1e9, -1e9, -1e9, -1e9];
     for (const p of P) for (let i = 0; i < 3; i++){ b[i] = Math.min(b[i], p[i]); b[i + 3] = Math.max(b[i + 3], p[i]); }
     let at = [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2], R = Math.max(1.5, .5 * Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]));

@@ -54,157 +54,76 @@ const LINK3 = [pad("l1", 58, 6, 55, 34, {h:5}), pad("l2", 183, 6, 55, 34, {h:5})
 /* =====================================================================
    2.1 Kiểu truyền thông: tạm thời/bền × đồng bộ/bất đồng bộ
    ===================================================================== */
-function kindsDraw(f, ph, extra = {}){
-  const w = f ? f.b.w : "idle";
-  const waiting = f && ((w === "submit" && ph === 0) || ((w === "deliver" || w === "reply") && ph < 2) || (w === "hang" && ph >= 0) || w === "hang2" || (w === "limit" && ph < 2));
-  const stored = f && ((w === "off" && ph >= 1) || (w === "back" && ph === 0));
-  const off = f && (w === "off" || w === "drop");
-  const slow = f && ["hang", "hang2", "cb1", "limit"].includes(w);
-  const A = node("A", 0, 0, "Gửi", {pal: w === "hang2" ? "rose" : waiting ? "amber" : "cream", hl: w === "hang2" ? "red" : waiting ? "amber" : null});
-  const Q = node("Q", 125, 0, stored ? "1 tin" : "MW", {pal: stored ? "amber" : "gray", size: stored ? 13 : 15});
-  const B = node("B", 250, 0, off ? "tắt" : "Nhận", {pal: off ? "dark" : slow ? "amber" : "cream"});
-  const aT = crown(A), qT = crown(Q), bT = crown(B), n = f ? f.n : 0;
-  const aSt = !f ? "sẵn sàng" : w === "hang2" ? "treo, chờ mãi" : waiting ? "đang chờ…" : w === "drop" ? "tưởng đã gửi xong" : "chạy tiếp";
-  const bSt = off ? "không chạy" : slow ? "đang chậm" : "đang chạy";
-  const out = [...LINK3, A, Q, B, label("tA", 81, 81, ["Bên gửi", aSt]), label("tB", 331, 81, ["Bên nhận", bSt])];
-  if (!f) return out;
-  const m = (id, a, b, t, pal, o) => msg(id + n, a, b, t, pal, o);
-  if (w === "async"){
-    if (ph === 0) out.push(m("q", aT, qT, "m"));
-    if (ph === 1) out.push(m("q", qT, bT, "m"), pill("pa" + n, aT, "không chờ", "green"));
-    if (ph === 2) out.push(gone(m("q", qT, bT, "m")), pill("pb" + n, bT, "nhận ✓", "green"));
-  } else if (w === "submit"){
-    if (ph === 0) out.push(m("q", aT, qT, "m"));
-    if (ph === 1) out.push(m("q", qT, qT, "m"), m("k", qT, aT, "✓", "green"));
-    if (ph === 2) out.push(m("q", qT, bT, "m"), gone(m("k", qT, aT, "✓", "green")), pill("pa" + n, aT, "MW đã nhận ✓", "green"));
-  } else if (w === "deliver"){
-    if (ph === 0) out.push(m("q", aT, qT, "m"));
-    if (ph === 1) out.push(m("q", qT, bT, "m"));
-    if (ph === 2) out.push(gone(m("q", qT, bT, "m")), m("k", bT, aT, "✓", "green"), pill("pa" + n, aT, "B đã nhận ✓", "green"));
-  } else if (w === "reply"){
-    if (ph === 0) out.push(m("q", aT, qT, "m"));
-    if (ph === 1) out.push(m("q", qT, bT, "m"), pill("pb" + n, bT, "xử lý…", "amber"));
-    if (ph === 2) out.push(gone(m("q", qT, bT, "m")), m("k", bT, aT, "kq", "green"), pill("pa" + n, aT, "có kết quả ✓", "green"));
-  } else if (w === "off"){
-    if (ph === 0) out.push(m("q", aT, qT, "m"));
-    if (ph >= 1) out.push(gone(m("q", aT, qT, "m")), pill("pq" + n, qT, "MW cất tin", "amber"));
-  } else if (w === "back"){
-    if (ph === 0) out.push(m("q", qT, qT, "m"));
-    if (ph >= 1) out.push(m("q", qT, bT, "m"));
-    if (ph === 2) out.push(pill("pb" + n, bT, "nhận tin cũ ✓", "green"));
-  } else if (w === "drop"){
-    if (ph === 0) out.push(m("q", aT, qT, "m"));
-    if (ph === 1) out.push(m("q", qT, mid(qT, bT, .5), "m", "rose"));
-    if (ph === 2) out.push(gone(m("q", qT, mid(qT, bT, .5), "m", "rose")), pill("px" + n, qT, "B tắt: tin bị bỏ", "red"));
-  } else if (w === "hang"){
-    if (ph === 0) out.push(m("q", aT, qT, "m"));
-    if (ph >= 1) out.push(m("q", qT, bT, "m"));
-    if (ph === 2) out.push(pill("pa" + n, aT, "chờ 5 giây…", "amber"));
-  } else if (w === "hang2"){
-    out.push(pill("pa" + n, aT, "chờ 60 giây…", "red"), pill("pb" + n, bT, "vẫn chưa xong", "amber"));
-  } else if (w === "cb1"){
-    if (ph === 0) out.push(m("q", aT, qT, "m"));
-    if (ph >= 1) out.push(m("q", qT, bT, "m"), pill("pa" + n, aT, "làm việc khác", "green"));
-    if (ph === 2) out.push(pill("pb" + n, bT, "đang xử lý", "amber"));
-  } else if (w === "cb2"){
-    if (ph === 0) out.push(m("k", bT, qT, "kq", "green"));
-    if (ph >= 1) out.push(m("k", qT, aT, "kq", "green"));
-    if (ph === 2) out.push(pill("pa" + n, aT, "callback chạy ✓", "green"));
-  } else if (w === "limit"){
-    if (ph === 0) out.push(m("q", aT, qT, "m"));
-    if (ph >= 1) out.push(m("q", qT, bT, "m"));
-    if (ph === 2) out.push(pill("pa" + n, aT, "quá 2 giây: báo lỗi", "amber"));
-  }
-  return out;
-}
+const KIND_LANES = [["Bên gửi", ""], ["MW", "middleware"], ["Bên nhận", ""]];
+const kindsOff = (cap) => ({span:[[2, 0, 6.5, "tắt", "muted", 0]], msg:[[0, 1, 1, 2.6, "m", "accent", "", 0]], ev:[[0, 1, "chạy tiếp", "green", 1, false]], tg:[[1, 3.2, "MW cất tin", "amber", 2]], cap});
+const kindsBack = (cap) => ({sub:"bên nhận bật lại", ev:[[2, 7, "bật lại", "green", 0, false]], msg:[[1, 7.3, 2, 8.6, "m", "accent", "", 1]], tg:[[2, 8.6, "nhận tin cũ ✓", "green", 2]], cap});
 function sceneKinds(){
-  return story({
-    at: TITLE_AT, idleTitle:"Bên gửi, middleware, bên nhận",
+  return seq3({
+    lanes: KIND_LANES, T:10, X0:130, gap:76, phases:3,
+    idleTitle:"Bên gửi, middleware, bên nhận",
     idle:"Tin đi từ bên gửi qua <b>middleware</b> (MW) tới bên nhận. Hai câu hỏi: tin có được <b>cất</b> khi bên nhận vắng không, và bên gửi phải <b>chờ</b> tới đâu?",
     acts:[
-      {t:"Tạm thời · bất đồng bộ", beats:[{w:"async", cap:`Bên gửi gửi xong là chạy tiếp, không chờ ai. Tin <b>tạm thời</b>: chỉ tới được khi bên nhận đang chạy.`}]},
-      {t:"Đồng bộ lúc gửi", beats:[{w:"submit", cap:`Bên gửi chỉ chờ tới khi <b>middleware nhận</b> tin, rồi chạy tiếp. MW lo phần còn lại.`}]},
-      {t:"Đồng bộ lúc giao", beats:[{w:"deliver", cap:`Bên gửi chờ tới khi tin <b>tới tay bên nhận</b>, nhưng không chờ bên nhận xử lý xong.`}]},
-      {t:"Đồng bộ sau xử lý (RPC)", beats:[{w:"reply", cap:`Bên gửi chờ tới khi bên nhận <b>xử lý xong và trả kết quả</b>. Đây là kiểu của RPC: an toàn để lập luận nhưng bị chặn lâu nhất.`}]},
+      {t:"Tạm thời · bất đồng bộ", beats:[{msg:[[0, 1, 1, 2.6, "m", "accent", "", 0], [1, 2.8, 2, 4.4, "m", "accent", "", 1]], tg:[[0, 2.2, "không chờ", "green", 1]], ev:[[2, 4.4, "nhận ✓", "green", 2]],
+        cap:`Bên gửi gửi xong là chạy tiếp, không chờ ai. Tin <b>tạm thời</b>: chỉ tới được khi bên nhận đang chạy.`}]},
+      {t:"Đồng bộ lúc gửi", beats:[{msg:[[0, 1, 1, 2.6, "m", "accent", "", 0], [1, 2.8, 0, 4, "✓", "green", "", 1], [1, 4.2, 2, 5.8, "m", "accent", "", 2]], span:[[0, 1, 4, "chờ", "amber", 0]], ev:[[0, 4, "MW đã nhận ✓", "green", 2]],
+        cap:`Bên gửi chỉ chờ tới khi <b>middleware nhận</b> tin, rồi chạy tiếp. MW lo phần còn lại.`}]},
+      {t:"Đồng bộ lúc giao", beats:[{msg:[[0, 1, 1, 2.6, "m", "accent", "", 0], [1, 2.8, 2, 4.4, "m", "accent", "", 1], [2, 4.6, 0, 6.6, "✓", "green", "", 2]], span:[[0, 1, 6.6, "chờ", "amber", 0]], ev:[[0, 6.6, "B đã nhận ✓", "green", 2]],
+        cap:`Bên gửi chờ tới khi tin <b>tới tay bên nhận</b>, nhưng không chờ bên nhận xử lý xong.`}]},
+      {t:"Đồng bộ sau xử lý (RPC)", beats:[{msg:[[0, 1, 1, 2.4, "m", "accent", "", 0], [1, 2.5, 2, 3.9, "m", "accent", "", 0], [2, 6.4, 0, 8.4, "kq", "green", "", 2]], span:[[0, 1, 8.4, "chờ", "amber", 0], [2, 3.9, 6.4, "xử lý", "amber", 1]], ev:[[0, 8.4, "có kết quả ✓", "green", 2]],
+        cap:`Bên gửi chờ tới khi bên nhận <b>xử lý xong và trả kết quả</b>. Đây là kiểu của RPC: an toàn để lập luận nhưng bị chặn lâu nhất.`}]},
       {t:"Bền · bên nhận đang tắt", beats:[
-        {w:"off", cap:`Truyền <b>bền</b> (persistent): bên nhận đang tắt, middleware <b>cất tin</b> lại thay vì bỏ. Bên gửi cũng không cần còn chạy.`},
-        {w:"back", sub:"bên nhận bật lại", cap:`Bên nhận bật lại và lấy tin đã cất. Đây là nền của hàng đợi tin nhắn (mục 2.7): hai bên không cần chạy cùng lúc.`}]},
-    ],
-    draw: kindsDraw,
-  });
+        kindsOff(`Truyền <b>bền</b> (persistent): bên nhận đang tắt, middleware <b>cất tin</b> lại thay vì bỏ. Bên gửi cũng không cần còn chạy.`),
+        kindsBack(`Bên nhận bật lại và lấy tin đã cất. Đây là nền của hàng đợi tin nhắn (mục 2.7): hai bên không cần chạy cùng lúc.`)]},
+    ]});
 }
 function sceneKindsFail(){
-  return story({
-    at: TITLE_AT, idleTitle:"Khi bên nhận vắng hoặc chậm", tick: 3000,
+  return seq3({
+    lanes: KIND_LANES, T:10, X0:130, gap:76, tick: 3000,
+    idleTitle:"Khi bên nhận vắng hoặc chậm",
     idle:"Chọn sai kiểu truyền thông gây hai lỗi hay gặp: <b>mất tin</b> khi bên nhận vắng và <b>treo</b> bên gửi khi bên nhận chậm.",
     acts:[
-      {fail:true, t:"Lỗi 1 · tin tạm thời bị bỏ", beats:[{w:"drop", cap:`Bên nhận đang tắt. Với truyền <b>tạm thời</b>, middleware không giao được thì <b>bỏ tin</b>. Bên gửi gửi bất đồng bộ nên không hề biết.`}]},
+      {fail:true, t:"Lỗi 1 · tin tạm thời bị bỏ", beats:[{span:[[2, 0, 10, "tắt", "muted", 0]], msg:[[0, 1, 1, 2.6, "m", "accent", "", 0], [1, 3, 2, 5, "m", "red", "lost", 1]], ev:[[0, 1, "tưởng đã gửi xong", "accent", 0, false]], tg:[[1, 4.4, "B tắt: tin bị bỏ", "red", 2]],
+        cap:`Bên nhận đang tắt. Với truyền <b>tạm thời</b>, middleware không giao được thì <b>bỏ tin</b>. Bên gửi gửi bất đồng bộ nên không hề biết.`}]},
       {fail:true, t:"Lỗi 2 · chờ đồng bộ, B treo", beats:[
-        {w:"hang", cap:`Bên gửi chờ kết quả (đồng bộ). Bên nhận đang chậm (GC, quá tải)…`},
-        {w:"hang2", cap:`…nên bên gửi bị <b>chặn</b> theo. Nếu bên gửi cũng đang phục vụ người khác, lỗi lan ngược lên trên.`}]},
+        {msg:[[0, 1, 1, 2.4, "m", "accent", "", 0], [1, 2.6, 2, 4, "m", "accent", "", 1]], span:[[0, 1, 6, "chờ", "amber", 0], [2, 4, 6, "đang chậm", "amber", 1]], tg:[[0, 5, "chờ 5 giây…", "amber", 2]],
+         cap:`Bên gửi chờ kết quả (đồng bộ). Bên nhận đang chậm (GC, quá tải)…`},
+        {span:[[0, 6, 10, "", "red", 0], [2, 6, 10, "", "amber", 0]], tg:[[0, 8.5, "chờ 60 giây…", "red", 1], [2, 8.5, "vẫn chưa xong", "amber", 1]], ev:[[0, 10, "treo", "red", 2]],
+         cap:`…nên bên gửi bị <b>chặn</b> theo. Nếu bên gửi cũng đang phục vụ người khác, lỗi lan ngược lên trên.`}]},
       {fix:true, t:"Cách 1 · hàng đợi bền", beats:[
-        {w:"off", cap:`Dùng truyền <b>bền</b>: middleware cất tin khi bên nhận vắng.`},
-        {w:"back", sub:"bên nhận bật lại", cap:`Bên nhận bật lại thì lấy tin. Cái giá: phải có chỗ lưu bền và bên nhận phải chịu được tin tới muộn.`}]},
+        kindsOff(`Dùng truyền <b>bền</b>: middleware cất tin khi bên nhận vắng.`),
+        kindsBack(`Bên nhận bật lại thì lấy tin. Cái giá: phải có chỗ lưu bền và bên nhận phải chịu được tin tới muộn.`)]},
       {fix:true, t:"Cách 2 · gọi kèm callback", beats:[
-        {w:"cb1", cap:`Gửi rồi làm việc khác. Kết quả sẽ báo về sau qua <b>callback</b> (hoặc future).`},
-        {w:"cb2", sub:"kết quả về sau", cap:`Kết quả tới thì callback chạy. Bên gửi không bị chặn, đổi lại code phải xử lý kết quả tới muộn và không theo thứ tự.`}]},
-      {fix:true, t:"Cách 3 · chờ có giới hạn", beats:[{w:"limit", cap:`Vẫn chờ đồng bộ, nhưng chỉ tới một <b>hạn</b>. Hết hạn thì báo lỗi để tầng trên quyết định (thử lại, dùng giá trị dự phòng). Mục 2.8 bàn cách chọn hạn.`}]},
-    ],
-    draw: kindsDraw,
-  });
+        {msg:[[0, 1, 1, 2.4, "m", "accent", "", 0], [1, 2.6, 2, 4, "m", "accent", "", 1]], tg:[[0, 3.4, "làm việc khác", "green", 1]], span:[[2, 4, 6.6, "đang xử lý", "amber", 2]],
+         cap:`Gửi rồi làm việc khác. Kết quả sẽ báo về sau qua <b>callback</b> (hoặc future).`},
+        {sub:"kết quả về sau", msg:[[2, 6.6, 1, 7.8, "kq", "green", "", 0], [1, 8, 0, 9.2, "kq", "green", "", 1]], ev:[[0, 9.2, "callback chạy ✓", "green", 2]],
+         cap:`Kết quả tới thì callback chạy. Bên gửi không bị chặn, đổi lại code phải xử lý kết quả tới muộn và không theo thứ tự.`}]},
+      {fix:true, t:"Cách 3 · chờ có giới hạn", beats:[{msg:[[0, 1, 1, 2.4, "m", "accent", "", 0], [1, 2.6, 2, 4, "m", "accent", "", 0]], span:[[0, 1, 7, "chờ tối đa 2 giây", "amber", 1], [2, 4, 10, "đang chậm", "amber", 0]], vl:[[7, "hạn", "amber", 1]], ev:[[0, 7, "quá 2 giây: báo lỗi", "amber", 2]],
+        cap:`Vẫn chờ đồng bộ, nhưng chỉ tới một <b>hạn</b>. Hết hạn thì báo lỗi để tầng trên quyết định (thử lại, dùng giá trị dự phòng). Mục 2.8 bàn cách chọn hạn.`}]},
+    ]});
 }
 
 /* =====================================================================
    2.2 RPC: lời gọi hàm bị xẻ đôi qua mạng
    ===================================================================== */
 function sceneRPC(){
-  const X = [0, 110, 300, 410];
-  const net = pad("net", 158, 6, 140, 34, {h:5});
-  return story({
-    at: W(205*C, -52), idleTitle:"Một lời gọi hàm, hai máy",
+  return seq3({
+    lanes:[["Khách", "ứng dụng"], ["Stub khách", ""], ["Stub chủ", ""], ["add()", "hàm thật"]], T:12, X0:130, gap:66,
+    idleTitle:"Một lời gọi hàm, hai máy",
     idle:"Khách gọi <b>add(4, 7)</b> như gọi hàm thường. Stub ở hai đầu lo đóng gói, gửi qua mạng và mở gói.",
     acts:[
       {t:"RPC đồng bộ", beats:[
-        {s:0, cap:`Khách gọi <b>add(4, 7)</b>. Thực ra nó gọi <b>stub khách</b>, một hàm cùng tên. Stub <b>đóng gói</b> tên hàm và tham số thành tin nhắn (marshalling).`},
-        {s:1, cap:`Tin đi qua mạng tới <b>stub chủ</b>. Stub chủ mở gói rồi gọi hàm add thật như một lời gọi cục bộ.`},
-        {s:2, cap:`Hàm thật chạy, trả 11. Stub chủ đóng gói kết quả.`},
-        {s:3, cap:`Kết quả về stub khách, stub mở gói và trả 11 cho khách. Suốt thời gian đó khách <b>bị chặn</b>, như đang chờ một hàm chạy lâu.`}]},
+        {msg:[[0, .6, 1, 1.8, "4,7", "accent", "", 0]], span:[[0, .6, 2.6, "", "amber", 0]], tg:[[1, 2.2, "đóng gói", "dark", 1]],
+         cap:`Khách gọi <b>add(4, 7)</b>. Thực ra nó gọi <b>stub khách</b>, một hàm cùng tên. Stub <b>đóng gói</b> tên hàm và tham số thành tin nhắn (marshalling).`},
+        {msg:[[1, 2.4, 2, 3.9, "▦", "accent", "", 0], [2, 4.3, 3, 5.3, "4,7", "accent", "", 2]], span:[[0, 2.6, 5.3, "", "amber", 0]], tg:[[2, 4, "mở gói", "dark", 1]],
+         cap:`Tin đi qua mạng tới <b>stub chủ</b>. Stub chủ mở gói rồi gọi hàm add thật như một lời gọi cục bộ.`},
+        {ev:[[3, 5.8, "4 + 7 = 11", "accent", 0]], msg:[[3, 6.2, 2, 7.2, "11", "green", "", 1]], span:[[0, 5.3, 7.6, "", "amber", 0]], tg:[[2, 7.4, "đóng gói", "dark", 2]],
+         cap:`Hàm thật chạy, trả 11. Stub chủ đóng gói kết quả.`},
+        {msg:[[2, 7.6, 1, 9.1, "▦", "green", "", 0], [1, 9.4, 0, 10.6, "11", "green", "", 1]], span:[[0, 7.6, 10.6, "bị chặn", "amber", 0]], ev:[[0, 10.6, "add trả 11 ✓", "green", 2]],
+         cap:`Kết quả về stub khách, stub mở gói và trả 11 cho khách. Suốt thời gian đó khách <b>bị chặn</b>, như đang chờ một hàm chạy lâu.`}]},
       {t:"RPC bất đồng bộ", beats:[
-        {s:4, cap:`<b>RPC bất đồng bộ</b>: chủ chỉ báo "đã nhận" rồi mới làm. Khách chạy tiếp ngay, hợp với việc không cần kết quả trả về.`}]},
-    ],
-    draw(f, ph){
-      const s = f ? f.b.s : -1, n = f ? f.n : 0;
-      const blocked = s >= 0 && s <= 3 && !(s === 3 && ph === 2);
-      const app = node("app", X[0], 0, "Khách", {pal: blocked ? "amber" : "cream", hl: blocked ? "amber" : null, size:14});
-      const ks = node("ks", X[1], 0, "stub", {pal:"gray", size:14}), ss = node("ss", X[2], 0, "stub", {pal:"gray", size:14});
-      const srv = node("srv", X[3], 0, "add()", {pal:"dark", size:14});
-      const T = [app, ks, ss, srv].map(x => crown(x));
-      const out = [net, app, ks, ss, srv, label("tK", 136, 81, ["Máy khách", blocked ? "đang chờ kết quả" : "ứng dụng + stub"]), label("tS", 436, 81, ["Máy chủ", "stub + hàm thật"])];
-      const m = (id, a, b, t, pal, o) => msg(id + n, a, b, t, pal, o);
-      if (s === 0){
-        if (ph === 0) out.push(m("a", T[0], T[1], "4,7", "accent", {w:30}));
-        if (ph === 1) out.push(gone(m("a", T[0], T[1], "4,7", "accent", {w:30})), pill("p" + n, T[1], "đóng gói", "dark"));
-        if (ph === 2) out.push(m("g", T[1], mid(T[1], T[2], .5), "▦"));
-      } else if (s === 1){
-        if (ph === 0) out.push(m("g", T[1], T[2], "▦"));
-        if (ph === 1) out.push(gone(m("g", T[1], T[2], "▦")), pill("p" + n, T[2], "mở gói", "dark"));
-        if (ph === 2) out.push(m("a", T[2], T[3], "4,7", "accent", {w:30}));
-      } else if (s === 2){
-        if (ph === 0) out.push(pill("p" + n, T[3], "4 + 7 = 11", "dark"));
-        if (ph >= 1) out.push(m("r", T[3], T[2], "11", "green"));
-        if (ph === 2) out.push(pill("q" + n, T[2], "đóng gói", "dark"));
-      } else if (s === 3){
-        if (ph === 0) out.push(m("r", T[2], T[1], "▦", "green"));
-        if (ph >= 1) out.push(m("r", T[1], T[0], "11", "green"));
-        if (ph === 2) out.push(pill("p" + n, T[0], "add trả 11 ✓", "green"));
-      } else if (s === 4){
-        if (ph === 0) out.push(m("g", T[1], T[2], "▦"));
-        if (ph >= 1) out.push(m("k", T[2], T[1], "✓", "green"), pill("p" + n, T[0], "chạy tiếp", "green"));
-        if (ph === 2) out.push(pill("q" + n, T[3], "đang làm", "amber"));
-      }
-      return out;
-    },
-  });
+        {msg:[[0, .6, 1, 1.6, "4,7", "accent", "", 0], [1, 1.8, 2, 3.2, "▦", "accent", "", 0], [2, 3.5, 1, 4.9, "✓", "green", "", 1]], ev:[[0, 5.2, "chạy tiếp", "green", 1]], span:[[3, 3.6, 9, "đang làm", "amber", 2]],
+         cap:`<b>RPC bất đồng bộ</b>: chủ chỉ báo "đã nhận" rồi mới làm. Khách chạy tiếp ngay, hợp với việc không cần kết quả trả về.`}]},
+    ]});
 }
 function sceneRPCFail(){
   return story({
@@ -262,95 +181,51 @@ function sceneRPCFail(){
    2.3 Ngữ nghĩa RPC khi có lỗi
    ===================================================================== */
 function sceneSem(){
+  const L = done => [["Máy khách", ""], ["Máy chủ", `đã làm: ${done} lần`]];
+  const rq = (kind = "") => [0, 1, 1, 3.2, "?", kind ? "red" : "accent", kind, 0];
+  const tout = {vl:[[8, "", "red", 2]], ev0:[0, 8, "hết giờ: làm chưa?", "red", 2]};
   const CASES = [
-    {k:"ok",     t:"1/5 · Bình thường",        cap:`Yêu cầu tới, máy chủ thực hiện <b>một lần</b>, phản hồi về. Khách biết chắc.`},
-    {k:"lostRq", t:"2/5 · Mất yêu cầu",        cap:`Yêu cầu rơi giữa đường. Máy chủ <b>chưa làm</b>. Khách chỉ thấy hết giờ; gửi lại là an toàn.`},
-    {k:"before", t:"3/5 · Sập trước khi làm",  cap:`Máy chủ nhận tin rồi sập <b>trước khi làm</b>. Chưa làm gì. Khách vẫn chỉ thấy hết giờ.`},
-    {k:"after",  t:"4/5 · Sập sau khi làm",    cap:`Máy chủ <b>đã làm</b> rồi sập trước khi trả lời. Khách thấy y hệt ca 3, nhưng gửi lại lần này sẽ làm <b>hai lần</b>.`},
-    {k:"lostRp", t:"5/5 · Mất phản hồi",       cap:`Đã làm, phản hồi rơi mất. Khách không phân biệt được với ca 2. Vì vậy RPC chỉ hứa được <b>ít nhất một lần</b> hoặc <b>nhiều nhất một lần</b>.`},
+    {t:"1/5 · Bình thường", done:1, b:{msg:[rq(), [1, 4.2, 0, 6.4, "✓", "green", "", 2]], ev:[[1, 3.6, "thực hiện", "amber", 1], [0, 6.4, "kết quả ✓", "green", 2]]},
+     cap:`Yêu cầu tới, máy chủ thực hiện <b>một lần</b>, phản hồi về. Khách biết chắc.`},
+    {t:"2/5 · Mất yêu cầu", done:0, b:{msg:[rq("lost")], ev:[tout.ev0]},
+     cap:`Yêu cầu rơi giữa đường. Máy chủ <b>chưa làm</b>. Khách chỉ thấy hết giờ; gửi lại là an toàn.`},
+    {t:"3/5 · Sập trước khi làm", done:0, b:{msg:[rq()], ev:[[1, 3.6, "sập", "red", 1], tout.ev0], span:[[1, 3.6, 10, "", "muted", 1]]},
+     cap:`Máy chủ nhận tin rồi sập <b>trước khi làm</b>. Chưa làm gì. Khách vẫn chỉ thấy hết giờ.`},
+    {t:"4/5 · Sập sau khi làm", done:1, b:{msg:[rq()], ev:[[1, 3.6, "thực hiện", "amber", 1], [1, 5, "sập", "red", 2, false], tout.ev0], span:[[1, 5, 10, "", "muted", 2]]},
+     cap:`Máy chủ <b>đã làm</b> rồi sập trước khi trả lời. Khách thấy y hệt ca 3, nhưng gửi lại lần này sẽ làm <b>hai lần</b>.`},
+    {t:"5/5 · Mất phản hồi", done:1, b:{msg:[rq(), [1, 4.2, 0, 6.4, "✓", "red", "lost", 2]], ev:[[1, 3.6, "thực hiện", "amber", 1], tout.ev0]},
+     cap:`Đã làm, phản hồi rơi mất. Khách không phân biệt được với ca 2. Vì vậy RPC chỉ hứa được <b>ít nhất một lần</b> hoặc <b>nhiều nhất một lần</b>.`},
   ];
-  return story({
-    at: TITLE_AT, idleTitle:"Năm chuyện có thể xảy ra", phases:3, seg:700, tick:2900,
+  return seq3({
+    lanes: L(0), T:10, X0:130, gap:110, Y0:96, tick:2900, seg:700,
+    idleTitle:"Năm chuyện có thể xảy ra",
     idle:"Khách gọi một RPC. Theo dõi hai con số: máy chủ <b>đã làm</b> mấy lần, và khách <b>thấy</b> gì.",
-    acts: CASES.map(c => ({t:c.t, beats:[{k:c.k, cap:c.cap}]})),
-    draw(f, ph){
-      const c = f ? f.b.k : "idle", n = f ? f.n : 0;
-      const dead = (c === "before" && ph >= 1) || (c === "after" && ph === 2);
-      const done = (c === "ok" || c === "after" || c === "lostRp") && ph >= 1 ? 1 : 0;
-      const K = node("K", 0, 0, "Khách"), S = node("S", 250, 0, dead ? "sập" : "Chủ", {pal: dead ? "dark" : "cream", hl: dead ? "red" : null});
-      const aT = crown(K), bT = crown(S), mP = mid(aT, bT);
-      const seen = !f || ph < 2 ? "đang chờ…" : c === "ok" ? "nhận kết quả" : "chỉ thấy hết giờ";
-      const out = [LINK, K, S, label("tA", 81, 81, ["Máy khách", seen]), label("tB", 331, 81, ["Máy chủ", `đã làm: ${done} lần`])];
-      if (!f) return out;
-      const m = (id, a, b, t, pal, o) => msg(id + n, a, b, t, pal, o);
-      if (ph === 0) out.push(m("q", aT, c === "lostRq" ? mP : mid(aT, bT, .85), "?"));
-      if (ph === 1){
-        if (c === "lostRq") out.push(gone(m("q", aT, mP, "?", "rose")), pill("px" + n, mP, "mất gói", "red", 30));
-        else if (c === "before") out.push(gone(m("q", aT, bT, "?")), pill("px" + n, bT, "sập", "red", 30));
-        else out.push(gone(m("q", aT, bT, "?")), pill("pd" + n, bT, "thực hiện", "amber", 30));
-      }
-      if (ph === 2){
-        if (c === "ok") out.push(m("r", bT, aT, "✓", "green"), pill("pa" + n, aT, "kết quả ✓", "green", 30));
-        else {
-          if (c === "lostRp") out.push(m("r", bT, mP, "✓", "rose"));
-          if (c === "after") out.push(pill("px" + n, bT, "sập", "red", 30));
-          out.push(pill("pa" + n, aT, "hết giờ: làm chưa?", "red", 30));
-        }
-      }
-      return out;
-    },
+    acts: CASES.map(c => ({t:c.t, lanes:L(c.done), beats:[{...c.b, vl: c.b.ev.includes(tout.ev0) ? tout.vl : undefined, cap:c.cap}]})),
   });
 }
 function sceneSemFail(){
-  const B0 = 500;
-  return story({
-    at: TITLE_AT, idleTitle:"Trừ tiền qua RPC", tick: 3000,
+  const NH = sub => [["Ví", ""], ["Ngân hàng", sub]];
+  const first = (req, did, cap) => ({msg:[[0, .8, 1, 2.6, req, "accent", "", 0], [1, 3, 0, 4.8, "✓", "red", "lost", 1]], ev:[[1, 2.6, did, "amber", 1], [0, 4.8, "hết giờ", "red", 2]], cap});
+  const again = (req, srv, tone, end, cap) => ({msg:[[0, 5.4, 1, 7, req, "accent", "", 0], [1, 7.4, 0, 9, "✓", "green", "", 2]], ev:[[0, 5.4, "gửi lại", "amber", 0, false], [1, 7, srv, tone, 1]], tg:[[0, 9, end, tone === "red" ? "red" : "green", 2]], cap});
+  return seq3({
+    lanes: NH("số dư 500"), T:10, X0:130, gap:110, Y0:96, tick: 3000,
+    idleTitle:"Trừ tiền qua RPC",
     idle:"Ví gọi ngân hàng: <b>trừ 100</b>. Phản hồi bị mất. Ví gửi lại thì chuyện gì xảy ra?",
     acts:[
       {fail:true, t:"Lỗi · trừ tiền hai lần", beats:[
-        {w:"lost", req:"−100", cap:`Ngân hàng trừ 100 (500 → 400), nhưng phản hồi rơi mất. Ví chỉ thấy hết giờ.`},
-        {w:"dup", req:"−100", cap:`Ví <b>gửi lại</b> (at-least-once). Ngân hàng không biết đây là tin cũ nên trừ thêm lần nữa: <b>400 → 300</b>.`}]},
-      {fix:true, t:"Cách 1 · khoá chống trùng", beats:[
-        {w:"lost", req:"#42", seen:true, cap:`Mỗi yêu cầu mang một <b>mã duy nhất</b> (#42, gồm mã khách và số thứ tự). Ngân hàng ghi lại mã đã làm cùng kết quả.`},
-        {w:"dedup", req:"#42", seen:true, cap:`Gửi lại #42: ngân hàng thấy đã làm, <b>trả lại kết quả cũ</b>, không trừ nữa. Cái giá: phải lưu bảng mã, và bảng đó phải bền nếu máy chủ khởi động lại.`}]},
-      {fix:true, t:"Cách 2 · thao tác idempotent", beats:[
-        {w:"lost", req:"=400", cap:`Đổi lệnh thành <b>"đặt số dư = 400 nếu phiên bản là 7"</b>. Làm một lần hay nhiều lần cho cùng kết quả.`},
-        {w:"idem", req:"=400", cap:`Gửi lại: số dư đã là 400 ở phiên bản 8, điều kiện không khớp nên không đổi gì. Cái giá: không phải thao tác nào cũng viết lại được như vậy.`}]},
-      {fix:true, t:"Cách 3 · hỏi trước khi gửi lại", beats:[
-        {w:"lost", req:"#42", seen:true, cap:`Phản hồi mất. Thay vì gửi lại ngay…`},
-        {w:"ask", req:"#42", seen:true, cap:`…ví hỏi <b>"#42 xong chưa?"</b>. Ngân hàng trả lời đã xong, ví không gửi lại. Cách này vẫn cần mã yêu cầu để tra.`}]},
-    ],
-    draw(f, ph){
-      const w = f ? f.b.w : "", n = f ? f.n : 0, req = f ? f.b.req : "";
-      let bal = B0;
-      if (f && (w === "lost" ? ph >= 1 : true)) bal = 400;
-      if (w === "dup" && ph >= 1) bal = 300;
-      const K = node("K", 0, 0, "Ví"), S = node("S", 250, 0, "NH", {pal: w === "dup" && ph >= 1 ? "rose" : "cream"});
-      const aT = crown(K), bT = crown(S), mP = mid(aT, bT);
-      const tb = ["Ngân hàng", `số dư: ${bal}`]; if (f && f.b.seen && (w !== "lost" || ph >= 1)) tb.push({text:"đã làm: #42", size:13});
-      const out = [LINK, K, S, label("tA", 81, 81, ["Ví", w === "lost" && ph === 2 ? "hết giờ" : "gửi lệnh"]), label("tB", 331, 81, tb)];
-      if (!f) return out;
-      const m = (id, a, b, t, pal) => msg(id + n, a, b, t, pal, {w: t.length > 2 ? 34 : 18});
-      if (w === "lost"){
-        if (ph === 0) out.push(m("q", aT, mid(aT, bT, .85), req));
-        if (ph === 1) out.push(gone(m("q", aT, bT, req)), m("r", bT, mP, "✓", "rose"), pill("pd" + n, bT, "500 → 400", "amber", 30));
-        if (ph === 2) out.push(gone(m("r", bT, mP, "✓", "rose")), pill("px" + n, mP, "mất phản hồi", "red", 30));
-      } else if (w === "dup"){
-        if (ph === 0) out.push(m("q", aT, mid(aT, bT, .85), req), pill("pa" + n, aT, "gửi lại", "amber", 30));
-        if (ph === 1) out.push(gone(m("q", aT, bT, req)), pill("pd" + n, bT, "400 → 300", "red", 30));
-        if (ph === 2) out.push(m("r", bT, aT, "✓", "green"), pill("pa" + n, aT, "bị trừ 2 lần!", "red", 30));
-      } else if (w === "dedup" || w === "idem"){
-        if (ph === 0) out.push(m("q", aT, mid(aT, bT, .85), req), pill("pa" + n, aT, "gửi lại", "amber", 30));
-        if (ph === 1) out.push(gone(m("q", aT, bT, req)), pill("pd" + n, bT, w === "dedup" ? "#42 đã làm: trả kq cũ" : "đã là 400: không đổi", "green", 30));
-        if (ph === 2) out.push(m("r", bT, aT, "✓", "green"), pill("pa" + n, aT, "trừ đúng 1 lần ✓", "green", 30));
-      } else if (w === "ask"){
-        if (ph === 0) out.push(m("q", aT, mid(aT, bT, .85), "#42?"));
-        if (ph === 1) out.push(gone(m("q", aT, bT, "#42?")), m("r", bT, mid(bT, aT, .5), "xong", "green"));
-        if (ph === 2) out.push(m("r", bT, aT, "xong", "green"), pill("pa" + n, aT, "không gửi lại ✓", "green", 30));
-      }
-      return out;
-    },
-  });
+        first("−100", "500 → 400", `Ngân hàng trừ 100 (500 → 400), nhưng phản hồi rơi mất. Ví chỉ thấy hết giờ.`),
+        again("−100", "400 → 300", "red", "bị trừ 2 lần!", `Ví <b>gửi lại</b> (at-least-once). Ngân hàng không biết đây là tin cũ nên trừ thêm lần nữa: <b>400 → 300</b>.`)]},
+      {fix:true, t:"Cách 1 · khoá chống trùng", lanes: NH("lưu mã đã làm"), beats:[
+        first("#42", "500 → 400 · ghi #42", `Mỗi yêu cầu mang một <b>mã duy nhất</b> (#42, gồm mã khách và số thứ tự). Ngân hàng ghi lại mã đã làm cùng kết quả.`),
+        again("#42", "#42 đã làm: trả kq cũ", "green", "trừ đúng 1 lần ✓", `Gửi lại #42: ngân hàng thấy đã làm, <b>trả lại kết quả cũ</b>, không trừ nữa. Cái giá: phải lưu bảng mã, và bảng đó phải bền nếu máy chủ khởi động lại.`)]},
+      {fix:true, t:"Cách 2 · thao tác idempotent", lanes: NH("số dư 500, phiên bản 7"), beats:[
+        first("=400", "đặt 400, v8", `Đổi lệnh thành <b>"đặt số dư = 400 nếu phiên bản là 7"</b>. Làm một lần hay nhiều lần cho cùng kết quả.`),
+        again("=400", "đã là 400: không đổi", "green", "trừ đúng 1 lần ✓", `Gửi lại: số dư đã là 400 ở phiên bản 8, điều kiện không khớp nên không đổi gì. Cái giá: không phải thao tác nào cũng viết lại được như vậy.`)]},
+      {fix:true, t:"Cách 3 · hỏi trước khi gửi lại", lanes: NH("lưu mã đã làm"), beats:[
+        first("#42", "500 → 400 · ghi #42", `Phản hồi mất. Thay vì gửi lại ngay…`),
+        {msg:[[0, 5.4, 1, 7, "#42?", "accent", "", 0], [1, 7.4, 0, 9, "xong", "green", "", 1]], tg:[[0, 9, "không gửi lại ✓", "green", 2]],
+         cap:`…ví hỏi <b>"#42 xong chưa?"</b>. Ngân hàng trả lời đã xong, ví không gửi lại. Cách này vẫn cần mã yêu cầu để tra.`}]},
+    ]});
 }
 
 /* =====================================================================
@@ -365,160 +240,87 @@ function sceneEnc(){
     ["Protobuf", 33, `<b>Protocol Buffers</b>: cùng ý tưởng thẻ trường, 33 byte. gRPC (mục 2.5) dùng định dạng này.`],
     ["Avro", 32, `<b>Avro</b>: không có cả thẻ trường. Phải có đúng lược đồ của người ghi mới đọc được, nên gọn nhất: 32 byte.`],
   ];
-  const XS = i => -225 + i*90, BW = 26;
-  let k = -1;
-  return {
-    phases: 2, tick: 2600,
-    reset(){ k = -1; }, step(){ if (k >= FMT.length - 1) return false; k++; return true; },
-    ents(ph){
-      const out = [];
-      FMT.forEach(([nm, b], i) => {
-        const on = i === k, past = i < k;
-        out.push({id:"bar" + i, kind:"block", pos:[...W(XS(i), 0), 0], w:BW, d:BW, h: Math.round(b * 1.1), r:4,
-          pal: on ? "accent" : past ? "cream" : "gray", hl: on ? "accent" : null});
-        out.push(label("lb" + i, ...W(XS(i), 46), [{text:nm, size:14, color: on ? "--accent" : "--ink-strong"}, {text:`${b} byte`, size:13}]));
-      });
-      out.push(label("tAct", ...W(0, -110), [{text:"Cùng một bản ghi, sáu cách mã hoá", size:16}, {text:"cột cao theo số byte", size:13}], {valign:"bottom", gap:19}));
-      if (k >= 0 && ph === 0) out.push(pill("pm" + k, [...W(XS(k), 0), Math.round(FMT[k][1] * 1.1)], `${FMT[k][1]} byte`, "dark", 18));
-      return out;
-    },
-    caption(){ return k < 0 ? `Bản ghi <b>{userName: "Martin", favoriteNumber: 1337, interests: [...]}</b> được mã hoá theo sáu cách. Càng có lược đồ, càng gọn.` : FMT[k][2]; },
-  };
+  return chart3({
+    x:[0, 7], y:[0, 90], X1:780, xl:"định dạng →", yl:"↑ số byte", xt: FMT.map(([nm], i) => [i + 1, nm]), yt:[[0, "0"], [40, "40"], [80, "80"]],
+    phases:2, tick:2600,
+    idleTitle:"Cùng một bản ghi, sáu cách mã hoá", idleSub:"cột cao theo số byte",
+    idle:`Bản ghi <b>{userName: "Martin", favoriteNumber: 1337, interests: [...]}</b> được mã hoá theo sáu cách. Càng có lược đồ, càng gọn.`,
+    acts:[{t:"Cùng một bản ghi, sáu cách mã hoá", sub:"cột cao theo số byte", beats: FMT.map(([nm, b, cap], i) => {
+      const bar = {}; bar["b" + i] = [i + 1, b, "accent", `${b} byte`, 30]; if (i) bar["b" + (i - 1)] = [i, FMT[i - 1][1], "base", `${FMT[i - 1][1]} byte`, 30];
+      return {bar, cap}; })}],
+  });
 }
 function sceneEncFail(){
-  const FULL = "{tên, tuổi, ảnh}", OLD = "{tên, tuổi}";
-  return story({
-    at: W(108, -58), idleTitle:"Hai phiên bản mã chạy cùng lúc", tick: 3000,
+  return seq3({
+    lanes:[["Mã mới", "biết trường ảnh"], ["DB", "bản ghi"], ["Mã cũ", "chưa biết ảnh"]], T:10, X0:130, gap:80, tick: 3000,
+    idleTitle:"Hai phiên bản mã chạy cùng lúc",
     idle:"Khi nâng cấp dần, <b>mã mới</b> (biết trường ảnh) và <b>mã cũ</b> (chưa biết) cùng đọc ghi một cơ sở dữ liệu.",
     acts:[
       {fail:true, t:"Lỗi 1 · mã cũ làm mất trường mới", beats:[
-        {w:"nw", rec:FULL, cap:`Mã mới ghi bản ghi có trường mới <b>ảnh</b>.`},
-        {w:"or", rec:FULL, cap:`Mã cũ đọc bản ghi. Nó không biết trường ảnh nên giải mã thành đối tượng <b>không có ảnh</b>.`},
-        {w:"ow", rec:OLD, cap:`Mã cũ sửa tuổi rồi ghi lại cả đối tượng: <b>trường ảnh biến mất</b>. Không ai báo lỗi.`}]},
+        {msg:[[0, 1, 1, 2.4, "3 trg", "accent", "", 0]], ev:[[1, 2.4, "{tên, tuổi, ảnh}", "accent", 1]], cap:`Mã mới ghi bản ghi có trường mới <b>ảnh</b>.`},
+        {msg:[[1, 3.6, 2, 5, "3 trg", "accent", "", 0]], ev:[[2, 5, "bỏ qua ảnh", "amber", 1]], cap:`Mã cũ đọc bản ghi. Nó không biết trường ảnh nên giải mã thành đối tượng <b>không có ảnh</b>.`},
+        {msg:[[2, 6.2, 1, 7.6, "2 trg", "red", "", 0]], ev:[[1, 7.6, "{tên, tuổi}", "red", 1]], tg:[[1, 8.6, "mất ảnh!", "red", 2]], cap:`Mã cũ sửa tuổi rồi ghi lại cả đối tượng: <b>trường ảnh biến mất</b>. Không ai báo lỗi.`}]},
       {fail:true, t:"Lỗi 2 · thêm trường bắt buộc", beats:[
-        {w:"req", rec:OLD, cap:`Trường mới bị đặt là <b>required</b>. Mã cũ vẫn ghi bản ghi không có nó; mã mới đọc vào thì <b>lỗi giải mã</b>. Đây là phá tương thích lùi.`}]},
+        {ev:[[1, 1.5, "{tên, tuổi}", "accent", 0]], msg:[[1, 2, 0, 4, "2 trg", "accent", "", 1]], tg:[[0, 4.4, "thiếu ảnh: lỗi giải mã", "red", 2]],
+         cap:`Trường mới bị đặt là <b>required</b>. Mã cũ vẫn ghi bản ghi không có nó; mã mới đọc vào thì <b>lỗi giải mã</b>. Đây là phá tương thích lùi.`}]},
       {fix:true, t:"Cách 1 · giữ trường lạ khi ghi lại", beats:[
-        {w:"or", rec:FULL, keep:true, cap:`Mã cũ giải mã nhưng <b>giữ nguyên các byte của trường lạ</b> (thẻ nó không biết).`},
-        {w:"keep", rec:FULL, cap:`Khi ghi lại, nó ghi kèm các byte đó. Trường ảnh còn nguyên. Protobuf mặc định làm vậy; mã của bạn cũng phải không vứt chúng đi.`}]},
+        {ev:[[1, 1.5, "{tên, tuổi, ảnh}", "accent", 0]], msg:[[1, 2, 2, 3.6, "3 trg", "accent", "", 0]], tg:[[2, 3.6, "giữ byte lạ ✓", "green", 2]], cap:`Mã cũ giải mã nhưng <b>giữ nguyên các byte của trường lạ</b> (thẻ nó không biết).`},
+        {msg:[[2, 5, 1, 6.6, "3 trg", "green", "", 0]], ev:[[1, 6.6, "{tên, tuổi, ảnh}", "green", 1]], tg:[[1, 7.6, "ảnh còn nguyên ✓", "green", 2]], cap:`Khi ghi lại, nó ghi kèm các byte đó. Trường ảnh còn nguyên. Protobuf mặc định làm vậy; mã của bạn cũng phải không vứt chúng đi.`}]},
       {fix:true, t:"Cách 2 · trường mới tuỳ chọn, có mặc định", beats:[
-        {w:"opt", rec:OLD, cap:`Trường thêm sau là <b>optional</b> và có giá trị mặc định. Mã mới đọc bản ghi cũ thì điền mặc định. Không bao giờ dùng lại số thẻ đã xoá.`}]},
+        {ev:[[1, 1.5, "{tên, tuổi}", "accent", 0]], msg:[[1, 2, 0, 4, "2 trg", "accent", "", 1]], tg:[[0, 4.4, "ảnh = rỗng (mặc định) ✓", "green", 2]],
+         cap:`Trường thêm sau là <b>optional</b> và có giá trị mặc định. Mã mới đọc bản ghi cũ thì điền mặc định. Không bao giờ dùng lại số thẻ đã xoá.`}]},
       {fix:true, t:"Cách 3 · Avro: lược đồ ghi và lược đồ đọc", beats:[
-        {w:"avro", rec:OLD, cap:`Avro gửi kèm (hoặc tra theo mã) <b>lược đồ của người ghi</b>. Người đọc đối chiếu nó với lược đồ của mình theo <b>tên trường</b>: thiếu thì điền mặc định, thừa thì bỏ qua.`}]},
-    ],
-    draw(f, ph){
-      const w = f ? f.b.w : "", n = f ? f.n : 0;
-      const N = node("N", 0, 0, "Mới", {pal:"accent"}), D = node("D", 125, 0, "DB", {pal:"dark"}), O = node("O", 250, 0, "Cũ");
-      const nT = crown(N), dT = crown(D), oT = crown(O);
-      const rec = f ? (w === "ow" && ph === 0 ? "{tên, tuổi, ảnh}" : f.b.rec) : "{tên, tuổi}";
-      const out = [...LINK3, N, D, O, label("tN", 81, 81, ["Mã mới", "biết trường ảnh"]), label("tO", 331, 81, ["Mã cũ", "chưa biết ảnh"]),
-        label("tRec", 206, 81, [{text:"bản ghi", size:13, color:"--muted"}, {text:rec, size:13, color: rec === OLD && f && f.a.fail ? "--red" : "--ink-strong"}], {gap:17})];
-      if (!f) return out;
-      const m = (id, a, b, t, pal) => msg(id + n, a, b, t, pal, {w: t.length > 2 ? 34 : 22});
-      const fly = (id, a, b, t, pal) => ph === 0 ? m(id, a, mid(a, b, .5), t, pal) : ph === 1 ? m(id, a, b, t, pal) : gone(m(id, a, b, t, pal));
-      if (w === "nw"){ out.push(fly("w", nT, dT, "3 trg")); if (ph === 2) out.push(pill("p" + n, dT, "đã lưu ảnh", "dark")); }
-      if (w === "or"){ out.push(fly("r", dT, oT, "3 trg")); if (ph === 2) out.push(pill("p" + n, oT, f.b.keep ? "giữ byte lạ ✓" : "bỏ qua ảnh", f.b.keep ? "green" : "amber")); }
-      if (w === "ow"){ out.push(fly("w", oT, dT, "2 trg", "rose")); if (ph === 2) out.push(pill("p" + n, dT, "mất ảnh!", "red")); }
-      if (w === "keep"){ out.push(fly("w", oT, dT, "3 trg", "green")); if (ph === 2) out.push(pill("p" + n, dT, "ảnh còn nguyên ✓", "green")); }
-      if (w === "req" || w === "opt" || w === "avro"){
-        out.push(fly("r", dT, nT, "2 trg"));
-        if (ph === 0 && w === "avro") out.push(pill("q" + n, dT, "kèm lược đồ v1", "dark"));
-        if (ph === 2) out.push(pill("p" + n, nT, w === "req" ? "thiếu ảnh: lỗi giải mã" : w === "opt" ? "ảnh = rỗng (mặc định) ✓" : "khớp v1 với v2 theo tên ✓", w === "req" ? "red" : "green"));
-      }
-      return out;
-    },
-  });
+        {ev:[[1, 1.5, "{tên, tuổi} · lược đồ v1", "accent", 0]], msg:[[1, 2, 0, 4, "2 trg", "accent", "", 1]], tg:[[0, 4.4, "khớp v1 với v2 theo tên ✓", "green", 2]],
+         cap:`Avro gửi kèm (hoặc tra theo mã) <b>lược đồ của người ghi</b>. Người đọc đối chiếu nó với lược đồ của mình theo <b>tên trường</b>: thiếu thì điền mặc định, thừa thì bỏ qua.`}]},
+    ]});
 }
 
 /* =====================================================================
    2.5 gRPC: bốn kiểu lời gọi
    ===================================================================== */
 function sceneGRPC(){
-  const K = node("K", 0, 0, "Khách"), S = node("S", 250, 0, "Server", {pal:"dark", size:14});
-  const aT = crown(K), bT = crown(S);
-  const rq = (id, t) => msg(id, aT, mid(aT, bT, t), "rq");
-  const rs = (id, t) => msg(id, bT, mid(bT, aT, t), "rs", "green");
-  return story({
-    at: TITLE_AT, idleTitle:"Bốn kiểu lời gọi gRPC",
+  const rq = (t1, t2, p) => [0, t1, 1, t2, "rq", "accent", "", p], rs = (t1, t2, p) => [1, t1, 0, t2, "rs", "green", "", p];
+  return seq3({
+    lanes:[["Khách gRPC", "stub sinh từ .proto"], ["Server gRPC", "dịch vụ Log"]], T:10, X0:150, gap:110, Y0:96,
+    idleTitle:"Bốn kiểu lời gọi gRPC",
     idle:"gRPC định nghĩa dịch vụ trong file <b>.proto</b>, sinh stub cho khách và khung cho server. Khác RPC cổ điển ở chỗ có <b>luồng</b> (stream) hai chiều.",
     acts:[
-      {t:"Unary", beats:[{w:"unary", cap:`<b>Unary</b>: một yêu cầu, một phản hồi, như RPC thường. Ví dụ <code>Produce</code> ghi một bản ghi vào log.`}]},
-      {t:"Luồng từ server", beats:[{w:"ss", cap:`<b>Luồng từ server</b>: khách hỏi một lần, server đẩy về nhiều tin. <code>ConsumeStream</code> trả các bản ghi mới dần dần.`}]},
-      {t:"Luồng từ khách", beats:[{w:"cs", cap:`<b>Luồng từ khách</b>: khách gửi nhiều tin, server trả một phản hồi cuối, ví dụ tải lên theo khúc.`}]},
-      {t:"Luồng hai chiều", beats:[{w:"bi", cap:`<b>Hai chiều</b>: hai luồng độc lập trên một kết nối. <code>ProduceStream</code> gửi liên tục và nhận offset trả về cho từng bản ghi.`}]},
-    ],
-    draw(f, ph){
-      const w = f ? f.b.w : "", n = f ? f.n : 0;
-      const out = [LINK, K, S, label("tA", 81, 81, ["Khách gRPC", "stub sinh từ .proto"]), label("tB", 331, 81, ["Server gRPC", "hiện thực dịch vụ Log"])];
-      if (!f) return out;
-      const id = s => s + n;
-      if (w === "unary"){
-        if (ph === 0) out.push(rq(id("a"), .9));
-        if (ph === 1) out.push(gone(rq(id("a"), 1)), rs(id("b"), .9));
-        if (ph === 2) out.push(gone(rs(id("b"), 1)), pill(id("p"), aT, "1 hỏi, 1 đáp", "green"));
-      } else if (w === "ss"){
-        if (ph === 0) out.push(rq(id("a"), .9));
-        if (ph === 1) out.push(gone(rq(id("a"), 1)), rs(id("b1"), .4));
-        if (ph === 2) out.push(rs(id("b1"), .8), rs(id("b2"), .4), pill(id("p"), bT, "đẩy tiếp…", "dark"));
-      } else if (w === "cs"){
-        if (ph === 0) out.push(rq(id("a1"), .4));
-        if (ph === 1) out.push(rq(id("a1"), .8), rq(id("a2"), .4));
-        if (ph === 2) out.push(gone(rq(id("a1"), 1)), rq(id("a2"), .8), pill(id("p"), bT, "chờ hết luồng", "dark"));
-      } else if (w === "bi"){
-        if (ph === 0) out.push(rq(id("a1"), .35));
-        if (ph === 1) out.push(rq(id("a1"), .7), rs(id("b1"), .3));
-        if (ph === 2) out.push(gone(rq(id("a1"), 1)), rs(id("b1"), .65), rq(id("a2"), .3), pill(id("p"), aT, "gửi và nhận song song", "dark"));
-      }
-      return out;
-    },
-  });
+      {t:"Unary", beats:[{msg:[rq(1, 3, 0), rs(3.6, 5.6, 1)], tg:[[0, 6.4, "1 hỏi, 1 đáp", "green", 2]],
+        cap:`<b>Unary</b>: một yêu cầu, một phản hồi, như RPC thường. Ví dụ <code>Produce</code> ghi một bản ghi vào log.`}]},
+      {t:"Luồng từ server", beats:[{msg:[rq(1, 3, 0), rs(3.4, 5, 1), rs(5, 6.6, 2), rs(6.6, 8.2, 2)], tg:[[1, 7.4, "đẩy tiếp…", "dark", 2]],
+        cap:`<b>Luồng từ server</b>: khách hỏi một lần, server đẩy về nhiều tin. <code>ConsumeStream</code> trả các bản ghi mới dần dần.`}]},
+      {t:"Luồng từ khách", beats:[{msg:[rq(1, 2.6, 0), rq(2.6, 4.2, 1), rq(4.2, 5.8, 1), rs(6.6, 8.4, 2)], tg:[[1, 6.2, "chờ hết luồng", "dark", 1]],
+        cap:`<b>Luồng từ khách</b>: khách gửi nhiều tin, server trả một phản hồi cuối, ví dụ tải lên theo khúc.`}]},
+      {t:"Luồng hai chiều", beats:[{msg:[rq(1, 2.6, 0), rs(2, 3.6, 1), rq(3, 4.6, 1), rs(4.4, 6, 2), rq(5.2, 6.8, 2)], tg:[[0, 7.6, "gửi và nhận song song", "dark", 2]],
+        cap:`<b>Hai chiều</b>: hai luồng độc lập trên một kết nối. <code>ProduceStream</code> gửi liên tục và nhận offset trả về cho từng bản ghi.`}]},
+    ]});
 }
 function sceneGRPCFail(){
-  return story({
-    at: TITLE_AT, idleTitle:"Chuỗi ba dịch vụ", tick: 3000,
+  const call = (a, b, p) => [[0, 1, 1, 2.2, a, "accent", "", p], [1, 2.6, 2, 3.8, b, "accent", "", p + 1]];
+  return seq3({
+    lanes:[["Web", ""], ["Đơn", "dịch vụ"], ["Kho", "dịch vụ"]], T:10, X0:130, gap:80, tick: 3000,
+    idleTitle:"Chuỗi ba dịch vụ",
     idle:"Web gọi dịch vụ Đơn, Đơn gọi Kho. Kho bị treo (khoá chết, ổ đĩa chậm). Điều gì xảy ra ngược lên trên?",
     acts:[
       {fail:true, t:"Lỗi · gọi không có hạn chót", beats:[
-        {w:"hang", wait:1, cap:`Lời gọi gRPC <b>không đặt deadline</b>. Kho treo nên Đơn chờ, Web cũng chờ.`},
-        {w:"pile", wait:40, cap:`Người dùng bấm lại, yêu cầu mới tiếp tục chờ. Web giữ hàng chục lời gọi treo, hết luồng và bộ nhớ, rồi <b>chính Web ngừng phản hồi</b>.`}]},
+        {msg: call("?", "?", 0), span:[[2, 3.8, 10, "treo", "amber", 1], [0, 1, 10, "đang chờ: 1", "amber", 2]],
+         cap:`Lời gọi gRPC <b>không đặt deadline</b>. Kho treo nên Đơn chờ, Web cũng chờ.`},
+        {ev:[[0, 8, "đang chờ: 40", "red", 0]], tg:[[0, 5, "Web cũng treo", "red", 1], [2, 7, "vẫn treo", "amber", 1]],
+         cap:`Người dùng bấm lại, yêu cầu mới tiếp tục chờ. Web giữ hàng chục lời gọi treo, hết luồng và bộ nhớ, rồi <b>chính Web ngừng phản hồi</b>.`}]},
       {fix:true, t:"Cách 1 · hạn cho mỗi lời gọi", beats:[
-        {w:"hang", wait:1, dl:true, cap:`Web đặt <b>deadline 2 giây</b> cho lời gọi (context.WithTimeout trong Go).`},
-        {w:"cut", wait:0, cap:`Hết 2 giây, lời gọi trả lỗi <b>DEADLINE_EXCEEDED</b>. Web giải phóng tài nguyên và trả lỗi nhanh cho người dùng.`}]},
+        {tg:[[0, 1, "hạn 2 giây", "dark", 0]], msg: call("?", "?", 1), span:[[2, 3.8, 10, "treo", "amber", 2]],
+         cap:`Web đặt <b>deadline 2 giây</b> cho lời gọi (context.WithTimeout trong Go).`},
+        {vl:[[6, "hết 2 giây", "green", 0]], ev:[[0, 6, "DEADLINE_EXCEEDED", "green", 0]], tg:[[1, 7.6, "trả lỗi nhanh ✓", "green", 2]],
+         cap:`Hết 2 giây, lời gọi trả lỗi <b>DEADLINE_EXCEEDED</b>. Web giải phóng tài nguyên và trả lỗi nhanh cho người dùng.`}]},
       {fix:true, t:"Cách 2 · chuyền hạn xuống", beats:[
-        {w:"prop", wait:1, cap:`gRPC <b>gửi deadline theo lời gọi</b>: Đơn nhận hạn còn lại và chuyển tiếp cho Kho phần còn lại (1,2 giây).`},
-        {w:"stop", wait:0, cap:`Khi hạn hết, cả Kho và Đơn cùng <b>dừng việc</b> thay vì làm tiếp cho một người đã bỏ đi.`}]},
-      {fix:true, t:"Cách 3 · hạn mặc định", beats:[{w:"icpt", wait:0, cap:`Một <b>interceptor</b> phía khách gắn deadline mặc định cho mọi lời gọi chưa có. Không ai quên được nữa.`}]},
-    ],
-    draw(f, ph){
-      const w = f ? f.b.w : "", n = f ? f.n : 0;
-      const jam = w === "pile";
-      const A = node("A", 0, 0, "Web", {pal: jam ? "rose" : "cream", hl: jam ? "red" : null}), M = node("M", 125, 0, "Đơn"),
-            B = node("B", 250, 0, "Kho", {pal: ["hang", "pile", "prop"].includes(w) ? "amber" : "cream"});
-      const aT = crown(A), mT = crown(M), bT = crown(B);
-      const out = [...LINK3, A, M, B, label("tA", 81, 81, ["Web", f ? `đang chờ: ${f.b.wait}` : "đang chờ: 0"]), label("tB", 331, 81, ["Kho", ["hang", "pile", "prop"].includes(w) ? "đang treo" : "bình thường"])];
-      if (!f) return out;
-      const m = (id, a, b, t, pal) => msg(id + n, a, b, t, pal, {w: t.length > 2 ? 32 : 18});
-      if (w === "hang" || w === "prop"){
-        const t1 = w === "prop" ? "2s" : "?", t2 = w === "prop" ? "1,2s" : "?";
-        if (ph === 0) out.push(m("a", aT, mT, t1));
-        if (ph >= 1) out.push(gone(m("a", aT, mT, t1)), m("b", mT, bT, t2));
-        if (ph === 2) out.push(pill("pb" + n, bT, w === "prop" ? "còn 1,2 giây" : "treo", "amber"));
-        if (ph === 0 && f.b.dl) out.push(pill("pa" + n, aT, "hạn 2 giây", "dark"));
-      } else if (w === "pile"){
-        out.push(pill("pa" + n, aT, "Web cũng treo", "red"), pill("pb" + n, bT, "vẫn treo", "amber"));
-      } else if (w === "cut"){
-        if (ph >= 0) out.push(pill("pa" + n, aT, "DEADLINE_EXCEEDED", ph === 0 ? "amber" : "green"));
-        if (ph === 2) out.push(pill("pm" + n, mT, "trả lỗi nhanh ✓", "green", 60));
-      } else if (w === "stop"){
-        if (ph >= 0) out.push(pill("pb" + n, bT, "hết hạn: dừng việc ✓", "green"));
-        if (ph >= 1) out.push(pill("pm" + n, mT, "dừng theo ✓", "green", 60));
-      } else if (w === "icpt"){
-        if (ph === 0) out.push(pill("pa" + n, aT, "mặc định 2 giây", "dark"));
-        if (ph >= 1) out.push(m("a", aT, mT, "2s"));
-        if (ph === 2) out.push(pill("pm" + n, mT, "mọi lời gọi có hạn ✓", "green", 60));
-      }
-      return out;
-    },
-  });
+        {msg: call("2s", "1,2s", 0), span:[[2, 3.8, 6, "treo", "amber", 1]], tg:[[2, 4.6, "còn 1,2 giây", "amber", 2]],
+         cap:`gRPC <b>gửi deadline theo lời gọi</b>: Đơn nhận hạn còn lại và chuyển tiếp cho Kho phần còn lại (1,2 giây).`},
+        {vl:[[6, "hết hạn", "green", 0]], ev:[[2, 6, "dừng việc ✓", "green", 0], [1, 6, "dừng theo ✓", "green", 1]],
+         cap:`Khi hạn hết, cả Kho và Đơn cùng <b>dừng việc</b> thay vì làm tiếp cho một người đã bỏ đi.`}]},
+      {fix:true, t:"Cách 3 · hạn mặc định", beats:[
+        {tg:[[0, 1, "mặc định 2 giây", "dark", 0]], msg:[[0, 1, 1, 2.4, "2s", "accent", "", 1]], ev:[[1, 2.4, "mọi lời gọi có hạn ✓", "green", 2]],
+         cap:`Một <b>interceptor</b> phía khách gắn deadline mặc định cho mọi lời gọi chưa có. Không ai quên được nữa.`}]},
+    ]});
 }
 
 /* =====================================================================
@@ -631,145 +433,91 @@ function sceneMQ(){
   });
 }
 function sceneMQFail(){
-  return story({
-    at: W(150, -95), idleTitle:"Ba lỗi kinh điển của hàng đợi", tick: 3000,
+  const Q = sub => [["Hàng đợi", sub], ["Nhận 1", ""], ["Nhận 2", ""]];
+  const give = (lane, t1, t2, txt, p = 0) => [0, t1, lane, t2, txt, "accent", "", p];
+  const crash = (did, cap, extra = {}) => ({msg:[give(1, 1, 2.6, "7")], ev:[[1, 2.6, did, "amber", 1], [1, 5, "sập, chưa ack", "red", 2, false]], span:[[1, 5, 10, "", "muted", 2]], ...extra, cap});
+  const redo = (txt, tone, cap) => ({msg:[give(2, 6, 7.4, "7"), [2, 8, 0, 9.4, "ack", "green", "", 2]], ev:[[2, 7.4, txt, tone, 1]], cap});
+  return seq3({
+    lanes: Q("broker"), T:10, X0:130, gap:80, tick: 3000,
+    idleTitle:"Ba lỗi kinh điển của hàng đợi",
     idle:"Hàng đợi giúp hai bên không cần chạy cùng lúc, nhưng nó không tự đảm bảo tin <b>không mất</b>, <b>không trùng</b> và <b>đúng thứ tự</b>.",
     acts:[
       {fail:true, t:"Lỗi 1 · xác nhận sớm rồi sập", beats:[
-        {w:"early", cap:`Broker xoá tin ngay khi <b>giao</b> cho N1 (tự xác nhận). N1 sập giữa lúc xử lý.`},
-        {w:"lost", cap:`Tin 7 <b>mất hẳn</b>: broker đã xoá, N1 chưa làm xong.`}]},
-      {fix:true, t:"Cách 1 · xác nhận sau khi xử lý", beats:[
-        {w:"late", cap:`Broker giữ tin tới khi nhận <b>ack</b>. N1 sập trước khi ack…`},
-        {w:"redeliver", cap:`…nên broker <b>giao lại</b> tin 7 cho N2. Không mất tin. Đổi lại: một tin có thể tới hai lần.`}]},
-      {fail:true, t:"Lỗi 2 · giao lại sinh trùng", beats:[
-        {w:"didNoAck", cap:`N1 đã trừ kho cho tin 7, nhưng sập trước khi ack.`},
-        {w:"dup", cap:`Broker giao lại cho N2, N2 <b>trừ kho lần nữa</b>. Giao ít nhất một lần thì phải chịu trùng.`}]},
-      {fix:true, t:"Cách 2 · bên nhận idempotent", beats:[
-        {w:"didNoAck", table:true, cap:`N1 xử lý tin 7 và ghi mã tin vào bảng <b>"đã xử lý"</b> trong cùng giao dịch với việc trừ kho.`},
-        {w:"skip", table:true, cap:`Tin 7 tới lần hai: N2 tra bảng thấy đã có, <b>bỏ qua</b>. Microservices Patterns gọi đây là theo dõi tin để loại trùng.`}]},
-      {fail:true, t:"Lỗi 3 · hai người nhận làm lệch thứ tự", beats:[
-        {w:"order", cap:`"Tạo đơn #9" tới N1 (đang chậm), "huỷ đơn #9" tới N2 (rảnh). N2 xử lý <b>huỷ trước khi đơn tồn tại</b>.`}]},
-      {fix:true, t:"Cách 3 · chia theo khoá", beats:[
-        {w:"shard", cap:`Chia kênh theo <b>khoá</b> (mã đơn): mọi tin của đơn #9 vào cùng một phân đoạn và tới cùng một người nhận, nên giữ thứ tự. Kafka làm vậy bằng partition.`}]},
-    ],
-    draw(f, ph){
-      const w = f ? f.b.w : "", n = f ? f.n : 0;
-      const d1 = ["early", "lost", "late", "redeliver", "didNoAck", "dup", "skip"].includes(w) && (ph === 2 || ["lost", "redeliver", "dup", "skip"].includes(w));
-      const held = ["late", "didNoAck"].includes(w) || (w === "redeliver" && ph < 2) || (["dup", "skip"].includes(w) && ph < 2);
-      const tbl = f && f.b.table ? (w === "didNoAck" && ph < 1 ? "đã xử lý: (trống)" : "đã xử lý: 7") : "";
-      const L = mqBase(f, ph, {d1, qText: held ? "1 tin" : "Q", qSub: held ? "chờ ack" : w === "early" && ph >= 1 ? "đã xoá tin 7" : "",
-        p1: w === "order" ? "amber" : "", s1: w === "order" ? "đang chậm" : tbl, s2: tbl && w === "skip" ? tbl : "", p2: w === "dup" && ph === 2 ? "rose" : ""});
-      const {T, out} = L;
-      if (!f) return out;
-      const m = (id, a, b, t, pal) => msg(id + n, a, b, t, pal, {w: t.length > 2 ? 34 : 18});
-      if (w === "early" || w === "late" || w === "didNoAck"){
-        if (ph === 0) out.push(m("a", T.Q, T.C1, "7"));
-        if (ph === 1) out.push(gone(m("a", T.Q, T.C1, "7")), pill("p" + n, T.C1, w === "didNoAck" ? "đã trừ kho" : "đang xử lý", "amber", 30));
-        if (ph === 2) out.push(pill("p" + n, T.C1, "sập, chưa ack", "red", 30));
-      } else if (w === "lost"){
-        out.push(pill("p" + n, T.Q, "tin 7 mất", "red", 30));
-      } else if (w === "redeliver" || w === "dup" || w === "skip"){
-        if (ph === 0) out.push(m("a", T.Q, T.C2, "7"));
-        if (ph === 1) out.push(gone(m("a", T.Q, T.C2, "7")), pill("p" + n, T.C2, w === "skip" ? "7 đã xử lý: bỏ qua ✓" : w === "dup" ? "trừ kho lần 2!" : "xử lý tin 7", w === "skip" ? "green" : w === "dup" ? "red" : "amber", 30));
-        if (ph === 2) out.push(m("k", T.C2, T.Q, "ack", "green"), pill("p" + n, T.C2, w === "dup" ? "trừ kho lần 2!" : w === "skip" ? "7 đã xử lý: bỏ qua ✓" : "xong, gửi ack ✓", w === "dup" ? "red" : "green", 30));
-      } else if (w === "order"){
-        if (ph === 0) out.push(m("a", T.Q, T.C1, "tạo"));
-        if (ph >= 1) out.push(m("b", T.Q, T.C2, "huỷ"));
-        if (ph === 2) out.push(pill("p" + n, T.C2, "huỷ đơn chưa có!", "red", 30));
-      } else if (w === "shard"){
-        if (ph === 0) out.push(m("a", T.Q, T.C1, "tạo"));
-        if (ph === 1) out.push(gone(m("a", T.Q, T.C1, "tạo")), m("b", T.Q, T.C1, "huỷ"));
-        if (ph === 2) out.push(gone(m("b", T.Q, T.C1, "huỷ")), pill("p" + n, T.C1, "#9 luôn vào N1 ✓", "green", 30));
-      }
-      return out;
-    },
-  });
+        crash("đang xử lý", `Broker xoá tin ngay khi <b>giao</b> cho N1 (tự xác nhận). N1 sập giữa lúc xử lý.`, {tg:[[0, 3, "đã xoá tin 7", "amber", 1]]}),
+        {tg:[[0, 6.5, "tin 7 mất", "red", 1]], cap:`Tin 7 <b>mất hẳn</b>: broker đã xoá, N1 chưa làm xong.`}]},
+      {fix:true, t:"Cách 1 · xác nhận sau khi xử lý", lanes: Q("giữ tin tới khi có ack"), beats:[
+        crash("đang xử lý", `Broker giữ tin tới khi nhận <b>ack</b>. N1 sập trước khi ack…`, {span:[[0, 1, 9.4, "chờ ack", "amber", 0], [1, 5, 10, "", "muted", 2]]}),
+        redo("xử lý tin 7", "amber", `…nên broker <b>giao lại</b> tin 7 cho N2. Không mất tin. Đổi lại: một tin có thể tới hai lần.`)]},
+      {fail:true, t:"Lỗi 2 · giao lại sinh trùng", lanes: Q("giữ tin tới khi có ack"), beats:[
+        crash("đã trừ kho", `N1 đã trừ kho cho tin 7, nhưng sập trước khi ack.`),
+        redo("trừ kho lần 2!", "red", `Broker giao lại cho N2, N2 <b>trừ kho lần nữa</b>. Giao ít nhất một lần thì phải chịu trùng.`)]},
+      {fix:true, t:"Cách 2 · bên nhận idempotent", lanes:[["Hàng đợi", "giữ tin tới khi có ack"], ["Nhận 1", "bảng đã xử lý"], ["Nhận 2", "bảng đã xử lý"]], beats:[
+        crash("trừ kho + ghi 7", `N1 xử lý tin 7 và ghi mã tin vào bảng <b>"đã xử lý"</b> trong cùng giao dịch với việc trừ kho.`),
+        redo("7 đã xử lý: bỏ qua ✓", "green", `Tin 7 tới lần hai: N2 tra bảng thấy đã có, <b>bỏ qua</b>. Microservices Patterns gọi đây là theo dõi tin để loại trùng.`)]},
+      {fail:true, t:"Lỗi 3 · hai người nhận làm lệch thứ tự", lanes:[["Hàng đợi", "broker"], ["Nhận 1", "đang chậm"], ["Nhận 2", "rảnh"]], beats:[
+        {msg:[give(1, 1, 2.6, "tạo", 0), give(2, 2, 3.4, "huỷ", 1)], span:[[1, 2.6, 8, "chậm", "amber", 1]], ev:[[2, 3.4, "huỷ đơn chưa có!", "red", 2], [1, 8, "tạo đơn #9", "accent", 2]],
+         cap:`"Tạo đơn #9" tới N1 (đang chậm), "huỷ đơn #9" tới N2 (rảnh). N2 xử lý <b>huỷ trước khi đơn tồn tại</b>.`}]},
+      {fix:true, t:"Cách 3 · chia theo khoá", lanes:[["Hàng đợi", "chia theo mã đơn"], ["Nhận 1", "phân đoạn của #9"], ["Nhận 2", ""]], beats:[
+        {msg:[give(1, 1, 2.6, "tạo", 0), give(1, 3.4, 5, "huỷ", 1)], ev:[[1, 2.6, "tạo", "accent", 1], [1, 5, "huỷ", "accent", 2]], tg:[[1, 7, "#9 luôn vào N1 ✓", "green", 2]],
+         cap:`Chia kênh theo <b>khoá</b> (mã đơn): mọi tin của đơn #9 vào cùng một phân đoạn và tới cùng một người nhận, nên giữ thứ tự. Kafka làm vậy bằng partition.`}]},
+    ]});
 }
 
 /* =====================================================================
    2.8 Timeout, retry, backoff, circuit breaker
    ===================================================================== */
 function sceneTimeout(){
+  const lg = v => Math.log10(v);
   const MODES = [
     {t:"Hạn ngắn: Δ = 50 ms", d:50, lat:[30, 80, 40, 120], dead:false},
     {t:"Hạn dài: Δ = 5 giây", d:5000, lat:[30, 80, 0], dead:true},
     {t:"Hạn theo đo đạc: Δ = 200 ms", d:200, lat:[30, 120, 0], dead:true},
   ];
-  return story({
-    at: TITLE_AT, idleTitle:"Chọn timeout bao nhiêu?", phases:3, seg:700, tick:2800,
+  const dTxt = d => d >= 1000 ? d/1000 + " giây" : d + " ms";
+  return chart3({
+    x:[0, 5], y:[1, 4], X1:640, xl:"lần gửi →", yl:"↑ độ trễ (ms, thang log)",
+    xt:[[1, "lần 1"], [2, "lần 2"], [3, "lần 3"], [4, "lần 4"]], yt:[[1, "10"], [2, "100"], [3, "1000"], [lg(5000), "5000"]],
+    phases:3, seg:700, tick:2800,
+    idleTitle:"Chọn timeout bao nhiêu?",
     idle:"A gửi yêu cầu cho B và chờ trong <b>Δ</b>. Δ ngắn thì nghi oan, Δ dài thì phát hiện chậm. Không có giá trị \"đúng\" cho mọi lúc.",
-    acts: MODES.map(md => ({t:md.t, beats: md.lat.map((l, i) => ({l, d:md.d, dead: md.dead && l === 0,
-      sub: l === 0 ? "B đã chết thật" : `lần ${i + 1}: trễ ${l} ms`,
-      cap: l === 0 ? (md.d > 1000 ? `B chết thật. Với Δ = 5 giây, A phải chờ <b>5 giây</b> mới biết, mọi yêu cầu trong lúc đó đều treo.` : `B chết thật. Với Δ đặt theo phân phối đo được (p99 khoảng 130 ms cộng biên), A biết sau <b>200 ms</b>.`)
-        : l > md.d ? `Trễ ${l} ms vượt Δ = ${md.d} ms: A tưởng B chết trong khi B chỉ chậm. Nghi oan dẫn tới gửi lại và chuyển việc không cần thiết.`
-        : md.d > 1000 ? `Trễ ${l} ms, thoải mái dưới Δ. Hạn dài không bao giờ nghi oan…` : md.d === 200 ? `Δ chọn từ độ trễ <b>đo được</b>: phần lớn dưới 130 ms nên Δ = 200 ms hiếm khi nghi oan. Hệ thống có thể tự đo và chỉnh liên tục.` : `Trễ ${l} ms, kịp Δ.`}))})),
-    draw(f, ph){
-      const b = f ? f.b : null, n = f ? f.n : 0;
-      const A = node("A", 0, 0, "A"), B = node("B", 250, 0, b && b.dead ? "chết" : "B", {pal: b && b.dead ? "dark" : "cream"});
-      const aT = crown(A), bT = crown(B);
-      const out = [LINK, A, B, label("tA", 81, 81, ["Nút A", b ? `timeout Δ = ${b.d >= 1000 ? b.d/1000 + " giây" : b.d + " ms"}` : "timeout Δ = ?"]), label("tB", 331, 81, ["Nút B", b && b.dead ? "đã chết" : "còn sống"])];
-      if (!b) return out;
-      const late = !b.dead && b.l > b.d, frac = b.dead ? .5 : Math.min(1, b.d / b.l);
-      if (b.dead){
-        if (ph === 0) out.push(msg("q" + n, aT, mid(aT, bT, .5), "?"));
-        if (ph === 1) out.push(msg("q" + n, aT, bT, "?", "rose"), pill("pa" + n, aT, b.d > 1000 ? "chờ… chờ…" : "chờ…", "amber", 30));
-        if (ph === 2) out.push(gone(msg("q" + n, aT, bT, "?", "rose")), pill("pa" + n, aT, b.d > 1000 ? "5 giây mới biết B chết" : "200 ms: B chết ✓", b.d > 1000 ? "red" : "green", 30));
-      } else {
-        if (ph === 0) out.push(msg("q" + n, aT, mid(aT, bT, .9), "?"));
-        if (ph === 1) out.push(gone(msg("q" + n, aT, bT, "?")), msg("r" + n, bT, mid(bT, aT, late ? frac * .9 : .9), "✓", "green"));
-        if (ph === 2){
-          out.push(msg("r" + n, bT, aT, "✓", late ? "rose" : "green"));
-          out.push(pill("pa" + n, aT, late ? `quá ${b.d} ms: nghi oan` : "kịp hạn ✓", late ? "red" : "green", 30));
-        }
-      }
-      return out;
-    },
+    acts: MODES.map(md => ({t:md.t, hl0:{d:[lg(md.d), "Δ = " + dTxt(md.d), "red"]}, beats: md.lat.map((l, i) => {
+      const late = l > md.d, bar = {};
+      bar["b" + i] = l === 0 ? [i + 1, lg(md.d), md.d > 1000 ? "red" : "green", md.d > 1000 ? "chết: 5 giây mới biết" : "chết: biết sau 200 ms", 30]
+                             : [i + 1, lg(l), late ? "red" : "green", late ? `${l} ms: nghi oan` : `${l} ms ✓`, 30];
+      return {bar, sub: l === 0 ? "B đã chết thật" : `lần ${i + 1}: trễ ${l} ms`,
+        cap: l === 0 ? (md.d > 1000 ? `B chết thật. Với Δ = 5 giây, A phải chờ <b>5 giây</b> mới biết, mọi yêu cầu trong lúc đó đều treo.` : `B chết thật. Với Δ đặt theo phân phối đo được (p99 khoảng 130 ms cộng biên), A biết sau <b>200 ms</b>.`)
+          : l > md.d ? `Trễ ${l} ms vượt Δ = ${md.d} ms: A tưởng B chết trong khi B chỉ chậm. Nghi oan dẫn tới gửi lại và chuyển việc không cần thiết.`
+          : md.d > 1000 ? `Trễ ${l} ms, thoải mái dưới Δ. Hạn dài không bao giờ nghi oan…` : md.d === 200 ? `Δ chọn từ độ trễ <b>đo được</b>: phần lớn dưới 130 ms nên Δ = 200 ms hiếm khi nghi oan. Hệ thống có thể tự đo và chỉnh liên tục.` : `Trễ ${l} ms, kịp Δ.`}; })})),
   });
 }
 function sceneRetry(){
-  const S0 = [-10, 110], KS = [[130, -110], [208, -32], [286, 46], [364, 124]], CAP = 4;
-  const sideAt = ([x, y]) => W((x - y)*C + 54, (x + y)/2 + 14);
-  return story({
-    at: W(-48, -30), anchor:"middle", idleTitle:"Bốn khách, một server", tick: 3000,
+  const CAP = 4;
+  const status = b => b.down ? "server sập" : b.load > CAP ? `quá tải ${b.load}/${CAP}` : b.probe ? "thử: ok ✓" : b.load === 0 ? "đang hồi phục" : b.load === CAP ? "sát giới hạn" : "tải nhẹ ✓";
+  const tone = b => b.down || b.load > CAP ? "red" : b.load === CAP ? "amber" : "green";
+  const ACTS = [
+    {fail:true, t:"Lỗi · bão thử lại", beats:[
+      {load:4, st:"hết giờ", cap:`Server chậm, cả 4 khách hết giờ cùng lúc.`},
+      {load:8, st:"thử lại ngay", cap:`Cả 4 <b>thử lại ngay</b>. Yêu cầu cũ vẫn đang chạy, nên tải thành 8: server <b>quá tải</b>.`},
+      {load:12, st:"thử lại nữa", down:true, cap:`Lại hết giờ, lại thử lại: tải 12 và server <b>sập</b>. Lỗi nhỏ thành sự cố lớn, và lan sang dịch vụ khác (lỗi dây chuyền).`}]},
+    {fix:true, t:"Cách 1 · lùi theo cấp số nhân", beats:[
+      {load:4, st:"đợi 1 s", cap:`Sau mỗi lần thất bại, khách chờ <b>gấp đôi</b>: 1, 2, 4, 8 giây. Tổng số lần thử giảm hẳn.`},
+      {load:4, st:"đợi 2 s", cap:`Nhưng các khách vẫn thử lại <b>cùng nhịp</b>, nên vẫn dồn vào cùng một thời điểm.`}]},
+    {fix:true, t:"Cách 2 · thêm jitter", beats:[
+      {load:1, st:"đợi 1–2 s", cap:`Cộng một khoảng <b>ngẫu nhiên</b> (jitter) vào thời gian chờ. Các lần thử lại rải ra…`},
+      {load:2, st:"đợi ngẫu nhiên", cap:`…nên tải tại mỗi lúc nhỏ và đều. Server có thời gian hồi phục. Database Internals khuyên kết hợp backoff với jitter.`}]},
+    {fix:true, t:"Cách 3 · circuit breaker", beats:[
+      {load:4, st:"lỗi 3/3: ngắt", cap:`Mỗi khách đếm lỗi. Lỗi liên tiếp vượt ngưỡng thì <b>ngắt mạch</b>.`},
+      {load:0, st:"mạch mở", cap:`Mạch <b>mở</b>: khách báo lỗi ngay, không gửi gì. Server được nghỉ để hồi phục.`},
+      {load:1, st:"mạch nửa mở", probe:true, cap:`Hết thời gian chờ, mạch <b>nửa mở</b>: cho một yêu cầu thử đi qua. Thành công thì đóng mạch lại.`}]},
+  ];
+  return chart3({
+    x:[0, 4], y:[0, 13], X1:560, xl:"nhịp →", yl:"↑ tải của server", xt:[[1, "1"], [2, "2"], [3, "3"]], yt:[[0, "0"], [4, "4"], [8, "8"], [12, "12"]],
+    tick: 3000,
+    idleTitle:"Bốn khách, một server",
     idle:"Server phục vụ được <b>4</b> yêu cầu cùng lúc. Server chậm một chút thì chuyện gì xảy ra khi mọi khách cùng thử lại?",
-    acts:[
-      {fail:true, t:"Lỗi · bão thử lại", beats:[
-        {load:4, send:[1,1,1,1], st:"hết giờ", cap:`Server chậm, cả 4 khách hết giờ cùng lúc.`},
-        {load:8, send:[1,1,1,1], st:"thử lại ngay", hot:true, cap:`Cả 4 <b>thử lại ngay</b>. Yêu cầu cũ vẫn đang chạy, nên tải thành 8: server <b>quá tải</b>.`},
-        {load:12, send:[1,1,1,1], st:"thử lại nữa", down:true, cap:`Lại hết giờ, lại thử lại: tải 12 và server <b>sập</b>. Lỗi nhỏ thành sự cố lớn, và lan sang dịch vụ khác (lỗi dây chuyền).`}]},
-      {fix:true, t:"Cách 1 · lùi theo cấp số nhân", beats:[
-        {load:4, send:[1,1,1,1], st:"đợi 1 s", cap:`Sau mỗi lần thất bại, khách chờ <b>gấp đôi</b>: 1, 2, 4, 8 giây. Tổng số lần thử giảm hẳn.`},
-        {load:4, send:[1,1,1,1], st:"đợi 2 s", cap:`Nhưng các khách vẫn thử lại <b>cùng nhịp</b>, nên vẫn dồn vào cùng một thời điểm.`}]},
-      {fix:true, t:"Cách 2 · thêm jitter", beats:[
-        {load:1, send:[0,1,0,0], st:"đợi 1–2 s", cap:`Cộng một khoảng <b>ngẫu nhiên</b> (jitter) vào thời gian chờ. Các lần thử lại rải ra…`},
-        {load:2, send:[1,0,0,1], st:"đợi ngẫu nhiên", cap:`…nên tải tại mỗi lúc nhỏ và đều. Server có thời gian hồi phục. Database Internals khuyên kết hợp backoff với jitter.`}]},
-      {fix:true, t:"Cách 3 · circuit breaker", beats:[
-        {load:4, send:[1,1,1,1], st:"lỗi 3/3: ngắt", cap:`Mỗi khách đếm lỗi. Lỗi liên tiếp vượt ngưỡng thì <b>ngắt mạch</b>.`},
-        {load:0, send:[0,0,0,0], st:"mạch mở", cap:`Mạch <b>mở</b>: khách báo lỗi ngay, không gửi gì. Server được nghỉ để hồi phục.`},
-        {load:1, send:[1,0,0,0], st:"mạch nửa mở", probe:true, cap:`Hết thời gian chờ, mạch <b>nửa mở</b>: cho một yêu cầu thử đi qua. Thành công thì đóng mạch lại.`}]},
-    ],
-    draw(f, ph){
-      const b = f ? f.b : null, n = f ? f.n : 0;
-      const ld = b ? b.load : 0, over = ld > CAP;
-      const S = node("S", ...S0, b && b.down && ph >= 1 ? "sập" : "Server", {pal: b && b.down && ph >= 1 ? "dark" : over ? "rose" : ld === CAP ? "amber" : "cream", hl: over ? "red" : null, size:14});
-      const sT = crown(S);
-      const out = [S, label("tS", -10 + 81, 110 + 81, ["Server", `tải ${ld} / sức chứa ${CAP}`])];
-      KS.forEach(([x, y], i) => {
-        const K = node("k" + i, x, y, "K" + (i + 1));
-        out.push(K, label("lk" + i, ...sideAt([x, y]), [{text: b ? b.st : "chờ", size:13, weight:700, color: b && f.a.fail ? "--red" : b && f.a.fix ? "--green" : "--muted"}], {anchor:"start", valign:""}));
-        if (!b || !b.send[i]) return;
-        const t = crown(K);
-        if (ph === 0) out.push(msg(`q${n}_${i}`, t, mid(t, sT, .5), "?"));
-        if (ph === 1) out.push(msg(`q${n}_${i}`, t, sT, "?"));
-        if (ph === 2) out.push(gone(msg(`q${n}_${i}`, t, sT, "?")));
-      });
-      if (b && ph === 2){
-        const ok = !over && !b.hot && ld < CAP || b.probe;
-        out.push(pill("ps" + n, [sT[0] + 30, sT[1] - 30, sT[2]], b.down ? "server sập" : over ? `quá tải ${ld}/${CAP}` : b.probe ? "yêu cầu thử: ok ✓" : ld === 0 ? "đang hồi phục" : ld === CAP ? "chậm, sát giới hạn" : "tải nhẹ ✓",
-          b.down || over ? "red" : ld === CAP ? "amber" : "green", 30));
-      }
-      return out;
-    },
+    acts: ACTS.map(a => ({...a, hl0:{cap:[CAP, "sức chứa 4", "amber"]}, beats: a.beats.map((b, i) => {
+      const bar = {}; bar["b" + i] = [i + 1, b.load, tone(b), status(b), 34];
+      return {bar, sub: "khách: " + b.st, cap: b.cap}; })})),
   });
 }
 

@@ -49,14 +49,18 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Sơ đồ thời gian luôn có trục có mũi tên và nhãn "thời gian →". Làn đầu tiên nằm trên cùng màn hình (sàn dùng Z = −Y).
 - Thanh camera: "Góc chuẩn", "Từ trên", "Tự xoay". Tự xoay **tắt mặc định**. Kéo để xoay; đổi bước thì về góc chuẩn.
 - Khung nhìn tính theo **từng góc nhìn** trên mọi nhịp của cảnh (`fitCam`), để cảnh không lệch hay thừa chỗ trống.
-- Nhãn: nhãn cố định đặt trước; nhãn tự do (viên nhãn, chữ trên mũi tên, chữ giữa trên sàn) tìm chỗ ít chồng nhất, nhãn thường dời tối đa 34 px. Nhãn dưới khối bám mép dưới của khối (`under`). Khung hẹp hơn 480 px: chữ thu theo `TS`, nhãn nhiều dòng gộp một dòng.
+- Nhãn: nhãn cố định đặt trước; nhãn tự do (viên nhãn, chữ trên mũi tên, chữ giữa trên sàn) tìm chỗ ít chồng nhất, nhãn thường dời tối đa 34 px. Nhãn dưới khối bám mép dưới của khối (`under`). Chữ thu theo `TS` nhưng không dưới 0,92 (khoảng 12 px trên điện thoại). Khung hẹp hơn 480 px: nhãn nhiều dòng gộp một dòng.
+- Khung gần vuông hay dọc (điện thoại, vùng vẽ cao hơn 0,6 lần bề rộng): `stretchOf` giãn **khoảng cách** giữa các vật theo chiều sâu sàn (tối đa 2,7 lần) hoặc chiều cao tường biểu đồ (tối đa 1,8 lần), không giãn hình dạng vật. Nhờ vậy cảnh dùng phần cao còn trống và các làn, hàng, nút cách nhau xa hơn.
+- Chọn kiểu cảnh theo nội dung: diễn biến giữa nhiều nút theo thời gian thì dùng sơ đồ thời gian; so sánh con số thì biểu đồ; trạng thái nhiều ô thì bảng; quan hệ giữa các nút thì đồ thị. Chỉ giữ cảnh khối khi bản thân khối là ý chính (Chương 1: 1.1, 1.6).
+- Chấm gói tin (`pk`) xuất phát cùng một nút trong cùng pha thì để chữ trống, chỉ ghi chữ trên chiều trả về; nếu không, các nhãn chồng nhau ngay ở nút gửi.
 
 ### Kiểm cảnh 3D (bắt buộc khi đổi `pt-3d.js`, `pt-core.js`, `pt-ui.js` hay cảnh của một chương)
 
 1. `node phan-tan/qa/smoke3.js phan-tan pt-core.js pt-3d.js chNN.js pt-ui.js`: chạy từng bước với DOM giả, bấm thanh camera, kéo xoay. Phải báo "chạy hết, không lỗi".
 2. `VIEWS=800x560,535x520,380x440 node phan-tan/qa/qa3.js <thư mục có pt-core.js, pt-3d.js, pt.css, chNN.js> chNN.js <thư mục svg>`: báo chồng nhãn (L1), nhãn trôi xa (L2), nhãn đè chú thích hay thanh camera (L3), vật ra ngoài khung (V1/V2). `ROT=1` kiểm thêm góc xoay và góc từ trên.
-3. Ghép ảnh một khung mỗi bước và nhìn bằng mắt. Lỗi còn lại chấp nhận được: chữ số trục biểu đồ sát nhau, nhãn sát nhau ở khung điện thoại.
-4. **Chưa kiểm trong trình duyệt thật** (kéo xoay, nút camera, tốc độ khung hình). Khi có trình duyệt, kiểm lại ở pane, 1280×800 và điện thoại.
+3. Kiểm thêm `VIEWS=360x520,390x520` cho điện thoại. Số liệu 2026-12-18 (chữ 0,92, có giãn khung dọc): 800x560 Ch1 11, Ch2 12, Ch3 58; 360x520 Ch1 320, Ch2 312, Ch3 206 (trước đó với chữ 0,8: 247, 291, 236). Phần lớn còn lại là số trên cột và vạch trục biểu đồ ở khung hẹp.
+4. Ghép ảnh một khung mỗi bước và nhìn bằng mắt. Lỗi còn lại chấp nhận được: chữ số trục biểu đồ sát nhau, nhãn sát nhau ở khung điện thoại.
+5. **Chưa kiểm trong trình duyệt thật** (kéo xoay, nút camera, tốc độ khung hình). Khi có trình duyệt, kiểm lại ở pane, 1280×800 và điện thoại.
 
 ## Quy tắc
 

@@ -72,180 +72,104 @@ function sceneWhat(){
    1.2 Ngụy biện và lỗi từng phần: A không phân biệt được sáu chuyện
    ===================================================================== */
 function scenePartial(){
-  const A = node("A", 0, 0, "A"), B = node("B", 250, 0, "B");
-  const link = pad("link", 58, 6, 180, 34, {h:5});
+  const L = n => [["Nút A", "người gọi"], ["Nút B", `đã xử lý: ${n}`]];
+  const rq = (kind = "") => [0, 1, 1, 3.2, "?", kind ? "red" : "accent", kind, 0];
+  const tout = [0, 8, "hết giờ: vì sao?", "red", 2], vl = [[8, "", "red", 2]];
   const CASES = [
-    {k:"ok",    t:"Bình thường", cap:"Yêu cầu tới B, B xử lý, phản hồi về A. Mạng trông giống một lời gọi hàm, nhưng chỉ khi mọi thứ trơn tru."},
-    {k:"lostRq",t:"Mất yêu cầu", cap:"Yêu cầu rơi giữa đường (cáp, switch, hàng đợi đầy). B không hề biết. A chỉ thấy <b>hết giờ</b>."},
-    {k:"crash", t:"B sập", cap:"B đã sập. Yêu cầu tới nơi nhưng không ai xử lý. Từ phía A: vẫn chỉ là <b>hết giờ</b>."},
-    {k:"lostRp",t:"Mất phản hồi", cap:"B <b>đã xử lý</b> (bộ đếm tăng) nhưng phản hồi rơi mất. A thấy hết giờ. Nếu A gửi lại, B có thể làm <b>hai lần</b>."},
-    {k:"slow",  t:"B quá tải", cap:"B còn sống nhưng đang nghẽn (GC, hàng đợi dài). Phản hồi tới <b>sau</b> khi A đã bỏ cuộc."},
-    {k:"part",  t:"Đứt mạng", cap:"Đường nối bị cắt (phân vùng). Cả A lẫn B vẫn chạy. A lại chỉ thấy <b>hết giờ</b>."},
+    {t:"Bình thường", n:1, b:{msg:[rq(), [1, 3.8, 0, 6, "✓", "green", "", 1]], ev:[[1, 3.5, "xử lý", "amber", 1], [0, 6, "nhận được ✓", "green", 2]]},
+     cap:"Yêu cầu tới B, B xử lý, phản hồi về A. Mạng trông giống một lời gọi hàm, nhưng chỉ khi mọi thứ trơn tru."},
+    {t:"Mất yêu cầu", n:1, b:{msg:[rq("lost")], tg:[[1, 2.2, "mất gói", "red", 1]], ev:[tout], vl},
+     cap:"Yêu cầu rơi giữa đường (cáp, switch, hàng đợi đầy). B không hề biết. A chỉ thấy <b>hết giờ</b>."},
+    {t:"B sập", n:1, b:{msg:[rq()], span:[[1, 0, 10, "B đã sập", "red", 0]], ev:[tout], vl},
+     cap:"B đã sập. Yêu cầu tới nơi nhưng không ai xử lý. Từ phía A: vẫn chỉ là <b>hết giờ</b>."},
+    {t:"Mất phản hồi", n:2, b:{msg:[rq(), [1, 3.8, 0, 6, "✓", "red", "lost", 1]], ev:[[1, 3.5, "xử lý", "amber", 1], tout], vl},
+     cap:"B <b>đã xử lý</b> (bộ đếm tăng) nhưng phản hồi rơi mất. A thấy hết giờ. Nếu A gửi lại, B có thể làm <b>hai lần</b>."},
+    {t:"B quá tải", n:3, b:{msg:[rq(), [1, 9, 0, 10, "✓", "green", "", 2]], span:[[1, 3.2, 9, "xếp hàng…", "amber", 1]], ev:[tout], vl},
+     cap:"B còn sống nhưng đang nghẽn (GC, hàng đợi dài). Phản hồi tới <b>sau</b> khi A đã bỏ cuộc."},
+    {t:"Đứt mạng", n:3, b:{msg:[rq("lost")], tg:[[1, 2.2, "đứt mạng", "red", 1]], ev:[tout], vl},
+     cap:"Đường nối bị cắt (phân vùng). Cả A lẫn B vẫn chạy. A lại chỉ thấy <b>hết giờ</b>."},
   ];
-  let k = -1;
-  const aTop = crown(A), bTop = crown(B);
-  return {
-    phases: 3, seg: 700, tick: 2900,
-    reset(){ k = -1; }, step(){ if (k >= CASES.length - 1) return false; k++; return true; },
-    ents(ph){
-      const c = CASES[k] || {k:"idle"};
-      const bDead = c.k === "crash", cut = c.k === "part";
-      const DID = ["ok", "lostRp", "slow"];
-      const processed = CASES.slice(0, Math.max(0, k)).filter(x => DID.includes(x.k)).length + (DID.includes(c.k) && ph >= 1 ? 1 : 0);
-      const out = [{...link, pal: cut ? "rose" : "pad"}, A, {...B, pal: bDead ? "rose" : c.k === "slow" ? "amber" : "cream", hl: bDead ? "red" : null}];
-      out.push(label("tA", 23 + 58, 23 + 58, ["Nút A", "người gọi"]));
-      out.push(label("tB", 250 + 23 + 58, 23 + 58, ["Nút B", `đã xử lý: ${processed}`]));
-      out.push(label("tCase", ...W(235, -52), [{text: k < 0 ? "Sáu chuyện có thể xảy ra" : `${k + 1}/6 · ${c.t}`, size:15}], {valign:"bottom"}));
-      if (k < 0) return out;
-      const midP = mid(aTop, bTop);
-      if (ph === 0){
-        out.push(msg("rq" + k, aTop, cut || c.k === "lostRq" ? midP : mid(aTop, bTop, .82), "?"));
-      } else if (ph === 1){
-        if (c.k === "lostRq" || cut) out.push(msg("rq" + k, aTop, midP, "?", "rose", {opacity:0}), pill("px" + k, midP, cut ? "đứt mạng" : "mất gói", "red", 30));
-        else if (c.k === "crash") out.push(msg("rq" + k, aTop, bTop, "?", "accent", {opacity:0}));
-        else if (c.k === "slow") out.push(msg("rq" + k, aTop, bTop, "?"), pill("pq" + k, bTop, "xếp hàng…", "amber", 30));
-        else out.push(msg("rp" + k, bTop, c.k === "lostRp" ? midP : mid(bTop, aTop, .82), "✓", "green"));
-      } else {
-        if (c.k === "ok") out.push(msg("rp" + k, bTop, aTop, "✓", "green", {opacity:0}), pill("pa" + k, aTop, "nhận được ✓", "green", 30));
-        else {
-          if (c.k === "lostRp") out.push(msg("rp" + k, bTop, midP, "✓", "rose", {opacity:0}));
-          if (c.k === "slow") out.push(msg("rp" + k, bTop, midP, "✓", "green"));
-          out.push(pill("pa" + k, aTop, "hết giờ: vì sao?", "red", 30));
-        }
-      }
-      return out;
-    },
-    caption(ph){ return k < 0 ? "A gửi yêu cầu cho B qua mạng rồi chờ. Theo dõi xem A <b>thấy</b> gì trong từng chuyện." : CASES[k].cap; },
-  };
+  return seq3({
+    lanes: L(0), T:10, X0:130, gap:110, Y0:96, seg:700, tick:2900,
+    idleTitle:"Sáu chuyện có thể xảy ra",
+    idle:"A gửi yêu cầu cho B qua mạng rồi chờ. Theo dõi xem A <b>thấy</b> gì trong từng chuyện.",
+    acts: CASES.map((c, i) => ({t:`${i + 1}/6 · ${c.t}`, lanes: L(c.n), beats:[{...c.b, cap:c.cap}]})),
+  });
 }
 
 /* =====================================================================
    1.3 Kiến trúc: tập trung, nhiều tầng, ngang hàng có cấu trúc
    ===================================================================== */
 function sceneArch(){
-  const MODES = [
-    {name:"Client–server", n:3},
-    {name:"Ba tầng", n:3},
-    {name:"Ngang hàng (vòng Chord)", n:3},
-  ];
-  // vòng 6 peer: bán kính đủ để các khối cách nhau ≥ rộng + cao (R1)
-  const RC = [150, 60], RR = 118, PN = 6, PS = 40;
-  const ring = j => { const a = (-90 + j * 60) * Math.PI / 180; return [RC[0] + RR*Math.cos(a) - PS/2, RC[1] + RR*Math.sin(a) - PS/2]; };
-  const IDS = [0, 10, 21, 32, 45, 56];   // id trên vòng 0..63
-  const LOOK = [[0, 3, 4], [1, 4, 5], [5, 1, 2]]; // đường tra cứu đúng theo bảng finger: 0→32→45 (khoá 40), 10→45→56 (khoá 50), 56→10→21 (khoá 20)
-  let k = -1;
-  const mode = () => k < 0 ? 0 : Math.floor(k / 3), sub = () => k < 0 ? -1 : k % 3;
-  return {
-    phases: 3, seg: 620, tick: 2500,
-    reset(){ k = -1; }, step(){ if (k >= 8) return false; k++; return true; },
-    ents(ph){
-      const m = mode(), s = sub(), out = [];
-      out.push(label("tMode", ...W(55, -40), [{text:`${m + 1}/3 · ${MODES[m].name}`, size:16}], {valign:"bottom"}));
-      if (m === 0){
-        const cl = [[-20, 130], [60, 160], [140, 190]], srv = node("srv", 230, 10, "Server", {pal:"dark", size:14});
-        cl.forEach(([x, y], i) => out.push(node("cl" + i, x, y, "K" + (i + 1))));
-        out.push(srv, label("tsrv", 230 + 23 + 54, 10 + 23 + 54, ["Một server", "mọi yêu cầu dồn về"]));
-        if (s >= 0){
-          const n = s + 1;
-          for (let i = 0; i < n; i++){
-            const c = crown(node("", ...cl[i], "")), t = crown(srv);
-            if (ph === 0) out.push(msg(`q${k}_${i}`, c, mid(c, t, .5), "?"));
-            if (ph === 1) out.push(msg(`q${k}_${i}`, c, t, "?"));
-            if (ph === 2) out.push(msg(`r${k}_${i}`, t, c, "✓", "green"));
-          }
-          if (s === 2 && ph === 1) out.push(pill("pb" + k, crown(srv), "nút cổ chai", "red", 30));
-        }
-      } else if (m === 1){
-        const T = [node("t0", -20, 120, "Khách"), node("t1", 110, 40, "App", {pal:"accent"}), node("t2", 240, -40, "DB", {pal:"dark"})];
-        out.push(...T);
-        out.push(label("lt0", -20 + 23 + 52, 120 + 23 + 52, ["Trình bày"]), label("lt1", 110 + 23 + 52, 40 + 23 + 52, ["Xử lý nghiệp vụ"]), label("lt2", 240 + 23 + 52, -40 + 23 + 52, ["Dữ liệu"]));
-        if (s >= 0){
-          const a = crown(T[0]), b = crown(T[1]), c = crown(T[2]);
-          if (ph === 0) out.push(msg("m" + k, a, b, "?"));
-          if (ph === 1) out.push(msg("m" + k, b, c, "SQL"));
-          if (ph === 2) out.push(msg("m" + k, c, a, "✓", "green"));
-        }
-      } else {
-        out.push(pad("ringpad", RC[0] - RR - 34, RC[1] - RR - 34, 2*RR + 68, 2*RR + 68, {r: RR + 34}));
-        for (let j = 0; j < PN; j++){
-          const [x, y] = ring(j), L = s >= 0 ? LOOK[s] : [];
-          const on = L.includes(j);
-          out.push(node("p" + j, x, y, String(IDS[j]), {z:8, w:PS, d:PS, h:22, size:15, pal: on ? (j === L[2] ? "green" : "accent") : "cream"}));
-        }
-        out.push(label("tring", ...W(78, 232), ["6 peer trên vòng id 0–63", "mỗi peer nhớ vài finger"]));
-        if (s >= 0){
-          const L = LOOK[s], p = j => crown({pos:[...ring(j), 8], w:PS, d:PS, h:22});
-          if (ph === 0) out.push(pill("pk" + k, p(L[0]), `tìm khoá ${[40, 50, 20][s]}`, "dark", 24));
-          if (ph === 1) out.push(msg("h" + k, p(L[0]), p(L[1]), "→"));
-          if (ph === 2) out.push(msg("h" + k, p(L[1]), p(L[2]), "→"), pill("pf" + k, p(L[2]), "giữ khoá", "green", 24));
-        }
-      }
-      return out;
-    },
-    caption(){
-      const m = mode(), s = sub();
-      if (k < 0) return "Cùng một dịch vụ, ba cách sắp xếp máy. Mỗi chế độ chạy ba nhịp.";
-      if (m === 0) return s < 2 ? `Mọi khách gửi tới <b>một</b> server. Đơn giản, dễ nhất quán, nhưng server là điểm nghẽn và điểm chết duy nhất.` : `Thêm khách thì tải dồn hết lên server. Muốn mở rộng phải tách server ra nhiều tầng hoặc nhiều bản.`;
-      if (m === 1) return [`Tầng trình bày gửi yêu cầu cho tầng ứng dụng.`, `Tầng ứng dụng tự trở thành <b>client</b> của tầng dữ liệu.`, `Kết quả đi ngược về khách. Mỗi tầng mở rộng riêng được (phân tán dọc).`][s];
-      return [`Không có server trung tâm. Mỗi peer giữ một khúc không gian khoá và biết vài peer khác (finger).`, `Tra cứu nhảy theo finger, mỗi bước rút ngắn khoảng cách một nửa: cỡ O(log N) bước.`, `Peer giữ khoá trả lời. Thêm hay bớt peer chỉ ảnh hưởng hàng xóm gần (phân tán ngang).`][s];
-    },
-  };
+  const CS = V3("graph", {nodes:{k1:[60, 50, "K1"], k2:[60, 170, "K2"], k3:[60, 290, "K3"], srv:[320, 170, "Server", 36, "mọi yêu cầu dồn về"]}, edges:[["k1", "srv"], ["k2", "srv"], ["k3", "srv"]], directed:true});
+  const TT = V3("graph", {nodes:{kh:[40, 250, "Khách", 30, "Trình bày"], app:[220, 160, "App", 30, "Xử lý nghiệp vụ"], db:[400, 70, "DB", 30, "Dữ liệu"]}, edges:[["kh", "app"], ["app", "db"]], directed:true});
+  const IDS = [0, 10, 21, 32, 45, 56], RN = {};
+  IDS.forEach((id, j) => { const a = (-90 + j*60) * Math.PI / 180; RN["p" + j] = [230 + 130*Math.cos(a), 170 + 130*Math.sin(a), String(id), 26]; });
+  const ringE = IDS.map((_, j) => ["p" + j, "p" + ((j + 1) % 6)]);
+  const RG = V3("graph", {nodes: RN, edges: ringE.concat([["p0", "p3"], ["p1", "p4"], ["p5", "p1"]]), e0:{"p0-p3":{dash:true}, "p1-p4":{dash:true}, "p5-p1":{dash:true}}});
+  const LOOK = [[0, 3, 4, 40], [1, 4, 5, 50], [5, 1, 2, 20]];
+  const csBeat = (n, cap) => { const pk = []; for (let i = 1; i <= n; i++) pk.push([`k${i}`, "srv", "?", "accent", 0, .75], ["srv", `k${i}`, "", "green", 1]);
+    return {pk, n:{srv:{tone: n === 3 ? "red" : "base"}}, tg: n === 3 ? [["srv", "nút cổ chai", "red", 1]] : [], cap}; };
+  const ringBeat = ([a, b, c, key], cap) => { const n = {}; IDS.forEach((_, j) => n["p" + j] = {tone: j === a ? "accent" : j === c ? "green" : j === b ? "amber" : "base"});
+    return {n, tg:[["p" + a, `tìm khoá ${key}`, "dark", 0], ["p" + c, "giữ khoá", "green", 2]], pk:[["p" + a, "p" + b, "→", "accent", 0], ["p" + b, "p" + c, "→", "accent", 1]], cap}; };
+  return mix3({
+    idleTitle:"Ba cách sắp xếp máy", seg:620, tick:2500,
+    idle:"Cùng một dịch vụ, ba cách sắp xếp máy. Mỗi chế độ chạy ba nhịp.",
+    acts:[
+      {t:"1/3 · Client–server", view: CS, beats:[
+        csBeat(1, `Mọi khách gửi tới <b>một</b> server. Đơn giản, dễ nhất quán, nhưng server là điểm nghẽn và điểm chết duy nhất.`),
+        csBeat(2, `Mọi khách gửi tới <b>một</b> server. Đơn giản, dễ nhất quán, nhưng server là điểm nghẽn và điểm chết duy nhất.`),
+        csBeat(3, `Thêm khách thì tải dồn hết lên server. Muốn mở rộng phải tách server ra nhiều tầng hoặc nhiều bản.`)]},
+      {t:"2/3 · Ba tầng", view: TT, beats:[
+        {pk:[["kh", "app", "?", "accent", 0]], n:{app:{tone:"accent"}}, cap:`Tầng trình bày gửi yêu cầu cho tầng ứng dụng.`},
+        {pk:[["app", "db", "SQL", "accent", 0]], n:{app:{tone:"base"}, db:{tone:"accent"}}, tg:[["app", "giờ là client", "dark", 1]], cap:`Tầng ứng dụng tự trở thành <b>client</b> của tầng dữ liệu.`},
+        {pk:[["db", "app", "✓", "green", 0], ["app", "kh", "✓", "green", 1]], n:{db:{tone:"base"}}, cap:`Kết quả đi ngược về khách. Mỗi tầng mở rộng riêng được (phân tán dọc).`}]},
+      {t:"3/3 · Ngang hàng (vòng Chord)", sub:"6 peer, id 0–63, mỗi peer nhớ vài finger", view: RG, beats:[
+        ringBeat(LOOK[0], `Không có server trung tâm. Mỗi peer giữ một khúc không gian khoá và biết vài peer khác (finger).`),
+        ringBeat(LOOK[1], `Tra cứu nhảy theo finger, mỗi bước rút ngắn khoảng cách một nửa: cỡ O(log N) bước.`),
+        ringBeat(LOOK[2], `Peer giữ khoá trả lời. Thêm hay bớt peer chỉ ảnh hưởng hàng xóm gần (phân tán ngang).`)]},
+    ]});
 }
 
 /* =====================================================================
    1.4 Mô hình đồng bộ: Δ có tồn tại không?
    ===================================================================== */
 function sceneSync(){
-  const A = node("A", 0, 0, "A"), B = node("B", 250, 0, "B");
-  const DELTA = 100;
+  const DELTA = 100, lg = v => Math.log10(v);
   const PLAN = [
     {mode:"Đồng bộ", d:[40, 70, 95, 60]},
     {mode:"Bất đồng bộ", d:[50, 240, 30, 900]},
     {mode:"Bán đồng bộ", d:[180, 260, 70, 80]},
   ];
-  const flat = []; PLAN.forEach((p, mi) => p.d.forEach((d, i) => flat.push({mi, i, d, gst: mi === 2 && i >= 2})));
-  let k = -1, wrong = 0;
-  const aTop = crown(A), bTop = crown(B);
-  return {
-    phases: 3, seg: 700, tick: 2800,
-    reset(){ k = -1; wrong = 0; }, step(){ if (k >= flat.length - 1) return false; k++; if (flat[k].d > DELTA) wrong++; return true; },
-    ents(ph){
-      const f = flat[k], out = [pad("track", 58, 6, 180, 34, {h:5}), A, B];
-      const late = f && f.d > DELTA;
-      out[2] = {...B, hl: f && ph === 0 ? "accent" : null};
-      const frac = f ? Math.min(1, DELTA / f.d) : 1;
-      out.push(label("tA", 23 + 58, 23 + 58, ["Nút A", `timeout Δ = ${DELTA} ms`]));
-      out.push(label("tB", 250 + 23 + 58, 23 + 58, ["Nút B", "vẫn sống, gửi nhịp tim"]));
-      out.push(label("tMode", ...W(235, -52), [{text: f ? `${PLAN[f.mi].mode}${f.mi === 2 ? (f.gst ? " · sau GST" : " · trước GST") : ""}` : "Ba mô hình thời gian", size:15},
-        {text: f ? `nhịp ${f.i + 1}: trễ ${f.d} ms · nghi oan ${wrong - (late && ph < 1 ? 1 : 0)}` : "nghi oan 0", size:13}], {valign:"bottom", gap:19}));
-      if (!f) return out;
-      if (ph === 0) out.push(msg("hb" + k, bTop, mid(bTop, aTop, late ? frac * .9 : .9), "♥"));
-      else if (ph === 1){
-        if (late) out.push(msg("hb" + k, bTop, mid(bTop, aTop, frac), "♥"), pill("ps" + k, aTop, "quá Δ: nghi B chết", "red", 30));
-        else out.push(msg("hb" + k, bTop, aTop, "♥", "green"), pill("ps" + k, aTop, "kịp Δ ✓", "green", 30));
-      } else {
-        if (late) out.push(msg("hb" + k, bTop, aTop, "♥", "rose"), pill("ps" + k, aTop, `tới sau ${f.d} ms: nghi oan`, "amber", 30));
-        else out.push(msg("hb" + k, bTop, aTop, "♥", "green", {opacity:0}));
-      }
-      return out;
-    },
-    caption(){
-      const f = flat[k];
-      if (!f) return "A dùng timeout Δ để đoán B còn sống. Đoán đúng hay không phụ thuộc vào việc độ trễ có cận trên hay không.";
-      if (f.mi === 0) return `<b>Đồng bộ</b>: độ trễ luôn ≤ Δ đã biết. Hết Δ mà chưa thấy tin thì B chắc chắn đã chết. Dễ lập luận nhưng mạng thật không hứa vậy.`;
-      if (f.mi === 1) return `<b>Bất đồng bộ</b>: không có cận trên. Trễ ${f.d} ms vẫn là mạng "bình thường". Timeout nào cũng có lúc nghi oan, nên không phát hiện lỗi chắc chắn được.`;
-      return f.gst ? `<b>Bán đồng bộ</b>: sau thời điểm GST (không biết trước), độ trễ lại nằm dưới Δ. Raft và Paxos chỉ cần giả định này để <b>tiến triển</b>.` : `<b>Bán đồng bộ</b>: trước GST hệ có thể chậm tuỳ ý. Thuật toán phải giữ <b>an toàn</b> ngay cả lúc này.`;
-    },
-  };
+  const bar = (mi, i, d, dim) => [mi*4 + i + 1, lg(d), dim ? "base" : d > DELTA ? "red" : "green", String(d), 24];
+  let wrong = 0;
+  const acts = PLAN.map((p, mi) => {
+    const bar0 = {}; PLAN.slice(0, mi).forEach((q, mj) => q.d.forEach((d, i) => bar0[`b${mj}_${i}`] = bar(mj, i, d, true)));
+    return {t:p.mode, bar0, hl0:{d:[lg(DELTA), "Δ = 100 ms", "red"]}, beats: p.d.map((d, i) => {
+      if (d > DELTA) wrong++;
+      const gst = mi === 2 && i >= 2, b = {}; b[`b${mi}_${i}`] = bar(mi, i, d, false);
+      return {bar: b, vl: mi === 2 && i === 2 ? {gst:[10.5, "GST", "green"]} : undefined,
+        sub: `${mi === 2 ? (gst ? "sau GST · " : "trước GST · ") : ""}nhịp ${i + 1}: trễ ${d} ms · nghi oan ${wrong}`,
+        cap: mi === 0 ? `<b>Đồng bộ</b>: độ trễ luôn ≤ Δ đã biết. Hết Δ mà chưa thấy tin thì B chắc chắn đã chết. Dễ lập luận nhưng mạng thật không hứa vậy.`
+          : mi === 1 ? `<b>Bất đồng bộ</b>: không có cận trên. Trễ ${d} ms vẫn là mạng "bình thường". Timeout nào cũng có lúc nghi oan, nên không phát hiện lỗi chắc chắn được.`
+          : gst ? `<b>Bán đồng bộ</b>: sau thời điểm GST (không biết trước), độ trễ lại nằm dưới Δ. Raft và Paxos chỉ cần giả định này để <b>tiến triển</b>.` : `<b>Bán đồng bộ</b>: trước GST hệ có thể chậm tuỳ ý. Thuật toán phải giữ <b>an toàn</b> ngay cả lúc này.`}; })};
+  });
+  return chart3({
+    x:[0, 13], y:[1, 3.1], X1:720, xl:"nhịp tim B gửi A →", yl:"↑ độ trễ (ms, thang log)",
+    xt:[[2.5, "Đồng bộ"], [6.5, "Bất đồng bộ"], [10.5, "Bán đồng bộ"]], yt:[[1, "10"], [2, "100"], [3, "1000"]],
+    seg:700, tick:2800,
+    idleTitle:"Ba mô hình thời gian", idleSub:"nghi oan 0",
+    idle:"A dùng timeout Δ để đoán B còn sống. Đoán đúng hay không phụ thuộc vào việc độ trễ có cận trên hay không.",
+    acts});
 }
 
 /* =====================================================================
    1.5 Mô hình lỗi: bốn bản sao, bốn kiểu hỏng
    ===================================================================== */
 function sceneFaults(){
-  const C = node("C", -10, 110, "Khách");
-  const R = [[130, -110], [208, -32], [286, 46], [364, 124]];   // một cột dọc trên màn hình, mỗi bản sao cách 78 (R1: ≥ (rộng + sâu)/2 + cao = 74)
   const KIND = ["crash-stop", "crash-recovery", "omission", "Byzantine"];
+  const N = {c:[60, 175, "Khách", 32]};
+  KIND.forEach((k, i) => N["r" + i] = [340, 40 + i*90, "R" + (i + 1), 28, k]);
   const STORY = [
     {cap:`Khách hỏi cả bốn bản sao giá trị của <b>x</b>. Lúc đầu mọi bản sao đều đúng: x = 5.`},
     {down:[0], cap:`<b>Crash-stop</b>: R1 dừng hẳn và không bao giờ quay lại. Thuật toán chỉ cần đếm nó là đã mất.`},
@@ -255,36 +179,24 @@ function sceneFaults(){
     {down:[0], byz:[3], cap:`<b>Byzantine</b>: R4 vẫn trả lời nhưng sai (x = 9), do lỗi phần mềm hoặc cố ý. Đây là lớp lỗi khó chịu nhất.`},
     {down:[0], byz:[3], cap:`Muốn vẫn ra đúng: chịu f lỗi crash cần đa số trong 2f + 1 nút; chịu f lỗi Byzantine cần hơn 2/3, tức 3f + 1 nút.`},
   ];
-  let k = -1;
-  return {
-    phases: 3, seg: 650, tick: 2700,
-    reset(){ k = -1; }, step(){ if (k >= STORY.length - 1) return false; k++; return true; },
-    ents(ph){
-      const st = STORY[k] || {}, out = [C, label("tC", -10 + 23 + 52, 110 + 23 + 52, ["Khách"])];
-      const cTop = crown(C);
-      R.forEach(([x, y], i) => {
-        const down = (st.down || []).includes(i) && !(st.back || []).includes(i);
-        const pal = down ? "dark" : (st.byz || []).includes(i) ? "rose" : (st.back || []).includes(i) ? "green" : (st.omit || []).includes(i) ? "amber" : "cream";
-        const n = node("r" + i, x, y, down ? "R" + (i + 1) + " ✕" : "R" + (i + 1), {pal, size:15});
-        out.push(n, label("lr" + i, ...W((x - y)*Math.cos(Math.PI/6) + 54, (x + y)/2 + 14), [{text: KIND[i], size:13, weight:700, color: k >= i + 1 || (i === 0 && k >= 1) ? "--accent" : "--muted"}], {anchor:"start", valign:""}));
-        if (k < 0) return;
-        const t = crown(n);
-        if (ph === 0) out.push(msg(`q${k}_${i}`, cTop, mid(cTop, t, .85), "x?"));
-        else if (ph === 1){
-          if (down) out.push(msg(`q${k}_${i}`, cTop, t, "x?", "accent", {opacity:0}));
-          else if ((st.omit || []).includes(i)) out.push(msg(`q${k}_${i}`, cTop, mid(cTop, t, .5), "x?", "rose", {opacity:0}));
-          else out.push(msg(`a${k}_${i}`, t, mid(t, cTop, .3), (st.byz || []).includes(i) ? "9" : "5", (st.byz || []).includes(i) ? "rose" : "green"));
-        }
+  const SUB = ["mọi bản sao đúng", "crash-stop", "crash-recovery", "R2 quay lại", "omission", "Byzantine", "cần bao nhiêu nút?"];
+  return graph3({
+    nodes: N, edges: KIND.map((_, i) => ["c", "r" + i]), seg:650, tick:2700,
+    idleTitle:"Bốn bản sao, bốn kiểu hỏng",
+    idle:"Mô hình lỗi nói chính xác một tiến trình được phép hỏng <b>kiểu gì</b>. Thuật toán chỉ đúng trong mô hình nó giả định.",
+    acts:[{t:"Mô hình lỗi", beats: STORY.map((st, k) => {
+      const n = {}, pk = [], has = (a, i) => (a || []).includes(i);
+      let ok = 0;
+      KIND.forEach((_, i) => {
+        const down = has(st.down, i) && !has(st.back, i), id = "r" + i;
+        n[id] = {t: down ? `R${i + 1} ✕` : `R${i + 1}`, tone: down ? "dark" : has(st.byz, i) ? "red" : has(st.back, i) ? "green" : has(st.omit, i) ? "amber" : "base"};
+        if (down) pk.push(["c", id, "", "accent", 0]);
+        else if (has(st.omit, i)) pk.push(["c", id, "", "red", 0, .5]);
+        else { ok++; pk.push(["c", id, "", "accent", 0], [id, "c", has(st.byz, i) ? "9" : "5", has(st.byz, i) ? "red" : "green", 1, .6]); }
       });
-      if (k >= 0 && ph === 2){
-        const ok = R.filter((_, i) => !(((st.down || []).includes(i) && !(st.back || []).includes(i)) || (st.omit || []).includes(i))).length;
-        const bad = (st.byz || []).length;
-        out.push(pill("pr" + k, [cTop[0] + 30, cTop[1] - 30, cTop[2]], `${ok} trả lời${bad ? ` · ${bad} sai` : ""}`, bad ? "amber" : "green", 30));
-      }
-      return out;
-    },
-    caption(){ return k < 0 ? "Mô hình lỗi nói chính xác một tiến trình được phép hỏng <b>kiểu gì</b>. Thuật toán chỉ đúng trong mô hình nó giả định." : STORY[k].cap; },
-  };
+      const bad = (st.byz || []).length;
+      return {n, pk, sub: SUB[k], tg:[["c", `${ok} trả lời${bad ? ` · ${bad} sai` : ""}`, bad ? "amber" : "green", 2]], cap: st.cap}; })}],
+  });
 }
 
 /* =====================================================================
@@ -327,57 +239,34 @@ function sceneGenerals(){
    1.7 Đo lường: trung vị, p95, p99 và đuôi khuếch đại
    ===================================================================== */
 function sceneLatency(){
-  // 20 yêu cầu, thời gian phản hồi (ms) đã sắp xếp; chiều cao khối theo thang log
-  const LAT = [12,13,14,14,15,16,16,17,18,19,20,21,22,24,26,29,35,48,95,310];
-  const hOf = ms => Math.round(8 + 26 * Math.log10(ms / 10) * 1.4);
-  const BW = 13, BAR = i => W(-247 + i*26, 0);              // 20 cột nằm ngang trên màn hình, cách 26px (rộng 22.5)
-  const BACK = [0, 1, 2, 3, 4].map(j => W(-166 + j*83, 0));   // 5 backend một hàng ngang, cách 83 (rộng 80)
+  const LAT = [12,13,14,14,15,16,16,17,18,19,20,21,22,24,26,29,35,48,95,310], lg = v => Math.log10(v);
+  const CH = V3("chart", {x:[0, 21], y:[1, 2.6], X1:740, xl:"20 yêu cầu, xếp theo thời gian →", yl:"↑ thời gian phản hồi (ms, thang log)",
+    xt:[[1, "1"], [10, "10"], [20, "20"]], yt:[[1, "10"], [2, "100"], [lg(300), "300"]]});
+  const MARK = [["trung bình", null], ["p50", 9], ["p95", 18], ["p99", 19]];
+  const CAPS = [`Trung bình 39 ms, nhưng 16/20 yêu cầu nhanh hơn thế. Một yêu cầu rất chậm kéo trung bình lên. Trung bình không cho biết người dùng điển hình chờ bao lâu.`,
+    `<b>p50</b> (trung vị): một nửa yêu cầu nhanh hơn. Đây là trải nghiệm "điển hình".`,
+    `<b>p95</b>: 95% yêu cầu nhanh hơn ${LAT[18]} ms. Các khối hồng là phần đuôi.`,
+    `<b>p99</b> = ${LAT[19]} ms. Khách chậm nhất thường là khách nhiều dữ liệu nhất, nên SLO hay đặt trên p99.`];
+  const bars = mi => { const b = {}; LAT.forEach((ms, i) => b["b" + i] = [i + 1, lg(ms), mi !== null && i === mi ? "accent" : mi !== null && i > mi ? "red" : "base", i === 19 || (mi !== null && i === mi) ? `${ms}` : "", 18]); return b; };
+  const BE = {web:[230, 300, "Web", 32, "xong nhanh"]};
+  [0, 1, 2, 3, 4].forEach(i => BE["b" + i] = [40 + i*95, 70, "B" + (i + 1), 26]);
+  const FN = V3("graph", {nodes: BE, edges:[0, 1, 2, 3, 4].map(i => ["web", "b" + i])});
   const FAN = [
     {slow:-1, cap:`Một yêu cầu của người dùng gọi <b>5 backend</b> song song. Lần này cả 5 đều nhanh.`},
     {slow:3, cap:`Chỉ một backend chậm (đuôi p99) là cả yêu cầu phải chờ nó: <b>khuếch đại độ trễ đuôi</b>.`},
     {slow:1, cap:`Nếu mỗi backend chậm 1% số lần, yêu cầu gọi 100 backend sẽ chậm khoảng 63% số lần (1 − 0,99¹⁰⁰, tự tính).`},
   ];
-  let k = -1;
-  const MARK = [["trung bình", null], ["p50", 9], ["p95", 18], ["p99", 19]];
-  return {
-    phases: 2,
-    reset(){ k = -1; }, step(){ if (k >= MARK.length + FAN.length - 1) return false; k++; return true; },
-    ents(ph){
-      const out = [];
-      if (k < MARK.length){
-        const mk = k >= 0 ? MARK[k] : null;
-        LAT.forEach((ms, i) => {
-          const hi = mk && mk[1] === i, over = mk && mk[1] !== null && i > mk[1];
-          out.push({id:"b" + i, kind:"block", pos:[...BAR(i), 0], w:BW, d:BW, h: hOf(ms), r:3, shadow:false,
-            pal: hi ? "accent" : over ? "rose" : "cream", hl: hi ? "accent" : null});
-        });
-        out.push(label("trow", ...W(0, 40), ["20 yêu cầu, xếp theo thời gian", "chiều cao theo thang log của ms"]));
-        out.push(label("tval", ...W(0, -90), [{text: !mk ? "Đo thời gian phản hồi" : mk[1] === null ? "trung bình = 39 ms" : `${mk[0]} = ${LAT[mk[1]]} ms`, size:16},
-          {text: !mk ? "từng yêu cầu một" : mk[1] === null ? "bị kéo lên bởi một yêu cầu 310 ms" : `${mk[1] + 1}/20 yêu cầu nhanh hơn hoặc bằng`, size:13}], {valign:"bottom", gap:19}));
-        if (mk && ph === 0 && mk[1] !== null){ const i = mk[1]; out.push(pill("pm" + k, [...BAR(i), hOf(LAT[i])], mk[0], "dark", 22)); }
-      } else {
-        const f = FAN[k - MARK.length], F = node("fe", ...W(0, 150), "Web", {pal:"dark", size:14});
-        out.push(F, label("tfe", ...W(0, 222), ["Yêu cầu người dùng", f.slow < 0 ? "xong nhanh" : "xong khi backend chậm nhất xong"]));
-        BACK.forEach(([x, y], i) => out.push(node("be" + i, x, y, "B" + (i + 1), {pal: i === f.slow ? "amber" : "cream", hl: i === f.slow && ph === 1 ? "amber" : null})));
-        out.push(label("tval", ...W(0, -90), [{text: f.slow < 0 ? "Gọi song song 5 backend" : "Đuôi khuếch đại", size:16}], {valign:"bottom"}));
-        BACK.forEach(([x, y], i) => {
-          const t = crown(node("", x, y, "")), s = crown(F);
-          if (ph === 0) out.push(msg(`q${k}_${i}`, s, t, "?"));
-          else if (i !== f.slow) out.push(msg(`r${k}_${i}`, t, s, "✓", "green"));
-          else out.push(msg(`r${k}_${i}`, t, mid(t, s, .3), "…", "accent"), pill("pw" + k, t, "chờ 310 ms", "amber", 26));
-        });
-      }
-      return out;
-    },
-    caption(){
-      if (k < 0) return "Không đo bằng một con số. Thời gian phản hồi là một <b>phân phối</b>; ta đọc nó bằng các phân vị.";
-      if (k === 0) return `Trung bình 39 ms, nhưng 16/20 yêu cầu nhanh hơn thế. Một yêu cầu rất chậm kéo trung bình lên. Trung bình không cho biết người dùng điển hình chờ bao lâu.`;
-      if (k === 1) return `<b>p50</b> (trung vị): một nửa yêu cầu nhanh hơn. Đây là trải nghiệm "điển hình".`;
-      if (k === 2) return `<b>p95</b>: 95% yêu cầu nhanh hơn ${LAT[18]} ms. Các khối hồng là phần đuôi.`;
-      if (k === 3) return `<b>p99</b> = ${LAT[19]} ms. Khách chậm nhất thường là khách nhiều dữ liệu nhất, nên SLO hay đặt trên p99.`;
-      return FAN[k - MARK.length].cap;
-    },
-  };
+  return mix3({
+    idleTitle:"Đo thời gian phản hồi", idleSub:"từng yêu cầu một", phases:3, idleView: CH,
+    idle:"Không đo bằng một con số. Thời gian phản hồi là một <b>phân phối</b>; ta đọc nó bằng các phân vị.",
+    acts: MARK.map(([nm, mi], j) => ({view: CH, t: mi === null ? "trung bình = 39 ms" : `${nm} = ${LAT[mi]} ms`, bar0: bars(mi),
+      hl0:{m:[lg(mi === null ? 39 : LAT[mi]), nm, "accent"]},
+      beats:[{sub: mi === null ? "bị kéo lên bởi một yêu cầu 310 ms" : `${mi + 1}/20 yêu cầu nhanh hơn hoặc bằng`, cap: CAPS[j]}]}))
+      .concat(FAN.map(f => ({view: FN, t: f.slow < 0 ? "Gọi song song 5 backend" : "Đuôi khuếch đại", beats:[(() => {
+        const n = {web:{sub: f.slow < 0 ? "xong nhanh" : "xong khi backend chậm nhất xong"}}, pk = [];
+        [0, 1, 2, 3, 4].forEach(i => { n["b" + i] = {tone: i === f.slow ? "amber" : "base"}; pk.push(["web", "b" + i, "", "accent", 0]); if (i !== f.slow) pk.push(["b" + i, "web", "✓", "green", 1, .6]); });
+        return {n, pk, tg: f.slow >= 0 ? [["b" + f.slow, "chờ 310 ms", "amber", 1]] : [], cap: f.cap}; })()]}))),
+  });
 }
 
 /* =====================================================================
