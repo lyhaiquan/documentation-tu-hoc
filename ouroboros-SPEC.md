@@ -404,6 +404,128 @@ Mỗi người trong nhóm nhận trọn một hoặc hai service để tự b�
 
 ---
 
+## Đề xuất: AI trong hạ tầng và trải nghiệm người dùng (ghi 15/12/2026, chưa chốt)
+
+> Phần này là **đề xuất**, chưa phải kế hoạch. Nó ghi lại những gì đã bàn về AI
+> trong Ouroboros và cách người dùng chạm vào hệ thống. Chưa đổi phase, tuần hay
+> checklist nào ở trên. Bắt đầu code sau **30/12/2026** (đang ôn thi). Những câu
+> hỏi còn mở nằm ở cuối mục.
+
+### Nguyên tắc: AI là ML nhỏ nằm trong hạ tầng
+
+AI chính của Ouroboros là **ML for systems**: các model nhỏ, có số đo, nằm trong
+vòng điều khiển, không phải chatbot.
+
+| Model | Nằm ở đâu | Đầu vào | Đầu ra | Khi model lỗi hoặc không chắc |
+|---|---|---|---|---|
+| **LSTM dự báo tải** | Vòng Reconcile của `ouro-ctl`, phần autoscale | Chuỗi metric theo thời gian của một workload (request/s, CPU, RAM) | Tải dự kiến N phút tới, kèm độ tin cậy | Luật cứng kiểu ngưỡng CPU |
+| **Autoencoder phát hiện node bất thường** | Bộ theo dõi node của `ouro-ctl` | Vector metric của từng node theo cửa sổ thời gian | Điểm bất thường (sai số tái tạo) | Kiểm tra sức khỏe bằng luật (heartbeat, ngưỡng) |
+
+**Luật vàng của AI:** `ouro-ctl` không bao giờ phụ thuộc vào model. Mỗi quyết định
+đi qua một lớp bảo vệ:
+
+```
+quyết định = model.Predict(...)
+nếu lỗi, quá thời gian, độ tin cậy thấp hoặc kết quả ngoài khoảng hợp lệ
+    → dùng luật cứng
+kẹp kết quả: min/max replica, mỗi lần chỉ tăng hoặc giảm tối đa k replica
+ghi lại: nguồn (model hay luật), đầu vào, đầu ra, độ tin cậy, lý do
+```
+
+Bản ghi ở dòng cuối là dữ liệu cho trang "AI đã quyết định gì và vì sao" ở dưới,
+và cũng là dữ liệu để so model với baseline.
+
+### Train bằng Python, chạy trong Go
+
+- Train bằng Python (PyTorch), xuất model ra file.
+- Chạy trong Go theo một trong hai cách:
+  - **ONNX trong tiến trình** (`onnxruntime` qua cgo): không thêm service, độ trễ thấp, nhưng build Go phức tạp hơn.
+  - **Dịch vụ gRPC riêng** viết bằng Python: dễ thử model mới, nhưng thêm một lần gọi mạng vào vòng điều khiển.
+- Cả hai đứng sau cùng một interface `Predictor` trong Go, nên đổi cách chạy không đụng code `ouro-ctl`. Có lớp ngã về luật cứng nên service model chết cũng không làm hỏng autoscale.
+
+### Đo cho công bằng
+
+Không có người dùng thật, nên cần:
+
+- **Load generator** tạo tải giống thật: chu kỳ ngày đêm, đột biến, tăng dần, kèm nhiễu. Ghi tải thành trace để **phát lại y hệt** cho mọi lần chạy.
+- **Baseline luật cứng** (ví dụ scale khi CPU > 70%) chạy trên đúng trace đó.
+- Bảng so sánh cho mỗi trace: số phút vi phạm SLO (p99 vượt ngưỡng), tổng replica-giờ (tốn tài nguyên), số lần scale, số lần model bị thay bằng luật.
+- Với autoencoder: tiêm lỗi có chủ đích (làm chậm đĩa, ăn CPU, rớt gói mạng) rồi đo tỷ lệ bắt đúng, báo nhầm và thời gian phát hiện so với kiểm tra bằng luật.
+
+Model chỉ được bật mặc định khi thắng baseline trên trace mà nó chưa thấy lúc train.
+
+### Về sau: Ouroboros tự train lại model
+
+```
+ouro-metrics ──► job train trên Compute ──► file model lưu trong ouro-store ──► ouro-ctl nạp bản mới
+      ▲                                                                              │
+      └──────────────────────── metric của các quyết định mới ◄──────────────────────┘
+```
+
+Model mới chỉ được nạp khi chạy lại trace kiểm tra mà không kém bản đang chạy; giữ
+bản cũ để quay lại. Đây là một vòng 🐍 nữa: cụm tự train model điều khiển chính nó.
+Phần này gần với Phase 8 (job train, lưu checkpoint), nên hợp làm sau cùng.
+
+### Agent LLM: lớp mỏng, làm sau cùng
+
+- Ouroboros: **tóm tắt sự cố** từ sự kiện, log và bản ghi quyết định ("node-3 bị đánh dấu bất thường lúc 14:02 vì độ trễ đĩa; autoscale đã ngã về luật cứng 3 lần").
+- Agent chỉ **đọc** qua Gateway API bằng khóa chỉ đọc. **Không để LLM quyết định autoscale hay xếp lịch.**
+
+### Thân thiện người dùng
+
+Mọi lối vào đi qua **một Gateway API chung** (chính là Gateway của `ouro-cloud`):
+
+```
+ Web Console ─┐
+ CLI `ouro`  ─┼──► Gateway API /v1 ──► các service ──► nền
+ stack.yaml  ─┘
+```
+
+- **File cấu hình YAML kiểu Terraform:** khai báo trạng thái mong muốn rồi `ouro apply -f stack.yaml`; `ouro plan -f stack.yaml` cho xem trước sẽ đổi gì.
+- **Cài bằng một lệnh:** `ouro install` dựng cụm và các service.
+- **Trang giải thích quyết định của AI:** mỗi lần scale hoặc đánh dấu node: model hay luật quyết định, dự báo bao nhiêu, thực tế bao nhiêu, vì sao.
+- **Bảng theo dõi** tiến trình, luồng, độ trễ (p50/p95/p99) lấy từ `ouro-scope`.
+- **Làm CLI trước, Console sau.** Console chỉ gọi đúng các API mà CLI đã gọi.
+
+Ví dụ `stack.yaml` (phác thảo, chưa chốt trường):
+
+```yaml
+project: demo
+services:
+  web:
+    image: nginx:1.27
+    cpu: 500m
+    memory: 256Mi
+    autoscale:
+      mode: predictive        # predictive | rule | off
+      min: 1
+      max: 10
+      target_p99_ms: 200
+      fallback: { cpu_percent: 70 }
+```
+
+### Thứ tự đề xuất
+
+| # | Bước | Xong khi |
+|---|---|---|
+| 1 | Compute + metrics | Thuê container qua API; metric của từng container và node được lưu thành chuỗi thời gian; load generator ghi và phát lại được trace |
+| 2 | Autoscale dự đoán | LSTM + ngã về luật cứng; bảng so với baseline trên trace chưa thấy |
+| 3 | Phát hiện bất thường | Autoencoder; bảng bắt đúng / báo nhầm khi tiêm lỗi |
+| 4 | CLI `ouro`, rồi Console | `ouro apply/plan/install`; trang giải thích quyết định; bảng theo dõi |
+| 5 | Agent | Tóm tắt sự cố, chỉ đọc |
+| 6 | Tự train lại | Vòng metrics → train → kiểm tra → nạp bản mới, có quay lại |
+
+### Câu hỏi còn mở
+
+1. **Vòng Reconcile của `ouro-ctl` chỉ có từ Phase 7 (12/2027).** Bước 1–3 làm trước đó thì autoscaler chạy ở đâu? Đề xuất: viết nó sau một interface (như `Runtime`, `Deployer` ở trên), chạy trên bản BTL dùng Docker, rồi chuyển vào `ouro-ctl` khi Phase 7 xong.
+2. **Tên CLI:** tài liệu hiện dùng `ouroctl`. Gộp thành `ouro`, hay giữ `ouroctl` cho quản trị cụm và `ouro` cho người thuê?
+3. **`ouro-metrics`** là thành phần mới hay một phần của `ouro-scope`?
+4. **ONNX hay gRPC** để chạy model trước?
+5. **Dữ liệu train:** chỉ dùng load generator thì model có thể chỉ học thuộc cái generator. Có dùng thêm trace công khai của các cụm thật không?
+6. Phần AI có tính vào BTL HK2 không, hay chỉ là việc riêng?
+
+---
+
 ## Rủi ro đã biết
 
 | Rủi ro | Mức | Cách chống |
