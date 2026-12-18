@@ -42,6 +42,13 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Tên cấp ngoài cùng của `ch03.js` đã kiểm như Chương 2.
 - Viên nhãn trên nút bên trái giữ dưới khoảng 18 ký tự: dài hơn thì tràn mép trái ở khung pane.
 
+## Tình trạng `phan-tan/ch04-phat-hien-loi.html` (2026-12-18)
+
+- 11 bước: 5 đơn vị × (khái niệm + "Lỗi và cách sửa") và bài ôn tập. Mọi cảnh 3D, ghép từ sơ đồ thời gian, biểu đồ, bảng và đồ thị (mỗi bước 3 đến 6 phần).
+- Mô phỏng `qa3.js`: 800x560 không lỗi; khung điện thoại 360x520 còn 19, 390x520 còn 10, 535x520 còn 5 chỗ sát nhau (Chương 1 đến 3 khoảng 200 đến 320).
+- Gói tin trên đồ thị để trống chữ, thông tin đặt ở viên nhãn `tg` pha 2, vì chấm gói tin ở nút xuất phát che tên nút.
+- Biểu đồ: để trống chữ cuối đường, ghi số ở nhãn điểm `pt` đặt dưới (dy dương), tránh đè nhãn đường ngang `hl`.
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.

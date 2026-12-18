@@ -599,7 +599,7 @@ const STEPS = [
    html: quizHTML,
    body:`<p>Chín câu chốt lại chương, mỗi câu gắn với một lỗi đã gặp. Chọn đáp án để xem giải thích và chỗ đọc trong sách.</p>`
      + lab(`Viết ba tiến trình Go hoặc Python gửi tin ngẫu nhiên cho nhau, mỗi tin kèm vector clock. In ra mọi cặp sự kiện đồng thời, rồi kiểm lại bằng tay với hình vẽ thời gian.`)
-     + note("tip", `<b>Chương sau.</b> Chương 4 bàn về sao chép dữ liệu: leader và follower, độ trễ sao chép, và các lỗi đọc dữ liệu cũ mà chương này đã chuẩn bị công cụ để hiểu.`),
+     + note("tip", `<b>Chương sau.</b> Chương 4 bàn về phát hiện lỗi: heartbeat và timeout, phi-accrual, SWIM, gossip và danh sách thành viên. Timeout ở đó dựa trên đúng những đồng hồ và lần dừng tiến trình mà chương này vừa nói.`),
    src:[["DS",251,"Ch.6 Synchronization (cả chương)"],["DDIA",295,"Ch.8 The Trouble with Distributed Systems (cả chương)",{vi:384, viLabel:"Ch.9"}],["DDIA",361,"Ch.9 Ordering Guarantees",{vi:462, viLabel:"Ch.10"}]] },
 ];
 const LEARN = [["Đồng hồ vật lý, NTP", 1], ["Đồng hồ không tin được", 3], ["Lamport, xảy ra trước", 5], ["Vector clock", 7], ["Thứ tự nhân quả", 9], ["TrueTime, HLC", 11], ["Snapshot toàn cục", 13]];
