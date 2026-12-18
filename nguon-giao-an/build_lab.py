@@ -11,7 +11,7 @@ from lab_data import LABS, TRACKS, ORDER, TOP5
 T = json.load(open(os.path.join(HERE, 'toc.json'), encoding='utf-8'))
 NAME = {'TLPI': 'The Linux Programming Interface', 'CSAPP': 'CSAPP 3e', 'OSTEP': 'OSTEP', 'LKD': 'Linux Kernel Development 3e',
         'DDIA': 'Designing Data-Intensive Applications', 'DBI': 'Database Internals', 'PG14': 'PostgreSQL 14 Internals',
-        'UNP': 'UNIX Network Programming Vol.1', 'NETGO': 'Network Programming with Go', 'LGO2': 'Learning Go 2e',
+        'UNP': 'UNIX Network Programming Vol.1', 'STEVENS': 'TCP/IP Illustrated Vol.1', 'NETGO': 'Network Programming with Go', 'LGO2': 'Learning Go 2e',
         'DS': 'Distributed Systems (Tanenbaum)', 'DSGO': 'Distributed Services with Go', 'CONSEC': 'Container Security 2e',
         'KUAR': 'Kubernetes Up & Running 3e', 'CNGO': 'Cloud Native Go', 'MSP': 'Microservices Patterns',
         'KAFKA': 'Kafka: The Definitive Guide 2e', 'EIP': 'Enterprise Integration Patterns', 'HTTPG': 'HTTP: The Definitive Guide',
@@ -89,12 +89,12 @@ page = f'''<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Bộ lab Ouroboros</title>
-<meta name="claude:search" content="Bộ 23 bài lab học trước khi xây dự án Ouroboros, chia năm nhóm: lưu trữ, mạng, phân tán và container, dịch vụ nghiệp vụ, AI trong hạ tầng. Mỗi bài có vấn đề cần giải, kiến thức cần biết, đề bài, tiêu chí kiểm tra, lỗi thường gặp, các hướng giải quyết và link tới chương sách. Có lọc theo nhóm và đánh dấu bài đã xong.">
+<meta name="claude:search" content="Bộ {len(LABS)} bài lab học trước khi xây dự án Ouroboros, chia sáu nhóm: lưu trữ, mạng, phân tán và container, dịch vụ nghiệp vụ, AI trong hạ tầng, hạ tầng cho AI. Mỗi bài có vấn đề cần giải, kiến thức cần biết, đề bài, tiêu chí kiểm tra, lỗi thường gặp, các hướng giải quyết và link tới chương sách. Có lọc theo nhóm và đánh dấu bài đã xong.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Spectral:wght@600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
 <style>
 :root{{color-scheme:light dark;--bg:light-dark(#fff,#0e1116);--ink:light-dark(#14171f,#e8eaf0);--mut:light-dark(#5b6170,#a1a7b6);--line:light-dark(#e3e6ec,#2a2f3a);--soft:light-dark(#f6f7f9,#161a22);
---core:light-dark(#0f766e,#4fd1bf);--corebg:light-dark(#e3f4ef,#0f2a27);--svc:light-dark(#3451d1,#8ea2ff);--svcbg:light-dark(#eaf0ff,#18204a);--ai:light-dark(#b45309,#f5b041);--aibg:light-dark(#fff3dc,#33240a);--ac:light-dark(#1d2bd8,#9aa3ff)}}
+--core:light-dark(#0f766e,#4fd1bf);--corebg:light-dark(#e3f4ef,#0f2a27);--svc:light-dark(#3451d1,#8ea2ff);--svcbg:light-dark(#eaf0ff,#18204a);--ai:light-dark(#b45309,#f5b041);--ai2:light-dark(#6d28d9,#c4a5ff);--aibg:light-dark(#fff3dc,#33240a);--ac:light-dark(#1d2bd8,#9aa3ff)}}
 :root[data-theme=light]{{color-scheme:light}}:root[data-theme=dark]{{color-scheme:dark}}
 *{{box-sizing:border-box;min-width:0}}
 body{{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}}
@@ -125,14 +125,14 @@ table{{border-collapse:collapse;width:100%;font-size:15px}}th,td{{text-align:lef
 @media(min-width:1000px){{.main{{grid-template-columns:240px minmax(0,1fr)}}nav.side{{position:sticky;top:72px;align-self:start;max-height:calc(100vh - 90px);overflow:auto}}}}
 @media(max-width:999px){{nav.side{{display:none}}}}
 nav.side a{{display:block;font-size:14px;color:var(--ink);text-decoration:none;padding:6px 8px;border-left:3px solid transparent;border-radius:0 6px 6px 0;line-height:1.35}}
-nav.side a span{{font-weight:700;margin-right:4px}}nav.side a.core span{{color:var(--core)}}nav.side a.svc span{{color:var(--svc)}}nav.side a.ai span{{color:var(--ai)}}
+nav.side a span{{font-weight:700;margin-right:4px}}nav.side a.core span{{color:var(--core)}}nav.side a.svc span{{color:var(--svc)}}nav.side a.ai span{{color:var(--ai)}}nav.side a.ai2 span{{color:var(--ai2)}}
 nav.side a:hover{{background:var(--soft)}}nav.side a.ok{{color:var(--mut);text-decoration:line-through}}
 .lab{{border:1px solid var(--line);border-radius:14px;padding:22px clamp(16px,3vw,28px);margin:0 0 26px;border-top:6px solid var(--core)}}
-.lab.svc{{border-top-color:var(--svc)}}.lab.ai{{border-top-color:var(--ai)}}.lab.hide{{display:none}}
+.lab.svc{{border-top-color:var(--svc)}}.lab.ai{{border-top-color:var(--ai)}}.lab.ai2{{border-top-color:var(--ai2)}}.lab.hide{{display:none}}
 .lab header{{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap}}
 .lab header>div{{flex:1 1 300px}}
 .id{{flex:none;font:700 22px/1 Inter,sans-serif;color:#fff;background:var(--core);border-radius:10px;padding:12px 12px;min-width:56px;text-align:center}}
-.svc .id{{background:var(--svc)}}.ai .id{{background:var(--ai)}}
+.svc .id{{background:var(--svc)}}.ai .id{{background:var(--ai)}}.ai2 .id{{background:var(--ai2)}}
 .lab h3{{font:600 clamp(24px,3vw,30px)/1.15 Spectral,Georgia,serif;margin:0 0 4px}}
 .meta{{margin:0;color:var(--mut);font-size:14px}}.top{{color:var(--ac);font-weight:600}}
 .done{{font:600 14px Inter,sans-serif;border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:8px;padding:10px 14px;min-height:44px;cursor:pointer}}
@@ -161,10 +161,10 @@ footer{{border-top:1px solid var(--line);padding:20px 0 40px;color:var(--mut);fo
 <div class="hero">
 <p class="back"><a href="ouroboros.html">← Ouroboros</a> · <a href="ouroboros-TOM-TAT.md">Tài liệu tổng quan</a> · <a href="ouroboros-LAB.docx">Bản Word</a></p>
 <h1>Bộ lab Ouroboros</h1>
-<p>23 bài lab nhỏ, mỗi bài là một chương trình 100–300 dòng để học đúng một cơ chế của hệ thống trước khi xây phần thật. Mỗi bài nói rõ nó giải quyết vấn đề gì, cần biết gì, những lỗi hay gặp, các hướng giải quyết khác nhau và được mất của từng hướng, kèm link tới đúng trang sách trong thư mục <code>sach/</code>.</p>
+<p>{len(LABS)} bài lab nhỏ, mỗi bài là một chương trình 100–300 dòng để học đúng một cơ chế của hệ thống trước khi xây phần thật. Mỗi bài nói rõ nó giải quyết vấn đề gì, cần biết gì, những lỗi hay gặp, các hướng giải quyết khác nhau và được mất của từng hướng, kèm link tới đúng trang sách trong thư mục <code>sach/</code>.</p>
 <p>Link sách có thêm nút <b>VI</b> và <b>Song ngữ</b> nếu sách đã có bản dịch, cùng số trang với bản gốc.</p>
 <div class="prog"><b id="pt">0 / {len(LABS)} bài đã xong</b><div class="bar"><i id="pb"></i></div></div>
-<figure class="map"><img src="hinh-ouroboros/6-ban-do-lab.png" alt="Bản đồ lab: năm nhóm A đến E, mỗi nhóm dẫn vào một phần của dự án Ouroboros" width="2800" height="1220"><figcaption>Năm nhóm lab, mỗi nhóm dẫn vào một phần của dự án.</figcaption></figure>
+<figure class="map"><img src="hinh-ouroboros/6-ban-do-lab.png" alt="Bản đồ lab: sáu nhóm A đến F, mỗi nhóm dẫn vào một phần của dự án Ouroboros" width="3200" height="1402"><figcaption>Sáu nhóm lab, mỗi nhóm dẫn vào một phần của dự án.</figcaption></figure>
 </div>
 <div class="intro">
 <section><h2>Cách làm một bài</h2><ol>
@@ -172,8 +172,8 @@ footer{{border-top:1px solid var(--line);padding:20px 0 40px;color:var(--mut);fo
 <li><b>Code lab là code để vứt.</b> Khi xây phần thật thì viết lại cho sạch. Ngoại lệ: bộ test và các bản fake ở nhóm D, giữ lại được.</li>
 <li><b>Đo bằng số.</b> Bài nào có chữ "đo" thì <code>NOTES.md</code> phải có bảng số.</li>
 <li><b>Bí quá 45 phút</b> thì ghi chỗ bí rồi mới tìm đáp án; đọc xong đóng lại và tự gõ lại.</li>
-<li><b>Ba làn chạy song song</b>: core, nhóm, AI. Thứ tự gợi ý ở cuối trang.</li></ol></section>
-<section><h2>Năm nhóm</h2><div class="scroll"><table class="stack"><thead><tr><th>Nhóm</th><th>Chủ đề</th><th>Ngôn ngữ</th><th>Dẫn vào</th><th>Bài</th></tr></thead><tbody>{tracks_tbl}</tbody></table></div>
+<li><b>Bốn làn chạy song song</b>: core, nhóm, AI cho hạ tầng, hạ tầng cho AI. Thứ tự gợi ý ở cuối trang.</li></ol></section>
+<section><h2>Sáu nhóm</h2><div class="scroll"><table class="stack"><thead><tr><th>Nhóm</th><th>Chủ đề</th><th>Ngôn ngữ</th><th>Dẫn vào</th><th>Bài</th></tr></thead><tbody>{tracks_tbl}</tbody></table></div>
 <p class="sub" style="margin-top:8px">Độ khó: ★ 2–4 giờ · ★★ 4–8 giờ · ★★★ 8–15 giờ.</p></section>
 </div>
 </div>
