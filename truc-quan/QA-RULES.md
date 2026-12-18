@@ -49,6 +49,14 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Gói tin trên đồ thị để trống chữ, thông tin đặt ở viên nhãn `tg` pha 2, vì chấm gói tin ở nút xuất phát che tên nút.
 - Biểu đồ: để trống chữ cuối đường, ghi số ở nhãn điểm `pt` đặt dưới (dy dương), tránh đè nhãn đường ngang `hl`.
 
+## Tình trạng `phan-tan/ch05-bau-lanh-dao.html` (2026-12-18)
+
+- 11 bước: 5 đơn vị (loại trừ tương hỗ, bầu leader, đa số và split brain, lease và fencing, dịch vụ điều phối) × (khái niệm + "Lỗi và cách sửa") và bài ôn tập. Cảnh 3D ghép sơ đồ thời gian, bảng, biểu đồ và đồ thị.
+- Mô phỏng `qa3.js`: 0 lỗi ở cả 800x560, 360x520, 390x520, 535x520.
+- Bài học điện thoại: cảnh co theo chiều ngang mà chữ giữ cỡ, nên trên sơ đồ thời gian hai nhãn tin cùng làn phải cách nhau ít nhất khoảng 2 đơn vị thời gian; tên làn ngắn (K1, Khoá, ZK), không có dòng phụ; tin đầu tiên bắt đầu từ t ≥ 0.4; nhiều tin toả ra cùng lúc thì chỉ ghi chữ một tin.
+- Bảng so sánh 4 mục dùng `grid` thay `chart`: nhãn trục x của biểu đồ chồng nhau ở khung hẹp. Biểu đồ không để cùng lúc vạch "0" ở cả trục x và trục y.
+- Ghi chú cuối hàng (`rn`) bị cắt: thay bằng một cột "ghi chú" hoặc "vai trò".
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.

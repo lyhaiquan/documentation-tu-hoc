@@ -14,10 +14,10 @@ SRC = os.path.join(HERE, 'GIAO-TRINH.md')
 OUT = os.path.join(HERE, 'index.html')
 
 # Chương đã làm xong: số chương -> file trang
-DONE = {1: 'ch01-nen-tang.html', 2: 'ch02-giao-tiep.html', 3: 'ch03-thoi-gian.html', 4: 'ch04-phat-hien-loi.html'}
+DONE = {1: 'ch01-nen-tang.html', 2: 'ch02-giao-tiep.html', 3: 'ch03-thoi-gian.html', 4: 'ch04-phat-hien-loi.html', 5: 'ch05-bau-lanh-dao.html'}
 # Số bước của trang và bước mở cho đơn vị thứ k. Từ Chương 2 mỗi đơn vị có 2 bước (khái niệm, lỗi và cách sửa).
-NSTEPS = {1: 8, 2: 17, 3: 15, 4: 11}
-STEP_OF = {2: lambda k: 2*k - 1, 3: lambda k: 2*k - 1, 4: lambda k: 2*k - 1}
+NSTEPS = {1: 8, 2: 17, 3: 15, 4: 11, 5: 11}
+STEP_OF = {2: lambda k: 2*k - 1, 3: lambda k: 2*k - 1, 4: lambda k: 2*k - 1, 5: lambda k: 2*k - 1}
 
 md = open(SRC, encoding='utf-8').read()
 want = re.search(r'\*\*(\d+) chương · (\d+) đơn vị', md)
