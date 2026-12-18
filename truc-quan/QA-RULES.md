@@ -37,10 +37,26 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 
 ## Tình trạng `phan-tan/ch03-thoi-gian.html` (2026-12-18)
 
-- 15 bước: 7 đơn vị × (khái niệm + "Lỗi và cách sửa") và bài ôn tập. 14 bước có cảnh, tất cả dùng chung khung ba nút một hàng (`row()` trong `ch03.js`): trạng thái nút mang từ nhịp này sang nhịp sau, màn có thể đổi tên nút.
+- 15 bước: 7 đơn vị × (khái niệm + "Lỗi và cách sửa") và bài ôn tập. 14 bước có cảnh. Từ bản 3D: sơ đồ thời gian, biểu đồ, bảng, đồ thị và cảnh ghép; chỉ hai bước lỗi của 3.3 và 3.4 còn dùng hàng khối `row()`.
 - **Chưa chạy `qa-check.js` trong trình duyệt thật.** Mô phỏng Node, giả định độ rộng chữ 0,60, 0,62 và 0,70 em: 0 vi phạm R1/R2/R4. Đã xem ảnh vẽ lại từng khung ở cỡ pane.
 - Tên cấp ngoài cùng của `ch03.js` đã kiểm như Chương 2.
 - Viên nhãn trên nút bên trái giữ dưới khoảng 18 ký tự: dài hơn thì tràn mép trái ở khung pane.
+
+## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
+
+- Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.
+- Mỗi loại có góc nhìn mặc định dễ đọc (`CAM3`): sơ đồ thời gian, bảng nhìn gần từ trên; biểu đồ dựng đứng nhìn chếch; khối nhìn chéo. Chương mới dùng đúng các góc này, không tự đặt góc khác trừ khi cần.
+- Sơ đồ thời gian luôn có trục có mũi tên và nhãn "thời gian →". Làn đầu tiên nằm trên cùng màn hình (sàn dùng Z = −Y).
+- Thanh camera: "Góc chuẩn", "Từ trên", "Tự xoay". Tự xoay **tắt mặc định**. Kéo để xoay; đổi bước thì về góc chuẩn.
+- Khung nhìn tính theo **từng góc nhìn** trên mọi nhịp của cảnh (`fitCam`), để cảnh không lệch hay thừa chỗ trống.
+- Nhãn: nhãn cố định đặt trước; nhãn tự do (viên nhãn, chữ trên mũi tên, chữ giữa trên sàn) tìm chỗ ít chồng nhất, nhãn thường dời tối đa 34 px. Nhãn dưới khối bám mép dưới của khối (`under`). Khung hẹp hơn 480 px: chữ thu theo `TS`, nhãn nhiều dòng gộp một dòng.
+
+### Kiểm cảnh 3D (bắt buộc khi đổi `pt-3d.js`, `pt-core.js`, `pt-ui.js` hay cảnh của một chương)
+
+1. `node phan-tan/qa/smoke3.js phan-tan pt-core.js pt-3d.js chNN.js pt-ui.js`: chạy từng bước với DOM giả, bấm thanh camera, kéo xoay. Phải báo "chạy hết, không lỗi".
+2. `VIEWS=800x560,535x520,380x440 node phan-tan/qa/qa3.js <thư mục có pt-core.js, pt-3d.js, pt.css, chNN.js> chNN.js <thư mục svg>`: báo chồng nhãn (L1), nhãn trôi xa (L2), nhãn đè chú thích hay thanh camera (L3), vật ra ngoài khung (V1/V2). `ROT=1` kiểm thêm góc xoay và góc từ trên.
+3. Ghép ảnh một khung mỗi bước và nhìn bằng mắt. Lỗi còn lại chấp nhận được: chữ số trục biểu đồ sát nhau, nhãn sát nhau ở khung điện thoại.
+4. **Chưa kiểm trong trình duyệt thật** (kéo xoay, nút camera, tốc độ khung hình). Khi có trình duyệt, kiểm lại ở pane, 1280×800 và điện thoại.
 
 ## Quy tắc
 
