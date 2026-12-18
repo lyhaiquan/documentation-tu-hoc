@@ -57,6 +57,15 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Bảng so sánh 4 mục dùng `grid` thay `chart`: nhãn trục x của biểu đồ chồng nhau ở khung hẹp. Biểu đồ không để cùng lúc vạch "0" ở cả trục x và trục y.
 - Ghi chú cuối hàng (`rn`) bị cắt: thay bằng một cột "ghi chú" hoặc "vai trò".
 
+## Tình trạng `phan-tan/ch06-nhan-ban.html` (2026-12-18)
+
+- 23 bước: 11 đơn vị (leader và follower, failover, log nhân bản, độ trễ nhân bản, nhiều leader, không leader và quorum, quorum lỏng, ghi đồng thời, giao thức nhất quán, nhân bản chuỗi, nhân chứng) × (khái niệm + "Lỗi và cách sửa") và bài ôn tập 12 câu.
+- Mô phỏng `qa3.js`: 0 lỗi ở cả 800x560, 360x520, 390x520, 535x520.
+- Bài học điện thoại: tên hàng của bảng nằm ở x = 0 với chữ giữ cỡ, nên tên hàng dài đè ô đầu. Tên hàng ngắn (viết tắt như "bán ĐB", "#1", "RYW") hoặc tăng `X0` lên 150–175. Chữ trong ô quá dài tràn sang ô bên mà `qa3` không bắt được: phải xem ảnh, giữ chữ ô khoảng 12 ký tự với `cw` 110–140.
+- Sơ đồ thời gian 4 làn: hai làn trên cùng ở xa nên bị co; diễn biến chính đặt ở các làn gần (dưới). Gộp các làn không tham gia thành một làn ("R2, R3").
+- Chú thích dài ở bước có sơ đồ thời gian 4 làn đè nhãn "thời gian →": giữ chú thích dưới khoảng 200 ký tự.
+- Đồ thị dạng chuỗi: đừng xếp các nút trên một hàng ngang vì tên nút chồng nhau ở khung hẹp; xếp chéo.
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.
