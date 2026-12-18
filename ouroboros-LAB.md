@@ -1,12 +1,12 @@
 # Ouroboros — Bộ lab học trước khi xây
 
-> Bản 18/12/2026 (31 bài, sáu nhóm; thêm A8, A9, B4, C5, C6 và nhóm F, sửa A1, A3, A6, B1, C1, C2, C3, E2). Mỗi lab là một chương trình nhỏ, thường 100–300 dòng, để học **một cơ chế** cho thật hiểu.
+> Bản 18/12/2026 (38 bài, bảy nhóm; thêm A8, A9, B4, C5, C6, nhóm F và nhóm G; sửa A1, A3, A6, B1, C1, C2, C3, E2; nhóm E và F chuyển thành tùy chọn). Mỗi lab là một chương trình nhỏ, thường 100–300 dòng, để học **một cơ chế** cho thật hiểu.
 > Làm xong lab thì viết phần thật của dự án, lúc đó bạn đã biết mình đang làm gì.
 > Lab không thay checklist trong `ouroboros-PROGRESS.md`: checklist là **xây thật**, lab là **tập trước**.
 
 ## Cách dùng bộ lab này
 
-![Hình 1. Bản đồ lab: 6 nhóm, mỗi nhóm dẫn vào một phần của dự án.](hinh-ouroboros/6-ban-do-lab.png)
+![Hình 1. Bản đồ lab: 7 nhóm, mỗi nhóm dẫn vào một phần của dự án.](hinh-ouroboros/6-ban-do-lab.png)
 
 **Mỗi lab có 6 phần:**
 
@@ -25,7 +25,7 @@
 2. **Code lab là code để vứt.** Không bê nguyên sang dự án. Khi xây phần thật thì viết lại cho sạch, lúc đó bạn đã hiểu nên viết nhanh hơn nhiều. Ngoại lệ là bộ test và các bản fake ở nhóm D, giữ lại được.
 3. **Đo bằng số, không đo bằng cảm giác.** Bài nào có chữ "đo" thì `NOTES.md` phải có bảng số.
 4. **Bí quá 45 phút thì ghi lại chỗ bí** vào `NOTES.md` rồi mới đi tìm đáp án. Đọc đáp án xong thì đóng lại và tự gõ lại.
-5. **Không cần làm hết theo thứ tự.** Bốn làn (core, nhóm, AI cho hạ tầng, hạ tầng cho AI) chạy song song được. Thứ tự gợi ý ở mục cuối.
+5. **Không cần làm hết theo thứ tự.** Các làn core, nhóm, tích hợp và giao hàng chạy song song được; hai làn AI (nhóm E, F) là tùy chọn. Thứ tự gợi ý ở mục cuối.
 
 **Ký hiệu độ khó:** ★ dễ (2–4 giờ) · ★★ vừa (4–8 giờ) · ★★★ khó (8–15 giờ).
 
@@ -530,7 +530,179 @@ Nhóm D làm ngay đầu HK2. Cả nhóm nên làm D1–D3 trước khi chia ser
 
 **Áp dụng vào dự án:** service Quota; giá trị biên cho môn Đảm bảo chất lượng.
 
-## Nhóm E — AI trong hạ tầng (Python + Go · phục vụ phần đề xuất, làm sau 30/12)
+## Nhóm G — Tích hợp và giao hàng (Go · CI/CD, Kafka, tracing · HK2, cả nhóm)
+
+Nhóm D dựng từng service. Nhóm G lo phần giữa các service và đường đưa code ra chạy thật: CI, build image, deploy dần, xử lý lỗi của consumer, thứ tự và schema của sự kiện, tracing xuyên service. Làm song song với nhóm D trong HK2.
+
+### G1. Pipeline CI chặn lỗi trước khi merge ★★
+
+**Mục tiêu:** dựng pipeline CI chặn lỗi trước khi merge, và làm nó đủ nhanh để cả nhóm chịu chờ.
+
+**Đọc trước:** Continuous Delivery Ch3, Ch5, Ch7; Learning Go 2e Ch15; Microservices Patterns Ch9.
+
+**Đề bài:**
+1. Repo nhỏ: một service Go (ví dụ server B3 hoặc `FakeRuntime` của D1) có test đơn vị và một test tích hợp cần PostgreSQL.
+2. Job commit stage: `gofmt -l` (có file chưa format là fail), `go vet`, golangci-lint, `go test -race -count=1 ./...`, ghi coverage. Mục tiêu dưới 5 phút.
+3. Job thứ hai chạy test tích hợp với PostgreSQL bằng `services:`, chỉ chạy khi job đầu xanh (`needs`).
+4. Bật cache module và build cache của Go; đo thời gian trước và sau.
+5. Matrix hai phiên bản Go. Bật branch protection: `main` phải có đủ check xanh, cấm push thẳng.
+6. Cố tình đưa vào bốn lỗi: file chưa format, một race, một test sai, một test chập chờn (dựa vào `time.Sleep`). Ghi lại CI bắt được lỗi nào, ở bước nào.
+
+**Kiểm tra:**
+- PR có lỗi bị chặn merge; PR sạch merge được.
+- Bảng thời gian pipeline: không cache và có cache; các job chạy tuần tự và song song.
+- Race cố tình đưa vào bị `-race` bắt.
+- Test chập chờn được tìm ra bằng chạy lặp (`go test -count=50`) và sửa tận gốc, không phải bằng bấm "Re-run".
+
+**Câu hỏi:** Vì sao commit stage phải nhanh? Test nào thuộc commit stage, test nào để sau? Bấm "Re-run" khi test đỏ thì hại gì về lâu dài?
+
+**Áp dụng vào dự án:** CI của repo dự án (workflow đã có trên nhánh `khung-go-ouroboros`); chuẩn chung cho cả nhóm ở HK2; nền cho G2, G6.
+
+### G2. Build một lần: image nhỏ, rõ nguồn gốc ★★
+
+**Mục tiêu:** build image một lần ở CI: nhỏ, chạy không cần root, quét lỗ hổng, lần ra được commit gốc.
+
+**Đọc trước:** Docker Deep Dive Ch8 (multi-stage); Container Security Ch6–8; Continuous Delivery Ch13 (Managing Binaries).
+
+**Đề bài:**
+1. Viết Dockerfile ngây thơ (`FROM golang`, `COPY . .`, `go build`, `CMD`) cho một service Go; ghi kích thước image và số gói hệ điều hành.
+2. Viết lại bằng multi-stage: stage build dùng `CGO_ENABLED=0`, `-trimpath`, `-ldflags "-s -w -X main.version=<commit>"`; stage chạy dùng `gcr.io/distroless/static`, chạy bằng user không phải root.
+3. Sắp lệnh để tận dụng cache: `COPY go.mod go.sum` rồi `go mod download` trước, sau đó mới chép mã nguồn. Đo thời gian build lại khi chỉ sửa một dòng code.
+4. Trong CI: build, gắn tag bằng commit SHA, đẩy lên GHCR, ghi lại digest.
+5. Quét bằng Trivy; CI fail nếu có lỗ hổng mức CRITICAL. Sinh SBOM kèm image.
+6. Build hai lần từ cùng một commit, so sha256 của binary và của image; ghi lại phần nào khác và vì sao.
+
+**Kiểm tra:**
+- Bảng so bản ngây thơ và bản multi-stage: kích thước, số gói, số lỗ hổng.
+- Sửa một dòng code thì build lại chỉ chạy các bước sau bước chép mã nguồn; có số đo thời gian.
+- Container chạy bằng UID khác 0, và vẫn chạy được với `docker run --read-only`.
+- Từ một tag bất kỳ trên registry, lần ra được đúng commit và lần chạy CI đã tạo ra nó.
+
+**Câu hỏi:** Vì sao "build một lần" lại quan trọng? Tag và digest khác nhau thế nào? Deploy nên dùng cái nào?
+
+**Áp dụng vào dự án:** Image của 6 service `ouro-cloud`; đầu vào cho G3; image để `ouro-run` chạy ở Phase 6.
+
+### G3. Deploy dần và tự quay lui ★★★
+
+**Mục tiêu:** deploy dưới tải mà không rơi request nào, và tự quay lui khi bản mới tệ hơn bản cũ.
+
+**Đọc trước:** Continuous Delivery Ch10, Ch12 (Rolling Back Databases); Kubernetes Up & Running Ch9; Microservices Patterns Ch11.3.1; Observability Engineering Ch11.
+
+**Đề bài:**
+1. Service có `/healthz` (liveness: tiến trình còn sống) và `/readyz` (readiness: đã nối DB, đã nạp xong, sẵn sàng nhận tải); nhận SIGTERM thì tắt êm như A9.
+2. Mở rộng C4: `desired.json` có thêm `version`. Đổi version thì rolling update: mỗi lần thay một bản, chỉ thay tiếp khi bản mới đã `readyz`; không lúc nào ít bản sẵn sàng hơn mức yêu cầu.
+3. Canary qua gateway D4: chuyển 5% → 25% → 100% lưu lượng sang bản mới theo trọng số. Giữa các bước, chờ đủ số request rồi so tỷ lệ lỗi và p99 của bản mới với bản cũ.
+4. Tự quay lui: bản mới có tỷ lệ lỗi vượt ngưỡng (ví dụ gấp đôi bản cũ) thì đưa trọng số về 0, trả `desired.json` về version cũ, ghi lý do vào nhật ký.
+5. Thay đổi DB an toàn: thêm cột theo trình tự expand → chuyển dữ liệu → contract, để bản cũ và bản mới cùng chạy được trên một schema.
+6. Bắn tải liên tục (bộ phát E1 hoặc k6) trong suốt mọi lần deploy.
+
+**Kiểm tra:**
+- Rolling update một bản tốt dưới tải: không có lỗi 5xx nào do deploy gây ra.
+- Bản lỗi cố tình (trả 500 cho 10% request, hoặc chậm gấp 3): canary dừng ở 5% và tự quay lui; ghi lại số request bị ảnh hưởng.
+- Bản không bao giờ `ready`: rolling update dừng lại, bản cũ vẫn phục vụ đủ tải.
+- Deploy bản có cột DB mới rồi quay lui về bản cũ: bản cũ vẫn chạy bình thường.
+
+**Câu hỏi:** Vì sao readiness và liveness phải tách nhau? Khi nào blue-green tốt hơn canary? Vì sao migration DB phải để bản cũ và bản mới cùng chạy được?
+
+**Áp dụng vào dự án:** Rolling update của `ouro-ctl` (Phase 7); deploy 6 service `ouro-cloud` ở HK2; bài tiêm lỗi cho môn Đảm bảo chất lượng.
+
+### G4. Retry, backoff và dead-letter ★★
+
+**Mục tiêu:** xử lý thất bại của consumer: phân loại lỗi, retry có backoff, đẩy message hỏng sang dead-letter.
+
+**Đọc trước:** Enterprise Integration Patterns (Dead Letter Channel, Invalid Message Channel); Kafka Ch7; Microservices Patterns Ch3.3.6; Cloud Native Go (Retry).
+
+**Đề bài:**
+1. Dùng consumer Billing của D2. Producer giả sinh sự kiện, trộn ba loại xấu: JSON hỏng; sự kiện hợp lệ nhưng DB lỗi tạm thời ngẫu nhiên 20% số lần; sự kiện tham chiếu instance không tồn tại.
+2. Phân loại lỗi: lỗi tạm thời thì retry tại chỗ tối đa N lần, có exponential backoff và jitter; lỗi vĩnh viễn thì đẩy ngay sang topic `billing.dlq`, kèm header: lý do lỗi, số lần đã thử, topic/partition/offset gốc, thời điểm.
+3. Retry không chặn: lỗi tạm thời kéo dài thì chuyển message sang `billing.retry.1m`, rồi `billing.retry.10m`; mỗi topic có consumer riêng chờ đến hạn mới xử lý, để partition chính chạy tiếp.
+4. Công cụ `replay`: đọc DLQ, cho xem, sửa hoặc bỏ từng message, rồi đẩy lại về topic chính.
+5. Metric: số message đang chờ retry, số message trong DLQ, tuổi của message cũ nhất trong DLQ.
+
+**Kiểm tra:**
+- 10.000 sự kiện có 1% hỏng: mọi sự kiện tốt được tính đúng một lần (tổng usage đúng), mọi sự kiện hỏng nằm trong DLQ, không sự kiện nào mất.
+- Một poison message không làm partition dừng: consumer lag không tăng mãi.
+- DB sập 2 phút rồi sống lại: không mất sự kiện, hệ tự bắt kịp; số lần retry không bùng nổ.
+- Sửa rồi replay từ DLQ: tổng usage vẫn đúng, không có gì bị tính hai lần.
+
+**Câu hỏi:** Lỗi nào nên retry, lỗi nào không? Retry topic làm hỏng thứ tự như thế nào, và khi nào chấp nhận được?
+
+**Áp dụng vào dự án:** Billing và mọi consumer của `ouro-cloud`; vận hành Kafka ở HK2.
+
+### G5. Consumer group, rebalance và thứ tự theo key ★★
+
+**Mục tiêu:** hiểu consumer group, rebalance và vì sao thứ tự chỉ được bảo đảm theo key trong một partition.
+
+**Đọc trước:** Kafka Ch4 (Consumer Groups, Rebalance, Rebalance Listeners); Microservices Patterns Ch3.3.5; EIP (Competing Consumers); DDIA Ch9 (Ordering Guarantees).
+
+**Đề bài:**
+1. Topic `instance-events` có 6 partition. Producer gửi sự kiện vòng đời (CREATED → RUNNING → STOPPED → DELETED) cho 1000 instance, key là `instance_id`, mỗi sự kiện có số thứ tự riêng của instance.
+2. Consumer kiểm thứ tự: bỏ qua sự kiện có số thứ tự đã thấy (xử lý lại), báo lỗi nếu thấy số thứ tự nhảy ngược hoặc bị thiếu.
+3. Chạy 1, 2, 3, 6, 8 consumer trong cùng group; đo throughput và lag.
+4. Thêm, bớt consumer giữa chừng, và `kill -9` một consumer: đo thời gian rebalance và số sự kiện bị xử lý lại.
+5. Thêm rebalance listener để commit offset khi bị thu hồi partition; thử chiến lược cooperative-sticky. So số sự kiện bị xử lý lại.
+6. Cố tình gửi không có key; và cho consumer xử lý chậm hơn `max.poll.interval.ms`. Quan sát chuyện gì xảy ra.
+
+**Kiểm tra:**
+- Có key: không có vi phạm thứ tự nào, kể cả qua nhiều lần rebalance (sự kiện xử lý lại đã được lọc).
+- Bảng throughput theo số consumer; thấy rõ trần ở 6 consumer và 2 consumer thừa ngồi không.
+- Bảng số sự kiện xử lý lại mỗi lần rebalance: không listener, có listener, cooperative-sticky.
+- Không có key: chỉ ra được ít nhất một vi phạm thứ tự cụ thể.
+
+**Câu hỏi:** Vì sao Kafka chỉ bảo đảm thứ tự trong một partition? Tăng số partition của một topic đang chạy thì thứ tự theo key bị ảnh hưởng thế nào?
+
+**Áp dụng vào dự án:** Mọi topic của `ouro-cloud`: chọn key và số partition; chạy Billing nhiều bản.
+
+### G6. Đổi schema mà không làm vỡ ai ★★
+
+**Mục tiêu:** đổi schema sự kiện và API mà producer, consumer cũ lẫn mới vẫn chạy, có CI kiểm hộ.
+
+**Đọc trước:** DDIA Ch4; Kafka Ch3 (Avro); Microservices Patterns Ch3.1.3, Ch6.1.7; EIP (Format Indicator).
+
+**Đề bài:**
+1. Định nghĩa sự kiện `InstanceCreated` bản v1 bằng Protobuf. Viết producer v1 và consumer v1.
+2. Thử từng thay đổi, mỗi thay đổi thử cả hai chiều (producer mới + consumer cũ, producer cũ + consumer mới): thêm trường; xóa trường; đổi tên trường; đổi số field; đổi `int32` thành `int64`; đổi kiểu số thành `string`; thêm giá trị enum mới.
+3. Ghi vào Kafka lẫn lộn sự kiện v1 và v2; consumer mới đọc lại topic từ đầu.
+4. Đưa kiểm tương thích vào CI của G1: `buf breaking` so với nhánh `main`; PR phá tương thích bị chặn.
+5. API REST của Compute: thêm trường vào response (client cũ phải bỏ qua được trường lạ), và mở `/v2` chạy song song với `/v1` cho thay đổi phá vỡ.
+
+**Kiểm tra:**
+- Bảng thay đổi × chiều: an toàn hay vỡ, và vỡ kiểu gì (lỗi parse, mất dữ liệu âm thầm, hiểu sai nghĩa).
+- PR đổi số field bị CI chặn.
+- Consumer mới đọc lại toàn bộ topic lẫn v1 và v2 không lỗi.
+- Client gọi `/v1` vẫn chạy sau khi `/v2` ra đời.
+
+**Câu hỏi:** Thay đổi nào an toàn theo cả hai chiều? Vì sao không được dùng lại số field đã xóa?
+
+**Áp dụng vào dự án:** Mọi sự kiện Kafka và API giữa 6 service `ouro-cloud`; kiểm tương thích trong CI của G1.
+
+### G7. Tracing xuyên service bằng OpenTelemetry ★★★
+
+**Mục tiêu:** lần theo một request qua nhiều service và qua cả Kafka bằng OpenTelemetry, tìm ra chỗ chậm và chỗ lỗi.
+
+**Đọc trước:** Observability Engineering Ch4, Ch5, Ch7, Ch15; Microservices Patterns Ch11.3.3; Distributed Services with Go Ch6.
+
+**Đề bài:**
+1. Dựng Jaeger và OpenTelemetry Collector bằng Docker Compose.
+2. Gắn OpenTelemetry vào Gateway (D4), Compute và Quota bằng middleware có sẵn (`otelhttp`, `otelgrpc`). Request ID của D4 thay bằng trace ID.
+3. Truyền ngữ cảnh qua Kafka: producer ghi `traceparent` vào header của message; consumer Billing đọc ra và tạo span nối với trace gốc. Thư viện thường không làm sẵn phần này.
+4. Thêm span thủ công quanh truy vấn DB và lời gọi Runtime, kèm thuộc tính `instance_id`, `project`.
+5. Log JSON có `trace_id`, `span_id`; metric RED cho từng service.
+6. Tiêm lỗi: Quota chậm 300 ms ở 10% request; Runtime lỗi 5%. Chỉ dùng trace và metric để tìm ra nguyên nhân, không đọc code.
+7. Sampling: thử head sampling 10%, rồi tail sampling ở Collector (giữ mọi trace lỗi hoặc chậm). So lượng dữ liệu lưu lại.
+
+**Kiểm tra:**
+- Một trace đầy đủ từ Gateway tới Billing, kể cả đoạn đi qua Kafka, hiện trên giao diện Jaeger.
+- Từ một dòng log lỗi tìm ra trace của nó, và ngược lại.
+- Chỉ ra đúng service gây chậm và service gây lỗi đã tiêm, chỉ bằng trace và metric; các bước ghi trong `NOTES.md`.
+- Tail sampling giữ 100% trace lỗi mà chỉ lưu một phần nhỏ trace bình thường; ghi tỷ lệ.
+- Đo được chi phí của tracing lên p99 (bật và tắt).
+
+**Câu hỏi:** Trace, metric và log mỗi thứ trả lời câu hỏi gì? Vì sao head sampling có thể bỏ sót đúng trace mình cần xem?
+
+**Áp dụng vào dự án:** Quan sát 6 service `ouro-cloud` ở HK2; gỡ lỗi Saga D3; số liệu SLO cho canary G3; chương observability của Distributed Services with Go.
+
+## Nhóm E — AI trong hạ tầng (tùy chọn · Python + Go · phục vụ phần đề xuất, làm sau 30/12)
 
 ### E1. Load generator và trace ★★
 
@@ -607,7 +779,7 @@ Nhóm D làm ngay đầu HK2. Cả nhóm nên làm D1–D3 trước khi chia ser
 
 **Áp dụng vào dự án:** bước 3 của phần AI (theo dõi node).
 
-## Nhóm F — Hạ tầng cho AI (Python / Go · phục vụ Phase 8)
+## Nhóm F — Hạ tầng cho AI (tùy chọn · Python / Go · phục vụ Phase 8)
 
 Nhóm E dùng AI để vận hành hạ tầng. Nhóm F làm chiều ngược lại: xây hạ tầng để chạy AI, khớp với Phase 8 và lộ trình AI Infrastructure. Cả ba bài chạy được trên CPU, không cần GPU.
 
@@ -680,14 +852,15 @@ Nhóm E dùng AI để vận hành hạ tầng. Nhóm F làm chiều ngược l�
 
 ## Thứ tự gợi ý
 
-Bốn làn chạy song song, mỗi làn đi theo thứ tự của nó:
+Các làn chạy song song, mỗi làn đi theo thứ tự của nó. Hai làn AI là tùy chọn:
 
 | Làn | Thứ tự | Khi nào |
 |---|---|---|
 | Core | A1 → A2 → A3 → A4 → A5 → A6 → A8 → A7 → A9 → B1 → B2 → B4 → B3 → C1 → C2 → C3 → C5 → C6 → C4 | Đi trước phase tương ứng khoảng 1–2 tuần |
 | Nhóm (HK2) | D1 → D2 → D3, rồi mỗi người làm lab của service mình nhận (D4 cho Gateway, D5 cho Quota) | Tuần 1–4 của HK2, trước khi chia service |
-| AI (đề xuất) | E1 → E2 → C4 → E3 → E4 | Sau 30/12/2026, sau khi xong D1 |
-| Hạ tầng cho AI | F1 → F2 → F3 | Phase 8; F2 cần A3, A5; F3 cần B2, B4 |
+| Tích hợp và giao hàng | G1 → G2 → G6 → G5 → G4 → G7 → G3 | G1, G2 ngay đầu HK2 cùng D1; G4, G5 sau D2; G3 sau C4 và D4 |
+| AI (tùy chọn) | E1 → E2 → C4 → E3 → E4 | Sau 30/12/2026, sau khi xong D1; làm khi còn thời gian |
+| Hạ tầng cho AI (tùy chọn) | F1 → F2 → F3 | Phase 8; F2 cần A3, A5; F3 cần B2, B4 |
 
 **Nếu chỉ có thời gian cho 5 bài, chọn:** A1, A6, D2, D3, E2. Năm bài này đi vào đúng năm chỗ khó nhất: độ bền dữ liệu, khôi phục sau khi sập, sự kiện không mất, hoàn tác khi lỗi, và đo model cho công bằng.
 
@@ -719,6 +892,13 @@ Bốn làn chạy song song, mỗi làn đi theo thứ tự của nó:
 | D3 | Saga có bước bù | ★★★ | Go | Compute API |
 | D4 | Gateway mini | ★★ | Go | Gateway |
 | D5 | Tranh chấp hạn mức | ★★ | Go | Quota |
+| G1 | Pipeline CI | ★★ | Go · GitHub Actions | CI của repo, cả nhóm |
+| G2 | Build image một lần | ★★ | Docker · CI | Image 6 service |
+| G3 | Deploy dần, tự quay lui | ★★★ | Go | `ouro-ctl`, deploy HK2 |
+| G4 | Retry, backoff, dead-letter | ★★ | Go · Kafka | Billing, mọi consumer |
+| G5 | Consumer group, thứ tự | ★★ | Go · Kafka | Chọn key, số partition |
+| G6 | Đổi schema an toàn | ★★ | Go · Protobuf | Sự kiện và API giữa service |
+| G7 | Tracing xuyên service | ★★★ | Go | Quan sát 6 service, gỡ lỗi Saga |
 | E1 | Load generator và trace | ★★ | Python / Go | Bước 1 phần AI |
 | E2 | Baseline trước, model sau | ★★★ | Python | Autoscale dự đoán |
 | E3 | Model sau interface, có dự phòng | ★★ | Go + Python | Autoscaler, Predictor |

@@ -25,7 +25,7 @@ Mọi thứ nằm ở cấp ngoài cùng: các trang HTML mở thẳng bằng tr
 | `ouroboros-*.html`, `ouroboros-*.md` | Tài liệu kiến trúc, sơ đồ, lộ trình, đặc tả, tiến độ của ouroboros |
 | [ouroboros-TOM-TAT.md](ouroboros-TOM-TAT.md), [.docx](ouroboros-TOM-TAT.docx) | Tóm tắt hệ thống: hệ thống là gì, đầu ra, kiến trúc, kiến thức cần cho từng phần |
 | [ouroboros-lab.html](ouroboros-lab.html) | **Bộ lab bản web**: mỗi bài có vấn đề cần giải, kiến thức, lỗi hay gặp, các hướng giải quyết, link đúng trang sách (kèm nút VI/Song ngữ), tick tiến độ |
-| [ouroboros-LAB.md](ouroboros-LAB.md), [.docx](ouroboros-LAB.docx) | 31 bài lab học trước khi xây, chia 6 nhóm: lưu trữ, mạng, phân tán và container, dịch vụ, AI cho hạ tầng, hạ tầng cho AI |
+| [ouroboros-LAB.md](ouroboros-LAB.md), [.docx](ouroboros-LAB.docx) | 38 bài lab học trước khi xây, chia 7 nhóm: lưu trữ, mạng, phân tán và container, dịch vụ, tích hợp và giao hàng (CI/CD, Kafka, tracing), cùng hai nhóm AI tùy chọn |
 | [ouroboros-kien-truc-ai.html](ouroboros-kien-truc-ai.html) | Sơ đồ kiến trúc tổng, gồm cả phần AI đề xuất 15/12/2026 |
 | [datagrip-mini-SPEC.md](datagrip-mini-SPEC.md) | Thiết kế DataGrip mini (bản nháp, mới có phần đề xuất AI) |
 | `iot-bai1/` | Bài thực hành IoT (Wokwi): mã nguồn, mô phỏng, phiếu lab |
