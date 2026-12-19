@@ -131,6 +131,14 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Bảng Hình 8 (5 hàng × 3 cột): ch 30, gy 8, cw 84 vừa ở 360px với ô "4 nop".
 - Nguồn chính là bài báo Raft bản mở rộng, không có trong thư mục sách: ghi rõ trên trang, số trang theo bản 18 trang. Luận án Ongaro (ReadIndex, đổi từng máy, PreVote), lab MIT 6.5840 và bài Cloudflare 27/11/2020 ghi là nguồn mỏng.
 
+## Tình trạng `phan-tan/ch13-kv-nhan-ban.html` (2026-12-19)
+
+- 17 bước: 8 đơn vị (commit log, máy trạng thái thật, khám phá, cân bằng tải phía khách, bảo mật, quan sát, vòng reconcile, Kubernetes) × (khái niệm + "Lỗi và cách sửa") + ôn tập 12 câu. Kiểu cảnh: lưới, biểu đồ, đồ thị, chuỗi thời gian.
+- Mô phỏng: 0 lỗi ở cả 800x560, 360x520, 390x520, 535x520; kiểm phạm vi tên toàn cục: không xung đột.
+- Làn bootstrap (proglog-0) đặt dưới cùng để nhãn `ev` không đè tên làn; các máy tham gia gửi tin xuống.
+- Ô lưới 1 cột rộng 150: chữ ≤ 9 ký tự ở 360px ("lọc được", không "lọc theo trường"); dấu thời gian rút còn "10:02:11".
+- Nguồn chính là DSGO Ch.3, Ch.5 đến Ch.10. Vòng reconcile (13.7) chỉ có một đoạn trong DSGO tr.195: phần còn lại lấy từ ghi chú kiến trúc Ouroboros, ghi "Nguồn mỏng" trên trang.
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.
