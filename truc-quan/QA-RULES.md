@@ -101,6 +101,17 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - `pk` chạy giữa hai nút bất kỳ, không cần cạnh; mặc định 3 pha nên một nhịp chỉ chạy được 2 chặng nối tiếp, chia đường dài ra nhiều nhịp.
 - Nguồn mỏng ghi trên trang: cách 2 ở 9.5 và toàn bộ 9.8 (lab shardkv MIT 6.5840, không có trong sách); cách xử lý đồng hồ lùi, tràn số thứ tự, cấp mã máy tập trung ở 9.7 (suy luận). Ghi rõ chỗ hai ấn bản DDIA lệch nhau về băm nhất quán và số phân vùng mặc định của Cassandra.
 
+## Tình trạng `phan-tan/ch10-giao-dich.html` (2026-12-19)
+
+- 19 bước: 9 đơn vị (ACID, cô lập yếu, bất thường ghi, khả tuần tự, 2PC, 3PC, XA, Calvin/Spanner/Percolator, tránh phối hợp) × (khái niệm + "Lỗi và cách sửa") và bài ôn tập 12 câu.
+- Mô phỏng `qa3.js`: 0 lỗi ở cả 800x560, 360x520, 390x520, 535x520; kiểm phạm vi tên toàn cục: không xung đột.
+- Sơ đồ thời gian 4 làn quá chật ở 360px: rút về 3 làn. Làn trên cùng bị nén nhiều nhất: với 4 làn, tin nhắn đầu tiên bắt đầu từ t ≈ 2.4.
+- Tỏa ra từ làn giữa: chỉ ghi nhãn cho một tin nhắn, ưu tiên tin đi xuống. Không đặt `ev` ở đầu làn giữa vì đè tên làn; `ev` thấp dùng tham số up = 0 để nhãn nằm dưới làn.
+- Ba nút thẳng hàng thì cạnh chồng lên nhau: xếp thành tam giác. Cạnh nhiều nhãn trùng ("chờ") thay bằng `tg` trên nút.
+- Biểu đồ: chú thích dài cộng nhãn trục x dài gây L3 ở 360px; rút chú thích hoặc nhãn trục.
+- Tiêu đề nhịp quá 39 ký tự bị cắt ở 360px; kiểm bằng script liệt kê tiêu đề trên 36 ký tự.
+- Nguồn mỏng ghi trên trang: truy vấn dò của Calvin (bài báo SIGMOD 2012, không có trong sách); RAMP và hợp lưu bất biến chỉ có trong Petrov. 2PC, XA lấy DDIA ấn bản 1 Ch.9, bản Việt (ấn bản 2) gộp vào Ch.8.
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.
