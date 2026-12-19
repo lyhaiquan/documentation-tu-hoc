@@ -159,6 +159,28 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Hai hành động cần làn chủ động khác nhau thì dùng hai view `seq` với thứ tự làn khác nhau.
 - Nguồn mỏng: lab LAB-D2, D3, D4 và mã Ouroboros (cloud/compute, outbox, gateway) không có trong bản sao đang làm; ghi rõ trên trang.
 
+## Tình trạng `phan-tan/ch16-chiu-loi.html` (2026-12-19)
+
+- 13 bước: 6 đơn vị (dư thừa và TMR, checkpoint và đường khôi phục, ghi nhật ký tin, recovery-oriented computing, mô hình hệ thống và thực tế, chaos) × (khái niệm + "Lỗi và cách sửa") + ôn tập 12 câu.
+- `smoke3.js`: chạy hết, không lỗi. `qa3.js`: 0 lỗi ở 800x560, 535x520, 390x520, 360x520, 380x440. `ROT=1` ở 800x560 còn 724, ngang Ch.14 (912) và Ch.15 (713).
+- **Đã kiểm trong trình duyệt thật** (server cục bộ): bước 1 ở khung pane; bước 2, 4, 6, 8, 10, 11, 13 ở 1280×800; bước 2, 4 ở 375×812. Console không lỗi; link sách mở `../../sach/…#page=N`, ôn tập có 12 câu.
+- Mọi khung của bước 3, 4, 5, 7, 9, 10, 12 ở 360x520 đã xem bằng mắt qua ảnh SVG do `qa3.js` xuất (ghép thành một trang lưới rồi mở trong trình duyệt). Cách này nhanh hơn bấm từng nhịp.
+- Đồ thị 3 hàng × 3 cột (TMR, 9 nút, 12 cạnh): ở 375px hàng trên cùng bị phối cảnh ép, nút và nhãn gần dính nhau. Đặt `cam:{pitch: 1.3}` cho riêng khung nhìn đó (nhìn từ trên cao hơn) là đọc rõ. `qa3` không bắt được lỗi này: phải xem ảnh.
+- Tiêu đề màn chờ ≤ 34 ký tự (đã rút "Khởi động lại không phải lúc nào cũng cứu", 41 ký tự). Ô lưới 1 cột cw 150 giữ ≤ 9 ký tự ("bán ĐB", không "bán đồng bộ").
+- Biểu đồ có hai `pt` cùng ở đáy (y gần 0) cách nhau dưới 1,5 đơn vị x thì nhãn chồng nhau (L1): đặt điểm thứ hai ở đỉnh đường, nhãn phía trên (dy âm).
+- Lỗi có sẵn, không do Ch.16, chưa sửa: ở 375px viên trạng thái "Đang chạy · Space để dừng" bị nút "Góc chuẩn" đè (thấy cả ở Ch.15). Sửa trong `pt.css`/`pt-ui.js` thì phải kiểm lại mọi chương.
+- Nguồn mỏng ghi trên trang: Jepsen, Porcupine, các lệnh `make` của Ouroboros không có trong bản sao; chaos dựa vào DDIA Ch.1 và giáo án DIS-15, DIS-19. Không nhắc lại mô hình lỗi (1.5), PBFT (11.7), Chandy–Lamport (3.7), kiểm thử Raft (12.11): trang dẫn sang các mục đó.
+
+## Tình trạng `phan-tan/ch17-thiet-ke.html` (2026-12-19)
+
+- 13 bước: 6 đơn vị (từ một máy tới hàng triệu người dùng, ước lượng nhanh, rate limiter phân tán, chat và thông báo, xử lý theo lô, đọc một hệ thật) × (khái niệm + "Lỗi và cách sửa") + ôn tập 12 câu. Mục lục giờ đủ 17/17 chương.
+- `smoke3.js`: chạy hết, không lỗi. `qa3.js`: 0 lỗi ở 800x560, 535x520, 390x520, 360x520, 380x440. `ROT=1` ở 800x560 còn 832, ngang Ch.14 (912) và Ch.16 (724).
+- Mọi khung của 12 bước có cảnh ở 360x520 đã xem bằng mắt qua ảnh SVG ghép lưới. Trang thật trong trình duyệt: console không lỗi, link sách mở `../../sach/…#page=N`, ôn tập 12 câu.
+- **Chữ trên chấm gói tin (`pk`) ở đồ thị `graph` gây phần lớn lỗi L1** (lần đầu 28 lỗi ở 800x560, 126 ở 380x440): chấm xuất phát ngay trên nút, chữ đè tên nút. Quy tắc: ở `graph`, chữ của `pk` để trống; nghĩa của luồng ghi lên cạnh (`e:{"a-b":{tone, text}}`) hoặc viên nhãn `tg`. Cạnh đã `cut` thì đặt lại `text:""`, nếu không chữ cũ vẫn nằm trên cạnh bị cắt.
+- **Biểu đồ: vạch chia trục trùng gốc toạ độ** ("0" của trục x và trục y) chồng nhau; vạch ở đúng đầu mút trục x chồng nhãn trục ("phút →"). Bỏ vạch 0 thừa, nới miền x thêm khoảng 15% để vạch cuối không ở đầu mút. Biểu đồ 5 cột ở khung hẹp: không ghi tên dưới trục, ghi tên trên đầu cột và đưa con số vào chú thích.
+- Đồ thị có hàng nút trên cùng (y ≤ 70) dày nút hoặc nút xa nhau theo chiều ngang (luồng tin chat 8 nút, HDFS): đặt `cam:{pitch: 1.3}` như TMR ở Ch.16. Fan-out một nút tới nhiều nút: xếp dọc (nguồn trên, đích dàn hàng ngang ở dưới gần người xem) thay vì dàn đích theo chiều sâu.
+- Nguồn mỏng ghi trên trang: paper MapReduce, GFS, Spanner, ZooKeeper, Aurora, FaRM và MIT 6.5840 không có trong kho; Aurora, FaRM không có trong cả 11 cuốn của khoá (đã tra từng cuốn) nên không dạy. Mã `cloud/gateway` của Ouroboros không có trong bản sao. DDIA Ch.10 ấn bản 1 được viết lại thành Ch.11 ở bản Việt ấn bản 2: các mục skewed join, map-side join, Voldemort, preemption 5%, toán tử tất định không còn, nên các trích dẫn đó không có link bản Việt.
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.
