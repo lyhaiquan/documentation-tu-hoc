@@ -112,6 +112,16 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Tiêu đề nhịp quá 39 ký tự bị cắt ở 360px; kiểm bằng script liệt kê tiêu đề trên 36 ký tự.
 - Nguồn mỏng ghi trên trang: truy vấn dò của Calvin (bài báo SIGMOD 2012, không có trong sách); RAMP và hợp lưu bất biến chỉ có trong Petrov. 2PC, XA lấy DDIA ấn bản 1 Ch.9, bản Việt (ấn bản 2) gộp vào Ch.8.
 
+## Tình trạng `phan-tan/ch11-dong-thuan.html` (2026-12-19)
+
+- 15 bước: 7 đơn vị (bài toán đồng thuận, phát tán toàn phần, đồng bộ ảo, ZAB, Paxos, biến thể Paxos, Byzantine) × (khái niệm + "Lỗi và cách sửa") và bài ôn tập 12 câu.
+- Mô phỏng `qa3.js`: 0 lỗi ở cả 800x560, 360x520, 390x520, 535x520; kiểm phạm vi tên toàn cục: không xung đột.
+- `vl` hai vạch dọc trên cùng sơ đồ: nhãn đặt ở đỉnh nên dài là chồng nhau ở 360px; dùng nhãn ≤ 6 ký tự ("view 1", "view 2").
+- `pk` có nhãn đi ra từ một nút dễ đè tên nút ở mọi cỡ; để nhãn rỗng, ghi chữ trong chú thích hoặc `tg`.
+- Đồ thị 4 nút hình thoi: nút trên cùng đặt y ≈ 50, hai nút hai bên y ≈ 160, nút dưới y ≈ 260; đặt nút hai bên y ≈ 120 thì phối cảnh làm chúng dính vào nút trên.
+- Bảng có tiêu đề cột dài ("vòng nhanh", "vòng lại") lệch nhau ở 360px; rút tiêu đề cột ≤ 6 ký tự.
+- Nguồn mỏng ghi trên trang: "Paxos Made Simple" không có trong thư mục nguồn (theo Petrov); cài đặt đồng bộ ảo (Isis) chỉ có trong Tanenbaum và van Steen; EPaxos, Flexible Paxos, lời giải tổng quát chỉ có trong Petrov.
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.
