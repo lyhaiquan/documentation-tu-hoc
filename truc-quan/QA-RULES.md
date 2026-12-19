@@ -149,6 +149,16 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Ứng dụng sập giữa chừng (làn chủ động) đặt ở làn dưới cùng để nhãn `ev` "sập" không đè tên làn.
 - Nguồn mỏng: lab LAB-G4 (retry, DLQ) không có trong bản sao đang làm; 14.6 dựa vào Kafka Definitive Guide tr.287 và EIP, ghi rõ trên trang.
 
+## Tình trạng `phan-tan/ch15-giao-dich-da-dich-vu.html` (2026-12-19)
+
+- 13 bước: 6 đơn vị (không 2PC, saga, outbox, event sourcing, CQRS và ghép API, API gateway) × (khái niệm + "Lỗi và cách sửa") + ôn tập 12 câu.
+- Mô phỏng: 0 lỗi ở cả 800x560, 360x520, 390x520, 535x520; kiểm phạm vi tên toàn cục: không xung đột.
+- Ô lưới 2 cột cw 100 ở 360px: chữ ≤ 6 ký tự ("huỷ", "bù", "pivot"); tên hằng dài như APPROVAL_PENDING để trong chú thích, ô chỉ ghi "chờ".
+- Tên hàng dài ("giao dịch A") đè ô đầu ở 360px: viết tắt ("GD A") và giải thích trong chú thích.
+- Chú thích dài ở biểu đồ đè nhãn trục ở 360px (lỗi L3 với nhãn rỗng): rút chú thích dưới khoảng 170 ký tự.
+- Hai hành động cần làn chủ động khác nhau thì dùng hai view `seq` với thứ tự làn khác nhau.
+- Nguồn mỏng: lab LAB-D2, D3, D4 và mã Ouroboros (cloud/compute, outbox, gateway) không có trong bản sao đang làm; ghi rõ trên trang.
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.
