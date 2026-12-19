@@ -122,6 +122,15 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Bảng có tiêu đề cột dài ("vòng nhanh", "vòng lại") lệch nhau ở 360px; rút tiêu đề cột ≤ 6 ký tự.
 - Nguồn mỏng ghi trên trang: "Paxos Made Simple" không có trong thư mục nguồn (theo Petrov); cài đặt đồng bộ ảo (Isis) chỉ có trong Tanenbaum và van Steen; EPaxos, Flexible Paxos, lời giải tổng quát chỉ có trong Petrov.
 
+## Tình trạng `phan-tan/ch12-raft.html` (2026-12-19)
+
+- 23 bước: 11 đơn vị (máy trạng thái, bầu leader, sao chép nhật ký, an toàn và Hình 8, lưu bền, khách và đọc, ảnh chụp, đổi thành viên, PreVote/CheckQuorum, hiệu năng, kiểm thử) × (khái niệm + "Lỗi và cách sửa") và bài ôn tập 12 câu.
+- Mô phỏng `qa3.js`: 0 lỗi ở cả 800x560, 360x520, 390x520, 535x520; kiểm phạm vi tên toàn cục: không xung đột.
+- `ev` ở làn trên cùng (kể cả đặt dưới làn) dễ đè tên làn và nhãn tin nhắn ở 360px: đưa máy chủ động (candidate, leader mới, máy bị cô lập) xuống làn dưới cùng, nơi có chỗ.
+- Hai tin nhắn liền nhau cùng chiều (nối đuôi) cần cách ≥ 1,6 đơn vị và nhãn ≤ 7 ký tự ("#6–40").
+- Bảng Hình 8 (5 hàng × 3 cột): ch 30, gy 8, cw 84 vừa ở 360px với ô "4 nop".
+- Nguồn chính là bài báo Raft bản mở rộng, không có trong thư mục sách: ghi rõ trên trang, số trang theo bản 18 trang. Luận án Ongaro (ReadIndex, đổi từng máy, PreVote), lab MIT 6.5840 và bài Cloudflare 27/11/2020 ghi là nguồn mỏng.
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.
