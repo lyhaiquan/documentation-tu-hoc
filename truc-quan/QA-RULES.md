@@ -139,6 +139,16 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Ô lưới 1 cột rộng 150: chữ ≤ 9 ký tự ở 360px ("lọc được", không "lọc theo trường"); dấu thời gian rút còn "10:02:11".
 - Nguồn chính là DSGO Ch.3, Ch.5 đến Ch.10. Vòng reconcile (13.7) chỉ có một đoạn trong DSGO tr.195: phần còn lại lấy từ ghi chú kiến trúc Ouroboros, ghi "Nguồn mỏng" trên trang.
 
+## Tình trạng `phan-tan/ch14-log-su-kien.html` (2026-12-19)
+
+- 17 bước: 8 đơn vị (nhật ký làm nguồn sự thật, Kafka bên trong, giao nhận tin cậy, consumer group, exactly-once, retry và DLQ, xử lý luồng, nhất quán hướng sự kiện) × (khái niệm + "Lỗi và cách sửa") + ôn tập 12 câu.
+- Mô phỏng: 0 lỗi ở cả 800x560, 360x520, 390x520, 535x520; kiểm phạm vi tên toàn cục: không xung đột.
+- Thêm sách KAFKA, DEDS, EIP vào `BOOKS` trong `pt-core.js`. Kafka bản Việt chỉ dịch Ch.1, 3, 4, 6, 7, 8 và đánh số trang riêng (236 trang): mỗi trích dẫn ghi `{vi}` riêng. DEDS và EIP bản Việt, song ngữ trùng trang bản gốc.
+- Ô lưới 4 cột cw 70: chữ ≤ 4 ký tự ("m3", không "m3 · HW"); 3 cột cw 84 vẫn tràn với "leader", "follow": dùng "L", "F" và giải thích trong chú thích.
+- Một hành động `fix` bắt đầu lưới trống: phải liệt kê lại mọi ô, `cp:1` chỉ giữ ô của nhịp trước trong cùng hành động.
+- Ứng dụng sập giữa chừng (làn chủ động) đặt ở làn dưới cùng để nhãn `ev` "sập" không đè tên làn.
+- Nguồn mỏng: lab LAB-G4 (retry, DLQ) không có trong bản sao đang làm; 14.6 dựa vào Kafka Definitive Guide tr.287 và EIP, ghi rõ trên trang.
+
 ## Cảnh 3D của khoá Phân tán (2026-12-18, từ bản này mọi chương đều 3D)
 
 - Mọi cảnh vẽ bằng bộ vẽ 3D chung `phan-tan/pt-3d.js` (SVG phối cảnh, không cần WebGL). Cảnh khối cũ đi qua `fromIso`; sơ đồ thời gian, biểu đồ, bảng, đồ thị dùng `V3("seq"|"chart"|"grid"|"graph", …)`, cảnh nhiều phần dùng `mix3`.

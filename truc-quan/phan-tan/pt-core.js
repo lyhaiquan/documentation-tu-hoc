@@ -509,6 +509,13 @@ const BOOKS = {
          mono:"System Design Interview Vol 1 2nd Ed (Alex Xu).vi.mono.pdf", dual:"System Design Interview Vol 1 2nd Ed (Alex Xu).vi.dual.pdf", same:true},
   MSP:  {name:"Microservices Patterns (Richardson)", file:"Microservices Patterns (Chris Richardson).pdf",
          mono:"Microservices Patterns (Chris Richardson).vi.mono.pdf", dual:"Microservices Patterns (Chris Richardson).vi.dual.pdf", same:true},
+  KAFKA:{name:"Kafka: The Definitive Guide (Shapira và cộng sự)", file:"Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).pdf",
+         mono:"Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.mono.pdf",
+         dual:"Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.dual.pdf", same:false},
+  DEDS: {name:"Designing Event-Driven Systems (Stopford)", file:"Designing Event-Driven Systems (Ben Stopford).pdf",
+         mono:"Designing Event-Driven Systems - ban tieng Viet.pdf", dual:"Designing Event-Driven Systems - song ngu VI-EN.pdf", same:true},
+  EIP:  {name:"Enterprise Integration Patterns (Hohpe, Woolf)", file:"Enterprise Integration Patterns (Hohpe, Woolf).pdf",
+         mono:"Enterprise Integration Patterns (Hohpe, Woolf).vi.mono.pdf", dual:"Enterprise Integration Patterns (Hohpe, Woolf).vi.dual.pdf", same:true},
 };
 const href = (file, page) => SACH + encodeURIComponent(file) + (page ? "#page=" + page : "");
 /* src(sách, trang gốc, nhãn, {vi: trang bản Việt nếu khác, viLabel: chương ở bản Việt}) */
