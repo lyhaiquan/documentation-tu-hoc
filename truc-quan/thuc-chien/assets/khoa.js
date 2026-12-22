@@ -366,8 +366,8 @@ window.KHOA = [
     "id": "6.6",
     "title": "Khóa và deadlock: đọc `pg_locks` khi hệ thống treo",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-6-khoa-deadlock.html",
+    "lab": true
    },
    {
     "id": "6.7",

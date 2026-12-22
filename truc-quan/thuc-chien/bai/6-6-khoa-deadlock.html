@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.6 Khóa và deadlock · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="6.6">
+<main>
+<div class="crumb">Phần 6 · Database bên trong · Bài 6</div>
+<h1>Khóa và deadlock: đọc <code>pg_locks</code> khi hệ thống treo</h1>
+<p class="lede">Lúc 14:02, API chuyển tiền ngừng trả lời. Pool 20 kết nối đầy, p99 nhảy từ 40 ms lên 30 giây, trong khi CPU của database chỉ 3%. Database không bận. Nó đang chờ, và <code>pg_locks</code> ghi rõ nó chờ ai.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Hệ thống chuyển tiền của bài 6.3 có bảng <code>accounts</code>, khoảng 500 lệnh chuyển mỗi giây và một pool 20 kết nối tới PostgreSQL. Một phần mười số lệnh là thanh toán đơn hàng, và tất cả đều cộng tiền vào cùng một dòng: tài khoản cửa hàng, <code>id = 900</code>.</p>
+<div class="file">tao-bang.sql</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> accounts (
+  id      int    <span class="kw">PRIMARY</span> <span class="kw">KEY</span>,
+  owner   text   <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  balance bigint <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">CHECK</span> (balance &gt;= <span class="s">0</span>)   <span class="c">-- đơn vị: đồng</span>
+);</pre>
+<p>Chuyển tiền giữa hai khách viết như sau. Test từng request một đều xanh:</p>
+<div class="file">transfer.go · bản đầu tiên, đúng khi chạy một mình</div>
+<pre><span class="kw">func</span> <span class="f">transfer</span>(ctx context.Context, db *pgxpool.Pool,
+    from, to <span class="kw">int</span>, amount int64) <span class="kw">error</span> {
+    tx, <span class="kw">err</span> := db.<span class="f">Begin</span>(ctx)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    <span class="kw">defer</span> tx.<span class="f">Rollback</span>(ctx)
+
+    tag, <span class="kw">err</span> := tx.<span class="f">Exec</span>(ctx,
+        <span class="s">`UPDATE accounts SET balance = balance - $1
+         WHERE id = $2 AND balance &gt;= $1`</span>, amount, from)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    <span class="kw">if</span> tag.<span class="f">RowsAffected</span>() == <span class="s">0</span> { <span class="kw">return</span> ErrNotEnough }
+
+    _, <span class="kw">err</span> = tx.<span class="f">Exec</span>(ctx,
+        <span class="s">`UPDATE accounts SET balance = balance + $1 WHERE id = $2`</span>, amount, to)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    <span class="kw">return</span> tx.<span class="f">Commit</span>(ctx)
+}</pre>
+<p>Còn thanh toán đơn hàng thì cộng tiền cho cửa hàng, rồi báo cho cổng thanh toán bên ngoài:</p>
+<div class="file">pay.go · bản đầu tiên: gọi cổng thanh toán ngay trong giao dịch</div>
+<pre><span class="kw">func</span> <span class="f">pay</span>(ctx context.Context, db *pgxpool.Pool, orderID, amount int64) <span class="kw">error</span> {
+    tx, <span class="kw">err</span> := db.<span class="f">Begin</span>(ctx)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    <span class="kw">defer</span> tx.<span class="f">Rollback</span>(ctx)
+
+    <span class="c">// dòng 900 bị khóa từ câu này cho tới hết giao dịch</span>
+    _, <span class="kw">err</span> = tx.<span class="f">Exec</span>(ctx,
+        <span class="s">`UPDATE accounts SET balance = balance + $1 WHERE id = 900`</span>, amount)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+
+    <span class="c">// http.Post dùng DefaultClient: không có timeout</span>
+    resp, <span class="kw">err</span> := http.<span class="f">Post</span>(gatewayURL, <span class="s">"application/json"</span>,
+        <span class="f">payload</span>(orderID, amount))
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    resp.Body.<span class="f">Close</span>()
+    <span class="kw">if</span> resp.StatusCode != http.StatusOK { <span class="kw">return</span> ErrGateway }
+
+    <span class="kw">return</span> tx.<span class="f">Commit</span>(ctx)
+}</pre>
+<p>Cả hai hàm đều trông vô hại. Nhưng khi chúng chạy chồng nhau trên cùng một dữ liệu, có ba kiểu "treo" khác nhau, và từ bên ngoài chúng giống hệt nhau: request đứng yên, pool đầy, CPU thấp, log ứng dụng im lặng.</p>
+<table>
+<tr><th>Kiểu treo</th><th>Chuyện gì xảy ra</th><th>Cách nhận ra trong database</th></tr>
+<tr><td>Giao dịch bị bỏ quên</td><td><code>pay</code> giữ khóa dòng 900 trong lúc chờ cổng thanh toán. Cổng chậm 41 giây, mọi lệnh đụng dòng 900 đứng sau</td><td>Một kết nối <code>idle in transaction</code> ở gốc chuỗi chờ</td></tr>
+<tr><td>Deadlock</td><td>Hai lệnh <code>transfer</code> ngược chiều, mỗi bên giữ một dòng và chờ dòng kia</td><td>Một vòng: A chờ B, B chờ A. PostgreSQL tự hủy một bên sau khoảng 1 giây</td></tr>
+<tr><td>Hàng đợi khóa bảng</td><td>Một lệnh cần khóa mạnh trên cả bảng xếp hàng sau một giao dịch dài, các câu sau nó đứng chờ theo</td><td>Chuỗi chờ không có vòng, nên log không có dòng nào về deadlock</td></tr>
+</table>
+<p>Số liệu trong bài (500 lệnh mỗi giây, 41 giây, mã pid và mã giao dịch) là số minh họa. Tên cột, thông báo lỗi và hành vi của <code>pg_locks</code>, <code>pg_stat_activity</code>, <code>pg_blocking_pids</code> được kiểm lại trên PostgreSQL 16, và đúng với PostgreSQL 14 trở lên.</p>
+<p>Bốn chế độ trong animation: giao dịch bỏ quên, deadlock, cách chữa bằng thứ tự khóa, rồi hàng đợi khóa bảng. Ở mỗi chế độ, nhìn xem <b>ai đang chờ ai</b>, và có vòng khép kín hay không.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: tìm ai đang chặn, rồi quyết định</h2>
+<p>Khi hệ thống treo mà CPU thấp, câu hỏi đầu tiên là "ai đang chờ ai". PostgreSQL trả lời được vì mọi lệnh chờ khóa đều để lại dấu vết. Bốn bước:</p>
+<ol>
+<li><b>Có đúng là đang chờ khóa không?</b> Cột <code>wait_event_type</code> của <code>pg_stat_activity</code> bằng <code>Lock</code>. Các giá trị khác nói chuyện khác: <code>Client</code> là database đang chờ client gửi câu lệnh tiếp, <code>IO</code> là chờ đĩa, <code>LWLock</code> là khóa ngắn trong bộ nhớ.</li>
+<li><b>Chờ ai?</b> <code>pg_blocking_pids(pid)</code> trả mảng pid của những tiến trình đang chặn <code>pid</code>.</li>
+<li><b>Ai ở gốc?</b> Đi ngược theo mảng đó tới một pid không chờ ai.</li>
+<li><b>Gốc đang làm gì?</b> Xem <code>state</code>, <code>xact_start</code>, <code>query</code> của nó, rồi mới quyết định.</li>
+</ol>
+<div class="file">treo.sql · mọi kết nối đang chờ, và ai chặn chúng</div>
+<pre><span class="kw">SELECT</span> pid,
+       pg_blocking_pids(pid) <span class="kw">AS</span> blocked_by,
+       wait_event_type, wait_event, state,
+       now() - xact_start    <span class="kw">AS</span> xact_age,
+       left(query, <span class="s">50</span>)       <span class="kw">AS</span> query
+<span class="kw">FROM</span> pg_stat_activity
+<span class="kw">WHERE</span> datname = current_database() <span class="kw">AND</span> pid &lt;&gt; pg_backend_pid()
+<span class="kw">ORDER</span> <span class="kw">BY</span> xact_start;</pre>
+<p>Truy vấn trên trả về từng cặp chờ trực tiếp. Khi chuỗi dài hơn hai bậc, hãy để database đi ngược giúp bạn. Truy vấn đệ quy dưới đây tìm những pid không chờ ai và đếm số kết nối bị kẹt phía sau chúng, trực tiếp hoặc gián tiếp:</p>
+<div class="file">root.sql · gốc của chuỗi chờ, và số kết nối bị kẹt</div>
+<pre><span class="kw">WITH</span> RECURSIVE edges <span class="kw">AS</span> (
+  <span class="kw">SELECT</span> w.pid <span class="kw">AS</span> waiter, x.pid <span class="kw">AS</span> blocker
+  <span class="kw">FROM</span> pg_stat_activity w, LATERAL unnest(pg_blocking_pids(w.pid)) <span class="kw">AS</span> x(pid)
+), chain <span class="kw">AS</span> (
+  <span class="kw">SELECT</span> waiter, blocker <span class="kw">FROM</span> edges
+  UNION
+  <span class="kw">SELECT</span> c.waiter, e.blocker <span class="kw">FROM</span> chain c <span class="kw">JOIN</span> edges e <span class="kw">ON</span> e.waiter = c.blocker
+)
+<span class="kw">SELECT</span> a.pid, a.state, now() - a.xact_start <span class="kw">AS</span> xact_age,
+       count(<span class="kw">DISTINCT</span> c.waiter) <span class="kw">AS</span> stuck, left(a.query, <span class="s">28</span>) <span class="kw">AS</span> last_query
+<span class="kw">FROM</span> chain c
+<span class="kw">JOIN</span> pg_stat_activity a <span class="kw">ON</span> a.pid = c.blocker
+<span class="kw">WHERE</span> <span class="kw">NOT</span> EXISTS (<span class="kw">SELECT</span> <span class="s">1</span> <span class="kw">FROM</span> edges e <span class="kw">WHERE</span> e.waiter = c.blocker)
+<span class="kw">GROUP</span> <span class="kw">BY</span> a.pid, a.state, a.xact_start, a.query
+<span class="kw">ORDER</span> <span class="kw">BY</span> stuck <span class="kw">DESC</span>;</pre>
+<p>Tìm được gốc rồi, hành động phụ thuộc vào gốc đang ở trạng thái nào:</p>
+<ul>
+<li><b>Gốc là <code>idle in transaction</code></b>: <code>SELECT pg_terminate_backend(pid)</code>. <code>pg_cancel_backend</code> vô dụng ở đây, vì nó chỉ hủy câu lệnh đang chạy mà kết nối này không chạy câu lệnh nào. Giao dịch bị rollback, mọi khóa nhả.</li>
+<li><b>Gốc là <code>active</code>, đang chạy một câu lệnh lâu</b>: <code>SELECT pg_cancel_backend(pid)</code>. Hủy câu lệnh, giữ kết nối. Giao dịch đang mở sẽ ở trạng thái lỗi cho tới khi ứng dụng <code>ROLLBACK</code>.</li>
+<li><b>Gốc là một lệnh bảo trì đang xếp hàng</b> (<code>VACUUM FULL</code>, <code>ALTER TABLE</code>): <code>pg_cancel_backend</code> cho chính lệnh đó. Hủy kẻ chen hàng thì cả hàng đợi sau nó chạy lại, còn giao dịch dài phía trước vẫn ở đó.</li>
+<li><b>Không có gốc, chỉ có một vòng</b>: đợi. PostgreSQL tự phát hiện sau <code>deadlock_timeout</code> và hủy một bên.</li>
+</ul>
+<div class="callout">Trước khi bấm <code>pg_terminate_backend</code>, hỏi giao dịch đó đã làm gì ngoài database. Ở chế độ đầu của animation, giao dịch của <code>pay</code> có thể đã được cổng thanh toán thu tiền thật. Rollback xóa dòng ghi nhận trong database nhưng không rút lại lệnh đã gửi đi. Cần đối soát sau đó (khóa chống trùng ở bài 5.5).</div>
+<p>Chữa cháy chỉ là nửa việc. Nửa kia là đặt giới hạn thời gian để lần sau không ai phải thức đêm gõ truy vấn:</p>
+<ul>
+<li><code>idle_in_transaction_session_timeout</code> (mặc định 0, tắt): ngắt kết nối nằm im trong giao dịch quá lâu. Gần như luôn nên bật cho role của ứng dụng, ví dụ <code>ALTER ROLE app SET idle_in_transaction_session_timeout = '30s'</code>.</li>
+<li><code>lock_timeout</code> (mặc định 0, tắt): bỏ cuộc nếu chờ khóa quá lâu, với lỗi <code>55P03</code>. Dùng cho lệnh DDL và bảo trì, vài giây.</li>
+<li><code>statement_timeout</code> (mặc định 0, tắt): giới hạn tổng thời gian của một câu lệnh, kể cả thời gian chờ khóa.</li>
+<li><code>deadlock_timeout</code> (mặc định 1 giây): chờ khóa bao lâu thì kiểm tra deadlock. Giữ mặc định.</li>
+<li><code>log_lock_waits</code> (mặc định off): bật để log ghi mọi lần chờ khóa dài hơn <code>deadlock_timeout</code>, kèm ai chờ ai.</li>
+</ul>
+<p>Từ PostgreSQL 17 còn có <code>transaction_timeout</code> giới hạn tổng thời gian của cả giao dịch. Đặt các giới hạn này theo role hoặc theo database (<code>ALTER ROLE … SET</code>), không đặt trong code từng câu truy vấn.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>Một thứ tự khóa cho cả hệ thống</h3>
+<p>Deadlock ở <code>transfer</code> sinh ra vì hai giao dịch xin hai khóa theo hai thứ tự ngược nhau. Hai thứ tự cùng chiều thì không thể tạo vòng: người tới sau chỉ chờ ở khóa đầu tiên, và lúc đó chưa cầm gì. Quy ước đơn giản nhất là luôn khóa theo <code>id</code> tăng dần, bất kể tiền chạy chiều nào:</p>
+<pre><span class="kw">SELECT</span> id, balance <span class="kw">FROM</span> accounts <span class="kw">WHERE</span> id <span class="kw">IN</span> ($<span class="s">1</span>, $<span class="s">2</span>) <span class="kw">ORDER</span> <span class="kw">BY</span> id <span class="kw">FOR</span> <span class="kw">UPDATE</span>;
+<span class="c">-- rồi mới UPDATE hai dòng, theo thứ tự nào cũng được</span></pre>
+<p>Hai điểm dễ nhầm. Một là thứ tự quan trọng là thứ tự <b>khóa được xin</b>, không phải thứ tự các dòng chữ trong code. <code>UPDATE … WHERE id IN (3, 1)</code> không bảo đảm khóa dòng 3 trước dòng 1: PostgreSQL khóa theo thứ tự nó quét. Muốn kiểm soát thì khóa trước bằng <code>ORDER BY … FOR UPDATE</code> như trên. Hai là quy ước chỉ có tác dụng khi <b>mọi</b> đường đi trong code tuân theo. Một job cũ khóa theo thứ tự khác là đủ tạo lại vòng.</p>
+<h3>Giao dịch ngắn, không làm việc chậm bên trong</h3>
+<p>Bản <code>pay</code> đầu tiên giữ khóa dòng 900 suốt thời gian chờ một dịch vụ bên ngoài. Cách chữa là cắt thành ba phần: giao dịch ngắn ghi ý định, gọi cổng ngoài giao dịch (có timeout, có khóa chống trùng), rồi giao dịch ngắn ghi kết quả. Khi cổng chậm 41 giây, lúc đó không có khóa nào bị giữ, và request chờ cổng chỉ chiếm một kết nối của pool thay vì kéo cả dòng 900 theo. Cái giá: có một khoảng giữa hai giao dịch mà database chưa biết kết quả, nên cần trạng thái <code>pending</code> và một job đối soát (bài 5.5, bài 9.2). Quy tắc rút gọn: <b>không gọi mạng khi đang cầm khóa</b>.</p>
+<h3>Xin khóa yếu nhất đủ dùng</h3>
+<p><code>SELECT … FOR UPDATE</code> là khóa dòng mạnh nhất. Nhiều chỗ chỉ cần yếu hơn, và khóa yếu va nhau ít hơn:</p>
+<ul>
+<li><code>FOR KEY SHARE</code>: <code>INSERT</code> vào bảng con có khóa ngoại xin nó trên dòng cha. Chỉ xung đột với <code>FOR UPDATE</code>.</li>
+<li><code>FOR SHARE</code>: <code>SELECT … FOR SHARE</code>. Xung đột với <code>FOR NO KEY UPDATE</code> và <code>FOR UPDATE</code>.</li>
+<li><code>FOR NO KEY UPDATE</code>: <code>UPDATE</code> không đụng cột khóa (trường hợp thường gặp). Xung đột với <code>FOR SHARE</code>, chính nó và <code>FOR UPDATE</code>.</li>
+<li><code>FOR UPDATE</code>: <code>DELETE</code>, <code>UPDATE</code> cột có unique index, <code>SELECT … FOR UPDATE</code>. Xung đột với tất cả.</li>
+</ul>
+<p>Ví dụ thực tế: bảng <code>orders</code> có khóa ngoại tới <code>customers</code>. Mỗi lần chèn một đơn, PostgreSQL xin <code>FOR KEY SHARE</code> trên dòng khách hàng để chắc rằng khách không bị xóa. Nếu chỗ khác trong code khóa dòng khách bằng <code>FOR UPDATE</code> (cho "chắc ăn"), mọi <code>INSERT</code> đơn của khách đó đứng chờ. Đổi sang <code>FOR NO KEY UPDATE</code>, hai bên không còn xung đột, mà vẫn chặn được người khác sửa cùng dòng.</p>
+<h3>Không muốn chờ: <code>NOWAIT</code>, <code>SKIP LOCKED</code>, <code>lock_timeout</code></h3>
+<p>Có những chỗ chờ là sai. <code>SELECT … FOR UPDATE NOWAIT</code> báo lỗi <code>55P03</code> ngay nếu dòng đang bị khóa, để ứng dụng trả "đang xử lý, thử lại sau" thay vì treo một kết nối. <code>FOR UPDATE SKIP LOCKED</code> bỏ qua dòng đang bị khóa và lấy dòng kế tiếp, hợp cho hàng đợi việc: nhiều worker cùng lấy job mà không giẫm chân nhau. Chỉ dùng cho hàng đợi. Với dữ liệu nghiệp vụ, bỏ qua dòng bị khóa nghĩa là cho ra kết quả thiếu mà không ai biết. <code>lock_timeout</code> là phiên bản tổng quát: chờ tối đa vài giây rồi bỏ cuộc.</p>
+<h3>Khóa do ứng dụng đặt: advisory lock</h3>
+<p>Khi thứ cần bảo vệ không phải một dòng (một lần chạy job duy nhất, một thao tác theo từng khách mà dòng chưa tồn tại), dùng khóa tư vấn: <code>SELECT pg_advisory_xact_lock(key)</code>. Khóa nằm trong <code>pg_locks</code> với <code>locktype = 'advisory'</code>. Bản <code>xact</code> nhả khi giao dịch kết thúc nên khó rò hơn bản <code>pg_advisory_lock</code> theo phiên, vốn dễ bị "quên nhả" khi pool kết nối chia sẻ một kết nối cho nhiều client. Mọi quy tắc về thứ tự khóa và deadlock áp dụng y nguyên cho khóa này.</p>
+<h3>Thử lại và theo dõi</h3>
+<p>Dù đã khóa theo thứ tự, vẫn nên coi <code>40P01</code> (deadlock detected) là lỗi có thể thử lại, như <code>40001</code> ở bài 6.5: chạy lại <b>cả giao dịch</b>, giới hạn số lần, chờ ngẫu nhiên. Để biết deadlock có đang xảy ra không, theo dõi <code>pg_stat_database.deadlocks</code> (bộ đếm cộng dồn, nên cảnh báo theo tốc độ tăng) và bật <code>log_lock_waits</code>. Một vài deadlock mỗi ngày là chuyện bình thường. Mỗi giờ vài chục cái nghĩa là có một đường code khóa sai thứ tự và cần tìm ra.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Hai loại khóa, hai nơi lưu</h3>
+<p>PostgreSQL có hai họ khóa mà bạn cần phân biệt khi đọc <code>pg_locks</code>.</p>
+<p><b>Khóa nặng (heavyweight)</b> nằm trong bảng khóa ở bộ nhớ chia sẻ. Chúng khóa bảng, index, mã giao dịch và vài đối tượng khác, có hàng đợi, có phát hiện deadlock, và hiện trong <code>pg_locks</code>. Tổng số chỗ trong bảng này khoảng <code>max_locks_per_transaction × (max_connections + max_prepared_transactions)</code>, mặc định 64 × 100 = 6.400. Đổi hai tham số này cần khởi động lại server.</p>
+<p><b>Khóa dòng</b> không nằm trong bảng khóa. Một dòng bị khóa chỉ được ghi vào phần đầu của chính phiên bản dòng đó trên trang heap: mã giao dịch ở <code>xmax</code> kèm vài bit cờ (đúng cơ chế bài 6.3 đã nói). Nhờ vậy khóa một triệu dòng không tốn thêm bộ nhớ khóa nào. Cái giá là phần đầu dòng không chứa hàng đợi. Muốn xếp hàng chờ một dòng, người chờ phải mượn khóa nặng, như phần sau. Cũng vì thế <code>pg_locks</code> không liệt kê từng dòng bị khóa. Muốn biết dòng nào, dùng extension <code>pgrowlocks</code> hoặc <code>pageinspect</code>.</p>
+<h3>Đọc <code>pg_locks</code></h3>
+<p>Mỗi dòng của <code>pg_locks</code> là một khóa đã cấp (<code>granted = t</code>) hoặc một yêu cầu đang chờ (<code>granted = f</code>). Các cột cần nhìn: <code>pid</code>, <code>locktype</code>, đối tượng bị khóa (<code>relation</code>, <code>transactionid</code>, <code>page</code>/<code>tuple</code>), <code>mode</code>, <code>granted</code>. Từ PostgreSQL 14 có thêm <code>waitstart</code>, thời điểm bắt đầu chờ.</p>
+<ul>
+<li><code>relation</code>: một bảng hoặc index, theo tám chế độ ở phần sau. Mọi câu lệnh đều xin, kể cả <code>SELECT</code>.</li>
+<li><code>transactionid</code>: mã giao dịch (xid). Giao dịch đã ghi giữ <code>ExclusiveLock</code> trên xid của chính nó. Ai chờ dòng của nó xin <code>ShareLock</code> trên xid ấy.</li>
+<li><code>virtualxid</code>: mã giao dịch ảo, dành cho giao dịch chưa ghi gì. Cũng giữ <code>ExclusiveLock</code> trên mã của mình.</li>
+<li><code>tuple</code>: một phiên bản dòng. Đây là hàng đợi của nhiều người cùng chờ một dòng.</li>
+<li><code>advisory</code>: khóa do ứng dụng tự đặt bằng <code>pg_advisory_lock</code> và các hàm cùng họ.</li>
+</ul>
+<p>Điều quan trọng nhất cần nhớ: <b>chờ một dòng thực chất là chờ giao dịch đang giữ nó kết thúc</b>. Vì vậy trong <code>pg_locks</code>, người chờ không "chờ dòng", mà xin <code>ShareLock</code> trên <code>transactionid</code> của người giữ. Giao dịch kia commit hay rollback thì khóa xid được nhả và người chờ tỉnh dậy.</p>
+<h3>Chờ một dòng: ba bước và hàng đợi</h3>
+<p>Khi một <code>UPDATE</code> tới dòng 900 và thấy <code>xmax</code> là một giao dịch còn đang chạy, nó làm ba việc. Nó xin khóa <code>tuple</code> trên dòng đó, một cửa chung để xếp hàng. Ai được cấp khóa <code>tuple</code> sẽ xin tiếp <code>ShareLock</code> trên xid của người đang giữ dòng rồi ngủ. Những người tới sau không ngủ ở xid mà ngủ ở khóa <code>tuple</code>, xếp sau người đầu hàng. Đây là ảnh chụp <code>pg_locks</code> của ca ở chế độ đầu animation (gốc là A, ba request B, C, D xếp hàng; đã rút gọn):</p>
+<pre> pid  | locktype      | object         | mode          | granted
+ 4417 | transactionid | 8101           | ExclusiveLock | t
+ 4502 | transactionid | 8101           | ShareLock     | f
+ 4502 | tuple         | accounts (0,3) | ExclusiveLock | t
+ 4503 | tuple         | accounts (0,3) | ExclusiveLock | f
+ 4511 | tuple         | accounts (0,3) | ExclusiveLock | f</pre>
+<p>Đọc từ trên xuống: A (4417) giữ khóa xid của chính mình. B (4502) xin <code>ShareLock</code> trên xid 8101 và chưa được cấp: B chờ A kết thúc. B đồng thời đang cầm khóa <code>tuple</code> của dòng 900 (dòng thứ 3 của trang 0), tức là đứng đầu hàng đợi. C (4503) và D (4511) xin cùng khóa <code>tuple</code> đó, chưa được cấp, nên xếp sau B theo thứ tự đến.</p>
+<p><code>pg_blocking_pids</code> đọc đúng những dòng này: B bị chặn bởi <code>{4417}</code>, C bởi <code>{4502}</code>, D bởi <code>{4502, 4503}</code> (người đang cầm khóa <code>tuple</code>, cộng người xếp trước mình cũng xin khóa xung đột). Không ai trong ba người trỏ thẳng tới A, nhưng đi ngược chuỗi thì về A. Đó là lý do truy vấn <code>root.sql</code> ở mục ② phải đệ quy.</p>
+<h3>Tám chế độ khóa bảng, và hàng đợi công bằng</h3>
+<p>Khóa <code>relation</code> có tám chế độ. Không cần nhớ hết, chỉ cần biết hai đầu của dải: <code>AccessShareLock</code> (yếu nhất, của <code>SELECT</code>) và <code>AccessExclusiveLock</code> (mạnh nhất, xung đột với tất cả).</p>
+<p>Tên trong cột <code>mode</code> có thêm hậu tố <code>Lock</code> (ví dụ <code>AccessShareLock</code>); danh sách dưới đây bỏ hậu tố cho gọn.</p>
+<ul>
+<li><code>AccessShare</code>: <code>SELECT</code>. Xung đột với <code>AccessExclusive</code>.</li>
+<li><code>RowShare</code>: <code>SELECT … FOR UPDATE/SHARE</code>. Xung đột với <code>Exclusive</code>, <code>AccessExclusive</code>.</li>
+<li><code>RowExclusive</code>: <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>. Xung đột với <code>Share</code>, <code>ShareRowExclusive</code>, <code>Exclusive</code>, <code>AccessExclusive</code>.</li>
+<li><code>ShareUpdateExclusive</code>: <code>VACUUM</code> (không <code>FULL</code>), <code>ANALYZE</code>, <code>CREATE INDEX CONCURRENTLY</code>. Xung đột với chính nó, <code>Share</code>, <code>ShareRowExclusive</code>, <code>Exclusive</code>, <code>AccessExclusive</code>.</li>
+<li><code>Share</code>: <code>CREATE INDEX</code> (không <code>CONCURRENTLY</code>). Xung đột với <code>RowExclusive</code>, <code>ShareUpdateExclusive</code>, <code>ShareRowExclusive</code>, <code>Exclusive</code>, <code>AccessExclusive</code>.</li>
+<li><code>ShareRowExclusive</code>: <code>CREATE TRIGGER</code>, một số dạng <code>ALTER TABLE</code>. Xung đột với <code>RowExclusive</code>, <code>ShareUpdateExclusive</code>, <code>Share</code>, chính nó, <code>Exclusive</code>, <code>AccessExclusive</code>.</li>
+<li><code>Exclusive</code>: <code>REFRESH MATERIALIZED VIEW CONCURRENTLY</code>. Xung đột với mọi chế độ trừ <code>AccessShare</code>.</li>
+<li><code>AccessExclusive</code>: <code>DROP</code>, <code>TRUNCATE</code>, <code>VACUUM FULL</code>, <code>LOCK TABLE</code>, nhiều dạng <code>ALTER TABLE</code>. Xung đột với tất cả.</li>
+</ul>
+<p>Đọc danh sách này theo từng cặp: <code>INSERT</code>/<code>UPDATE</code> và <code>SELECT</code> không xung đột nhau (nên đọc ghi chạy song song), hai <code>UPDATE</code> trên cùng bảng không xung đột ở mức bảng (chúng đụng nhau ở mức dòng), nhưng <code>CREATE INDEX</code> thường chặn mọi ghi, và <code>AccessExclusive</code> chặn tất cả.</p>
+<p>Phần khó nhất nằm ở <b>hàng đợi công bằng</b>. Một yêu cầu khóa phải xếp hàng nếu nó xung đột với khóa đang giữ, <b>hoặc với yêu cầu đã xếp hàng trước nó</b>. Ở chế độ cuối của animation, T3 chỉ là một <code>SELECT</code>, hoàn toàn tương thích với <code>RowExclusiveLock</code> mà T1 đang giữ. Nhưng T2 (<code>VACUUM FULL</code>, cần <code>AccessExclusiveLock</code>) đã xếp hàng trước, và <code>AccessShare</code> xung đột với <code>AccessExclusive</code>. Vậy T3 đứng sau T2. Kết quả: một lệnh chưa chạy được đã chặn mọi câu lệnh sau nó. Đây là lý do một lệnh <code>ALTER TABLE</code> chạy mất 5 giây có thể làm cả bảng "chết" lâu hơn thế nhiều, và là chủ đề của bài 7.2.</p>
+<h3>Deadlock: tìm vòng trong đồ thị chờ</h3>
+<p>Quan hệ chờ vẽ được thành đồ thị có hướng: mỗi giao dịch là một nút, mũi tên đi từ người chờ tới người giữ. Deadlock chính là có một vòng trong đồ thị này. Kiểm tra vòng không rẻ (phải dừng cả bảng khóa để chụp một đồ thị nhất quán), trong khi hầu hết lần chờ chỉ kéo dài vài mili giây rồi tự hết. Vì vậy PostgreSQL không kiểm khi bạn bắt đầu chờ. Nó đặt đồng hồ <code>deadlock_timeout</code> (1 giây). Nếu hết giờ mà vẫn chờ, tiến trình đang chờ thức dậy, dựng đồ thị và tìm vòng. Có ba kết cục:</p>
+<ul>
+<li>Không có vòng: nó ngủ tiếp.</li>
+<li>Có vòng: một giao dịch trong vòng bị hủy với <code>ERROR: deadlock detected</code> (mã <code>40P01</code>), khóa của nó nhả, những người còn lại đi tiếp. Thường người bị hủy là chính tiến trình vừa chạy kiểm tra, tức người chờ lâu nhất trong vòng. Nếu vòng có autovacuum (không phải loại chống wraparound) thì autovacuum bị hủy trước.</li>
+<li>Trong một số trường hợp vòng chỉ do thứ tự hàng đợi, PostgreSQL gỡ bằng cách xếp lại hàng đợi mà không hủy ai.</li>
+</ul>
+<p>Hệ quả thực tế: một deadlock luôn kéo dài ít nhất <code>deadlock_timeout</code>, và thông báo lỗi chứa đúng thứ bạn cần để gỡ lỗi. Nó nêu tiến trình nào chờ khóa gì của giao dịch nào, kèm vị trí dòng (<code>while updating tuple (0,2) in relation "accounts"</code>). Log của server còn ghi <b>cả câu lệnh</b> của mọi bên trong vòng, thứ mà thông báo gửi về client không có. Khi gặp <code>40P01</code>, mở log của server trước tiên.</p>
+<h3>Deadlock sinh ra từ đâu</h3>
+<ul>
+<li><b>Hai thứ tự khóa ngược nhau</b> trên các dòng khác nhau, như <code>transfer</code> 1→2 và 2→1. Nguồn phổ biến nhất.</li>
+<li><b>Vòng lặp theo thứ tự của request</b>: trừ tồn kho của từng món trong giỏ hàng, theo thứ tự khách thêm món. Giỏ A là [SKU 7, SKU 3], giỏ B là [SKU 3, SKU 7]. Chữa: sắp SKU trước khi lặp.</li>
+<li><b>Một câu lệnh nhiều dòng duyệt theo hai thứ tự</b>: câu <code>UPDATE</code> khóa từng dòng khi nó quét tới. Một câu quét tuần tự và một câu quét bằng index khác chiều có thể tạo vòng dù cả hai chỉ là một câu lệnh (ví dụ trong sách của Egor Rogov).</li>
+<li><b>Nâng cấp khóa</b>: hai giao dịch cùng <code>SELECT … FOR SHARE</code> một dòng rồi cùng muốn sửa nó. Mỗi bên đang chặn bên kia nâng khóa.</li>
+<li><b>Chèn khóa duy nhất theo hai thứ tự</b>: giao dịch 1 chèn khóa X rồi Y, giao dịch 2 chèn Y rồi X vào bảng có unique index. Mỗi bên phải chờ bên kia commit hay rollback mới biết khóa của mình có trùng không.</li>
+</ul>
+<h3>Những vòng chờ PostgreSQL không thấy</h3>
+<p>Bộ phát hiện deadlock chỉ nhìn thấy khóa <b>bên trong database</b>. Hai loại vòng sau nằm ngoài tầm nhìn của nó, và lúc đó bạn sẽ chỉ thấy timeout:</p>
+<ul>
+<li><b>Vòng giữa database và thứ khác</b>: giao dịch giữ khóa dòng rồi chờ một <code>sync.Mutex</code>, một khóa Redis hay một cuộc gọi HTTP, mà người giữ thứ đó lại đang chờ chính dòng ấy.</li>
+<li><b>Đói pool</b>: hàm A mượn kết nối từ pool, mở giao dịch, rồi gọi hàm B cũng cần mượn một kết nối. Có 20 request đồng thời và pool 20 kết nối: mỗi request giữ một kết nối và chờ kết nối thứ hai, không ai trả. Trong <code>pg_stat_activity</code> toàn bộ là <code>idle in transaction</code>, không có dòng <code>Lock</code> nào. Cách nhận ra chính là sự vắng mặt đó. Chữa: một giao dịch dùng một kết nối (truyền <code>tx</code> xuống thay vì mượn thêm). Cỡ pool bàn kỹ ở bài 6.7.</li>
+</ul>
+<h3>Mô hình trong lab khác thật ở đâu</h3>
+<p>Lab dùng các dòng giống <code>pg_locks</code> (<code>pid</code>, <code>lockid</code>, <code>mode</code>, <code>granted</code>) và dùng đúng các cặp xung đột ở danh sách trên. Nó rút gọn ba chỗ. Thứ tự hàng đợi chính là thứ tự dòng trong mảng, còn bản thật giữ hàng đợi riêng cho từng đối tượng. <code>blockers</code> mô phỏng <code>pg_blocking_pids</code> nhưng bỏ qua tiến trình song song (parallel worker, vốn được tính chung với tiến trình dẫn đầu) và vài trường hợp xếp lại hàng đợi. Và <code>deadlocked</code> trả mọi pid nằm trên một vòng, trong khi PostgreSQL chỉ chọn một nạn nhân để hủy.</p>
+
+<h2><span class="no">⑤</span>Lab: đọc <code>pg_locks</code> bằng code</h2>
+<p>Mở <code>lock-lab.js</code>. Năm hàm đang có sẵn nhưng chỉ đúng với ca đơn giản nhất. Hãy sửa cho đúng với các ca có hàng đợi, vòng và nhiều bậc chờ. Mỗi khóa là một đối tượng giống một dòng của <code>pg_locks</code>: <code>{ pid, lockid, mode, granted }</code>. <code>lockid</code> là chuỗi định danh đối tượng bị khóa (ví dụ <code>"accounts"</code> hoặc <code>"xid:8101"</code>), <code>mode</code> là tên chế độ như cột <code>mode</code> (ví dụ <code>"RowExclusiveLock"</code>). Mảng <code>locks</code> theo thứ tự thời gian: với cùng một <code>lockid</code>, các yêu cầu <code>granted: false</code> xếp hàng theo thứ tự của chúng trong mảng, dòng trước vào trước. Mỗi <code>pid</code> chờ tối đa một khóa tại một thời điểm.</p>
+<table class=api>
+<tr><th>Có sẵn</th><th>Ý nghĩa</th></tr>
+<tr><td><code>conflicts(a, b)</code></td><td><code>true</code> nếu hai chế độ khóa (tên như cột <code>mode</code> của <code>pg_locks</code>) không thể cùng được giữ trên một đối tượng. Dùng cho cả khóa <code>relation</code> lẫn khóa <code>transactionid</code> (<code>ShareLock</code> chờ <code>ExclusiveLock</code>).</td></tr>
+</table>
+<p>Năm hàm bạn cần viết:</p>
+<table class=api>
+<tr><th>Hàm</th><th>Việc cần làm</th></tr>
+<tr><td><code>blockers(locks)</code></td><td>Trả <code>{ pid: [pid, …] }</code> cho mỗi pid đang chờ, giống <code>pg_blocking_pids</code>. Pid <code>p</code> đang chờ khóa <code>W</code> bị chặn bởi mọi pid <b>khác</b> <code>p</code> mà (a) đang giữ khóa trên cùng <code>lockid</code> với chế độ xung đột với <code>W</code>, hoặc (b) đang chờ trên cùng <code>lockid</code>, <b>xếp hàng trước</b> <code>W</code>, và chế độ của nó xung đột với <code>W</code>. Mảng sắp tăng dần, không trùng. Pid không bị ai chặn thì không có mặt trong kết quả.</td></tr>
+<tr><td><code>deadlocked(waits)</code></td><td><code>waits</code> là kết quả kiểu <code>blockers</code>. Trả mảng pid <b>nằm trên một vòng chờ</b>, sắp tăng dần; không có vòng thì trả <code>[]</code>. Pid chỉ chờ phía sau một vòng, mà không thuộc vòng, không được tính.</td></tr>
+<tr><td><code>culprit(waits)</code></td><td>Tìm "gốc": pid <b>không chờ ai</b> mà kéo kẹt nhiều pid nhất, trực tiếp hoặc qua chuỗi chờ. Trả <code>{ pid, stuck }</code> với <code>stuck</code> là số pid khác nhau bị kẹt phía sau. Hòa thì lấy pid nhỏ hơn. Không có gốc nào (không ai chờ, hoặc chỉ có vòng) thì trả <code>null</code>.</td></tr>
+<tr><td><code>safeOrder(ids)</code></td><td>Thứ tự khóa an toàn cho một tập id: sắp tăng dần <b>theo số</b>, bỏ trùng, không sửa mảng đầu vào.</td></tr>
+<tr><td><code>canDeadlock(a, b)</code></td><td>Hai giao dịch lần lượt xin khóa các id trong mảng <code>a</code> và mảng <code>b</code>. Trả <code>true</code> nếu có hai id <code>x ≠ y</code>, cả hai có mặt ở cả hai mảng, mà <code>a</code> xin <code>x</code> trước <code>y</code> còn <code>b</code> xin <code>y</code> trước <code>x</code>.</td></tr>
+</table>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: blockers</summary>
+<p>Với mỗi khóa đang chờ <code>w</code> (chỉ số <code>i</code>), duyệt mọi khóa <code>o</code> (chỉ số <code>j</code>). Bỏ qua nếu cùng pid hoặc khác <code>lockid</code>. Khóa <code>o</code> đứng trước <code>w</code> nếu nó đã được cấp, hoặc nếu <code>j &lt; i</code>. Chỉ khi đứng trước <b>và</b> <code>conflicts(o.mode, w.mode)</code> thì thêm <code>o.pid</code> vào một <code>Set</code>. Cuối cùng sắp tăng dần.</p></details>
+<details class="hint"><summary>Gợi ý: deadlocked</summary>
+<p>Pid <code>p</code> nằm trên một vòng nếu từ <code>p</code> đi theo các mũi tên chờ thì quay lại được chính <code>p</code>. Viết một hàm duyệt (DFS hoặc BFS) có tập <code>seen</code> để khỏi lặp vô hạn, rồi lọc các pid là khóa của <code>waits</code>. Đừng chỉ tìm vòng độ dài hai.</p></details>
+<details class="hint"><summary>Gợi ý: culprit</summary>
+<p>Gốc là pid xuất hiện trong mảng của ai đó nhưng bản thân không có khóa nào chờ (hoặc mảng rỗng). Với mỗi gốc, đếm số pid đang chờ mà <b>tới được gốc</b> theo mũi tên: dùng tập đã thăm để mỗi pid chỉ tính một lần, kể cả khi nó có hai đường tới gốc. Duyệt gốc theo thứ tự pid tăng và chỉ thay kết quả khi <code>stuck</code> lớn hơn hẳn.</p></details>
+<details class="hint"><summary>Gợi ý: safeOrder</summary>
+<p><code>Array.prototype.sort()</code> không có hàm so sánh sắp theo chuỗi: <code>[10, 9, 100, 2].sort()</code> ra <code>[10, 100, 2, 9]</code>. Dùng <code>(a, b) =&gt; a - b</code>, và sắp trên một bản sao đã bỏ trùng (<code>[...new Set(ids)]</code>).</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 45 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy Postgres: <code>docker run -e POSTGRES_PASSWORD=x -p 5432:5432 postgres:16</code>, mở năm cửa sổ <code>psql</code>. Nạp <code>tao-bang.sql</code> ở mục ①, thêm ba dòng <code>(1,'an',500)</code>, <code>(2,'binh',300)</code>, <code>(900,'shop',0)</code>.</li>
+<li>Ca bỏ quên: ở cửa sổ A chạy <code>BEGIN; UPDATE accounts SET balance = balance + 50 WHERE id = 900;</code> rồi để yên. Ở ba cửa sổ B, C, D chạy lần lượt một <code>UPDATE</code> cùng dòng (mỗi lệnh đứng chờ). Ở cửa sổ thứ năm chạy <code>treo.sql</code> rồi <code>root.sql</code>, ghi lại <code>blocked_by</code> của từng pid và đối chiếu với <code>pg_locks</code> (lọc <code>locktype IN ('transactionid','tuple')</code>). Thử <code>pg_cancel_backend</code> lên A: có gì thay đổi không? Rồi thử <code>pg_terminate_backend</code>.</li>
+<li>Deadlock: làm theo <code>hai-phien.sql</code> phần 2. Đọc thông báo lỗi ở client, rồi đọc log của container (<code>docker logs</code>): log có thêm gì? Chạy <code>SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()</code>. Đặt <code>ALTER SYSTEM SET deadlock_timeout = '5s'; SELECT pg_reload_conf();</code> và đo lại: lỗi xuất hiện sau bao lâu?</li>
+<li>Khóa theo thứ tự: làm theo phần 3. Xác nhận lần này không có lỗi nào và cửa sổ thứ hai chỉ chờ rồi chạy tiếp.</li>
+<li>Hàng đợi bảng: phần 4 với ba cửa sổ T1, T2, T3. Chạy <code>treo.sql</code>: <code>blocked_by</code> của T3 là ai? Dọn dẹp, rồi lặp lại, lần này đặt <code>SET lock_timeout = '2s'</code> trước <code>VACUUM FULL</code> ở T2. Điều gì xảy ra với T3 sau 2 giây?</li>
+<li>Viết chương trình Go bắn 100 goroutine gọi <code>transfer</code> giữa các cặp ngẫu nhiên trong 10 tài khoản. Đếm số lỗi <code>40P01</code> ở bản đầu tiên, ở bản có <code>ORDER BY id FOR UPDATE</code>, và ở bản có vòng thử lại.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">hai-phien.sql · tái hiện bằng các cửa sổ psql, các dòng [A] [B] [T…] xen kẽ từ trên xuống</div>
+<pre><span class="c">-- === 1. Giao dịch bỏ quên (cửa sổ A, B, C, D, và một cửa sổ để chẩn đoán) ===</span>
+<span class="c">-- [A] BEGIN;</span>
+<span class="c">--     UPDATE accounts SET balance = balance + 50 WHERE id = 900;   -- rồi để yên</span>
+<span class="c">-- [B] UPDATE accounts SET balance = balance + 20 WHERE id = 900;   -- đứng chờ</span>
+<span class="c">-- [C] UPDATE accounts SET balance = balance + 30 WHERE id = 900;   -- đứng chờ</span>
+<span class="c">-- [D] UPDATE accounts SET balance = balance + 40 WHERE id = 900;   -- đứng chờ</span>
+<span class="c">-- [chẩn đoán] \i treo.sql   rồi   \i root.sql</span>
+<span class="c">-- [chẩn đoán] SELECT pg_terminate_backend(&lt;pid của A&gt;);</span>
+
+<span class="c">-- === 2. Deadlock: chuyển ngược chiều ===</span>
+<span class="c">-- [A] BEGIN;  UPDATE accounts SET balance = balance - 100 WHERE id = 1;</span>
+<span class="c">-- [B] BEGIN;  UPDATE accounts SET balance = balance - 10  WHERE id = 2;</span>
+<span class="c">-- [A] UPDATE accounts SET balance = balance + 100 WHERE id = 2;    -- chờ B</span>
+<span class="c">-- [B] UPDATE accounts SET balance = balance + 10  WHERE id = 1;    -- chờ A</span>
+<span class="c">--     sau khoảng 1 giây một bên nhận:</span>
+<span class="c">--     ERROR:  deadlock detected</span>
+<span class="c">--     DETAIL:  Process … waits for ShareLock on transaction …;</span>
+<span class="c">--              blocked by process ….</span>
+<span class="c">--     HINT:  See server log for query details.</span>
+
+<span class="c">-- === 3. Cùng kịch bản, khóa theo thứ tự id ===</span>
+<span class="c">-- [A] BEGIN;</span>
+<span class="c">--     SELECT id FROM accounts WHERE id IN (1, 2) ORDER BY id FOR UPDATE;</span>
+<span class="c">-- [B] BEGIN;</span>
+<span class="c">--     SELECT id FROM accounts WHERE id IN (1, 2) ORDER BY id FOR UPDATE;</span>
+<span class="c">--     (chờ ở dòng 1)</span>
+<span class="c">-- [A] UPDATE … ;  UPDATE … ;  COMMIT;       -- [B] chạy tiếp, không lỗi</span>
+
+<span class="c">-- === 4. Hàng đợi khóa bảng ===</span>
+<span class="c">-- [T1] BEGIN;</span>
+<span class="c">--      UPDATE accounts SET balance = balance + 1 WHERE id = 1;   -- rồi để yên</span>
+<span class="c">-- [T2] VACUUM FULL accounts;                  -- chờ T1</span>
+<span class="c">-- [T3] SELECT count(*) FROM accounts;         -- chờ T2, dù tương thích với T1</span>
+<span class="c">-- [chẩn đoán] \i treo.sql</span>
+<span class="c">--     hủy kẻ chen hàng: SELECT pg_cancel_backend(&lt;pid của T2&gt;);</span>
+<span class="c">-- Lần sau, đặt giới hạn trước lệnh cần khóa mạnh:</span>
+<span class="c">--     SET lock_timeout = '2s';  VACUUM FULL accounts;   -- bỏ cuộc sau 2 giây</span></pre>
+<div class="file">transfer.go · sau khi sửa: khóa theo thứ tự id, thử lại khi bị hủy</div>
+<pre><span class="kw">var</span> (
+    ErrNotEnough = errors.<span class="f">New</span>(<span class="s">"không đủ tiền"</span>)
+    ErrNoAccount = errors.<span class="f">New</span>(<span class="s">"không có tài khoản"</span>)
+    ErrSameAcct  = errors.<span class="f">New</span>(<span class="s">"không chuyển cho chính mình"</span>)
+)
+
+<span class="kw">func</span> <span class="f">transfer</span>(ctx context.Context, pool *pgxpool.Pool,
+    from, to <span class="kw">int</span>, amount int64) <span class="kw">error</span> {
+    <span class="kw">if</span> from == to { <span class="kw">return</span> ErrSameAcct }
+    <span class="c">// withRetry: vòng thử lại cho 40001 và 40P01, đã viết ở bài 6.5</span>
+    <span class="kw">return</span> <span class="f">withRetry</span>(ctx, pool, pgx.TxOptions{}, <span class="kw">func</span>(tx pgx.Tx) <span class="kw">error</span> {
+        <span class="c">// khóa cả hai dòng theo id tăng dần, bất kể tiền chạy chiều nào</span>
+        rows, <span class="kw">err</span> := tx.<span class="f">Query</span>(ctx, <span class="s">`SELECT id, balance FROM accounts
+            WHERE id IN ($1, $2) ORDER BY id FOR UPDATE`</span>, from, to)
+        <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+        bal := <span class="f">make</span>(<span class="kw">map</span>[<span class="kw">int</span>]int64, <span class="s">2</span>)
+        <span class="kw">for</span> rows.<span class="f">Next</span>() {
+            <span class="kw">var</span> id <span class="kw">int</span>
+            <span class="kw">var</span> b int64
+            <span class="kw">if</span> <span class="kw">err</span> := rows.<span class="f">Scan</span>(&amp;id, &amp;b); <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+            bal[id] = b
+        }
+        rows.<span class="f">Close</span>()
+        <span class="kw">if</span> <span class="kw">err</span> := rows.<span class="f">Err</span>(); <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+        <span class="kw">if</span> <span class="f">len</span>(bal) != <span class="s">2</span> { <span class="kw">return</span> ErrNoAccount }
+        <span class="kw">if</span> bal[from] &lt; amount { <span class="kw">return</span> ErrNotEnough }
+
+        _, <span class="kw">err</span> = tx.<span class="f">Exec</span>(ctx, <span class="s">`UPDATE accounts SET balance = balance - $1
+            WHERE id = $2`</span>, amount, from)
+        <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+        _, <span class="kw">err</span> = tx.<span class="f">Exec</span>(ctx, <span class="s">`UPDATE accounts SET balance = balance + $1
+            WHERE id = $2`</span>, amount, to)
+        <span class="kw">return</span> <span class="kw">err</span>
+    })
+}</pre>
+<div class="file">pay.go · sau khi sửa: ba phần, không giữ khóa khi gọi mạng</div>
+<pre><span class="c">// http.DefaultClient KHÔNG có timeout, nên tự tạo client có timeout</span>
+<span class="kw">var</span> gateway = &amp;http.Client{Timeout: <span class="s">5</span> * time.Second}
+
+<span class="kw">func</span> <span class="f">callGateway</span>(ctx context.Context, orderID, amount int64) <span class="kw">error</span> {
+    body := fmt.<span class="f">Sprintf</span>(<span class="s">`{"order":%d,"amount":%d}`</span>, orderID, amount)
+    req, <span class="kw">err</span> := http.<span class="f">NewRequestWithContext</span>(ctx, http.MethodPost,
+        gatewayURL, strings.<span class="f">NewReader</span>(body))
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    <span class="c">// gọi lại cùng khóa thì không thu tiền hai lần (bài 5.5)</span>
+    req.Header.<span class="f">Set</span>(<span class="s">"Idempotency-Key"</span>, strconv.<span class="f">FormatInt</span>(orderID, <span class="s">10</span>))
+    resp, <span class="kw">err</span> := gateway.<span class="f">Do</span>(req)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    <span class="kw">defer</span> resp.Body.<span class="f">Close</span>()
+    <span class="kw">if</span> resp.StatusCode != http.StatusOK {
+        <span class="kw">return</span> fmt.<span class="f">Errorf</span>(<span class="s">"cổng trả %d"</span>, resp.StatusCode)
+    }
+    <span class="kw">return</span> <span class="kw">nil</span>
+}
+
+<span class="kw">func</span> <span class="f">pay</span>(ctx context.Context, db *pgxpool.Pool, orderID, amount int64) <span class="kw">error</span> {
+    <span class="c">// 1. giao dịch ngắn: ghi ý định thanh toán (payments có UNIQUE (order_id))</span>
+    _, <span class="kw">err</span> := db.<span class="f">Exec</span>(ctx, <span class="s">`INSERT INTO payments (order_id, amount, status)
+        VALUES ($1, $2, 'pending') ON CONFLICT (order_id) DO NOTHING`</span>, orderID, amount)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    <span class="c">// 2. gọi cổng NGOÀI giao dịch. Lỗi thì payments vẫn 'pending', job đối soát xử lý</span>
+    <span class="kw">if</span> <span class="kw">err</span> := <span class="f">callGateway</span>(ctx, orderID, amount); <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    <span class="c">// 3. giao dịch ngắn: cộng tiền cửa hàng, đánh dấu đã thu</span>
+    <span class="kw">return</span> pgx.<span class="f">BeginFunc</span>(ctx, db, <span class="kw">func</span>(tx pgx.Tx) <span class="kw">error</span> {
+        _, <span class="kw">err</span> := tx.<span class="f">Exec</span>(ctx, <span class="s">`UPDATE accounts SET balance = balance + $1
+            WHERE id = 900`</span>, amount)
+        <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+        _, <span class="kw">err</span> = tx.<span class="f">Exec</span>(ctx, <span class="s">`UPDATE payments SET status = 'paid'
+            WHERE order_id = $1`</span>, orderID)
+        <span class="kw">return</span> <span class="kw">err</span>
+    })
+}</pre>
+<div class="file">gioi-han.sql · giới hạn thời gian cho role của ứng dụng, và theo dõi deadlock</div>
+<pre><span class="kw">ALTER</span> ROLE app <span class="kw">SET</span> idle_in_transaction_session_timeout = <span class="s">'30s'</span>;
+<span class="kw">ALTER</span> ROLE app <span class="kw">SET</span> lock_timeout = <span class="s">'5s'</span>;
+<span class="kw">ALTER</span> SYSTEM <span class="kw">SET</span> log_lock_waits = on;
+<span class="kw">SELECT</span> pg_reload_conf();
+
+<span class="c">-- bộ đếm deadlock cộng dồn từ lần reset thống kê gần nhất: cảnh báo theo tốc độ tăng</span>
+<span class="kw">SELECT</span> datname, deadlocks <span class="kw">FROM</span> pg_stat_database <span class="kw">WHERE</span> datname = current_database();</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="199" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Relation-Level Locks</a><span class="why">Khóa là gì, độ mịn và chế độ, vì sao khóa nặng nằm trong bộ nhớ chia sẻ.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="204" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Relation-Level Locks, tám chế độ</a><span class="why">Ma trận xung đột và lệnh nào xin chế độ nào.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="206" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Wait Queue</a><span class="why">Hàng đợi công bằng: <code>VACUUM FULL</code> chặn cả <code>SELECT</code>, và <code>pg_blocking_pids</code> đọc chuỗi chờ.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="210" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Row-Level Locks</a><span class="why">Khóa dòng nằm trong <code>xmax</code> của phiên bản dòng, không nằm trong <code>pg_locks</code>.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="215" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Row-Level Locks, Wait Queue</a><span class="why">Chờ một dòng: khóa tuple rồi khóa xid, và các pid trong <code>pg_blocking_pids</code>.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="224" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · No-Wait Locks</a><span class="why"><code>NOWAIT</code>, <code>SKIP LOCKED</code> và <code>lock_timeout</code>.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="225" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Deadlocks</a><span class="why"><code>deadlock_timeout</code>, đồ thị chờ, và hai ví dụ deadlock có thể tự chạy lại.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="279" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA · Two-Phase Locking (chương 7)</a><span class="why">Khóa chia sẻ và độc quyền, và vì sao deadlock là hệ quả tự nhiên của khóa hai pha.</span></li>
+<li><a class="book" data-file="Database Internals - A Deep Dive (Alex Petrov).pdf" data-page="122" data-vi="Database Internals - A Deep Dive (Alex Petrov).vi.mono.pdf">Database Internals · Deadlocks</a><span class="why">Ba hướng đối phó: timeout, phát hiện bằng đồ thị chờ, hoặc ngăn trước bằng thứ tự.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+/* bốn chế độ: mỗi bước là một sơ đồ tuần tự giữa hai phiên và database (cột giữa) */
+const U1 = ["UPDATE id = 900", 0, 1, "", "0 s"], U1R = ["UPDATE 1", 1, 0, "ok", ""];
+const UB = ["B: UPDATE 900", 2, 1, "", "+0,1 s"], UC = ["C: UPDATE 900", 2, 1, "", "+0,2 s"], UD = ["D: UPDATE 900", 2, 1, "", "+0,3 s"];
+const DA1 = ["UPDATE id = 1: −100", 0, 1, "", "t1"], DA1R = ["UPDATE 1", 1, 0, "ok", ""];
+const DB1 = ["UPDATE id = 2: −10", 2, 1, "", "t2"], DB1R = ["UPDATE 1", 1, 2, "ok", ""];
+const DA2 = ["UPDATE id = 2: +100", 0, 1, "", "t3"], DB2 = ["UPDATE id = 1: +10", 2, 1, "", "t4"];
+const QA = ["UPDATE id = 1", 0, 1, "", "t1"], QAR = ["UPDATE 1", 1, 0, "ok", ""];
+const QB = ["T2: VACUUM FULL", 2, 1, "", "t2"], QC = ["T3: SELECT", 2, 1, "", "t3"];
+const WAIT = "warn";
+TC.stepper({
+  el: "#demo", vb: [900, 470], aria: "Hai hoặc ba phiên cùng đụng một dữ liệu: giao dịch bỏ quên, deadlock, khóa theo thứ tự và hàng đợi khóa bảng",
+  legend: [["hl", "đang giữ khóa"], ["warn", "đang chờ khóa"], ["ok", "chạy tiếp / thành công"], ["fail", "bị hủy / lỗi"]],
+  term: true,
+  modes: [
+    { name: "Giao dịch bỏ quên", sub: "idle in transaction", cols: ["A: thanh toán", "B, C, D"], steps: [
+      { db: "A giữ dòng 900", st: ["hl"], msgs: [U1, U1R],
+        term: [T("[A] BEGIN; UPDATE accounts SET balance = balance + 50 WHERE id = 900;", "p"), T("      UPDATE 1   (dòng 900 mang xmax = 8101, mã giao dịch của A)", "ok")],
+        n: "A (pid 4417) thanh toán một đơn 50 đồng: cộng tiền vào tài khoản cửa hàng, id 900. UPDATE xong, dòng 900 bị khóa bởi giao dịch 8101 của A cho tới khi A commit hoặc rollback. Mọi thứ vẫn bình thường." },
+      { db: "A giữ dòng 900", st: ["hl"], msgs: [U1, U1R], bars: [[0, 2, 7, "acc"]], v: "A nằm im trong giao dịch, khóa vẫn giữ",
+        term: [T("[A] http.Post(gatewayURL, …)   ← cổng hôm nay chậm, client không có timeout", "warn"), T("      pg_stat_activity: pid 4417, state = idle in transaction", "warn")],
+        n: "Ngay trong giao dịch, code gọi cổng thanh toán bằng http.Post. Cổng chậm, và http.DefaultClient không có timeout. Từ phía database, A chỉ là một kết nối nằm im, trạng thái idle in transaction: đang chờ client gửi câu lệnh kế tiếp. Khóa dòng 900 vẫn nằm đó." },
+      { db: "B xếp hàng", st: ["hl", undefined, "warn"], msgs: [U1, U1R, UB], bars: [[0, 2, 7, "acc"], [2, 2, 7, WAIT]],
+        term: [T("[B] UPDATE accounts SET balance = balance + 20 WHERE id = 900;", "p"), T("      … đứng chờ: wait_event = transactionid (đợi giao dịch 8101 kết thúc)", "warn")],
+        n: "Đơn kế tiếp, B, cũng cần cộng vào dòng 900. UPDATE thấy xmax của dòng là giao dịch 8101 còn đang chạy, nên B đi ngủ chờ A kết thúc. Không có lỗi, không tốn CPU, chỉ có một request đứng yên và một kết nối của pool bị chiếm." },
+      { db: "3 request chờ", st: ["hl", undefined, "warn"], msgs: [U1, U1R, UB, UC, UD], bars: [[0, 2, 7, "acc"], [2, 2, 7, WAIT]], v: "Pool 20/20 đầy sau chưa tới nửa giây",
+        term: [T("[C] [D] cùng UPDATE dòng 900  → xếp hàng sau B", "p"), T("pool kết nối: 20/20 đang chờ; CPU database 3%; p99 của API 30 giây", "err")],
+        n: "Khoảng 50 request mỗi giây đụng tới tài khoản cửa hàng. Mỗi request chiếm một kết nối rồi đứng chờ, nên chưa tới nửa giây là cả 20 kết nối của pool bị chiếm. Từ đây mọi request, kể cả những request không hề đụng dòng 900, phải đợi một kết nối rảnh." },
+      { db: "gốc: pid 4417", st: ["hl", undefined, "warn"], msgs: [U1, U1R, UB, UC, UD], bars: [[0, 2, 7, "acc"], [2, 2, 7, WAIT]], v: "Gốc chuỗi chờ: pid 4417, idle in transaction",
+        term: [T("$ psql -f root.sql", "p"), T(" pid  | state               | xact_age | stuck | last_query", "warn"), T(" 4417 | idle in transaction | 00:00:41 |     3 | UPDATE accounts SET balance ", "err")],
+        n: "Hỏi database bằng pg_blocking_pids: B đợi 4417, C đợi B (C xếp sau B ở hàng đợi của chính dòng đó), D đợi B và C. Đi ngược theo chuỗi tới pid không đợi ai: 4417, idle in transaction đã 41 giây, kéo 3 request phía sau. Đó là thủ phạm, không phải request chờ lâu nhất." },
+      { db: "dòng 900 tự do", st: ["bad", undefined, "ok"], msgs: [["terminate 4417", 1, 0, "bad", "+41 s"], ["B xong", 1, 2, "ok", ""], ["C xong", 1, 2, "ok", ""], ["D xong", 1, 2, "ok", ""]], good: 1, v: "A rollback, B C D chạy tiếp, pool rảnh",
+        term: [T("$ psql -c \"SELECT pg_terminate_backend(4417)\"", "p"), T("A nhận: FATAL: terminating connection due to administrator command", "err"), T("B, C, D: mỗi lệnh UPDATE 1, xong trong vài mili giây", "ok")],
+        n: "pg_terminate_backend đóng kết nối của A: giao dịch rollback, khóa nhả, B, C, D lần lượt chạy xong. Cái giá: phần cộng 50 của A mất, trong khi cổng thanh toán có thể đã thu tiền thật, nên phải đối soát. Gốc thật là gọi mạng trong giao dịch, và cách chữa nằm ở mục ② và ③." },
+    ] },
+    { name: "Deadlock", sub: "chuyển ngược chiều", cols: ["A: chuyển 1→2", "B: chuyển 2→1"], steps: [
+      { db: "A giữ dòng 1", st: ["hl"], msgs: [DA1, DA1R],
+        term: [T("[A] BEGIN; UPDATE accounts SET balance = balance - 100 WHERE id = 1;", "p"), T("      UPDATE 1", "ok")],
+        n: "An (tài khoản 1) chuyển 100 cho Bình (tài khoản 2), đồng thời Bình chuyển 10 cho An. Mỗi lệnh chuyển trừ tiền người gửi trước. A trừ tài khoản 1 và giữ khóa dòng 1." },
+      { db: "A: 1, B: 2", st: ["hl", undefined, "hl"], msgs: [DA1, DA1R, DB1, DB1R],
+        term: [T("[B] BEGIN; UPDATE accounts SET balance = balance - 10 WHERE id = 2;", "p"), T("      UPDATE 1", "ok")],
+        n: "B trừ tài khoản 2 và giữ khóa dòng 2. Hai giao dịch giữ hai dòng khác nhau, chưa ai chờ ai." },
+      { db: "A chờ dòng 2", st: ["warn", undefined, "hl"], msgs: [DA1, DA1R, DB1, DB1R, DA2], bars: [[0, 4, 7, WAIT]],
+        term: [T("[A] UPDATE accounts SET balance = balance + 100 WHERE id = 2;", "p"), T("      … chờ giao dịch 8102 của B", "warn")],
+        n: "A cần cộng vào tài khoản 2, nhưng dòng đó đang bị B khóa. A đứng chờ B. Tới đây vẫn là chuyện thường: B sẽ commit và A đi tiếp." },
+      { db: "A ⇄ B chờ nhau", st: ["warn", undefined, "warn"], msgs: [DA1, DA1R, DB1, DB1R, DA2, DB2], bars: [[0, 4, 7, WAIT], [2, 5, 7, WAIT]], v: "Cả hai chỉ nhả khóa khi commit, mà đều đang chờ",
+        term: [T("[B] UPDATE accounts SET balance = balance + 10 WHERE id = 1;", "p"), T("      … chờ giao dịch 8101 của A", "warn"), T("pg_blocking_pids:  A → {4502}   B → {4417}", "err")],
+        n: "B cần cộng vào tài khoản 1, dòng đó đang bị A khóa. Bây giờ A chờ B và B chờ A. Mỗi bên chỉ nhả khóa khi commit, mà muốn commit thì phải đợi bên kia: vòng chờ không tự giải. Nếu PostgreSQL không làm gì, hai request đứng mãi và giữ hai kết nối." },
+      { db: "phát hiện vòng", st: ["bad", undefined, "warn"], msgs: [DA1, DA1R, DB1, DB1R, DA2, DB2, ["ERROR 40P01", 1, 0, "bad", "+1 s"]], bars: [[2, 5, 7, WAIT]], v: "A bị hủy: deadlock detected",
+        term: [T("ERROR:  deadlock detected", "err"), T("DETAIL:  Process 4417 waits for ShareLock on transaction 8102; blocked by process 4502.", "err"), T("        Process 4502 waits for ShareLock on transaction 8101; blocked by process 4417.", "err"), T("CONTEXT:  while updating tuple (0,2) in relation \"accounts\"", "warn")],
+        n: "Hết deadlock_timeout (mặc định 1 giây), tiến trình của A, người chờ trước, thức dậy, dựng đồ thị ai chờ ai và thấy vòng A → B → A. PostgreSQL hủy giao dịch của A với lỗi 40P01 và nhả khóa dòng 1. Thường người bị hủy là người vừa chạy kiểm tra. Log của server còn ghi cả hai câu lệnh trong vòng." },
+      { db: "cả hai xong", st: ["ok", undefined, "ok"], msgs: [["B xong: UPDATE 1", 1, 2, "ok", "+1 s"], ["B: COMMIT", 2, 1, "ok", ""], ["A thử lại", 0, 1, "", "+1,1 s"], ["COMMIT", 1, 0, "ok", ""]], good: 1, v: "An 410, Bình 390: tổng vẫn 800",
+        term: [T("[B] UPDATE 1; COMMIT;", "ok"), T("[A] ROLLBACK; BEGIN; (thử lại cả giao dịch) … COMMIT;", "p"), T("      An 500 − 100 + 10 = 410,  Bình 300 + 100 − 10 = 390", "ok")],
+        n: "Khóa dòng 1 đã nhả nên B đi tiếp, xong và commit. Ứng dụng bắt 40P01 ở A, rollback và chạy lại cả giao dịch, lần này qua. Kết quả đúng, nhưng A tốn thêm hơn 1 giây và một lần chạy lại. Vì thế phải có vòng thử lại, như đã thấy ở bài 6.5." },
+    ] },
+    { name: "Khóa theo thứ tự", sub: "ORDER BY id FOR UPDATE", cols: ["A: chuyển 1→2", "B: chuyển 2→1"], steps: [
+      { db: "A giữ dòng 1", st: ["hl"], msgs: [["khóa dòng 1", 0, 1, "ok", "t1"]],
+        term: [T("[A] SELECT id FROM accounts WHERE id IN (1, 2) ORDER BY id FOR UPDATE;", "p"), T("      khóa dòng 1 (nhỏ nhất) trước", "ok")],
+        n: "Cách chữa: trước khi sửa, mỗi giao dịch khóa cả hai dòng bằng một câu SELECT … ORDER BY id FOR UPDATE. Câu này khóa từng dòng theo thứ tự id tăng dần, bất kể tiền chạy chiều nào. A khóa dòng 1 trước." },
+      { db: "B chờ ở dòng 1", st: ["hl", undefined, "warn"], msgs: [["khóa dòng 1", 0, 1, "ok", "t1"], ["khóa dòng 1", 2, 1, "", "t2"]], bars: [[2, 1, 7, WAIT]], v: "B chờ ở khóa đầu tiên, tay còn trống",
+        term: [T("[B] SELECT id FROM accounts WHERE id IN (1, 2) ORDER BY id FOR UPDATE;", "p"), T("      … chờ ở dòng 1, chưa cầm dòng nào", "warn")],
+        n: "B chuyển ngược chiều, nhưng cũng khóa theo id tăng dần: dòng 1 trước. Dòng 1 đang bị A giữ nên B chờ ngay ở bước đầu tiên. Khác hẳn chế độ trước: B chưa cầm khóa nào, nên không giữ chân ai." },
+      { db: "A giữ 1 và 2", st: ["hl", undefined, "warn"], msgs: [["khóa dòng 1", 0, 1, "ok", "t1"], ["khóa dòng 1", 2, 1, "", "t2"], ["khóa dòng 2", 0, 1, "ok", "t3"]], bars: [[2, 1, 7, WAIT]],
+        term: [T("[A] … khóa tiếp dòng 2, SELECT trả về (1, 2)", "ok")],
+        n: "A lấy tiếp dòng 2. Dòng 2 không ai giữ, vì B chưa chạm tới. A không bao giờ phải chờ B, nên không thể có vòng: mũi tên chờ chỉ đi một chiều, từ B sang A." },
+      { db: "A nhả khóa", st: ["ok", undefined, "warn"], msgs: [["khóa dòng 1", 0, 1, "ok", "t1"], ["khóa dòng 1", 2, 1, "", "t2"], ["khóa dòng 2", 0, 1, "ok", "t3"], ["UPDATE ×2, COMMIT", 0, 1, "ok", "t4"]], bars: [[2, 1, 4, WAIT]],
+        term: [T("[A] UPDATE … id = 1;  UPDATE … id = 2;  COMMIT;", "ok")],
+        n: "A sửa hai dòng và commit. Khóa dòng 1 và dòng 2 được nhả, B đang chờ ở dòng 1 sẽ được đánh thức." },
+      { db: "B chạy tiếp", st: ["ok", undefined, "ok"], msgs: [["khóa dòng 1", 0, 1, "ok", "t1"], ["khóa dòng 1", 2, 1, "", "t2"], ["khóa dòng 2", 0, 1, "ok", "t3"], ["UPDATE ×2, COMMIT", 0, 1, "ok", "t4"], ["khóa 1, rồi 2", 1, 2, "ok", "t5"], ["UPDATE ×2, COMMIT", 2, 1, "ok", ""]], good: 1, v: "Không vòng chờ, không lỗi, không thử lại",
+        term: [T("[B] SELECT … FOR UPDATE → (1, 2)   (đọc giá trị mới sau khi A commit)", "ok"), T("[B] UPDATE ×2;  COMMIT;", "ok")],
+        n: "B được cấp dòng 1, rồi dòng 2, đọc số dư mới nhất của A và làm nốt phần của mình. Không có deadlock_timeout phải đợi, không có lỗi 40P01, không phải chạy lại. B chỉ phải xếp hàng, như mọi request đụng cùng dữ liệu." },
+      { db: "A, B xong", st: ["ok", undefined, "ok"], msgs: [["khóa dòng 1", 0, 1, "ok", "t1"], ["khóa dòng 1", 2, 1, "", "t2"], ["khóa dòng 2", 0, 1, "ok", "t3"], ["UPDATE ×2, COMMIT", 0, 1, "ok", "t4"], ["khóa 1, rồi 2", 1, 2, "ok", "t5"], ["UPDATE ×2, COMMIT", 2, 1, "ok", ""]], v: "Vẫn giữ vòng thử lại cho đường đi khác",
+        term: [T("pg_stat_database.deadlocks: không tăng với đường đi này", "ok"), T("nhưng một job cũ khóa theo thứ tự khác vẫn có thể tạo vòng → vẫn bắt 40P01", "warn")],
+        n: "Thứ tự khóa chỉ bảo vệ khi mọi đường đi trong code đều theo nó. Một đoạn code cũ khóa theo thứ tự khác, hay một câu UPDATE nhiều dòng duyệt theo chiều khác, vẫn tạo lại vòng. Hai lớp phòng thủ: thứ tự nhất quán để deadlock hiếm, vòng thử lại cho 40P01 để hiếm không thành sự cố." },
+    ] },
+    { name: "Hàng đợi khóa bảng", sub: "VACUUM FULL chen hàng", cols: ["T1: giao dịch dài", "T2 và T3"], steps: [
+      { db: "bảng accounts", st: ["hl"], msgs: [QA, QAR],
+        term: [T("[T1] BEGIN; UPDATE accounts SET balance = balance + 1 WHERE id = 1;", "p"), T("      pg_locks: T1 giữ RowExclusiveLock trên accounts (granted = t)", "ok")],
+        n: "T1 là một giao dịch dài: báo cáo cuối ngày, batch đang chạy, hay chỉ là giao dịch bị quên. Nó vừa UPDATE một dòng, nên trên bảng accounts nó giữ RowExclusiveLock, chế độ mà mọi INSERT, UPDATE, DELETE đều xin. Các giao dịch khác vẫn đọc ghi bình thường." },
+      { db: "bảng accounts", st: ["hl", undefined, "warn"], msgs: [QA, QAR, QB], bars: [[2, 2, 7, WAIT]], v: "T2 cần khóa mạnh nhất, nên phải chờ T1",
+        term: [T("[T2] VACUUM FULL accounts;     (ai đó muốn lấy lại dung lượng)", "p"), T("      pg_locks: T2 xin AccessExclusiveLock, granted = f  ← chờ T1", "warn")],
+        n: "Một người vận hành chạy VACUUM FULL để gom lại dung lượng. Lệnh này cần AccessExclusiveLock, xung đột với RowExclusiveLock của T1, nên T2 xếp hàng chờ. Tới đây chưa có gì lạ: lệnh bảo trì chờ một giao dịch đang chạy." },
+      { db: "bảng accounts", st: ["hl", undefined, "warn"], msgs: [QA, QAR, QB, QC], bars: [[2, 2, 7, WAIT]], v: "SELECT tương thích với T1 mà vẫn phải chờ",
+        term: [T("[T3] SELECT count(*) FROM accounts;", "p"), T("      pg_locks: T3 xin AccessShareLock, granted = f", "warn"), T("      AccessShare hợp với RowExclusive của T1, nhưng xung đột với AccessExclusive của T2 xếp trước", "warn")],
+        n: "T3 chỉ là một SELECT, lẽ ra chạy cùng T1 được. Nhưng hàng đợi khóa công bằng: T3 phải xếp sau T2, mà AccessShare xung đột với AccessExclusive mà T2 đang xin. Mọi SELECT, INSERT, UPDATE mới đều dồn vào sau T2, cả bảng như chết." },
+      { db: "T3→T2→T1 chờ", st: ["hl", undefined, "warn"], msgs: [QA, QAR, QB, QC], bars: [[2, 2, 7, WAIT]], v: "Không có vòng: deadlock detector im lặng",
+        term: [T("$ psql -f treo.sql", "p"), T(" pid  | wait   | blocked_by | query", "warn"), T(" 4601 | Client | {}         | idle in transaction  (T1)", "warn"), T(" 4688 | Lock   | {4601}     | VACUUM FULL accounts (T2)", "err"), T(" 4702 | Lock   | {4688}     | SELECT count(*) …    (T3)", "err"), T("log: không có dòng \"deadlock detected\"", "warn")],
+        n: "Đây không phải deadlock: T1 không chờ ai nên không có vòng, và log không có dòng nào về deadlock. Chuỗi chờ là T3 → T2 → T1. pg_blocking_pids cho T3 là {T2}, cho T2 là {T1}. Lần ngược tới T1 như ở chế độ đầu tiên." },
+      { db: "T2 bị hủy", st: ["hl", undefined, "ok"], msgs: [["hủy VACUUM FULL", 1, 2, "bad", "+30 s"], ["T3: SELECT xong", 1, 2, "ok", ""]], good: 1, v: "Bỏ kẻ chen hàng khỏi hàng đợi: T3 chạy ngay",
+        term: [T("$ psql -c \"SELECT pg_cancel_backend(4688)\"", "p"), T("T2: ERROR:  canceling statement due to user request", "err"), T("T3: count = 3   (chạy ngay, dù T1 vẫn chưa kết thúc)", "ok")],
+        n: "Hủy T2 bằng pg_cancel_backend (có tác dụng vì T2 đang chạy một câu lệnh). T3 chạy ngay, dù T1 chưa kết thúc. Bài học cho thao tác bảo trì: đặt lock_timeout trước lệnh cần khóa mạnh, để nó bỏ cuộc sau vài giây thay vì chặn cả bảng. Ca ALTER TABLE ở bài 7.2 đúng là kịch bản này." },
+    ] },
+  ],
+  draw(g, S, M) {
+    const L = [{ x: 150, t: M.cols[0] }, { x: 450, t: S.db }, { x: 750, t: M.cols[1] }];
+    seq(g, S, L, { h: 470, dy: 40, w: 190 });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// lock-lab.js: năm hàm đọc dữ liệu giống pg_locks
+// Khóa: { pid, lockid, mode, granted }. Có sẵn conflicts(a, b) cho hai tên chế độ khóa.
+// waits: { pid: [pid chặn…] }, kết quả của blockers().
+
+function blockers(locks) {
+  // ngây thơ: chỉ nhìn người đang giữ khóa trên cùng đối tượng
+  const out = {};
+  for (const w of locks.filter(l => !l.granted)) {
+    out[w.pid] = locks.filter(l => l.granted && l.lockid === w.lockid).map(l => l.pid);
+  }
+  return out;
+}
+
+function deadlocked(waits) {
+  // ngây thơ: chỉ thấy vòng độ dài hai
+  return Object.keys(waits).map(Number).filter(p => (waits[p] || []).some(q => (waits[q] || []).includes(p)));
+}
+
+function culprit(waits) {
+  // ngây thơ: pid bị nhắc tới nhiều nhất trong các mảng
+  const count = {};
+  for (const p in waits) for (const b of waits[p]) count[b] = (count[b] || 0) + 1;
+  let best = null;
+  for (const b in count) if (!best || count[b] > best.stuck) best = { pid: +b, stuck: count[b] };
+  return best;
+}
+
+function safeOrder(ids) {
+  return ids.sort();
+}
+
+function canDeadlock(a, b) {
+  return a.join() !== b.join();
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function blockers(locks) {
+  const out = {};
+  locks.forEach((w, i) => {
+    if (w.granted) return;
+    const set = new Set();
+    locks.forEach((o, j) => {
+      if (o.pid === w.pid || o.lockid !== w.lockid) return;
+      const ahead = o.granted || j < i;                   // đang giữ, hoặc xếp hàng trước w
+      if (ahead && conflicts(o.mode, w.mode)) set.add(o.pid);
+    });
+    if (set.size) out[w.pid] = [...set].sort((a, b) => a - b);
+  });
+  return out;
+}
+
+function deadlocked(waits) {
+  const next = pid => waits[pid] || [];
+  const inCycle = pid => {                                 // từ pid đi theo mũi tên có quay lại pid không?
+    const seen = new Set(), stack = [...next(pid)];
+    while (stack.length) {
+      const p = stack.pop();
+      if (p === pid) return true;
+      if (seen.has(p)) continue;
+      seen.add(p);
+      stack.push(...next(p));
+    }
+    return false;
+  };
+  return Object.keys(waits).map(Number).filter(inCycle).sort((a, b) => a - b);
+}
+
+function culprit(waits) {
+  const waiters = Object.keys(waits).map(Number).filter(p => waits[p].length);
+  const reach = start => {                                 // mọi pid tới được từ start
+    const seen = new Set(), stack = [start];
+    while (stack.length) {
+      for (const q of waits[stack.pop()] || []) if (!seen.has(q)) { seen.add(q); stack.push(q); }
+    }
+    return seen;
+  };
+  const roots = new Set();
+  for (const p of waiters) for (const b of waits[p]) if (!(waits[b] && waits[b].length)) roots.add(b);
+  let best = null;
+  for (const r of [...roots].sort((a, b) => a - b)) {
+    const stuck = waiters.filter(p => reach(p).has(r)).length;
+    if (!best || stuck > best.stuck) best = { pid: r, stuck };
+  }
+  return best;
+}
+
+function safeOrder(ids) {
+  return [...new Set(ids)].sort((a, b) => a - b);
+}
+
+function canDeadlock(a, b) {
+  const first = arr => { const m = new Map(); arr.forEach((x, i) => { if (!m.has(x)) m.set(x, i); }); return m; };
+  const posA = first(a), posB = first(b);
+  const shared = [...posA.keys()].filter(x => posB.has(x));
+  for (const x of shared) for (const y of shared) {
+    if (x !== y && posA.get(x) < posA.get(y) && posB.get(x) > posB.get(y)) return true;
+  }
+  return false;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-6-6", file: "lock-lab.js", ntests: 30, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+let last = null;
+// ma trận xung đột của tám chế độ khóa bảng (cũng đúng cho ShareLock/ExclusiveLock trên transactionid)
+const CF = {
+  AccessShareLock: ["AccessExclusiveLock"],
+  RowShareLock: ["ExclusiveLock", "AccessExclusiveLock"],
+  RowExclusiveLock: ["ShareLock", "ShareRowExclusiveLock", "ExclusiveLock", "AccessExclusiveLock"],
+  ShareUpdateExclusiveLock: ["ShareUpdateExclusiveLock", "ShareLock", "ShareRowExclusiveLock", "ExclusiveLock", "AccessExclusiveLock"],
+  ShareLock: ["RowExclusiveLock", "ShareUpdateExclusiveLock", "ShareRowExclusiveLock", "ExclusiveLock", "AccessExclusiveLock"],
+  ShareRowExclusiveLock: ["RowExclusiveLock", "ShareUpdateExclusiveLock", "ShareLock", "ShareRowExclusiveLock", "ExclusiveLock", "AccessExclusiveLock"],
+  ExclusiveLock: ["RowShareLock", "RowExclusiveLock", "ShareUpdateExclusiveLock", "ShareLock", "ShareRowExclusiveLock", "ExclusiveLock", "AccessExclusiveLock"],
+  AccessExclusiveLock: ["AccessShareLock", "RowShareLock", "RowExclusiveLock", "ShareUpdateExclusiveLock", "ShareLock", "ShareRowExclusiveLock", "ExclusiveLock", "AccessExclusiveLock"],
+};
+const conflicts = (a, b) => CF[a].includes(b);
+function makeEnv(code) {
+  return load(code, ["blockers", "deadlocked", "culprit", "safeOrder", "canDeadlock"], { conflicts });
+}
+const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+const H = (pid, lockid, mode) => ({ pid, lockid, mode, granted: true });
+const W = (pid, lockid, mode) => ({ pid, lockid, mode, granted: false });
+const list = o => Object.entries(o || {}).sort((x, y) => x[0] - y[0]).map(([k, v]) => [+k, v]);
+const cul = r => (r ? [r.pid, r.stuck] : null);
+const RX = "RowExclusiveLock", AS = "AccessShareLock", AX = "AccessExclusiveLock", SH = "ShareLock", EX = "ExclusiveLock";
+const TESTS = [
+  { name: "blockers: không ai chờ thì rỗng", desc: "Chỉ có khóa đã cấp: kết quả không có pid nào.",
+    run: e => { eq(list(e.blockers([H(1, "accounts", RX), H(2, "accounts", RX), H(3, "xid:7", EX)])), [], "[kết quả]"); } },
+  { name: "blockers: chờ khóa dòng = chờ xid của người giữ", desc: "Pid 11 giữ ExclusiveLock trên xid:100, pid 12 xin ShareLock trên xid:100 → 12 bị 11 chặn.",
+    run: e => { eq(list(e.blockers([H(11, "xid:100", EX), W(12, "xid:100", SH)])), [[12, [11]]], "[kết quả]"); } },
+  { name: "blockers: chế độ tương thích thì không chặn", desc: "Pid 1 giữ RowExclusive, pid 5 giữ AccessShare, pid 6 xin Share: Share xung đột với RowExclusive nhưng hợp với AccessShare → chỉ [1].",
+    run: e => { eq(list(e.blockers([H(1, "accounts", RX), H(5, "accounts", AS), W(6, "accounts", SH)])), [[6, [1]]], "[kết quả]"); } },
+  { name: "blockers: nhiều người giữ, mảng sắp tăng dần", desc: "Ba pid 9, 3, 5 cùng giữ AccessShare; pid 7 xin AccessExclusive → [3, 5, 9].",
+    run: e => { eq(list(e.blockers([H(9, "accounts", AS), H(3, "accounts", AS), H(5, "accounts", AS), W(7, "accounts", AX)])), [[7, [3, 5, 9]]], "[kết quả]"); } },
+  { name: "blockers: hàng đợi công bằng (VACUUM FULL chặn SELECT)", desc: "T1 giữ RowExclusive, T2 xin AccessExclusive (xếp trước), T3 xin AccessShare. T3 hợp với T1 nhưng xung đột với T2 xếp trước → T2 bị {1}, T3 bị {2}.",
+    run: e => { eq(list(e.blockers([H(1, "accounts", RX), W(2, "accounts", AX), W(3, "accounts", AS)])), [[2, [1]], [3, [2]]], "[kết quả]"); } },
+  { name: "blockers: xếp trước nhưng tương thích thì không chặn", desc: "T1 giữ RowExclusive; T2 và T3 đều xin Share (cùng xung đột T1, nhưng Share hợp Share) → T2 bị {1}, T3 cũng chỉ bị {1}.",
+    run: e => { eq(list(e.blockers([H(1, "accounts", RX), W(2, "accounts", SH), W(3, "accounts", SH)])), [[2, [1]], [3, [1]]], "[kết quả]"); } },
+  { name: "blockers: không tự chặn mình", desc: "Pid 1 đang giữ AccessShare rồi xin nâng lên AccessExclusive, pid 2 cũng giữ AccessShare → pid 1 chỉ bị {2}, không bị chính nó.",
+    run: e => { eq(list(e.blockers([H(1, "accounts", AS), H(2, "accounts", AS), W(1, "accounts", AX)])), [[1, [2]]], "[kết quả]"); } },
+  { name: "blockers: khác đối tượng thì không liên quan", desc: "Pid 1 giữ xid:5, pid 3 giữ xid:6; pid 2 xin xid:6 → chỉ bị {3}.",
+    run: e => { eq(list(e.blockers([H(1, "xid:5", EX), H(3, "xid:6", EX), W(2, "xid:6", SH)])), [[2, [3]]], "[kết quả]"); } },
+  { name: "blockers: ca thật B, C, D xếp hàng sau A", desc: "A giữ xid:8101. B giữ khóa tuple và xin ShareLock trên xid:8101; C, D xin khóa tuple. Kết quả giống pg_blocking_pids: B {A}, C {B}, D {B, C}.",
+    run: e => { const T = "tuple:accounts(0,3)";
+      eq(list(e.blockers([H(4417, "xid:8101", EX), H(4502, T, EX), W(4502, "xid:8101", SH), W(4503, T, EX), W(4511, T, EX)])),
+        [[4502, [4417]], [4503, [4502]], [4511, [4502, 4503]]], "[kết quả]"); } },
+  { name: "deadlocked: chuỗi chờ không có vòng", desc: "{2:[1], 3:[2]}: không có vòng → [].",
+    run: e => { eq(e.deadlocked({ 2: [1], 3: [2] }), [], "[kết quả]"); } },
+  { name: "deadlocked: vòng hai", desc: "{1:[2], 2:[1]} → [1, 2].",
+    run: e => { eq(e.deadlocked({ 1: [2], 2: [1] }), [1, 2], "[kết quả]"); } },
+  { name: "deadlocked: vòng ba", desc: "{10:[20], 20:[30], 30:[10]} → [10, 20, 30]. Chỉ tìm vòng hai thì sẽ bỏ sót.",
+    run: e => { eq(e.deadlocked({ 10: [20], 20: [30], 30: [10] }), [10, 20, 30], "[kết quả]"); } },
+  { name: "deadlocked: người chờ phía sau vòng không thuộc vòng", desc: "{1:[2], 2:[1], 3:[1], 4:[3]}: 3 chờ 1 và 4 chờ 3 đều kẹt, nhưng không nằm trên vòng → [1, 2].",
+    run: e => { eq(e.deadlocked({ 1: [2], 2: [1], 3: [1], 4: [3] }), [1, 2], "[kết quả]"); } },
+  { name: "deadlocked: hai vòng riêng, và nhánh thò ra ngoài", desc: "{1:[2,5], 2:[1], 7:[8], 8:[9], 9:[7]}: hai vòng, pid 5 không chờ ai → [1, 2, 7, 8, 9].",
+    run: e => { eq(e.deadlocked({ 1: [2, 5], 2: [1], 7: [8], 8: [9], 9: [7] }), [1, 2, 7, 8, 9], "[kết quả]"); } },
+  { name: "culprit: không ai chờ thì không có gốc", desc: "{} → null.",
+    run: e => { eq(cul(e.culprit({})), null, "[kết quả]"); } },
+  { name: "culprit: đi ngược chuỗi tới gốc", desc: "{4502:[4417], 4503:[4502], 4511:[4502,4503]} → gốc 4417, kẹt 3 pid (không chỉ một người chờ trực tiếp).",
+    run: e => { eq(cul(e.culprit({ 4502: [4417], 4503: [4502], 4511: [4502, 4503] })), [4417, 3], "[pid, stuck]"); } },
+  { name: "culprit: chọn gốc kéo kẹt nhiều nhất", desc: "Hai gốc: pid 1 kéo 2 pid, pid 4 kéo 3 pid theo chuỗi → gốc 4, kẹt 3.",
+    run: e => { eq(cul(e.culprit({ 2: [1], 3: [1], 5: [4], 6: [5], 7: [6] })), [4, 3], "[pid, stuck]"); } },
+  { name: "culprit: hai đường tới cùng một gốc chỉ tính một lần", desc: "{2:[1], 3:[1], 4:[2,3]}: pid 4 tới gốc 1 qua hai đường nhưng chỉ là một pid → kẹt 3, không phải 4.",
+    run: e => { eq(cul(e.culprit({ 2: [1], 3: [1], 4: [2, 3] })), [1, 3], "[pid, stuck]"); } },
+  { name: "culprit: hòa thì lấy pid nhỏ hơn", desc: "{2:[1], 6:[5]}: hai gốc cùng kẹt 1 pid → gốc 1.",
+    run: e => { eq(cul(e.culprit({ 2: [1], 6: [5] })), [1, 1], "[pid, stuck]"); } },
+  { name: "culprit: chỉ có vòng thì không có gốc", desc: "{1:[2], 2:[1]}: ai cũng đang chờ → null.",
+    run: e => { eq(cul(e.culprit({ 1: [2], 2: [1] })), null, "[kết quả]"); } },
+  { name: "safeOrder: sắp theo số, không theo chuỗi", desc: "[10, 9, 100, 2] → [2, 9, 10, 100].",
+    run: e => { eq(e.safeOrder([10, 9, 100, 2]), [2, 9, 10, 100], "[kết quả]"); } },
+  { name: "safeOrder: bỏ trùng", desc: "[5, 5] (chuyển cho chính mình) → [5]; [3, 1, 3] → [1, 3].",
+    run: e => { eq([e.safeOrder([5, 5]), e.safeOrder([3, 1, 3])], [[5], [1, 3]], "[kết quả]"); } },
+  { name: "safeOrder: không sửa mảng đầu vào", desc: "Gọi safeOrder trên [3, 1]: mảng gốc vẫn là [3, 1].",
+    run: e => { const a = [3, 1]; e.safeOrder(a); eq(a, [3, 1], "[mảng đầu vào]"); } },
+  { name: "canDeadlock: cùng thứ tự thì không", desc: "[1, 2] với [1, 2], và [1, 2, 3] với [1, 3] (khóa theo cùng một chiều) → false.",
+    run: e => { eq([e.canDeadlock([1, 2], [1, 2]), e.canDeadlock([1, 2, 3], [1, 3])], [false, false], "[kết quả]"); } },
+  { name: "canDeadlock: ngược thứ tự thì có", desc: "[1, 2] với [2, 1] → true.",
+    run: e => { eq(e.canDeadlock([1, 2], [2, 1]), true, "[kết quả]"); } },
+  { name: "canDeadlock: chỉ chung một đối tượng hoặc không chung gì thì không", desc: "[1, 2] với [2, 3]: chung mỗi id 2. [1, 2] với [3, 4]: không chung gì → false.",
+    run: e => { eq([e.canDeadlock([1, 2], [2, 3]), e.canDeadlock([1, 2], [3, 4])], [false, false], "[kết quả]"); } },
+  { name: "canDeadlock: đảo một cặp giữa nhiều đối tượng", desc: "[1, 2, 3] với [1, 3, 2] → true. [4, 1, 2] với [2, 9, 4] (chung 4 và 2, ngược nhau) → true.",
+    run: e => { eq([e.canDeadlock([1, 2, 3], [1, 3, 2]), e.canDeadlock([4, 1, 2], [2, 9, 4])], [true, true], "[kết quả]"); } },
+  { name: "canDeadlock: sau safeOrder thì hết nguy cơ", desc: "Hai giao dịch cùng tập {10, 9} nhưng xin theo hai chiều: ghép với safeOrder thì cùng một thứ tự → false.",
+    run: e => { eq(e.canDeadlock(e.safeOrder([10, 9]), e.safeOrder([9, 10])), false, "[kết quả]"); } },
+  { name: "ghép: tìm deadlock từ các dòng pg_locks", desc: "A (4417) giữ xid:8101 và chờ xid:8102; B (4502) giữ xid:8102 và chờ xid:8101 → deadlocked = [4417, 4502].",
+    run: e => { const w = e.blockers([H(4417, "xid:8101", EX), H(4502, "xid:8102", EX), W(4417, "xid:8102", SH), W(4502, "xid:8101", SH)]);
+      eq(e.deadlocked(w), [4417, 4502], "[pid trong vòng]"); } },
+  { name: "ghép: tìm thủ phạm từ các dòng pg_locks", desc: "Ca VACUUM FULL: T1 4601 giữ RowExclusive, T2 4688 xin AccessExclusive, T3 4702 xin AccessShare → gốc 4601, kẹt 2, và không có deadlock.",
+    run: e => { const w = e.blockers([H(4601, "accounts", RX), W(4688, "accounts", AX), W(4702, "accounts", AS)]);
+      eq([cul(e.culprit(w)), e.deadlocked(w)], [[4601, 2], []], "[gốc, vòng]"); } },
+];
+function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>
