@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.4 VACUUM và bloat · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="6.4">
+<main>
+<div class="crumb">Phần 6 · Database bên trong · Bài 4</div>
+<h1>VACUUM và bloat: vì sao bảng 60 GB phình lên 500 GB</h1>
+<p class="lede">Bảng <code>accounts</code> có 80 triệu dòng, khoảng 60 GB, và số dòng không đổi suốt một tuần. Thứ Hai tuần sau nó chiếm 500 GB, quét cả bảng chậm gấp 8 lần, còn <code>autovacuum</code> vẫn chạy đều và không báo lỗi nào.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Bảng <code>accounts(id, email, plan, points, updated_at, …)</code> có 80 triệu dòng, mỗi dòng cỡ 780 byte kể cả phần đầu, tức khoảng 8 triệu trang 8 KB (~60 GB). Ứng dụng cập nhật điểm và thời điểm hoạt động của tài khoản: gần 1.000 <code>UPDATE</code> mỗi giây, mỗi lệnh một giao dịch, trung bình mỗi dòng bị sửa khoảng một lần mỗi ngày (đây là số ước lượng cho bài này, không phải đo thật). Số dòng không đổi. Sau một tuần:</p>
+<pre>                          thứ Hai          thứ Hai tuần sau
+n_live_tup                80.000.000       80.000.000
+n_dead_tup                ~1.000.000       <b>575.000.000</b>
+pg_table_size             60 GB            <b>500 GB</b>
+đọc hết bảng (SSD 1 GB/s) ~1 phút          <b>~8 phút</b></pre>
+<p>Autovacuum vẫn chạy đều đặn, không báo lỗi. Nhưng chạy tay <code>VACUUM VERBOSE accounts</code> thì thấy nó không dọn được gì (định dạng của PostgreSQL 14; bản 15 trở lên in thêm dòng <code>removable cutoff</code>):</p>
+<pre>INFO:  table "accounts": found <b>0 removable</b>, 655000000 nonremovable row versions
+DETAIL:  <b>575000000 dead row versions cannot be removed yet</b>, oldest xmin: 1000000</pre>
+<p>Theo bài 6.3, <code>UPDATE</code> không sửa dòng tại chỗ: nó viết một phiên bản mới và đánh dấu bản cũ bằng <code>xmax</code>. Bản cũ chỉ dọn được khi không giao dịch nào còn có thể nhìn thấy nó. Ở đây có một giao dịch mở từ thứ Hai vẫn còn cần nhìn dữ liệu của thứ Hai, nên mọi bản cũ sinh ra sau đó đều bị giữ lại: 575 triệu bản, chiếm 440 GB. (Các xid trong bài là số minh họa.)</p>
+<p>Bloat (file phình vì chỗ chết và chỗ trống) hiếm khi có đúng một nguyên nhân. Năm thủ phạm hay gặp:</p>
+<ul>
+<li>Một giao dịch, replication slot hoặc standby giữ mốc "horizon" lại quá lâu, như ở trên.</li>
+<li>Autovacuum bắt đầu quá muộn: mặc định nó chờ số dòng chết đạt 20% số dòng của bảng.</li>
+<li>Autovacuum chạy quá chậm: nó tự ngủ giữa các lượt để không làm nghẽn I/O, và bộ nhớ nhỏ buộc nó quét lại index nhiều lần.</li>
+<li>Một lệnh <code>UPDATE</code> hoặc <code>DELETE</code> đụng cả bảng cùng lúc (bài 7.3 nói cách chia lô).</li>
+<li>Index phình riêng, vì trang index không tự gộp lại.</li>
+</ul>
+<p>Năm chế độ dưới đây đi qua cơ chế sinh ra rác, cách VACUUM dọn, rồi ba chuyện làm nó không theo kịp: giao dịch cũ giữ horizon, autovacuum đến muộn và chạy chậm, vòng xid.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: tìm đúng thủ phạm, rồi để autovacuum làm việc</h2>
+<p>Chỉnh autovacuum khi chưa biết ai giữ horizon thì vô ích: không dọn được thì chạy nhanh cỡ nào cũng vậy. Đi theo thứ tự:</p>
+<ol>
+<li><b>Tìm ai giữ horizon.</b> Các truy vấn ở mục ⑥ liệt kê bốn nguồn: giao dịch đang mở, giao dịch hai pha bị bỏ quên, replication slot, standby bật <code>hot_standby_feedback</code>. Giao dịch treo thì <code>pg_terminate_backend(pid)</code>. Slot không còn ai đọc thì xóa, sau khi kiểm chắc nó không phải của một replica đang cần.</li>
+<li><b>Chặn tái diễn.</b> Đặt <code>idle_in_transaction_session_timeout</code> cho role của ứng dụng (ví dụ 5 phút), đặt <code>statement_timeout</code> cho role báo cáo, và sửa chỗ code mở giao dịch rồi chờ thứ khác (mục ⑥). Báo cáo chạy hàng giờ nên đưa sang replica. Có đánh đổi: bật <code>hot_standby_feedback</code> thì replica giữ horizon của primary, tắt thì truy vấn dài trên replica có thể bị hủy (bài 6.9).</li>
+<li><b>Dọn một lần cho sạch, bằng tay.</b> Sau khi horizon đã tiến lên, chạy <code>VACUUM (VERBOSE) accounts</code> trong một phiên riêng, với <code>SET maintenance_work_mem = '1GB'</code>. Với 575 triệu dòng chết, đó là 4 lượt quét index thay vì 52 lượt ở mặc định 64 MB (tính ở mục ④). <code>VACUUM</code> chạy tay mặc định không bị giới hạn tốc độ, nên nhanh hơn autovacuum nhưng dùng nhiều I/O: chọn giờ thấp điểm.</li>
+<li><b>Chỉnh autovacuum riêng cho bảng lớn</b>: hạ <code>autovacuum_vacuum_scale_factor</code> của bảng này từ 0,2 xuống cỡ 0,005 (mục ⑥), vì ngưỡng tính theo phần trăm số dòng nên bảng càng lớn càng chờ lâu.</li>
+<li><b>Đo trước khi tin.</b> <code>n_dead_tup</code> chỉ là số ước lượng từ bộ đếm thống kê. <code>pgstattuple_approx</code> cho số sát thực tế hơn mà rẻ hơn nhiều so với <code>pgstattuple</code>, vì nó dựa vào visibility map để bỏ qua các trang không có dòng chết. Đặt <code>log_autovacuum_min_duration</code> (ví dụ 30 giây) để log ghi lại những lượt autovacuum đáng chú ý.</li>
+</ol>
+<div class="callout">Sau bước 3, <code>pg_table_size</code> vẫn là 500 GB. <code>VACUUM</code> thường biến dòng chết thành chỗ trống để <b>dùng lại</b>, hiếm khi trả đĩa cho hệ điều hành. Đừng vội <code>VACUUM FULL</code>: nó khóa cả bảng. Nếu bảng vẫn được ghi đều, 440 GB trống kia sẽ được các <code>UPDATE</code> sau này lấp dần và file ngừng lớn thêm.</div>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>Lấy lại đĩa thật sự</h3>
+<p>Muốn file nhỏ lại thì phải ghi lại bảng thành một file mới chỉ chứa dòng sống. Có vài cách, khác nhau ở khóa và chỗ trống cần có:</p>
+<table>
+<tr><th>Cách</th><th>Khóa</th><th>Đĩa trống cần thêm</th><th>Hợp khi</th></tr>
+<tr><td><code>VACUUM FULL</code></td><td><code>ACCESS EXCLUSIVE</code> suốt quá trình, chặn cả đọc</td><td>Bản mới của bảng (cỡ dữ liệu sống, ~60 GB ở đây), rồi từng index</td><td>Có cửa sổ bảo trì</td></tr>
+<tr><td><code>pg_repack</code> (extension)</td><td>Khóa ngắn ở đầu và cuối, giữa chừng bảng vẫn dùng được</td><td>Dữ liệu sống và index mới, cộng nhiều WAL</td><td>Bảng không được dừng</td></tr>
+<tr><td><code>pgcompacttable</code></td><td>Khóa ngắn khi cắt đuôi file</td><td>Gần như không</td><td>Đĩa chật, chấp nhận chạy rất lâu</td></tr>
+<tr><td><code>REINDEX INDEX CONCURRENTLY</code> (PostgreSQL 12 trở lên)</td><td>Không chặn đọc và ghi, nhưng phải chờ các giao dịch cũ</td><td>Một index mới</td><td>Chỉ index phình</td></tr>
+</table>
+<p>Với <code>pg_repack</code>, mọi thay đổi trong lúc xây bảng mới được trigger ghi lại rồi áp vào cuối, sau đó hai bảng được hoán đổi trong catalog. Nó cần bảng có khóa chính hoặc một index duy nhất phù hợp. Cả bốn đều vô ích nếu horizon vẫn bị giữ: ghi lại bảng xong mà mốc cũ còn đó thì rác mới lại tích tiếp.</p>
+<h3>Sinh ít rác ngay từ đầu</h3>
+<ul>
+<li><b>HOT update.</b> Nếu cột bị sửa không nằm trong index nào và trang heap còn chỗ, phiên bản mới nằm ngay trong cùng trang và được page pruning dọn ngay khi trang sắp đầy, không cần chờ VACUUM (bản cũ vẫn phải nằm sau horizon). <code>ALTER TABLE accounts SET (fillfactor = 85)</code> chừa 15% mỗi trang cho việc này, nhưng chỉ có tác dụng với trang mới ghi, không đổi các trang đã có.</li>
+<li><b>Đừng ghi khi không đổi.</b> <code>UPDATE</code> với giá trị y hệt vẫn sinh một phiên bản mới. Thêm <code>WHERE points IS DISTINCT FROM $1</code>.</li>
+<li><b>Tách cột nóng.</b> Cột ghi liên tục như <code>last_seen_at</code> có thể sang bảng hẹp riêng <code>account_activity(id, last_seen_at)</code>: mỗi phiên bản nhỏ hơn nhiều, đổi lại phải nối bảng.</li>
+<li><b>Dữ liệu theo thời gian.</b> Chia partition và bỏ cả partition cũ (<code>DROP</code>/<code>DETACH</code>) thay vì <code>DELETE</code> hàng triệu dòng: không sinh dòng chết nào.</li>
+<li><b>Cập nhật hàng loạt.</b> Một <code>UPDATE</code> đụng cả bảng nhân đôi file. Chia lô và để VACUUM chạy giữa các lô (bài 7.3).</li>
+</ul>
+<h3>Index phình riêng</h3>
+<p>Index có hai nguồn rác: các mục trỏ tới phiên bản chết, và trang bị tách ra khi chèn mà không bao giờ được gộp lại. VACUUM dọn mục chết, nhưng index đã phình thì không co lại. PostgreSQL 14 có thêm bước xóa "từ dưới lên" khi trang index sắp tách, giúp index đỡ phình vì nhiều phiên bản của cùng một dòng, nhưng không ngăn được hoàn toàn. Dùng <code>pgstatindex</code> để xem mật độ lá (<code>avg_leaf_density</code>) và <code>REINDEX CONCURRENTLY</code> để xây lại.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Horizon: ai quyết định một dòng chết có dọn được hay chưa</h3>
+<p>VACUUM tính một mốc, gọi là xmin horizon (log in là <code>oldest xmin</code>): xid nhỏ nhất mà còn giao dịch hoặc ảnh chụp nào đó có thể cần nhìn. Một phiên bản dòng có <code>xmax</code> <b>đã commit và nhỏ hơn mốc</b> thì không ai nhìn thấy nữa, dọn được. Nếu <code>xmax</code> bằng hoặc lớn hơn mốc, dòng đã chết nhưng chưa dọn được (log gọi là <code>dead but not yet removable</code>). Mốc là giá trị nhỏ nhất trong các nguồn sau:</p>
+<table>
+<tr><th>Nguồn giữ mốc</th><th>Xem ở đâu</th></tr>
+<tr><td>Giao dịch đang mở: có xid (đã ghi), hoặc có ảnh chụp (Repeatable Read, Serializable, hoặc một câu lệnh đang chạy lâu)</td><td><code>pg_stat_activity</code> (<code>backend_xid</code>, <code>backend_xmin</code>)</td></tr>
+<tr><td>Standby bật <code>hot_standby_feedback</code></td><td><code>pg_stat_replication</code> (<code>backend_xmin</code>)</td></tr>
+<tr><td>Replication slot, nhất là slot không ai đọc</td><td><code>pg_replication_slots</code> (<code>xmin</code>, <code>catalog_xmin</code>)</td></tr>
+<tr><td>Giao dịch hai pha đã <code>PREPARE</code> mà chưa <code>COMMIT PREPARED</code></td><td><code>pg_prepared_xacts</code></td></tr>
+</table>
+<p>Ở Read Committed, giao dịch chưa ghi gì và đang rảnh không giữ gì cả, vì mỗi câu lệnh lấy ảnh chụp mới. Nhưng đã <code>UPDATE</code> một dòng rồi treo thì xid của nó giữ mốc. Bản cũ bị giữ lại cũng chặn luôn page pruning và HOT, nên rác tích tụ nhanh hơn nữa.</p>
+<h3>Ba pha của VACUUM, và cái giá của index</h3>
+<p>Một lượt VACUUM trên bảng có dòng chết đi qua các pha sau:</p>
+<ol>
+<li><b>Quét heap.</b> Đi qua các trang không nằm trong visibility map, gom TID của các dòng chết vào một mảng trong RAM. Mỗi TID <code>(trang, vị trí)</code> chiếm 6 byte. Mảng dài tối đa bằng <code>maintenance_work_mem</code> (mặc định 64 MB).</li>
+<li><b>Dọn index.</b> Mỗi index được quét <b>toàn bộ</b> để bỏ các mục trỏ vào mảng TID. Index không tra ngược được từ TID ra khóa, nên (tới nay) phải quét hết từng index.</li>
+<li><b>Dọn heap.</b> Quay lại các trang đó, giải phóng chỗ của dòng chết, cập nhật free space map và visibility map.</li>
+</ol>
+<p>Nếu mảng đầy trước khi quét hết bảng, VACUUM làm pha 2 và 3 cho phần đã gom, xóa mảng, rồi quét tiếp. Số lượt quét index vì thế là <code>ceil(số dòng chết ÷ số TID chứa vừa mảng)</code>:</p>
+<table>
+<tr><th><code>maintenance_work_mem</code></th><th>TID chứa vừa mỗi lượt</th><th>16.000.050 dòng chết</th><th>575.000.000 dòng chết</th></tr>
+<tr><td>64 MB (mặc định)</td><td>11.184.810</td><td>2 lượt</td><td>52 lượt</td></tr>
+<tr><td>1 GB</td><td>178.956.970</td><td>1 lượt</td><td>4 lượt</td></tr>
+</table>
+<p>Số liệu trên đúng cho PostgreSQL 16 trở xuống, nơi mảng TID bị chặn ở 1 GB. Từ bản 17, cấu trúc lưu TID đã đổi và không còn trần đó, nhưng ý chính vẫn giữ: nhiều dòng chết hơn bộ nhớ thì phải quét lại index nhiều lượt. Autovacuum dùng <code>autovacuum_work_mem</code> (mặc định lấy theo <code>maintenance_work_mem</code>) và không được dọn index song song như <code>VACUUM</code> chạy tay.</p>
+<p>Pha cuối, <b>cắt đuôi file</b>: nếu phần cuối file trống hẳn thì VACUUM trả nó cho hệ điều hành, nhưng chỉ khi đoạn trống dài ít nhất 1/16 bảng hoặc 1.000 trang (hai ngưỡng này cố định trong mã nguồn), và lấy được khóa độc quyền trong tối đa 5 giây. Dòng sống rải khắp file nên đuôi trống hẳn là chuyện hiếm. Tắt cắt đuôi cho một bảng bằng <code>vacuum_truncate = off</code> nếu khóa này gây phiền.</p>
+<h3>Visibility map và free space map</h3>
+<p>Visibility map giữ hai bit cho mỗi trang: "all-visible" (mọi dòng nhìn thấy được với mọi giao dịch) và "all-frozen". VACUUM bỏ qua trang all-visible nên bảng ít thay đổi dọn rất nhanh, và index-only scan (bài 6.1) dựa vào cùng bản đồ này để khỏi nhảy vào heap. Free space map ghi mỗi trang còn trống bao nhiêu để <code>INSERT</code> và <code>UPDATE</code> biết đặt phiên bản mới ở đâu trước khi phải mở rộng file. Đó là lý do file ngừng lớn sau khi dọn dù không co lại.</p>
+<h3>Autovacuum: khi nào chạy, chạy nhanh cỡ nào</h3>
+<p>Cứ mỗi <code>autovacuum_naptime</code> (1 phút), launcher gọi một worker cho mỗi database có hoạt động, tối đa <code>autovacuum_max_workers</code> worker cùng lúc; mỗi bảng chỉ một worker. Worker lập danh sách bảng cần dọn theo công thức dưới đây (<code>threshold</code> và <code>scale_factor</code> là <code>autovacuum_vacuum_threshold</code> và <code>autovacuum_vacuum_scale_factor</code>), dọn lần lượt rồi thoát:</p>
+<pre>dọn khi:  n_dead_tup &gt; threshold + scale_factor × reltuples
+mặc định:              50          0,2
+Bảng 80.000.000 dòng:   50 + 0,2 × 80.000.000 = <b>16.000.050</b> dòng chết
+Sau khi chỉnh riêng:    10.000 + 0,005 × 80.000.000 = <b>410.000</b> dòng chết</pre>
+<p>Bảng chỉ chèn cũng được dọn (từ PostgreSQL 13) theo một cặp thông số tương tự (<code>autovacuum_vacuum_insert_threshold</code> 1000, <code>..._insert_scale_factor</code> 0,2), để đóng băng sớm và cập nhật visibility map.</p>
+<table class=api>
+<tr><th>Thông số</th><th>Mặc định</th><th>Ý nghĩa</th></tr>
+<tr><td><code>autovacuum_vacuum_scale_factor</code></td><td>0,2</td><td>Tỉ lệ số dòng cộng vào ngưỡng; chỉnh riêng từng bảng bằng <code>ALTER TABLE … SET (…)</code></td></tr>
+<tr><td><code>autovacuum_vacuum_threshold</code></td><td>50</td><td>Phần cố định của ngưỡng</td></tr>
+<tr><td><code>autovacuum_vacuum_cost_limit</code></td><td>-1 (theo <code>vacuum_cost_limit</code> = 200)</td><td>Trần "điểm công việc" mỗi chu kỳ, chia chung cho mọi worker đang chạy</td></tr>
+<tr><td><code>autovacuum_vacuum_cost_delay</code></td><td>2 ms</td><td>Thời gian ngủ sau mỗi chu kỳ (từ PostgreSQL 12; trước đó 20 ms)</td></tr>
+<tr><td><code>vacuum_cost_page_hit</code> / <code>miss</code> / <code>dirty</code></td><td>1 / 2 / 20</td><td>Điểm cho một trang trong bộ đệm / phải đọc từ đĩa / bị VACUUM làm bẩn</td></tr>
+<tr><td><code>autovacuum_max_workers</code></td><td>3</td><td>Số worker chạy đồng thời</td></tr>
+</table>
+<p>Mỗi chu kỳ autovacuum làm tối đa 200 điểm rồi ngủ 2 ms. Trong trường hợp xấu nhất, trang phải đọc từ đĩa (2 điểm) và bị ghi (20 điểm): 22 điểm mỗi trang, tức 200 ÷ 22 ≈ 9 trang mỗi chu kỳ. Có tối đa 500 chu kỳ mỗi giây, nên cận trên là 9 × 500 = 4.500 trang/s, khoảng 35 MB/s. Một lượt đọc 8.000.000 trang vì thế mất tới ~30 phút (cận trên chậm nhất; thực tế nhanh hơn khi nhiều trang nằm trong bộ đệm hoặc không bị ghi). <code>VACUUM</code> chạy tay có <code>vacuum_cost_delay = 0</code> nên không bị giới hạn này. Muốn autovacuum nhanh hơn thì tăng cả <code>autovacuum_vacuum_cost_limit</code> lẫn số worker, vì trần được chia chung.</p>
+<h3>Đóng băng và vòng xid</h3>
+<p>Xid chỉ có 32 bit, nên PostgreSQL so sánh xid theo "tuổi" như trên mặt đồng hồ: với một xid, nửa vòng phía trước là tương lai, nửa vòng phía sau là quá khứ (chừng 2,1 tỷ mỗi phía). Một tuple quá già sẽ rơi sang nửa "tương lai" và đột nhiên biến mất khỏi mắt mọi giao dịch. Để tránh, VACUUM <b>đóng băng</b> tuple: đánh dấu rằng xmin của nó đủ cũ để luôn nhìn thấy được, nên xid đó dùng lại được. Bốn thông số điều khiển, tính theo tuổi:</p>
+<table class=api>
+<tr><th>Thông số</th><th>Mặc định</th><th>Ý nghĩa</th></tr>
+<tr><td><code>vacuum_freeze_min_age</code></td><td>50 triệu</td><td>Tuple có xmin già hơn mức này mới bị đóng băng</td></tr>
+<tr><td><code>vacuum_freeze_table_age</code></td><td>150 triệu</td><td>Tuổi bảng (<code>age(relfrozenxid)</code>) vượt mức này thì VACUUM quét cả trang all-visible để đóng băng</td></tr>
+<tr><td><code>autovacuum_freeze_max_age</code></td><td>200 triệu</td><td>Vượt mức này, autovacuum bị ép chạy <b>kể cả khi đã tắt</b>; đổi cần khởi động lại server</td></tr>
+<tr><td><code>vacuum_failsafe_age</code></td><td>1,6 tỷ</td><td>Từ PostgreSQL 14: chế độ cứu hộ, bỏ giới hạn tốc độ và bỏ dọn index để đóng băng cho kịp</td></tr>
+</table>
+<p>Nếu mọi nỗ lực thất bại, khi chỉ còn vài triệu xid trước điểm quấn vòng, server ngừng nhận giao dịch mới và phải được xử lý bằng tay. Theo dõi bằng <code>age(datfrozenxid)</code> và <code>age(relfrozenxid)</code>. Ứng dụng ở bài này tiêu khoảng 950 xid mỗi giây, tức ~82 triệu mỗi ngày: chạm 200 triệu sau ~2,4 ngày, chạm 1,6 tỷ sau ~19,5 ngày.</p>
+<p>Đây là chỗ bloat và wraparound gặp nhau. VACUUM chỉ đóng băng được tuple cũ hơn horizon. Phiên báo cáo giữ horizon ở xid 1.000.000 thì <code>relfrozenxid</code> không thể tiến qua mốc đó, và tuổi bảng cứ leo dù autovacuum chạy liên tục.</p>
+
+<h2><span class="no">⑤</span>Lab: viết bộ óc quyết định của VACUUM</h2>
+<p>Viết bốn hàm trong <code>vacuum-sim.js</code>. Chúng là các phép tính ở mục ④, tách khỏi PostgreSQL để chạy trong trình duyệt.</p>
+<p><b>1. <code>horizon(sources, nextXid)</code></b> trả mốc xmin horizon. <code>sources</code> là mảng <code>{ kind, xmin }</code> (giao dịch, standby, slot…); <code>xmin</code> có thể là <code>null</code> nếu nguồn đó không giữ gì. Mốc là <code>xmin</code> nhỏ nhất trong các nguồn đang giữ. Không nguồn nào giữ gì thì mốc là <code>nextXid</code>.</p>
+<p><b>2. <code>classify(t, h, status)</code></b> cho một phiên bản dòng <code>t = { xmin, xmax }</code> (<code>xmax</code> bằng 0 nghĩa là chưa bị xóa), mốc <code>h</code>, và <code>status</code> là đối tượng <code>xid → "committed" | "aborted" | "running"</code> (xid không có trong <code>status</code> coi như đã commit). Trả về một trong ba giá trị:</p>
+<ul>
+<li><code>"dead"</code>: dọn được.</li>
+<li><code>"recent"</code>: đã chết nhưng chưa dọn được.</li>
+<li><code>"live"</code>: còn dùng, hoặc chưa thể kết luận. Giữ lại.</li>
+</ul>
+<p>Quy tắc, kiểm theo thứ tự: <code>xmin</code> đã aborted thì <code>"dead"</code> (chưa ai từng thấy nó). <code>xmax</code> bằng 0 thì <code>"live"</code>. <code>xmax</code> chưa commit (đang chạy hoặc đã aborted) thì <code>"live"</code>. Còn lại <code>xmax</code> đã commit: <code>xmax &lt; h</code> thì <code>"dead"</code>, ngược lại <code>"recent"</code>.</p>
+<p><b>3. <code>needsVacuum(t, cfg)</code></b> với <code>t = { reltuples, dead, inserted, xidAge }</code> và <code>cfg</code> ghi đè mặc định <code>{ enabled: true, threshold: 50, scale: 0.2, insThreshold: 1000, insScale: 0.2, freezeMaxAge: 200000000 }</code>. Trả <code>"wraparound"</code>, <code>"dead"</code>, <code>"insert"</code> hoặc <code>null</code>, kiểm theo thứ tự: <code>xidAge</code> <b>lớn hơn</b> <code>freezeMaxAge</code> thì <code>"wraparound"</code> (kể cả khi <code>enabled</code> là false). Rồi <code>enabled</code> false thì <code>null</code>. Rồi <code>dead</code> lớn hơn <code>threshold + scale × reltuples</code> thì <code>"dead"</code>. Rồi <code>inserted</code> lớn hơn <code>insThreshold + insScale × reltuples</code> thì <code>"insert"</code>. Còn lại <code>null</code>. Các phép so là "lớn hơn" chặt, không phải "lớn hơn hoặc bằng".</p>
+<p><b>4. <code>indexPasses(dead, workMemMB)</code></b> trả số lượt quét toàn bộ index. Mỗi TID chiếm 6 byte, bộ nhớ là <code>workMemMB</code> MB nhưng không quá 1024 MB (PostgreSQL 16 trở xuống), 1 MB = 1024 × 1024 byte. Không có dòng chết thì 0 lượt.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: classify</summary>
+<p>Viết các điều kiện thành một chuỗi <code>if</code> theo đúng thứ tự trong đề, mỗi điều kiện <code>return</code> sớm. Để đọc trạng thái của một xid, dùng một hàm nhỏ <code>st = x =&gt; status[x] || "committed"</code>. Ranh giới nằm ở dòng cuối: <code>xmax</code> bằng mốc thì vẫn là <code>"recent"</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy PostgreSQL (ví dụ <code>docker run --rm -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:16</code>), mở hai phiên <code>psql</code> là A và B. Ở B, nạp phần đầu của <code>bloat-lab.sql</code> ở mục ⑥: bảng 1 triệu dòng, tắt autovacuum để quan sát có kiểm soát. Ghi lại kích thước bảng và index.</li>
+<li>Ở A, mở giao dịch Repeatable Read rồi bỏ đó. Ở B, chạy <code>UPDATE accounts SET points = points + 1;</code> năm lần, rồi xem lại kích thước. Khi tôi thử trên PostgreSQL 16, bảng đi từ 142 MB lên 852 MB (gấp 6 lần) và index từ 52 MB lên 206 MB; số của bạn sẽ lệch chút.</li>
+<li>Ở B, chạy <code>VACUUM (VERBOSE) accounts;</code>: tìm dòng <code>5000000 are dead but not yet removable</code> (PostgreSQL 14 in <code>5000000 dead row versions cannot be removed yet</code>). Ở B, chạy truy vấn "ai giữ horizon" của mục ⑥ và thấy phiên A.</li>
+<li>Ở A, <code>COMMIT;</code>. Ở B, chạy lại <code>VACUUM (VERBOSE) accounts;</code>: lần này <code>5000000 removed</code> (PostgreSQL 14: <code>found 5000000 removable</code>). Kích thước <b>không</b> đổi. Chạy thêm một <code>UPDATE</code> toàn bảng: kích thước vẫn không tăng, vì chỗ trống được dùng lại.</li>
+<li>Chạy <code>VACUUM FULL accounts;</code> và xem kích thước trở về cỡ ban đầu. Mở một phiên khác trong lúc nó chạy và thử <code>SELECT count(*) FROM accounts;</code>: truy vấn đứng chờ (bài 6.6).</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">diagnose.sql · bảng nào phình, ai giữ horizon, tuổi xid</div>
+<pre><span class="c">-- 1. Bảng nào nhiều dòng chết nhất, và autovacuum chạy lần cuối khi nào</span>
+<span class="kw">SELECT</span> relname, n_live_tup, n_dead_tup,
+       round(<span class="s">100.0</span> * n_dead_tup
+             / nullif(n_live_tup + n_dead_tup, <span class="s">0</span>), <span class="s">1</span>) <span class="kw">AS</span> dead_pct,
+       last_autovacuum, autovacuum_count
+<span class="kw">FROM</span> pg_stat_user_tables
+<span class="kw">ORDER</span> <span class="kw">BY</span> n_dead_tup <span class="kw">DESC</span>
+<span class="kw">LIMIT</span> <span class="s">10</span>;
+
+<span class="c">-- Số đo gần thực tế, rẻ hơn pgstattuple (CREATE EXTENSION pgstattuple)</span>
+<span class="kw">SELECT</span> table_len, dead_tuple_percent, approx_free_percent
+<span class="kw">FROM</span> pgstattuple_approx(<span class="s">'accounts'</span>);
+
+<span class="c">-- 2. Bốn nguồn giữ horizon, từ cũ nhất</span>
+<span class="kw">SELECT</span> pid, usename, state, now() - xact_start <span class="kw">AS</span> xact_age,
+       backend_xid, backend_xmin, left(query, <span class="s">50</span>) <span class="kw">AS</span> query
+<span class="kw">FROM</span> pg_stat_activity
+<span class="kw">WHERE</span> (backend_xid <span class="kw">IS</span> <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">OR</span> backend_xmin <span class="kw">IS</span> <span class="kw">NOT</span> <span class="kw">NULL</span>)
+  <span class="kw">AND</span> pid &lt;&gt; pg_backend_pid()
+<span class="kw">ORDER</span> <span class="kw">BY</span> greatest(age(backend_xid), age(backend_xmin)) <span class="kw">DESC</span>
+<span class="kw">LIMIT</span> <span class="s">5</span>;
+
+<span class="kw">SELECT</span> slot_name, active, age(xmin) <span class="kw">AS</span> xmin_age, age(catalog_xmin) <span class="kw">AS</span> cat_age
+<span class="kw">FROM</span> pg_replication_slots;
+<span class="kw">SELECT</span> gid, prepared, age(transaction) <span class="kw">AS</span> xid_age <span class="kw">FROM</span> pg_prepared_xacts;
+<span class="kw">SELECT</span> pid, application_name, age(backend_xmin) <span class="kw">AS</span> xmin_age
+<span class="kw">FROM</span> pg_stat_replication;
+
+<span class="c">-- 3. Tuổi xid: cảnh báo sớm trước vòng quấn</span>
+<span class="kw">SELECT</span> datname, age(datfrozenxid) <span class="kw">AS</span> xid_age <span class="kw">FROM</span> pg_database <span class="kw">ORDER</span> <span class="kw">BY</span> <span class="s">2</span> <span class="kw">DESC</span>;
+<span class="kw">SELECT</span> oid::regclass <span class="kw">AS</span> bang, age(relfrozenxid) <span class="kw">AS</span> xid_age,
+       pg_size_pretty(pg_table_size(oid)) <span class="kw">AS</span> size
+<span class="kw">FROM</span> pg_class
+<span class="kw">WHERE</span> relkind <span class="kw">IN</span> (<span class="s">'r'</span>, <span class="s">'m'</span>, <span class="s">'t'</span>)
+<span class="kw">ORDER</span> <span class="kw">BY</span> age(relfrozenxid) <span class="kw">DESC</span>
+<span class="kw">LIMIT</span> <span class="s">5</span>;</pre>
+<div class="file">fix.sql · gỡ horizon, chặn tái diễn, chỉnh autovacuum, dọn</div>
+<pre><span class="c">-- 1. Kết thúc phiên giữ horizon (thay pid thật, kiểm kỹ trước khi chạy)</span>
+<span class="kw">SELECT</span> pg_terminate_backend(<span class="s">12345</span>);
+
+<span class="c">-- 2. Chặn tái diễn</span>
+<span class="kw">ALTER</span> ROLE app_user    <span class="kw">SET</span> idle_in_transaction_session_timeout = <span class="s">'5min'</span>;
+<span class="kw">ALTER</span> ROLE report_user <span class="kw">SET</span> statement_timeout = <span class="s">'30min'</span>;
+
+<span class="c">-- 3. Autovacuum riêng cho bảng lớn: ngưỡng 410.000 dòng chết thay vì 16.000.050</span>
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> accounts <span class="kw">SET</span> (autovacuum_vacuum_scale_factor = <span class="s">0.005</span>,
+                          autovacuum_vacuum_threshold = <span class="s">10000</span>);
+
+<span class="c">-- 4. Dọn một lần bằng tay, phiên riêng, nhiều bộ nhớ để ít lượt quét index</span>
+<span class="kw">SET</span> maintenance_work_mem = <span class="s">'1GB'</span>;
+VACUUM (VERBOSE) accounts;
+
+<span class="c">-- 5. Chỉ khi thật sự cần trả đĩa (đã gỡ horizon rồi)</span>
+<span class="c">--   VACUUM FULL accounts;                         -- khóa ACCESS EXCLUSIVE</span>
+<span class="c">--   $ pg_repack --dbname=appdb --table=accounts   -- khóa ngắn, cần extension</span>
+REINDEX <span class="kw">INDEX</span> CONCURRENTLY accounts_email_idx;     <span class="c">-- PostgreSQL 12+</span></pre>
+<div class="file">bloat-lab.sql · tái hiện bloat trên máy bạn</div>
+<pre><span class="c">-- Phiên B: bảng thử, tắt autovacuum để mọi thứ do bạn điều khiển</span>
+DROP <span class="kw">TABLE</span> IF EXISTS accounts;
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> accounts (
+  id     bigint <span class="kw">PRIMARY</span> <span class="kw">KEY</span>,
+  email  text <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  plan   text <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  points int  <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  note   text <span class="kw">NOT</span> <span class="kw">NULL</span>
+) <span class="kw">WITH</span> (autovacuum_enabled = off);
+<span class="kw">INSERT</span> <span class="kw">INTO</span> accounts
+<span class="kw">SELECT</span> g, <span class="s">'u'</span> || g || <span class="s">'@x.vn'</span>, <span class="s">'free'</span>, <span class="s">0</span>, repeat(<span class="s">'x'</span>, <span class="s">80</span>)
+<span class="kw">FROM</span> generate_series(<span class="s">1</span>, <span class="s">1000000</span>) g;
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> accounts_email_idx <span class="kw">ON</span> accounts (email);
+<span class="kw">ANALYZE</span> accounts;
+<span class="kw">SELECT</span> pg_size_pretty(pg_table_size(<span class="s">'accounts'</span>)) <span class="kw">AS</span> bang,
+       pg_size_pretty(pg_indexes_size(<span class="s">'accounts'</span>)) <span class="kw">AS</span> idx;
+
+<span class="c">-- Phiên A: mở giao dịch rồi bỏ đó</span>
+<span class="kw">BEGIN</span> ISOLATION LEVEL REPEATABLE READ;
+<span class="kw">SELECT</span> count(*) <span class="kw">FROM</span> accounts;
+
+<span class="c">-- Phiên B: chạy 5 lần, rồi đo và VACUUM</span>
+<span class="kw">UPDATE</span> accounts <span class="kw">SET</span> points = points + <span class="s">1</span>;
+<span class="kw">SELECT</span> pg_size_pretty(pg_table_size(<span class="s">'accounts'</span>)) <span class="kw">AS</span> bang,
+       pg_size_pretty(pg_indexes_size(<span class="s">'accounts'</span>)) <span class="kw">AS</span> idx;
+VACUUM (VERBOSE) accounts;          <span class="c">-- ... dead but not yet removable</span>
+
+<span class="c">-- Phiên A: COMMIT;  rồi phiên B: VACUUM (VERBOSE) accounts;</span>
+<span class="c">--   → removed, nhưng kích thước giữ nguyên</span>
+<span class="c">-- Phiên B: VACUUM FULL accounts;  → co lại</span></pre>
+<div class="file">tx.go · commit trước, gọi ra ngoài sau; mọi đường lỗi đều đóng giao dịch</div>
+<pre><span class="kw">func</span> <span class="f">setPoints</span>(ctx context.Context, db *sql.DB, id int64, points <span class="kw">int</span>) <span class="kw">error</span> {
+	tx, <span class="kw">err</span> := db.<span class="f">BeginTx</span>(ctx, <span class="kw">nil</span>)
+	<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+		<span class="kw">return</span> <span class="kw">err</span>
+	}
+	<span class="kw">defer</span> tx.<span class="f">Rollback</span>()                      <span class="c">// mọi đường lỗi đều đóng giao dịch</span>
+
+	_, <span class="kw">err</span> = tx.<span class="f">ExecContext</span>(ctx,
+		<span class="s">`UPDATE accounts SET points = $2
+		 WHERE id = $1 AND points IS DISTINCT FROM $2`</span>, id, points)
+	<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+		<span class="kw">return</span> <span class="kw">err</span>
+	}
+	<span class="kw">if</span> <span class="kw">err</span> := tx.<span class="f">Commit</span>(); <span class="kw">err</span> != <span class="kw">nil</span> {      <span class="c">// commit TRƯỚC</span>
+		<span class="kw">return</span> <span class="kw">err</span>
+	}
+	<span class="kw">return</span> <span class="f">notifyPartner</span>(ctx, id)            <span class="c">// rồi mới gọi ngoài, timeout riêng</span>
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="104" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 6.2 Database Horizon Revisited</a><span class="why">Thí nghiệm giao dịch treo giữ horizon, và <code>VACUUM VERBOSE</code> báo "cannot be removed yet".</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="107" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 6.3 Vacuum Phases</a><span class="why">Quét heap, dọn index, dọn heap, cắt đuôi; vai trò của <code>maintenance_work_mem</code>.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="111" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Which Tables Need to be Vacuumed?</a><span class="why">Công thức ngưỡng của autovacuum và cách đặt riêng cho từng bảng.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="117" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 6.6 Managing the Load: Vacuum Throttling</a><span class="why">Hệ thống điểm làm việc, <code>cost_limit</code>, <code>cost_delay</code> và vì sao autovacuum chậm.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="123" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Chương 7: Freezing</a><span class="why">Vòng xid 32 bit, quy tắc nhìn thấy dòng đã đóng băng.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="127" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 7.3 Managing Freezing</a><span class="why">Bốn thông số tuổi: min_age, table_age, max_age, failsafe.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="135" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 8.1 Full Vacuuming</a><span class="why">Vì sao VACUUM thường không đủ, <code>VACUUM FULL</code> và <code>pgstattuple</code>.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="140" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 8.2 Other Rebuilding Methods</a><span class="why"><code>CLUSTER</code>, <code>REINDEX</code>, <code>pg_repack</code> và các cách xây lại ít downtime.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* một hàng ô: arr = [[chữ, trạng thái, số ô gộp]]; ô thứ i nằm ở cột i */
+const BX = i => 24 + i * 85.4, BW = 80;
+function cells(g, y, title, arr, key) {
+  if (title) g.text(24, y - 12, title, { size: 14, weight: 700 });
+  (arr || []).forEach((c, i) => c && g.box(BX(i), y, BW * (c[2] || 1) + 5.4 * ((c[2] || 1) - 1), 46, { title: c[0], state: c[1], mono: true, center: true, ts: 14, key: key + i + c[0] }));
+}
+const ids = (st, from = 1) => Array.from({ length: 10 }, (_, i) => ["id" + (i + from), st]);
+const slots = n => Array.from({ length: 10 }, (_, i) => ["#" + (i + 1), i < n ? "warn" : "ok"]);
+const L = (g, y, s, o = {}) => g.text(24, y, s, { size: 15, ...o });
+/* chế độ 1: UPDATE sinh bản mới */
+function m1(g, t) {
+  if (t === 0) {
+    cells(g, 70, "trang 0 · 8 KB · 10 phiên bản dòng", ids("ok"), "a");
+    L(g, 160, "Cả 10 dòng đều là bản đang sống, xmin = 100.", { size: 16 });
+    L(g, 192, "Trang đầy: không còn chỗ cho phiên bản mới.", { color: "mu" });
+  } else if (t === 1) {
+    const a = ids("ok"); a[6] = ["id7", "warn"];
+    cells(g, 70, "trang 0", a, "a");
+    cells(g, 190, "", [["id7", "hl"]], "b");
+    g.text(BX(1) + 4, 220, "← trang 1 (trang mới): bản mới nằm ở đây", { size: 15, color: "mu", key: "t1" });
+    g.arrow([BX(6) + 40, 118], [BX(0) + 40, 188], "xid 101", { key: "ar", lx: BX(3) + 40, ly: 150 });
+    L(g, 280, "id7 cũ: xmax = 101, vẫn nằm trong trang 0 (cam).");
+    L(g, 310, "id7 mới: xmin = 101, nằm ở trang 1 vì trang 0 đã đầy.");
+  } else if (t === 2) {
+    cells(g, 70, "trang 0: cả 10 bản đã bị thay", ids("warn"), "a");
+    cells(g, 190, "trang 1: 10 bản mới", ids("hl"), "b");
+    L(g, 280, "Cứ 10 UPDATE thì file thêm 1 trang, nếu không có chỗ trống để dùng lại.", { size: 16 });
+    L(g, 312, "80.000.000 UPDATE ≈ 8.000.000 trang ≈ 60 GB thêm vào.", { size: 16, weight: 700, color: "warn", key: "n" });
+  } else {
+    g.text(24, 46, "pg_table_size = 500 GB = 65.536.000 trang", { size: 16, weight: 700 });
+    g.box(24, 62, 104, 60, { title: "sống", state: "ok", center: true, ts: 15, key: "s" });
+    g.box(128, 62, 748, 60, { title: "phiên bản chết + chỗ trống · 88%", state: "warn", center: true, ts: 16, key: "d" });
+    L(g, 160, "60 GB dữ liệu sống (8.000.000 trang)", { color: "ok", weight: 700, key: "l1" });
+    L(g, 190, "440 GB phiên bản cũ (575.000.000 bản, 10 bản mỗi trang)", { color: "warn", weight: 700, key: "l2" });
+    L(g, 240, "~950 UPDATE/s × 86.400 s × 7 ngày ≈ 575.000.000 bản cũ.", { color: "mu" });
+    L(g, 270, "Đọc hết bảng phải đi qua cả 440 GB rác.", { color: "mu" });
+  }
+}
+/* chế độ 2: ba pha của VACUUM */
+function m2(g, t) {
+  const idx = (y, name, from) => {
+    g.text(24, y - 12, name, { size: 14, weight: 700, key: "i" + y });
+    cells(g, y, "", Array.from({ length: 10 }, (_, i) => i < from ? null : ["→" + (i + 1), t === 5 ? (i < 7 ? "bad" : "ok") : "ok"]), "ix" + y + t);
+  };
+  if (t === 4) {
+    cells(g, 70, "heap · trang 0 của accounts", slots(7), "h");
+    L(g, 160, "Pha 1: quét heap, gom TID của dòng chết vào mảng trong RAM.", { size: 16 });
+    g.text(24, 196, "mảng TID: (0,1) (0,2) (0,3) (0,4) (0,5) (0,6) (0,7)", { size: 15, mono: true, color: "acc", key: "tid" });
+    L(g, 232, "Mỗi TID 6 byte. Mảng tối đa maintenance_work_mem (64 MB).", { color: "mu" });
+  } else if (t === 5) {
+    cells(g, 70, "heap", slots(7), "h");
+    idx(160, "accounts_pkey", 0); idx(250, "accounts_email_idx", 0);
+    L(g, 340, "Pha 2: MỖI index bị quét toàn bộ, bỏ các mục trỏ vào mảng TID.", { size: 16 });
+    L(g, 370, "Index không tra ngược được từ TID, nên phải quét hết.", { color: "mu" });
+  } else if (t === 6) {
+    cells(g, 70, "heap", Array.from({ length: 10 }, (_, i) => i < 7 ? ["rảnh", "ghost"] : ["#" + (i + 1), "ok"]), "h2");
+    idx(160, "accounts_pkey", 7); idx(250, "accounts_email_idx", 7);
+    L(g, 340, "Pha 3: quay lại heap, giải phóng chỗ của 7 dòng chết.", { size: 16 });
+    L(g, 370, "Cập nhật free space map và visibility map.", { color: "mu" });
+  } else {
+    g.text(24, 40, "Trước VACUUM: file 500 GB", { size: 15, weight: 700 });
+    g.box(24, 52, 852, 46, { title: "60 GB sống + 440 GB chết", state: "warn", center: true, ts: 15, key: "b1" });
+    g.text(24, 140, "Sau VACUUM: file vẫn 500 GB", { size: 15, weight: 700, key: "t2" });
+    g.box(24, 152, 104, 46, { title: "sống", state: "ok", center: true, ts: 15, key: "b2" });
+    g.box(128, 152, 748, 46, { title: "chỗ trống, dùng lại được", state: "ghost", center: true, ts: 15, key: "b3" });
+    L(g, 250, "File chỉ co khi đuôi trống hẳn: ≥ 1/16 bảng hoặc ≥ 1.000 trang.", { size: 16 });
+    L(g, 280, "Dòng sống rải khắp file nên điều này hiếm khi xảy ra.", { color: "mu" });
+  }
+}
+/* chế độ 3: giao dịch cũ giữ horizon. Trục: 7 ngày từ x=150 tới x=850 */
+function m3(g, t) {
+  const days = ["T2", "T3", "T4", "T5", "T6", "T7", "CN", "T2"];
+  days.forEach((d, i) => g.text(150 + i * 100, 44, d, { size: 14, color: "mu", anchor: "middle", key: "dy" + i }));
+  const end = [0, 3, 7, 7][t - 8] * 100 + 150, hz = t === 11 ? 850 : 150;
+  g.text(24, 110, "phiên BI", { size: 14, weight: 700, key: "la" });
+  g.text(24, 170, "UPDATE", { size: 14, weight: 700, key: "lb" });
+  g.text(24, 230, "bản chết", { size: 14, weight: 700, key: "lc" });
+  g.line([150, 106], [t === 11 ? 850 : Math.max(end, 164), 106], { color: t === 11 ? "ok" : "warn", width: 14, key: "ba" + t });
+  if (t >= 9) g.line([150, 166], [end, 166], { color: "acc", width: 6, key: "bb" + t });
+  if (t >= 9) g.line([150, 226], [end, 226], { color: t === 11 ? "ok" : "bad", width: 18, key: "bc" + t });
+  g.line([150, 68], [150, 262], { color: "warn", dash: "5 4", width: 2 });
+  if (t === 11) g.line([850, 68], [850, 262], { color: "ok", dash: "5 4", width: 2, key: "h2" });
+  if (t === 8) {
+    L(g, 300, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT …;", { mono: true, size: 14 });
+    L(g, 330, "rồi bỏ đó: idle in transaction. Ảnh chụp của nó có xmin = 1.000.000.", { size: 15, color: "warn", weight: 700 });
+  } else if (t === 9) {
+    L(g, 300, "Mỗi bản cũ có xmax > 1.000.000, nên nằm bên phải mốc.", { size: 16 });
+    L(g, 330, "VACUUM chạy theo lịch, mỗi lần: 0 dọn được.", { color: "bad", weight: 700, size: 16 });
+  } else if (t === 10) {
+    L(g, 300, "575.000.000 bản chết, tất cả chưa dọn được.", { size: 16, weight: 700, color: "bad" });
+    L(g, 330, "n_dead_tup vẫn cao nên autovacuum cứ quay lại, đọc cả bảng, không dọn được gì.", { color: "mu" });
+  } else {
+    g.text(150, 280, "mốc cũ", { size: 14, color: "warn", anchor: "start", key: "mo" });
+    g.text(850, 280, "mốc mới", { size: 14, color: "ok", anchor: "end", key: "mn" });
+    L(g, 330, "Mốc nhảy tới ≈ 576.000.000: cả 575 triệu bản dọn được.", { size: 16, weight: 700, color: "ok" });
+    L(g, 360, "Nhưng file vẫn 500 GB: dọn xong chỉ có chỗ trống.", { color: "mu" });
+  }
+}
+/* chế độ 4: autovacuum đến muộn và chạy chậm */
+function m4(g, t) {
+  if (t === 12) {
+    g.box(24, 60, 170.4, 50, { title: "20%", state: "warn", center: true, ts: 16, key: "p" });
+    g.box(194.4, 60, 681.6, 50, { title: "80.000.000 dòng của accounts", center: true, ts: 16, key: "q" });
+    L(g, 160, "Dọn khi dòng chết > 50 + 0,2 × 80.000.000 = 16.000.050.", { size: 16, weight: 700 });
+    L(g, 192, "16.000.050 dòng chết ≈ 1,6 triệu trang ≈ 12 GB rác.");
+    L(g, 222, "Với ~950 UPDATE/s, mất ~4,7 giờ mới chạm ngưỡng.");
+    L(g, 262, "scale_factor = 0,2 hợp bảng nhỏ. Bảng càng lớn càng chờ lâu.", { color: "mu" });
+  } else if (t === 13) {
+    g.box(24, 50, 300, 62, { title: "xử lý ≤ 9 trang", sub: "2 + 20 = 22 điểm/trang", state: "hl", ts: 15, key: "w" });
+    g.box(430, 50, 220, 62, { title: "ngủ 2 ms", sub: "cost_delay", ts: 15, key: "z" });
+    g.arrow([324, 81], [430, 81], "200", { key: "a1" });
+    L(g, 150, "Mỗi chu kỳ tối đa 200 điểm, 500 chu kỳ mỗi giây:", { size: 16 });
+    L(g, 180, "9 × 500 = 4.500 trang/s ≈ 35 MB/s (cận trên).", { weight: 700 });
+    L(g, 210, "Đọc 8.000.000 trang ≈ 30 phút, cận trên chậm nhất.");
+    L(g, 262, "Bộ nhớ: 16.000.050 TID × 6 byte ≈ 92 MB > 64 MB.", { size: 16, weight: 700, color: "bad", key: "mem" });
+    L(g, 292, "⇒ 2 lượt quét lại toàn bộ mọi index.", { size: 16, color: "bad", key: "mem2" });
+  } else {
+    g.text(24, 44, "scale_factor = 0,005 · threshold = 10.000", { size: 16, weight: 700, mono: true });
+    L(g, 90, "Ngưỡng = 10.000 + 0,005 × 80.000.000 = 410.000 dòng chết.", { size: 16 });
+    L(g, 124, "410.000 ÷ 950 mỗi giây ≈ 7 phút một lượt.", { key: "k1" });
+    L(g, 154, "Mỗi lượt: ≤ 41.000 trang (~320 MB) rác.", { key: "k2" });
+    L(g, 184, "410.000 × 6 byte ≈ 2,3 MB ≪ 64 MB ⇒ 1 lượt quét index.", { key: "k3" });
+    L(g, 232, "Rác tối đa: ~12 GB → ~320 MB (nhỏ hơn ~39 lần).", { size: 16, weight: 700, color: "ok", key: "k4" });
+    L(g, 270, "Chỉ có tác dụng khi không ai giữ horizon.", { color: "mu", key: "k5" });
+  }
+}
+/* chế độ 5: đóng băng và vòng xid (thang không theo tỉ lệ) */
+function m5(g, t) {
+  const T = [[140, "50 triệu"], [300, "150 triệu"], [440, "200 triệu"], [700, "1,6 tỷ"], [860, "~2,1 tỷ"]];
+  g.line([24, 100], [876, 100], { width: 10, color: "line" });
+  T.forEach(([x, s], i) => { g.line([x, 92], [x, 108], { width: 3, color: i === 4 ? "bad" : "mu" }); g.text(x, 78, s, { size: 14, weight: 700, anchor: "middle", key: "tk" + i }); });
+  g.text(876, 172, "thang không theo tỉ lệ", { size: 13, color: "mu", anchor: "end", key: "sc" });
+  const mark = (x, c, s) => { g.dot(x, 100, { color: c, r: 9, key: "mk" + s }); g.text(x, 142, s, { size: 14, weight: 700, color: c, anchor: "middle", key: "ml" + s }); };
+  if (t === 15) {
+    mark(200, "acc", "tuổi bảng");
+    L(g, 200, "Mỗi giao dịch mới làm mọi xid cũ già thêm 1.", { size: 16 });
+    L(g, 230, "VACUUM chỉ đóng băng tuple có xmin già hơn 50 triệu.");
+    L(g, 260, "Tuổi bảng = age(relfrozenxid): xid cũ hơn mốc đó đã đóng băng.");
+    L(g, 290, "~950 xid/s ≈ 82 triệu mỗi ngày: 200 triệu sau ~2,4 ngày.", { color: "mu" });
+  } else if (t === 16) {
+    mark(440, "warn", "chạm 200 triệu");
+    mark(190, "ok", "sau đóng băng");
+    L(g, 200, "Chạm 200 triệu: autovacuum bị ép chạy, kể cả khi đã tắt.", { size: 16 });
+    L(g, 230, "Nó đóng băng tuple già, relfrozenxid tiến lên, tuổi tụt xuống.");
+    L(g, 260, "Bình thường lượt này êm, vì các tuple đã đủ già để đóng băng.", { color: "mu" });
+  } else if (t === 17) {
+    mark(560, "bad", "575 triệu");
+    L(g, 200, "Phiên BI giữ horizon ở xid 1.000.000.", { size: 16, weight: 700 });
+    L(g, 230, "Không đóng băng được tuple mới hơn mốc đó.");
+    L(g, 260, "relfrozenxid đứng yên, tuổi leo ~82 triệu mỗi ngày.");
+    L(g, 290, "Đã qua 200 triệu từ ngày thứ 3, autovacuum chạy mà không tiến.", { color: "bad" });
+  } else {
+    mark(700, "warn", "1,6 tỷ · ngày 20");
+    mark(860, "bad", "ngày 26");
+    L(g, 200, "1,6 tỷ: chế độ cứu hộ, bỏ giới hạn tốc độ, bỏ dọn index.", { size: 16 });
+    L(g, 230, "~2,1 tỷ: còn vài triệu xid, server ngừng nhận giao dịch mới.", { size: 16, weight: 700, color: "bad" });
+    L(g, 260, "Cùng một thủ phạm gây cả bloat lẫn wraparound.", { color: "mu" });
+  }
+}
+TC.stepper({
+  el: "#demo", vb: [900, 420], aria: "Năm chế độ: UPDATE sinh bản mới, VACUUM dọn, giao dịch cũ giữ horizon, autovacuum chậm, đóng băng xid",
+  legend: [["ok", "sống / dọn được"], ["warn", "chết, chưa dọn"], ["fail", "nguy"], ["hl", "bản mới"]],
+  term: true,
+  modes: [
+    { name: "UPDATE sinh bản mới", sub: "rác từ đâu ra", steps: [
+      { tr: 0, term: [T("accounts: 80.000.000 dòng, 10 phiên bản mỗi trang, ~8.000.000 trang", "p")],
+        n: "Một trang heap 8 KB chứa cỡ 10 phiên bản dòng của accounts. Đây là trang đầy: mọi dòng đang sống." },
+      { tr: 1, term: [T("UPDATE accounts SET points = points + 5 WHERE id = 7;   (xid 101)", "p"), T("bản cũ: xmax = 101 · bản mới: xmin = 101, ở trang 1", "ok")],
+        n: "UPDATE không sửa tại chỗ. Nó viết một phiên bản mới (ở đây phải sang trang khác vì trang 0 đã đầy) và đánh dấu bản cũ bằng xmax = 101. Bản cũ vẫn nằm đó, vì giao dịch cũ có thể còn cần nhìn nó." },
+      { tr: 2, term: [T("cả 10 dòng của trang 0 bị sửa → 10 bản mới ở trang 1", "err")],
+        n: "Sửa hết các dòng của trang 0 thì trang 0 chỉ còn bản cũ, và trang 1 chứa bản mới. Cứ 10 UPDATE là đẩy file thêm một trang, nếu VACUUM chưa kịp trả chỗ trống để dùng lại." },
+      { tr: 3, term: [T("pg_table_size('accounts') = 500 GB · sống 60 GB · chết 440 GB", "err")],
+        n: "Gần 950 UPDATE mỗi giây trong 7 ngày sinh khoảng 575 triệu bản cũ. Nếu không ai dọn, 88% file là rác, và mỗi lần đọc hết bảng phải đi qua nó." },
+    ] },
+    { name: "VACUUM dọn", sub: "ba pha", steps: [
+      { tr: 4, term: [T("VACUUM (VERBOSE) accounts;", "p"), T("pha 1: quét heap, gom TID dòng chết (7 trong 10 dòng của trang 0)", "ok")],
+        n: "VACUUM đi qua heap, bỏ qua các trang trong visibility map. Với dòng chết mà không giao dịch nào cần nữa, nó ghi TID vào một mảng trong bộ nhớ. Nó chưa xóa gì, vì index vẫn đang trỏ tới các TID này." },
+      { tr: 5, term: [T("pha 2: quét toàn bộ accounts_pkey và accounts_email_idx, bỏ mục trỏ vào mảng TID", "ok")],
+        n: "Mỗi index được quét hết, bỏ các mục có TID nằm trong mảng. Chi phí của pha này tỉ lệ với kích thước index chứ không với số dòng chết, và nó lặp lại mỗi lần mảng đầy." },
+      { tr: 6, term: [T("pha 3: giải phóng 7 chỗ trong trang 0 · cập nhật free space map, visibility map", "ok")],
+        n: "Khi không còn index nào trỏ tới, VACUUM quay lại heap, giải phóng chỗ của các dòng chết, ghi chỗ trống vào free space map. Trang nào chỉ còn dòng nhìn thấy được thì vào visibility map." },
+      { tr: 7, term: [T("file vẫn 500 GB · 440 GB thành chỗ trống để dùng lại", "p")],
+        n: "File không co lại. Chỗ trống nằm rải trong file, chờ các INSERT và UPDATE sau này lấp vào. Chỉ khi đuôi file trống hẳn đủ dài thì VACUUM mới cắt và trả đĩa." },
+    ] },
+    { name: "Giao dịch cũ chặn dọn", sub: "horizon", steps: [
+      { tr: 8, term: [T("[phiên BI, thứ Hai 09:00] BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT …", "p"), T("backend_xmin = 1000000 · state = idle in transaction", "err")],
+        n: "Một công cụ báo cáo mở giao dịch Repeatable Read, chạy một truy vấn rồi bị treo ở trạng thái idle in transaction. Ảnh chụp của nó có xmin = 1.000.000, và nó giữ ảnh chụp đó cho tới khi commit." },
+      { tr: 9, term: [T("VACUUM (VERBOSE) accounts;", "p"), T("found 0 removable · dead row versions cannot be removed yet, oldest xmin: 1000000", "err")],
+        n: "Từ đó, mọi bản cũ sinh ra đều có xmax lớn hơn 1.000.000: giao dịch BI vẫn có thể cần nhìn bản đó, nên VACUUM không được xóa. Autovacuum chạy đều nhưng lần nào cũng 0 dọn được." },
+      { tr: 10, term: [T("575000000 dead row versions cannot be removed yet", "err"), T("SELECT … FROM pg_stat_activity: xact_start = thứ Hai, state = idle in transaction", "p")],
+        n: "Một tuần sau, 575 triệu bản chết chưa dọn được. Câu truy vấn pg_stat_activity theo backend_xmin cho thấy ngay thủ phạm: giao dịch mở từ thứ Hai." },
+      { tr: 11, term: [T("SELECT pg_terminate_backend(…);", "p"), T("VACUUM (VERBOSE): 575000000 removed · 0 cannot be removed yet", "ok")],
+        n: "Kết thúc giao dịch treo thì horizon nhảy lên xid hiện tại và VACUUM dọn được hết. Số lượt quét index phụ thuộc bộ nhớ (52 lượt ở 64 MB, 4 lượt ở 1 GB). Kích thước file thì không đổi: 440 GB đó chỉ thành chỗ trống." },
+    ] },
+    { name: "Autovacuum đến muộn", sub: "ngưỡng và tốc độ", steps: [
+      { tr: 12, term: [T("ngưỡng = 50 + 0,2 × 80.000.000 = 16.000.050 dòng chết", "p")],
+        n: "Autovacuum không chạy theo giờ mà theo số dòng chết, và ngưỡng mặc định là 20% số dòng. Bảng 80 triệu dòng phải tích 16 triệu dòng chết (~12 GB rác) rồi mới bắt đầu." },
+      { tr: 13, term: [T("autovacuum_vacuum_cost_limit = 200 · cost_delay = 2 ms", "p"), T("16.000.050 TID × 6 B ≈ 92 MB > 64 MB → 2 lượt quét index", "err")],
+        n: "Khi chạy, autovacuum tự ngủ giữa các chu kỳ để không nghẽn I/O. Trong trường hợp xấu nhất nó xử lý ~9 trang mỗi chu kỳ, và bộ nhớ 64 MB không chứa hết 16 triệu TID nên index bị quét hai lần." },
+      { tr: 14, term: [T("ALTER TABLE accounts SET (autovacuum_vacuum_scale_factor = 0.005, autovacuum_vacuum_threshold = 10000);", "ok")],
+        n: "Hạ ngưỡng riêng cho bảng này: 410.000 dòng chết. Autovacuum chạy mỗi ~7 phút, mỗi lượt ngắn, vừa bộ nhớ, và rác không bao giờ vượt cỡ 320 MB. Nhưng nếu horizon bị giữ, chỉnh gì cũng không dọn được." },
+    ] },
+    { name: "Đóng băng xid", sub: "vòng 32 bit", steps: [
+      { tr: 15, term: [T("SELECT age(relfrozenxid) FROM pg_class WHERE relname = 'accounts';", "p")],
+        n: "Xid 32 bit nên chỉ so sánh được theo tuổi. Mỗi bảng có relfrozenxid: mọi xid cũ hơn nó đã đóng băng. Hiệu giữa xid hiện tại và relfrozenxid là tuổi bảng, và nó chỉ có thể tăng cho tới khi VACUUM đóng băng." },
+      { tr: 16, term: [T("age(relfrozenxid) = 200000001 > autovacuum_freeze_max_age → autovacuum bắt buộc", "ok")],
+        n: "Chạm autovacuum_freeze_max_age (200 triệu), autovacuum bị ép chạy kể cả khi đã tắt. Nó đóng băng các tuple già và đẩy relfrozenxid tiến lên: tuổi bảng tụt xuống." },
+      { tr: 17, term: [T("oldest xmin: 1000000 → relfrozenxid không thể tiến qua 1000000", "err"), T("age(relfrozenxid) ≈ 575000000", "err")],
+        n: "Phiên BI giữ horizon ở xid 1.000.000, và VACUUM chỉ đóng băng được tuple cũ hơn horizon. relfrozenxid đứng yên nên tuổi bảng cứ leo mỗi ngày, dù autovacuum chạy liên tục." },
+      { tr: 18, term: [T("age ≈ 1,6 tỷ → failsafe: bỏ cost_delay, bỏ dọn index", "err"), T("age ≈ 2,1 tỷ → server ngừng nhận giao dịch mới", "err")],
+        n: "Nếu vẫn không gỡ, tuổi chạm 1,6 tỷ (khoảng ngày 20) thì VACUUM vào chế độ cứu hộ, và khi chỉ còn vài triệu xid trước điểm quấn vòng (khoảng ngày 26) server ngừng nhận giao dịch mới. Thủ phạm trùng với thủ phạm gây bloat." },
+    ] },
+  ],
+  draw(g, S) {
+    const t = S.tr;
+    if (t <= 3) m1(g, t); else if (t <= 7) m2(g, t); else if (t <= 11) m3(g, t); else if (t <= 14) m4(g, t); else m5(g, t);
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Bốn hàm cần viết. Bản này sai ở cả bốn chỗ.
+function horizon(sources, nextXid) {
+  return Math.min(...sources.map(s => s.xmin));          // quên nguồn không giữ gì (null) và danh sách rỗng
+}
+
+function classify(t, h, status) {
+  return t.xmax === 0 ? "live" : "dead";                  // chưa xét mốc, chưa xét giao dịch bị hủy
+}
+
+function needsVacuum(t, cfg = {}) {
+  return t.dead > 50 + 0.2 * t.reltuples ? "dead" : null; // thiếu insert, wraparound, tham số riêng
+}
+
+function indexPasses(dead, workMemMB) {
+  return 1;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const TID_BYTES = 6;          // một TID (số trang, vị trí) chiếm 6 byte
+const MAX_WORK_MB = 1024;     // PostgreSQL 16 trở xuống: mảng TID tối đa 1 GB
+
+// Mốc nhỏ nhất mà còn ai đó cần nhìn. Không ai giữ gì thì mốc là xid kế tiếp.
+function horizon(sources, nextXid) {
+  const held = sources.map(s => s.xmin).filter(x => x !== null && x !== undefined);
+  return held.length ? Math.min(...held) : nextXid;
+}
+
+// "live" giữ, "recent" chết nhưng chưa dọn được, "dead" dọn được
+function classify(t, h, status) {
+  const st = x => status[x] || "committed";                // xid không ghi chú: đã commit
+  if (st(t.xmin) === "aborted") return "dead";             // chưa từng có ai thấy
+  if (t.xmax === 0) return "live";
+  if (st(t.xmax) !== "committed") return "live";           // xóa chưa xong hoặc bị hủy
+  return t.xmax < h ? "dead" : "recent";                   // bằng mốc thì CHƯA dọn
+}
+
+function needsVacuum(t, cfg = {}) {
+  const c = { enabled: true, threshold: 50, scale: 0.2, insThreshold: 1000, insScale: 0.2, freezeMaxAge: 200000000, ...cfg };
+  if (t.xidAge > c.freezeMaxAge) return "wraparound";      // ép chạy, kể cả khi enabled = false
+  if (!c.enabled) return null;
+  if (t.dead > c.threshold + c.scale * t.reltuples) return "dead";
+  if (t.inserted > c.insThreshold + c.insScale * t.reltuples) return "insert";
+  return null;
+}
+
+function indexPasses(dead, workMemMB) {
+  if (dead <= 0) return 0;
+  const perPass = Math.floor(Math.min(workMemMB, MAX_WORK_MB) * 1024 * 1024 / TID_BYTES);
+  return Math.ceil(dead / perPass);
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-6-4", file: "vacuum-sim.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+let last = null;
+function makeEnv(code) {
+  const f = load(code, ["horizon", "classify", "needsVacuum", "indexPasses"]);
+  const vac = (tuples, status, sources, next) => {
+    const h = f.horizon(sources, next), r = { dead: 0, recent: 0, live: 0 };
+    for (const t of tuples) r[f.classify(t, h, status)]++;
+    return r;
+  };
+  return { h: f.horizon, c: f.classify, n: f.needsVacuum, p: f.indexPasses, vac };
+}
+const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+const S = (kind, xmin) => ({ kind, xmin });
+const N = o => ({ reltuples: 80000000, dead: 0, inserted: 0, xidAge: 0, ...o });
+const TESTS = [
+  { name: "Mốc là xmin nhỏ nhất", desc: "Phiên BI giữ 5000, standby giữ 5200, slot giữ 4800 → mốc là nguồn cũ nhất, bất kể thứ tự trong danh sách.",
+    run(e) { eq(e.h([S("bi", 5000), S("standby", 5200)], 6000), 5000, "BI và standby"); eq(e.h([S("standby", 5200), S("bi", 5000)], 6000), 5000, "đổi thứ tự"); eq(e.h([S("bi", 5000), S("slot", 4800), S("standby", 5200)], 6000), 4800, "thêm slot cũ nhất"); } },
+  { name: "Không ai giữ thì mốc là xid kế tiếp", desc: "Danh sách rỗng, hoặc mọi nguồn có xmin null → nextXid. Nguồn null không kéo mốc về 0.",
+    run(e) { eq(e.h([], 6000), 6000, "không nguồn"); eq(e.h([S("slot", null), S("standby", null)], 6000), 6000, "toàn null"); eq(e.h([S("slot", null), S("bi", 5000)], 6000), 5000, "null lẫn thật"); } },
+  { name: "Dòng còn sống hoặc chưa kết luận", desc: "xmax = 0 → live. xmax thuộc giao dịch aborted hoặc đang chạy → live (việc xóa chưa thành).",
+    run(e) { eq(e.c({ xmin: 100, xmax: 0 }, 5000, {}), "live", "xmax = 0"); eq(e.c({ xmin: 100, xmax: 4900 }, 5000, { 4900: "aborted" }), "live", "xmax aborted"); eq(e.c({ xmin: 100, xmax: 4900 }, 5000, { 4900: "running" }), "live", "xmax đang chạy"); } },
+  { name: "Chết và dọn được, ranh giới mốc", desc: "xmax đã commit và nhỏ hơn mốc → dead. Bằng mốc hoặc lớn hơn → recent. xid không có trong status coi như đã commit.",
+    run(e) { eq(e.c({ xmin: 100, xmax: 4999 }, 5000, {}), "dead", "xmax = mốc − 1"); eq(e.c({ xmin: 100, xmax: 5000 }, 5000, {}), "recent", "xmax = mốc"); eq(e.c({ xmin: 100, xmax: 5001 }, 5000, { 5001: "committed" }), "recent", "xmax > mốc"); } },
+  { name: "Chèn bị hủy", desc: "xmin thuộc giao dịch aborted → dead, dù mốc ở đâu và dù có xmax hay không. Chưa từng có ai nhìn thấy nó.",
+    run(e) { eq(e.c({ xmin: 4950, xmax: 0 }, 5000, { 4950: "aborted" }), "dead", "aborted, xmax = 0"); eq(e.c({ xmin: 4950, xmax: 0 }, 100, { 4950: "aborted" }), "dead", "mốc rất cũ"); eq(e.c({ xmin: 4950, xmax: 4960 }, 5000, { 4950: "aborted" }), "dead", "aborted, có xmax"); } },
+  { name: "Phiên BI bị quên", desc: "6 phiên bản dòng, một phiên BI giữ mốc 5000: 2 dead, 2 recent, 2 live. Đóng phiên BI → mốc lên 6000, 2 recent thành dead.",
+    run(e) {
+      const tuples = [{ xmin: 100, xmax: 0 }, { xmin: 100, xmax: 4900 }, { xmin: 4900, xmax: 5100 }, { xmin: 5100, xmax: 5200 }, { xmin: 5300, xmax: 0 }, { xmin: 5400, xmax: 0 }];
+      const status = { 5400: "aborted" };
+      eq(e.vac(tuples, status, [S("bi", 5000)], 6000), { dead: 2, recent: 2, live: 2 }, "khi BI còn mở");
+      eq(e.vac(tuples, status, [], 6000), { dead: 4, recent: 0, live: 2 }, "sau khi BI đóng");
+    } },
+  { name: "Ngưỡng chặt, bảng lớn và bảng nhỏ", desc: "Bảng 80 triệu dòng: ngưỡng 16.000.050, đúng bằng thì chưa dọn. Bảng 1.000 dòng: ngưỡng 250. Bảng rỗng: ngưỡng 50.",
+    run(e) { eq(e.n(N({ dead: 16000050 })), null, "bằng ngưỡng"); eq(e.n(N({ dead: 16000051 })), "dead", "vượt 1"); eq(e.n(N({ reltuples: 1000, dead: 250 })), null, "bảng nhỏ, bằng"); eq(e.n(N({ reltuples: 1000, dead: 251 })), "dead", "bảng nhỏ, vượt"); eq(e.n(N({ reltuples: 0, dead: 50 })), null, "bảng rỗng, bằng"); eq(e.n(N({ reltuples: 0, dead: 51 })), "dead", "bảng rỗng, vượt"); } },
+  { name: "Thông số riêng và bảng chỉ chèn", desc: "scale 0,005 + threshold 10.000 → ngưỡng 410.000. Bảng chỉ chèn: ngưỡng chèn 16.001.000, vượt thì \"insert\".",
+    run(e) { const cfg = { scale: 0.005, threshold: 10000 }; eq(e.n(N({ dead: 410000 }), cfg), null, "410.000"); eq(e.n(N({ dead: 410001 }), cfg), "dead", "410.001"); eq(e.n(N({ inserted: 16001000 })), null, "chèn bằng ngưỡng"); eq(e.n(N({ inserted: 16001001 })), "insert", "chèn vượt"); } },
+  { name: "Wraparound ép chạy, và thứ tự ưu tiên", desc: "Tuổi > 200 triệu → \"wraparound\" kể cả khi enabled = false (bằng thì chưa). Tắt autovacuum thì dòng chết không kích hoạt. Dead và insert cùng vượt → \"dead\".",
+    run(e) { eq(e.n(N({ xidAge: 200000000 })), null, "tuổi bằng ngưỡng"); eq(e.n(N({ xidAge: 200000001 }), { enabled: false }), "wraparound", "tắt mà vẫn ép"); eq(e.n(N({ dead: 1000000000 }), { enabled: false }), null, "tắt, nhiều dòng chết"); eq(e.n(N({ dead: 20000000, xidAge: 300000000 })), "wraparound", "dead và wraparound"); eq(e.n(N({ dead: 20000000, inserted: 20000000 })), "dead", "dead và insert"); eq(e.n(N({ xidAge: 101 }), { freezeMaxAge: 100 }), "wraparound", "freezeMaxAge riêng"); } },
+  { name: "Số lượt quét index, ranh giới bộ nhớ", desc: "64 MB chứa 11.184.810 TID. Đúng bằng → 1 lượt; hơn 1 → 2 lượt. 16.000.050 dòng chết → 2 lượt. Không dòng chết → 0.",
+    run(e) { eq(e.p(0, 64), 0, "không dòng chết"); eq(e.p(1, 64), 1, "1 dòng"); eq(e.p(11184810, 64), 1, "vừa khít"); eq(e.p(11184811, 64), 2, "thừa 1"); eq(e.p(16000050, 64), 2, "16.000.050"); } },
+  { name: "Bài toán 575 triệu và trần 1 GB", desc: "575.000.000 dòng chết: 52 lượt ở 64 MB, 4 lượt ở 1 GB. Xin 4 GB vẫn bị chặn ở 1 GB → 4 lượt. 500.000.000 ở 1 GB → 3 lượt.",
+    run(e) { eq(e.p(575000000, 64), 52, "64 MB"); eq(e.p(575000000, 1024), 4, "1 GB"); eq(e.p(575000000, 4096), 4, "4 GB bị chặn"); eq(e.p(500000000, 1024), 3, "500 triệu, 1 GB"); } },
+];
+function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

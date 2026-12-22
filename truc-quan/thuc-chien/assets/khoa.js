@@ -352,8 +352,8 @@ window.KHOA = [
     "id": "6.4",
     "title": "VACUUM và bloat: vì sao bảng 60 GB phình lên 500 GB",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-4-vacuum-bloat.html",
+    "lab": true
    },
    {
     "id": "6.5",
