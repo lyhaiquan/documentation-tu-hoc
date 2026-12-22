@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.7 Load balancer L4 và L7 · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="4.7">
+<main>
+<div class="crumb">Phần 4 · Mạng bên dưới HTTP · Bài 7</div>
+<h1>Load balancer L4 và L7: Nginx, HAProxy và cloud LB khác nhau ở đâu</h1>
+<p class="lede">Dịch vụ gRPC bị quá tải, đội vận hành tăng số pod từ 3 lên 6. Ba pod mới nhận đúng 0 request, ba pod cũ vẫn ở 95% CPU. Load balancer không hỏng. Nó làm đúng việc của một load balancer tầng 4: chia <em>kết nối</em>, không chia <em>request</em>.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Dịch vụ <code>pricing</code> nhận gRPC từ 3 dịch vụ khác, phía trước là một network load balancer (L4) của đám mây. Sau khi scale:</p>
+<pre>$ kubectl top pod -l app=pricing
+pricing-7d9-a   1890m   ← 95%
+pricing-7d9-b   1870m
+pricing-7d9-c   1905m
+pricing-7d9-d      3m   ← pod mới: rảnh
+pricing-7d9-e      4m
+pricing-7d9-f      2m</pre>
+<p>gRPC chạy trên HTTP/2: mỗi client mở <b>một</b> kết nối lâu dài và đẩy mọi request qua đó (bài 4.4). Load balancer L4 chỉ nhìn thấy gói TCP: nó chọn backend <em>một lần</em> lúc kết nối được mở, rồi chuyển mọi gói của kết nối đó về cùng backend. Ba client, ba kết nối, đã gắn với ba pod cũ từ hôm qua. Pod mới chỉ nhận được kết nối <em>mới</em>, mà không có ai mở kết nối mới.</p>
+<p>Chuyện tương tự xảy ra với mọi thứ dùng kết nối dài: pool HTTP/1.1 keep-alive (bài 4.3), WebSocket, kết nối database qua proxy L4. Animation so sánh hai tầng.</p>
+
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: cân bằng theo request</h2>
+<table>
+<tr><th>Cách</th><th>Làm thế nào</th><th>Đánh đổi</th></tr>
+<tr><td>LB tầng 7</td><td>ALB (có hỗ trợ gRPC), Envoy, Nginx <code>grpc_pass</code>, HAProxy <code>mode http</code>: kết thúc kết nối của client, đọc từng request, chọn backend cho từng request</td><td>Thêm một chặng xử lý HTTP (và TLS nếu kết thúc TLS tại đây), tốn CPU hơn L4</td></tr>
+<tr><td>Cân bằng phía client</td><td>Client gRPC lấy danh sách mọi pod (Kubernetes headless service, DNS nhiều bản ghi A) và mở kết nối tới từng pod, chọn theo <code>round_robin</code></td><td>Mỗi client phải biết danh sách backend và cập nhật nó</td></tr>
+<tr><td>Giới hạn tuổi kết nối</td><td>Server gRPC đặt <code>MaxConnectionAge</code> (ví dụ 5 phút): client buộc phải mở lại kết nối định kỳ, và LB L4 có dịp chia lại</td><td>Đơn giản, nhưng chỉ cân bằng dần dần, không tức thời</td></tr>
+</table>
+<p>Với HTTP/1.1 ngắn hạn (mỗi request một kết nối), L4 cân bằng gần như tốt bằng L7. Kết nối càng dài và càng mang nhiều request, khoảng cách giữa hai tầng càng lớn.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Chọn thuật toán</h3>
+<table>
+<tr><th>Thuật toán</th><th>Hợp với</th><th>Vấn đề</th></tr>
+<tr><td>Round robin</td><td>Backend giống nhau, request đều nhau</td><td>Một backend chậm (GC dài, máy “hàng xóm ồn”) vẫn nhận phần bằng các máy khác, hàng đợi của nó dồn lên</td></tr>
+<tr><td>Least connections / least request</td><td>Request dài ngắn khác nhau</td><td>Cần biết số request đang chạy ở mỗi backend; nhiều LB cùng chọn một backend đang rảnh nhất thì nó bị dồn (bầy đàn)</td></tr>
+<tr><td>Power of two choices (P2C)</td><td>Nhiều LB độc lập</td><td>Bốc ngẫu nhiên 2 backend, chọn cái ít việc hơn: gần tốt bằng least, nhưng không bị bầy đàn. Chính sách <code>LEAST_REQUEST</code> của Envoy làm đúng như vậy</td></tr>
+<tr><td>Băm nhất quán (consistent hashing)</td><td>Cần cùng khóa về cùng backend (cache cục bộ, phiên)</td><td>Khóa nóng dồn một máy; thêm/bớt máy chỉ dời một phần nhỏ khóa (nếu là băm nhất quán, không phải băm chia dư)</td></tr>
+</table>
+<h3>b. Kiểm tra sức khỏe hai chiều</h3>
+<p>Kiểm tra chủ động (LB gọi <code>/healthz</code> định kỳ) phát hiện máy chết. Kiểm tra thụ động (outlier detection: backend trả 5xx liên tiếp hoặc chậm bất thường thì loại tạm) phát hiện máy “sống mà bệnh”. Thêm <b>slow start</b>: backend mới vào nhận lưu lượng tăng dần, để cache và JIT kịp ấm (bài 1.8).</p>
+<h3>c. Khi nào vẫn nên dùng L4</h3>
+<ul>
+<li>Lưu lượng không phải HTTP (database, MQTT, game UDP), hoặc cần TLS đi thẳng tới backend (passthrough).</li>
+<li>Thông lượng rất lớn với chi phí thấp: L4 chỉ chuyển gói. Các LB L4 cỡ lớn (Google Maglev, Facebook Katran) chạy trên máy thường, dùng băm nhất quán và gửi thẳng gói trả lời từ backend về client (direct server return).</li>
+<li>Thường gặp cả hai lớp: L4 ở ngoài cùng chia cho một cụm L7 (Envoy, Nginx), L7 chia từng request tới dịch vụ.</li>
+</ul>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>L4: chọn theo kết nối</h3>
+<p>Gói SYN đầu tiên tới, LB chọn backend (thường băm bộ năm: IP/cổng nguồn, IP/cổng đích, giao thức), ghi vào bảng theo dõi kết nối, rồi mọi gói sau của kết nối đó đi cùng đường. LB không đọc nội dung, không biết có bao nhiêu request trong kết nối. TLS (nếu có) được kết thúc ở backend.</p>
+<h3>L7: chọn theo request</h3>
+<p>LB nhận trọn kết nối TCP (và TLS) của client, đọc request HTTP, rồi gửi request đó qua <em>pool kết nối của chính nó</em> tới backend được chọn. Hai kết nối tách biệt: client ↔ LB và LB ↔ backend. Vì đọc được request, L7 còn làm được: định tuyến theo đường dẫn hoặc header, thử lại request thất bại, giới hạn tốc độ, ghi log và metric theo từng route.</p>
+<table>
+<tr><th>Sản phẩm</th><th>L4</th><th>L7</th></tr>
+<tr><td>AWS</td><td>NLB</td><td>ALB</td></tr>
+<tr><td>Google Cloud</td><td>Network LB</td><td>Application LB</td></tr>
+<tr><td>Nginx</td><td>module <code>stream</code></td><td>module <code>http</code></td></tr>
+<tr><td>HAProxy</td><td><code>mode tcp</code></td><td><code>mode http</code></td></tr>
+<tr><td>Kubernetes</td><td>Service ClusterIP (kube-proxy, iptables/IPVS)</td><td>Ingress / Gateway API, service mesh</td></tr>
+</table>
+
+<h2><span class="no">⑤</span>Lab: viết bộ chọn backend</h2>
+<p>Viết <code>makeBalancer(algo, rng)</code> trả về hàm <code>pick(backends, key)</code>. <code>backends</code> là mảng <code>{ name, active }</code> (active: số request đang chạy). Trả về <code>name</code> được chọn.</p>
+<ul>
+<li><code>"rr"</code>: một bộ đếm tăng dần; chọn <code>backends[đếm % backends.length]</code>.</li>
+<li><code>"least"</code>: backend có <code>active</code> nhỏ nhất; bằng nhau thì cái đứng trước.</li>
+<li><code>"p2c"</code>: <code>i = floor(rng() × n)</code>, rồi <code>j = floor(rng() × (n − 1))</code>, nếu <code>j ≥ i</code> thì <code>j++</code>. Chọn cái có <code>active</code> nhỏ hơn giữa <code>i</code> và <code>j</code>; bằng nhau thì <code>i</code>. Nếu chỉ có 1 backend thì chọn nó (không gọi rng).</li>
+<li><code>"hash"</code>: <code>backends[fnv1a(key) % n]</code> (hàm <code>fnv1a</code> có sẵn trong code mẫu).</li>
+</ul>
+<p>Bộ kiểm tra còn dùng hàm của bạn để chạy hai mô phỏng: L4 và L7 khi thêm pod, và một backend chậm.</p>
+
+<div id="ide"></div>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 40 phút)</h3>
+<div class="lab">
+<ol>
+<li>Trên một cụm Kubernetes thử: deployment gRPC 3 pod với Service ClusterIP thường; client gọi liên tục. <code>kubectl scale --replicas=6</code>, xem log từng pod: pod mới im lặng.</li>
+<li>Chuyển sang headless service (<code>clusterIP: None</code>) và client dùng <code>round_robin</code>: lưu lượng chia đều cho 6 pod trong vài giây.</li>
+<li>Thay vào đó đặt <code>MaxConnectionAge: 30s</code> ở server: xem lưu lượng dần dần lan sang pod mới.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">server.go · buộc client mở lại kết nối định kỳ</div>
+<pre>srv := grpc.<span class="f">NewServer</span>(grpc.<span class="f">KeepaliveParams</span>(keepalive.ServerParameters{
+    MaxConnectionAge:      <span class="s">5</span> * time.Minute,      <span class="c">// sau 5 phút gửi GOAWAY: client mở kết nối mới</span>
+    MaxConnectionAgeGrace: <span class="s">30</span> * time.Second,     <span class="c">// cho request đang chạy kịp xong</span>
+}))</pre>
+<div class="file">service.yaml · headless service cho cân bằng phía client</div>
+<pre><span class="kw">apiVersion</span>: v1
+<span class="kw">kind</span>: Service
+<span class="kw">metadata</span>: { <span class="kw">name</span>: pricing-headless }
+<span class="kw">spec</span>:
+  <span class="kw">clusterIP</span>: None                  <span class="c"># DNS trả về IP của từng pod thay vì một IP ảo</span>
+  <span class="kw">selector</span>: { <span class="kw">app</span>: pricing }
+  <span class="kw">ports</span>: [{ <span class="kw">port</span>: 9000 }]</pre>
+<div class="file">haproxy.cfg · L7 cho HTTP/2, chọn ít request nhất</div>
+<pre><span class="kw">frontend</span> grpc_in
+    <span class="kw">mode</span> http
+    <span class="kw">bind</span> :9000 proto h2
+    <span class="kw">default_backend</span> pricing
+<span class="kw">backend</span> pricing
+    <span class="kw">mode</span> http
+    <span class="kw">balance</span> leastconn
+    <span class="kw">server-template</span> p 10 pricing-headless.default.svc.cluster.local:9000 proto h2 check resolvers k8s   <span class="c"># cần khai báo section resolvers k8s trỏ tới DNS của cụm</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Distributed Services with Go (Travis Jeffery).pdf" data-page="175" data-vi="Distributed Services with Go (Travis Jeffery).vi.mono.pdf">Distributed Services with Go · Chương 9: Discover Servers and Load Balance from the Client</a><span class="why">Ba chiến lược cân bằng tải và cách tự viết picker cho gRPC.</span></li>
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="266" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · Load Balancers, Proxies, and Application Servers</a><span class="why">Load balancer đứng trước HTTP/2 cần làm gì khác.</span></li>
+<li><a class="book" data-file="HTTP The Definitive Guide (Gourley, Totty).pdf" data-page="468" data-vi="HTTP The Definitive Guide (Gourley, Totty).vi.mono.pdf">HTTP: The Definitive Guide · Redirection and Load Balancing</a><span class="why">Các cách chia tải kinh điển, từ DNS round robin tới proxy.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: 3 client, LB, 6 pod ---------- */
+const CL = { x: 16, w: 150 }, LB = { x: 250, w: 190 }, PD = { x: 584, w: 300 }, T = (t, c) => [t, c];
+const PY = i => 40 + i * 46, PH = 38, CY = i => 66 + i * 86;
+function draw(g, S) {
+  ["service A", "service B", "service C"].forEach((t, i) => g.box(CL.x, CY(i), CL.w, 44, { title: t, ts: 14, key: "c" + i }));
+  g.box(LB.x, 120, LB.w, 76, { title: S.lb[0], sub: S.lb[1], state: S.lb[2] || "hl", key: "lb" + S.lb.join() });
+  for (let i = 0; i < 3; i++) g.arrow([CL.x + CL.w, CY(i) + 22], [LB.x, 158], i === 1 ? S.inLab || "h2" : "", { key: "in" + i });
+  (S.pods || []).forEach(([t, st, lab], i) => {
+    g.box(PD.x, PY(i), PD.w, PH, { title: t, state: st, ts: 13.5, key: "p" + i + t + st });
+    if (lab !== undefined) g.arrow([LB.x + LB.w, 158], [PD.x, PY(i) + PH / 2], lab, { lx: 530, ly: PY(i) + PH / 2 + 5, bad: st === "bad", ok: st === "ok", key: "a" + i + lab + st });
+  });
+  if (S.verdict) g.text(450, 340, S.verdict, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const P3 = (st, lab) => ["a", "b", "c"].map(n => ["pod " + n + " · 95% CPU", st, lab]);
+TC.stepper({
+  el: "#demo", vb: [900, 356], aria: "Load balancer L4 chia kết nối và L7 chia request khi thêm pod",
+  legend: [["hl", "đang dùng"], ["ok", "cân bằng"], ["warn", "rảnh / chậm"], ["fail", "quá tải"]],
+  term: true,
+  modes: [
+    { name: "L4 (NLB, ClusterIP)", sub: "chia kết nối", steps: [
+      { lb: ["LB tầng 4", "chọn khi kết nối"], pods: ["a", "b", "c"].map(n => ["pod " + n + " · 1 kết nối", "hl", "1"]),
+        term: [T("conntrack: A:51022 → pod a · B:40211 → pod b · C:38842 → pod c", "p")],
+        n: "Hôm qua, ba dịch vụ A, B, C mỗi bên mở một kết nối HTTP/2. LB tầng 4 chọn backend lúc gói SYN tới, ghi vào bảng theo dõi kết nối: A về pod a, B về pod b, C về pod c. Mọi gói sau đó đi theo bảng này." },
+      { lb: ["LB tầng 4", "không đọc HTTP"], pods: P3("bad", "1"), inLab: "h2",
+        term: [T("mỗi kết nối chở ~3.000 request/giây", "warn")],
+        n: "Tải tăng. Mỗi kết nối HTTP/2 chở hàng nghìn request mỗi giây, nhưng LB không nhìn thấy request nào: với nó, đó chỉ là ba dòng gói TCP. Ba pod chạy 95% CPU." },
+      { lb: ["LB tầng 4", "giữ kết nối cũ"], pods: [...P3("bad", "1"), ...["d", "e", "f"].map(n => ["pod " + n + " · 0 request", "warn", "0"])],
+        verdict: "Thêm 3 pod: không ai mở kết nối mới → pod mới nhận 0 request",
+        term: [T("kubectl scale deploy/pricing --replicas=6", "ok"), T("pod d, e, f: 0 request", "err")],
+        n: "Scale lên 6 pod. Pod mới được thêm vào danh sách của LB, nhưng LB chỉ dùng danh sách đó khi có kết nối mới. A, B, C vẫn giữ kết nối cũ, có thể hàng ngày. Ba pod mới ngồi chơi, ba pod cũ vẫn quá tải." },
+    ] },
+    { name: "L7 (Envoy, ALB)", sub: "chia request", steps: [
+      { lb: ["LB tầng 7", "đọc từng request"], pods: [...["a", "b", "c"].map(n => ["pod " + n + " · 50% CPU", "ok", "1/6"]), ...["d", "e", "f"].map(n => ["pod " + n + " · 50% CPU", "ok", "1/6"])], good: 1,
+        verdict: "Mỗi request chọn backend riêng: pod mới nhận việc ngay",
+        term: [T("envoy: upstream_rq per host ≈ 1.500/s × 6", "ok")],
+        n: "LB tầng 7 nhận trọn kết nối HTTP/2 của client, tách từng request (từng luồng HTTP/2), và chọn backend cho từng request qua pool kết nối riêng của nó tới các pod. Pod mới vào là nhận việc ngay." },
+      { lb: ["LB tầng 7", "least request"], pods: [["pod a · 50% CPU", "ok", "1/6"], ["pod b · GC dài", "warn", "ít"], ["pod c · 50% CPU", "ok", "1/6"], ["pod d · 50% CPU", "ok", "1/6"], ["pod e · 50% CPU", "ok", "1/6"], ["pod f · 50% CPU", "ok", "1/6"]], good: 1,
+        verdict: "Đọc được request nên còn đếm được việc đang chạy, tránh pod chậm",
+        n: "Vì thấy từng request, L7 biết mỗi pod đang xử lý bao nhiêu request. Pod b đang dừng vì GC: số request đang chạy của nó tăng, thuật toán least request (hoặc P2C) tự gửi ít hơn cho nó. Round robin thì vẫn chia đều, và request vào b sẽ chờ." },
+    ] },
+    { name: "Thuật toán", sub: "rr, least, p2c", steps: [
+      { lb: ["round robin", "a, b, c, a, b, c…"], pods: [["pod a · 2 đang chạy", "ok", "1/3"], ["pod b · 9 đang chạy", "bad", "1/3"], ["pod c · 2 đang chạy", "ok", "1/3"]],
+        verdict: "Round robin không biết b chậm: hàng đợi của b cứ dài ra",
+        n: "Pod b chậm gấp 5 lần (máy bị hàng xóm chiếm CPU). Round robin vẫn gửi đúng 1/3 số request cho b; mỗi request ở b chạy lâu hơn nên số request đang chờ ở b tăng dần, và độ trễ của 1/3 người dùng tăng theo." },
+      { lb: ["least request", "active nhỏ nhất"], pods: [["pod a · 2 đang chạy", "ok", "nhiều"], ["pod b · 2 đang chạy", "warn", "ít"], ["pod c · 2 đang chạy", "ok", "nhiều"]], good: 1,
+        verdict: "Least request: b nhận ít request hơn, hàng đợi đều nhau",
+        n: "Least request gửi request tới pod đang có ít request chạy nhất. b chạy chậm nên luôn có nhiều request dở dang hơn, nên được chọn ít hơn. Hàng đợi ba pod cân lại." },
+      { lb: ["P2C", "bốc 2, lấy cái nhẹ"], pods: [["pod a · 2 đang chạy", "ok", "nhiều"], ["pod b · 2 đang chạy", "warn", "ít"], ["pod c · 2 đang chạy", "ok", "nhiều"]], good: 1,
+        verdict: "P2C: gần tốt bằng least, không làm nhiều LB cùng dồn vào một pod",
+        term: [T("i = rand(n); j = rand(n−1); chọn cái active nhỏ hơn", "ok")],
+        n: "Khi có nhiều LB độc lập, mỗi cái đều thấy cùng một pod “rảnh nhất” và cùng dồn vào đó. Power of two choices bốc ngẫu nhiên hai pod và chọn cái nhẹ hơn: không bao giờ chọn pod nặng nhất, mà vẫn đủ ngẫu nhiên để không thành bầy đàn." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: bộ chọn backend ---------- */
+const LAB_START = `function fnv1a(s) {                  // băm FNV-1a 32 bit (dùng cho "hash")
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h >>> 0;
+}
+
+function makeBalancer(algo, rng) {
+  let counter = 0;
+  return function pick(backends, key) {
+    // TODO: "rr" · "least" · "p2c" · "hash"
+    return backends[0].name;
+  };
+}
+`;
+const LAB_SOL = `function fnv1a(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h >>> 0;
+}
+
+// Lời giải mẫu
+function makeBalancer(algo, rng) {
+  let counter = 0;
+  return function pick(backends, key) {
+    const n = backends.length;
+    if (algo === "rr") return backends[counter++ % n].name;
+    if (algo === "least") {
+      let best = backends[0];
+      for (const b of backends) if (b.active < best.active) best = b;
+      return best.name;
+    }
+    if (algo === "p2c") {
+      if (n === 1) return backends[0].name;
+      const i = Math.floor(rng() * n);
+      let j = Math.floor(rng() * (n - 1));
+      if (j >= i) j++;
+      return (backends[j].active < backends[i].active ? backends[j] : backends[i]).name;
+    }
+    if (algo === "hash") return backends[fnv1a(String(key)) % n].name;
+    throw new Error("algo lạ: " + algo);
+  };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-4-7", file: "balancer.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { return load(code, ["makeBalancer"]); }
+    const seq = arr => { let k = 0; return () => { if (k >= arr.length) throw new Error("rng gọi quá số lần dự kiến"); return arr[k++]; }; };
+    const BK = (...a) => a.map(([name, active]) => ({ name, active }));
+    const h = s => { let x = 0x811c9dc5; for (let i = 0; i < s.length; i++) { x ^= s.charCodeAt(i); x = Math.imul(x, 0x01000193) >>> 0; } return x >>> 0; };
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    // mô phỏng theo tick: mỗi tick 1 request tới; dur(name) tick; trả số request mỗi backend nhận
+    function simulate(pick, names, dur, n) {
+      const bk = names.map(name => ({ name, active: 0 })), ends = [], got = {};
+      names.forEach(x => got[x] = 0);
+      for (let t = 0; t < n; t++) {
+        for (let k = ends.length - 1; k >= 0; k--) if (ends[k].t <= t) { ends[k].b.active--; ends.splice(k, 1); }
+        const name = pick(bk.map(b => ({ name: b.name, active: b.active })), "r" + t);
+        const b = bk.find(x => x.name === name); b.active++; got[name]++; ends.push({ t: t + dur(name), b });
+      }
+      return got;
+    }
+    const TESTS = [
+      { name: "Round robin", desc: "6 lần chọn trong a, b, c → a, b, c, a, b, c.",
+        run(e) { const p = e.makeBalancer("rr"); const B = BK(["a", 0], ["b", 0], ["c", 0]); eq([0, 1, 2, 3, 4, 5].map(() => p(B)), ["a", "b", "c", "a", "b", "c"], "chọn"); } },
+      { name: "Least request", desc: "active a 3, b 1, c 2 → b; a 2, b 2, c 5 → a (bằng nhau lấy cái trước).",
+        run(e) { const p = e.makeBalancer("least"); eq(p(BK(["a", 3], ["b", 1], ["c", 2])), "b", "lần 1"); eq(p(BK(["a", 2], ["b", 2], ["c", 5])), "a", "lần 2"); } },
+      { name: "Power of two choices", desc: "rng: 0.1, 0.9 → so a với c; 0.5, 0.2 → so b với a; 0.7, 0.0 → so c với a (bằng nhau lấy c).",
+        run(e) { const p = e.makeBalancer("p2c", seq([0.1, 0.9, 0.5, 0.2, 0.7, 0.0]));
+          eq(p(BK(["a", 5], ["b", 0], ["c", 2])), "c", "lần 1"); eq(p(BK(["a", 5], ["b", 1], ["c", 0])), "b", "lần 2"); eq(p(BK(["a", 3], ["b", 0], ["c", 3])), "c", "lần 3");
+          eq(e.makeBalancer("p2c", seq([]))(BK(["solo", 9])), "solo", "một backend"); } },
+      { name: "Hash theo khóa", desc: "backends[fnv1a(key) % n]: cùng khóa luôn về cùng backend.",
+        run(e) { const p = e.makeBalancer("hash"); const B = BK(["a", 0], ["b", 0], ["c", 0], ["d", 0]);
+          const keys = ["user:1", "user:2", "user:42", "cart:9"]; eq(keys.map(k => p(B, k)), keys.map(k => B[h(k) % 4].name), "chọn");
+          eq(p(B, "user:42"), p(B, "user:42"), "lặp lại cùng khóa"); } },
+      { name: "L4 so với L7 khi thêm pod", desc: "rr. L4: 3 client chọn backend MỘT lần lúc kết nối, rồi thêm pod d; 40 request. L7: chọn cho từng request sau khi có d → d nhận 10.",
+        run(e) { const l4 = e.makeBalancer("rr"), l7 = e.makeBalancer("rr");
+          const three = BK(["a", 0], ["b", 0], ["c", 0]), four = BK(["a", 0], ["b", 0], ["c", 0], ["d", 0]);
+          const conn = [0, 1, 2].map(() => l4(three)); const c4 = { a: 0, b: 0, c: 0, d: 0 }, c7 = { a: 0, b: 0, c: 0, d: 0 };
+          for (let r = 0; r < 40; r++) { c4[conn[r % 3]]++; c7[l7(four)]++; }
+          eq([c4.d, c7.d], [0, 10], "[d nhận (L4), d nhận (L7)]"); } },
+      { name: "Backend chậm", desc: "Mỗi tick 1 request; a, c mất 2 tick, b mất 10 tick; 300 request. least phải gửi cho b ít hơn rr (rr gửi đúng 100).",
+        run(e) { const dur = n => n === "b" ? 10 : 2;
+          const rr = simulate(e.makeBalancer("rr"), ["a", "b", "c"], dur, 300), le = simulate(e.makeBalancer("least"), ["a", "b", "c"], dur, 300);
+          last = { rr, least: le }; ok(rr.b === 100, "rr phải gửi đúng 100 cho b, nhận " + rr.b); ok(le.b < rr.b, "least gửi cho b " + le.b + ", phải ít hơn rr (" + rr.b + ")"); } },
+      { name: "P2C tránh backend chậm", desc: "Cùng mô phỏng với p2c (rng cố định): b nhận ít hơn 100.",
+        run(e) { let s = 7; const rng = () => (s = (s * 1103515245 + 12345) % 2147483648) / 2147483648;
+          const got = simulate(e.makeBalancer("p2c", rng), ["a", "b", "c"], n => n === "b" ? 10 : 2, 300);
+          last = { p2c: got }; ok(got.a + got.b + got.c === 300 && got.b < 100, "p2c gửi cho b " + got.b + ", phải < 100 (tổng " + (got.a + got.b + got.c) + ")"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

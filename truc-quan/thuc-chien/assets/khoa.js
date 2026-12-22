@@ -233,29 +233,29 @@ window.KHOA = [
     "id": "4.6",
     "title": "DNS và TTL: vì sao đổi IP rồi mà một nửa người dùng vẫn vào máy cũ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-6-dns-ttl.html",
+    "lab": true
    },
    {
     "id": "4.7",
     "title": "Load balancer L4 và L7: Nginx, HAProxy và cloud LB khác nhau ở đâu",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-7-load-balancer-l4-l7.html",
+    "lab": true
    },
    {
     "id": "4.8",
     "title": "NAT và conntrack: bảng conntrack đầy là mất gói không rõ lý do",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-8-nat-conntrack.html",
+    "lab": true
    },
    {
     "id": "4.9",
     "title": "Nagle và delayed ACK: vì sao một request nhỏ bị trễ đúng 40 ms",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-9-nagle-delayed-ack.html",
+    "lab": true
    }
   ]
  },
