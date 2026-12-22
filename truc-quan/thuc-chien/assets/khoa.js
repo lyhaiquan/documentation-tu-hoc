@@ -359,8 +359,8 @@ window.KHOA = [
     "id": "6.5",
     "title": "Mức cô lập và các dị thường: lost update, write skew, gặp trong code thật",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-5-muc-co-lap.html",
+    "lab": true
    },
    {
     "id": "6.6",
