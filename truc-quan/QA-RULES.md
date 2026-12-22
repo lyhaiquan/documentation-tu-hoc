@@ -13,6 +13,24 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 3. Sau khi script báo 0, chụp màn hình để nhìn bằng mắt (màu, cân đối, chữ có thật sự dễ đọc).
 4. Kiểm **mọi bước** có cảnh, không chỉ bước vừa sửa, nếu đã đổi code dùng chung (`DRAW`, `prism`, `render`, `fit`).
 
+## Khóa `thuc-chien/` (Bên dưới lớp vỏ)
+
+- Animation dạng từng bước (có `#modes` và `#stepbar`): nạp `thuc-chien/qa/qa-buoc.js` rồi chạy `await qaBuoc()`.
+  Script đi qua **mọi chế độ, mọi bước** và báo: chữ đè chữ, chữ tràn khung SVG, chữ tràn khỏi ô chứa nó,
+  nhãn mũi tên đè lên ô, chữ nhỏ hơn 12 px. Kết quả `issues` phải rỗng ở 3 cỡ khung.
+- Chữ trong SVG vẽ qua `TC.svgKit(svg, rộng_viewBox)`: mỗi chữ tự lớn lên để không nhỏ hơn 12,5 px.
+  Vì vậy khi thiết kế phải chừa chỗ cho chữ **ở cỡ phóng to khi khung hẹp**: ô hai dòng cần cao ≥ 56 đơn vị,
+  nhãn mũi tên giữa hai cột chỉ nên dài ≤ 3–4 ký tự.
+- Lab: nạp `thuc-chien/qa/qa-lab.js`, chạy `await qaLab({ bad: [s => s.replace(…), …] })`. Lời giải mẫu phải qua hết;
+  code ban đầu và mỗi bản sai (do mình cố ý cài lỗi) phải trượt ít nhất một bài kiểm. Bản sai lại qua hết → bộ kiểm còn lỗ, thêm bài kiểm.
+- Kiểm hàng loạt mọi bài ở một cỡ khung: nạp `thuc-chien/qa/qa-tat-ca.js`, chạy `await qaTatCa(1024, 768)`.
+- Kiểm **cả hai chế độ**: đặt `localStorage['thuc-chien-theme']` = `'giay'` (Sổ tay) rồi `'toi'` (Phòng tối), chạy `qaTatCa` mỗi chế độ.
+  Font Be Vietnam Pro của Sổ tay có khung chữ cao và rộng hơn Inter: dòng phụ viết HOA có dấu chồng (Ộ, Ớ) dễ đè dòng tiêu đề,
+  và dấu ✓/✕ (`mark`) dễ đè tên dài. Viết dòng phụ chữ thường; ô có `mark` thì tên phải ngắn hơn hẳn chiều rộng ô.
+  Chạy `qaTatCa` không chặn: `window.__qa=null; qaTatCa(w,h).then(r=>window.__qa=r)`, rồi hỏi lại `window.__qa`; chỉ chạy một lượt một lúc.
+- Ước lượng chiều rộng chữ khi thiết kế: ở khung hẹp, chữ phóng lên khoảng 19,5 đơn vị viewBox; mỗi ký tự rộng ≈ 0,55 × cỡ
+  (chữ đậm ≈ 0,58, chữ mono ≈ 0,6). Ô rộng W chứa được khoảng (W − 28) / 10,7 ký tự thường.
+
 ## Tình trạng `page-replacement.html` (2026-12-18)
 
 - Cả 9 bước có cảnh: 0 vi phạm ở khung pane (595×686) và 1024×768 (15 nhịp mỗi bước).

@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.2 TIME_WAIT và hết cổng · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="4.2">
+<main>
+<div class="crumb">Phần 4 · Mạng bên dưới HTTP · Bài 2</div>
+<h1>TIME_WAIT và hết cổng: vì sao client gọi API dồn dập bị lỗi kết nối</h1>
+<p class="lede">Một job đồng bộ gọi API nội bộ vài trăm lần mỗi giây. Chạy được khoảng một phút thì bắt đầu lỗi <code>cannot assign requested address</code>. Server vẫn khỏe, mạng vẫn thông. Thứ cạn kiệt là cổng nguồn của client, bị giữ lại bởi một trạng thái TCP mà nhiều người tưởng là lỗi: TIME_WAIT.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Job đồng bộ giá viết bằng Python, mỗi mặt hàng một lời gọi:</p>
+<pre><span class="kw">for</span> sku <span class="kw">in</span> skus:                                   <span class="c"># 200.000 mặt hàng</span>
+    r = requests.get(<span class="s">f"http://pricing.internal/price/{sku}"</span>)   <span class="c"># mỗi lần một kết nối TCP mới</span></pre>
+<p>Sau khoảng 70 giây:</p>
+<pre>requests.exceptions.ConnectionError: … [Errno 99] <b>Cannot assign requested address</b>
+$ ss -tan state time-wait | wc -l
+<b>28231</b>
+$ cat /proc/sys/net/ipv4/ip_local_port_range
+32768	60999                                         ← 28.232 cổng nguồn</pre>
+<p>Mỗi kết nối TCP được định danh bởi bộ bốn <code>(IP nguồn, cổng nguồn, IP đích, cổng đích)</code>. Gọi cùng một server thì ba thành phần cố định, chỉ còn cổng nguồn thay đổi: tối đa 28.232 kết nối đồng thời tới một đích. Bên nào <b>đóng trước</b> (ở đây là client, khi <code>requests</code> đóng kết nối sau mỗi lời gọi) phải giữ kết nối ở trạng thái <b>TIME_WAIT</b> 60 giây trên Linux. Cổng đó không dùng lại được cho cùng đích trong thời gian này.</p>
+<p>Phép tính: 28.232 cổng / 60 giây ≈ <b>470 kết nối mới mỗi giây</b> tới một đích. Job chạy 400 lời gọi mỗi giây cộng các tiến trình khác trên máy là vượt ngưỡng. Animation thu nhỏ dải cổng còn 12 cổng để thấy rõ.</p>
+
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: dùng lại kết nối</h2>
+<p>TIME_WAIT không phải lỗi, nên đừng tìm cách tắt nó. Cách đúng là <b>không mở kết nối mới cho mỗi request</b>: giữ kết nối sống (HTTP keep-alive) và dùng lại qua một connection pool. 200.000 lời gọi chỉ cần vài kết nối.</p>
+<table>
+<tr><th>Ngôn ngữ</th><th>Sai phổ biến</th><th>Sửa</th></tr>
+<tr><td>Python</td><td><code>requests.get()</code> trực tiếp: mỗi lần một kết nối</td><td>Dùng chung <code>requests.Session()</code> (hoặc <code>httpx.Client</code>), đặt <code>pool_maxsize</code></td></tr>
+<tr><td>Go</td><td>Tạo <code>http.Client</code> mới mỗi lần; quên đọc hết và đóng <code>resp.Body</code>; <code>MaxIdleConnsPerHost</code> mặc định chỉ 2</td><td>Một client dùng chung, <code>io.Copy(io.Discard, resp.Body)</code> rồi <code>Close()</code>, tăng <code>MaxIdleConnsPerHost</code></td></tr>
+<tr><td>Node.js</td><td>Phiên bản cũ không bật keep-alive mặc định</td><td>Node 19+ bật sẵn; bản cũ dùng <code>new http.Agent({ keepAlive: true })</code></td></tr>
+<tr><td>Java</td><td>Tạo <code>HttpClient</code> mới mỗi request</td><td>Một <code>HttpClient</code> dùng chung cho cả ứng dụng</td></tr>
+</table>
+<div class="callout"><b>Cái bẫy “chỉ 2” của Go:</b> với 50 goroutine cùng gọi một host, pool chỉ giữ lại 2 kết nối rảnh. 48 kết nối còn lại bị đóng ngay sau mỗi request, và vẫn rơi vào TIME_WAIT dù đã “dùng pool”. Đặt <code>MaxIdleConnsPerHost</code> xấp xỉ mức song song thật.</div>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. <code>tcp_tw_reuse</code></h3>
+<p><code>net.ipv4.tcp_tw_reuse = 1</code> cho phép kernel dùng lại một cổng đang TIME_WAIT cho kết nối <em>đi ra</em> mới, nếu kết nối cũ đã ở TIME_WAIT hơn 1 giây và hai bên dùng TCP timestamp (để phân biệt gói cũ với gói mới). Khá an toàn. Mặc định hiện nay là 2: chỉ bật cho loopback.</p>
+<p><b>Đừng tìm <code>tcp_tw_recycle</code>:</b> tùy chọn này làm hỏng kết nối từ sau NAT và đã bị xóa khỏi Linux 4.12.</p>
+<h3>b. Thêm không gian bộ bốn</h3>
+<ul>
+<li>Mở rộng <code>ip_local_port_range</code> (ví dụ <code>10240 65535</code>), nhớ chừa các cổng mà dịch vụ trên máy đang lắng nghe.</li>
+<li>Gọi tới nhiều IP đích (nhiều instance phía sau): giới hạn tính theo từng đích.</li>
+<li>Dùng nhiều IP nguồn: mỗi IP nguồn có cả dải cổng riêng. Proxy cỡ lớn (HAProxy, Envoy) hỗ trợ cấu hình nhiều địa chỉ nguồn.</li>
+</ul>
+<h3>c. Để bên kia đóng trước</h3>
+<p>TIME_WAIT nằm ở bên đóng trước. Ở phía server, TIME_WAIT gần như vô hại: mọi kết nối dùng chung cổng lắng nghe, và bộ bốn khác nhau nhờ địa chỉ của client. Vì vậy nhiều server HTTP để client đóng. Nhưng đừng dùng <code>SO_LINGER</code> với thời gian 0 để “tránh” TIME_WAIT: nó đóng bằng RST, có thể làm mất dữ liệu cuối và phía bên kia thấy lỗi “connection reset”.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Đóng kết nối bốn bước</h3>
+<ol>
+<li>Bên A gọi <code>close()</code>: gửi FIN, vào FIN_WAIT_1.</li>
+<li>Bên B trả ACK (A vào FIN_WAIT_2), đọc nốt dữ liệu, rồi gửi FIN của mình (B vào LAST_ACK).</li>
+<li>A trả ACK cuối và vào <b>TIME_WAIT</b>. B nhận ACK, đóng hẳn.</li>
+<li>A chờ 2 × MSL (thời gian sống tối đa của một gói trên mạng). Linux cố định 60 giây (hằng số <code>TCP_TIMEWAIT_LEN</code>, không chỉnh bằng sysctl; <code>tcp_fin_timeout</code> là cho FIN_WAIT_2).</li>
+</ol>
+<h3>TIME_WAIT bảo vệ hai thứ</h3>
+<ul>
+<li><b>ACK cuối bị mất:</b> B không nhận được ACK sẽ gửi lại FIN. A còn giữ trạng thái nên trả lại ACK đúng. Nếu A đã quên, nó sẽ trả RST và B ghi nhận một lỗi.</li>
+<li><b>Gói trễ của kết nối cũ:</b> một gói bị kẹt trong mạng có thể tới muộn. Nếu cùng bộ bốn đã được dùng cho một kết nối mới, gói cũ có thể được nhận nhầm thành dữ liệu của kết nối mới. Chờ 2 × MSL bảo đảm mọi gói cũ đã chết.</li>
+</ul>
+<p>Mỗi kết nối TIME_WAIT trên Linux chỉ tốn một cấu trúc nhỏ (vài trăm byte), nên hàng chục nghìn kết nối không ăn bộ nhớ. Giới hạn thật là <b>số cổng</b>.</p>
+
+<h2><span class="no">⑤</span>Lab: bộ cấp cổng nguồn</h2>
+<p>Bạn sẽ viết <code>makePorts({ lo, hi, timeWait, twReuse })</code>, mô phỏng cách kernel chọn cổng nguồn cho <code>connect()</code>. Thời gian <code>t</code> tính bằng giây.</p>
+<table class="api">
+<tr><th>Hàm</th><th>Quy tắc</th></tr>
+<tr><td><code>connect(t, dst)</code></td><td>Trả về cổng <b>nhỏ nhất</b> trong <code>[lo, hi]</code> đang rảnh <em>đối với <code>dst</code></em>: không có kết nối đang mở, và không có TIME_WAIT chưa hết hạn (hết hạn khi <code>t ≥ lúc_vào + timeWait</code>), cùng cổng đó và cùng <code>dst</code>. Hết cổng: nếu <code>twReuse</code> thì dùng lại mục TIME_WAIT <b>cũ nhất</b> đã ở đó ít nhất 1 giây; không thì trả <code>"EADDRNOTAVAIL"</code></td></tr>
+<tr><td><code>close(t, port, dst, active)</code></td><td><code>active = true</code>: bên mình đóng trước → cổng vào TIME_WAIT từ lúc <code>t</code>. <code>false</code>: bên kia đóng trước → cổng rảnh ngay</td></tr>
+<tr><td><code>timeWaitCount(t)</code></td><td>Số mục TIME_WAIT chưa hết hạn tại <code>t</code></td></tr>
+</table>
+
+<div id="ide"></div>
+
+<details class="hint"><summary>Gợi ý: lưu trạng thái theo khóa “cổng|đích”</summary>
+<p>Một <code>Map</code> từ <code>port + "|" + dst</code> tới <code>{ state: "est" | "tw", since }</code>. Cổng rảnh với <code>dst</code> nếu không có khóa, hoặc là <code>tw</code> đã hết hạn. Cùng một cổng dùng được cho hai đích khác nhau.</p></details>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<ol>
+<li>Thu hẹp dải cổng trên máy thử: <code>sysctl -w net.ipv4.ip_local_port_range="40000 40100"</code>.</li>
+<li>Chạy <code>for i in $(seq 200); do curl -s -o /dev/null http://localhost:8080/; done</code>: khoảng lần thứ 100 bắt đầu báo lỗi. <code>ss -tan state time-wait | wc -l</code>.</li>
+<li>Lặp lại với <code>curl</code> nhiều URL trong một lệnh (<code>curl http://…/ http://…/ …</code>, một kết nối dùng lại) hoặc <code>sysctl -w net.ipv4.tcp_tw_reuse=1</code> và so sánh.</li>
+<li>Khôi phục dải cổng cũ sau khi xong.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">sync_prices.py · một Session dùng chung, pool đủ lớn</div>
+<pre><span class="kw">import</span> requests
+<span class="kw">from</span> requests.adapters <span class="kw">import</span> HTTPAdapter
+
+s = requests.Session()
+s.mount(<span class="s">"http://"</span>, HTTPAdapter(pool_connections=<span class="s">4</span>, pool_maxsize=<span class="s">32</span>))   <span class="c"># 32 kết nối giữ sống mỗi host</span>
+<span class="kw">for</span> sku <span class="kw">in</span> skus:
+    r = s.get(<span class="s">f"http://pricing.internal/price/{sku}"</span>, timeout=<span class="s">2</span>)   <span class="c"># dùng lại kết nối có sẵn</span></pre>
+<div class="file">client.go · một http.Client cho cả ứng dụng</div>
+<pre><span class="kw">var</span> client = &amp;http.Client{
+    Timeout: <span class="s">5</span> * time.Second,
+    Transport: &amp;http.Transport{
+        MaxIdleConns:        <span class="s">200</span>,
+        MaxIdleConnsPerHost: <span class="s">64</span>,                 <span class="c">// mặc định là 2: quá ít khi gọi song song</span>
+        IdleConnTimeout:     <span class="s">90</span> * time.Second,
+    },
+}
+
+<span class="kw">func</span> <span class="f">price</span>(sku <span class="kw">string</span>) (<span class="kw">int</span>, <span class="kw">error</span>) {
+    resp, err := client.<span class="f">Get</span>(<span class="s">"http://pricing.internal/price/"</span> + sku)
+    <span class="kw">if</span> err != <span class="kw">nil</span> { <span class="kw">return</span> <span class="s">0</span>, err }
+    <span class="kw">defer</span> resp.Body.<span class="f">Close</span>()
+    <span class="kw">var</span> p <span class="kw">struct</span>{ Price <span class="kw">int</span> }
+    err = json.<span class="f">NewDecoder</span>(resp.Body).<span class="f">Decode</span>(&amp;p)
+    io.<span class="f">Copy</span>(io.Discard, resp.Body)                <span class="c">// đọc nốt phần thừa để kết nối được trả về pool</span>
+    <span class="kw">return</span> p.Price, err
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="UNIX Network Programming Vol 1 3rd Ed (Stevens, Fenner, Rudoff).pdf" data-page="75">UNP Vol 1 · 2.7 TIME_WAIT State và 2.9 Port Numbers</a><span class="why">Hai lý do TIME_WAIT tồn tại, và dải cổng tạm thời.</span></li>
+<li><a class="book" data-file="Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.pdf" data-page="366" data-vi="Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.vi.mono.pdf">TCP/IP Illustrated Vol 1 · 18.6 TCP State Transition Diagram</a><span class="why">Sơ đồ trạng thái đầy đủ, trạng thái chờ 2MSL, và FIN_WAIT_2.</span></li>
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="207" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · Benefits of Keepalive Connections</a><span class="why">Tiết kiệm được bao nhiêu khi dùng lại kết nối.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: bảng cổng nguồn 12 ô ---------- */
+const CLB = { x: 16, w: 200 }, SVB = { x: 684, w: 200 }, GX = i => 250 + (i % 4) * 100, GY = i => 134 + Math.floor(i / 4) * 54;
+const T = (t, c) => [t, c];
+function draw(g, S) {
+  g.box(CLB.x, 30, CLB.w, 66, { title: "client", sub: S.clSub || "job đồng bộ giá", state: S.clSt || "", key: "cl" + S.clSub + S.clSt });
+  g.box(SVB.x, 30, SVB.w, 66, { title: "pricing:80", sub: S.svSub || "server", state: S.svSt || "", key: "sv" + S.svSub });
+  for (const [lab, o] of S.ar || []) g.arrow(o.back ? [SVB.x, 63] : [CLB.x + CLB.w, 63], o.back ? [CLB.x + CLB.w, 63] : [SVB.x, 63], lab, o);
+  if (S.grid !== false) {
+    g.text(250, 120, "Cổng nguồn tới pricing:80 (thu nhỏ: chỉ 12 cổng)", { size: 13.5, weight: 700 });
+    for (let i = 0; i < 12; i++) {
+      const st = (S.ports || {})[i];
+      g.box(GX(i), GY(i), 90, 44, { title: String(32768 + i), mono: true, ts: 13.5, state: st === "tw" ? "warn" : st === "es" ? "hl" : st === "bad" ? "bad" : "ghost", key: "p" + i + st });
+    }
+    g.text(16, 150, "ES", { size: 14, weight: 700, color: "acc" }); g.text(60, 150, "đang dùng", { size: 13 });
+    g.text(16, 180, "TW", { size: 14, weight: 700, color: "warn" }); g.text(60, 180, "TIME_WAIT", { size: 13 });
+    g.text(16, 210, "--", { size: 14, weight: 700, color: "mu" }); g.text(60, 210, "rảnh", { size: 13 });
+  }
+  if (S.mid) S.mid.forEach(([t, s, st], i) => g.box(250 + i * 212, 150, 200, 60, { title: t, sub: s, state: st, key: "m" + i + t }));
+  if (S.verdict) g.text(450, 318, S.verdict, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const fill = (n, st, extra) => Object.assign(Object.fromEntries(Array.from({ length: n }, (_, i) => [i, st])), extra || {});
+TC.stepper({
+  el: "#demo", vb: [900, 336], aria: "Cổng nguồn của client bị TIME_WAIT giữ lại tới khi cạn",
+  legend: [["hl", "ESTABLISHED"], ["warn", "TIME_WAIT"], ["fail", "lỗi"], ["ok", "dùng lại"]],
+  term: true,
+  modes: [
+    { name: "Mỗi request một kết nối", sub: "client đóng trước", steps: [
+      { ports: { 0: "es" }, ar: [["GET", {}]], clSub: "cổng 32768", term: [T("connect(10.0.3.7:80) từ cổng 32768", "p")],
+        n: "Request đầu tiên: kernel chọn cổng nguồn 32768 cho bộ bốn (IP client, 32768, IP pricing, 80), bắt tay, gửi GET." },
+      { ports: { 0: "tw" }, ar: [["FIN", {}]], clSub: "close() trước", term: [T("32768: ESTABLISHED → FIN_WAIT → TIME_WAIT (60 s)", "warn")],
+        n: "Có response, requests đóng kết nối. Client là bên đóng trước nên cổng 32768 vào TIME_WAIT 60 giây: không dùng lại được cho cùng đích trong thời gian đó." },
+      { ports: fill(11, "tw", { 11: "es" }), ar: [["GET", {}]], clSub: "request thứ 12", verdict: "11 cổng đang TIME_WAIT sau chưa tới 1 giây",
+        n: "Request tiếp theo lấy cổng 32769, rồi 32770… Mỗi cổng dùng xong đều nằm lại 60 giây. Với 400 request mỗi giây, cả 28.232 cổng thật sẽ cạn trong khoảng 70 giây." },
+      { ports: fill(12, "tw"), ar: [["connect", { bad: 1 }]], clSub: "không còn cổng", clSt: "bad", verdict: "EADDRNOTAVAIL: server khỏe, mạng thông, chỉ là hết cổng",
+        term: [T("dial tcp 10.0.3.7:80: connect: cannot assign requested address", "err")],
+        n: "Cổng thứ 13 không có: mọi cổng đều đang TIME_WAIT với đúng đích này. connect() thất bại ngay với EADDRNOTAVAIL, trước khi gửi gói nào. Phải chờ cổng đầu tiên hết 60 giây." },
+    ] },
+    { name: "Vì sao cần TIME_WAIT", sub: "2 × MSL", steps: [
+      { grid: false, mid: [["gói cũ seq 5001", "kẹt ở router", "warn"], ["kết nối mới", "cùng bộ bốn", "hl"], ["nhận nhầm", "dữ liệu cũ!", "bad"]],
+        verdict: "Dùng lại bộ bốn ngay → gói trễ của kết nối cũ lọt vào kết nối mới",
+        n: "Lý do thứ nhất: một gói của kết nối cũ có thể bị kẹt ở đâu đó và tới muộn. Nếu cùng bộ bốn đã được dùng lại ngay cho kết nối mới, gói cũ (với số thứ tự trùng khớp) có thể bị nhận nhầm thành dữ liệu mới. Chờ 2 × MSL bảo đảm mọi gói cũ đã chết." },
+      { grid: false, svSub: "gửi lại FIN", ar: [["FIN", { back: 1 }]], mid: [["ACK cuối", "bị mất", "bad"], ["client ở TW", "còn nhớ", "ok"], ["trả ACK lại", "đóng gọn", "ok"]], good: 1,
+        verdict: "TIME_WAIT giữ đủ trạng thái để trả lời FIN gửi lại",
+        n: "Lý do thứ hai: ACK cuối cùng của client có thể bị mất. Server không nhận được sẽ gửi lại FIN. Client còn ở TIME_WAIT nên nhận ra và trả ACK; nếu đã quên kết nối, nó sẽ trả RST và server ghi một lỗi." },
+    ] },
+    { name: "Connection pool", sub: "keep-alive", steps: [
+      { ports: { 0: "es", 1: "es" }, ar: [["GET", { ok: 1 }]], clSub: "Session: pool 2", term: [T("pool: 2 kết nối giữ sống (keep-alive)", "ok")],
+        n: "Dùng một Session (pool) với keep-alive: chỉ mở 2 kết nối, và không đóng sau mỗi request." },
+      { ports: { 0: "es", 1: "es" }, ar: [["GET", { ok: 1 }]], clSub: "dùng lại :32768", good: 1, verdict: "200.000 request · 2 cổng · 0 TIME_WAIT",
+        term: [T("$ ss -tan state time-wait | wc -l"), T("0", "ok")],
+        n: "Mỗi request lấy một kết nối rảnh trong pool, gửi, nhận, rồi trả lại pool. Không có kết nối mới, không ai đóng, nên không có TIME_WAIT. Còn được thêm: không tốn bắt tay TCP (và TLS) cho mỗi request." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: bộ cấp cổng nguồn ---------- */
+const LAB_START = `function makePorts({ lo, hi, timeWait, twReuse }) {
+  const st = new Map();               // "port|dst" → { state: "est" | "tw", since }
+
+  function connect(t, dst) {
+    // TODO: cổng nhỏ nhất rảnh với dst (TIME_WAIT hết hạn khi t >= since + timeWait)
+    //       hết cổng: twReuse → dùng lại TW cũ nhất đã ≥ 1 s; không thì "EADDRNOTAVAIL"
+    for (let p = lo; p <= hi; p++) {
+      if (!st.has(p + "|" + dst)) { st.set(p + "|" + dst, { state: "est", since: t }); return p; }
+    }
+    return "EADDRNOTAVAIL";
+  }
+  function close(t, port, dst, active) {
+    st.delete(port + "|" + dst);      // TODO: active → TIME_WAIT
+  }
+  function timeWaitCount(t) { return 0; }
+  return { connect, close, timeWaitCount };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function makePorts({ lo, hi, timeWait, twReuse }) {
+  const st = new Map();
+  const key = (p, d) => p + "|" + d;
+  const live = (e, t) => e && (e.state === "est" || t < e.since + timeWait);
+
+  function connect(t, dst) {
+    for (let p = lo; p <= hi; p++) {
+      if (!live(st.get(key(p, dst)), t)) { st.set(key(p, dst), { state: "est", since: t }); return p; }
+    }
+    if (twReuse) {
+      let best = null;
+      for (let p = lo; p <= hi; p++) {
+        const e = st.get(key(p, dst));
+        if (e.state === "tw" && t - e.since >= 1 && (!best || e.since < best.e.since)) best = { p, e };
+      }
+      if (best) { st.set(key(best.p, dst), { state: "est", since: t }); return best.p; }
+    }
+    return "EADDRNOTAVAIL";
+  }
+  function close(t, port, dst, active) {
+    if (active) st.set(key(port, dst), { state: "tw", since: t });
+    else st.delete(key(port, dst));
+  }
+  function timeWaitCount(t) {
+    let n = 0;
+    for (const e of st.values()) if (e.state === "tw" && t < e.since + timeWait) n++;
+    return n;
+  }
+  return { connect, close, timeWaitCount };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-4-2", file: "ports.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { const { makePorts } = load(code, ["makePorts"]); return { mk: o => makePorts(Object.assign({ lo: 1000, hi: 1002, timeWait: 60, twReuse: false }, o)) }; }
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const TESTS = [
+      { name: "Cổng nhỏ nhất, rồi hết", desc: "Dải 1000–1002, ba lần connect tới A → 1000, 1001, 1002; lần thứ tư → EADDRNOTAVAIL.",
+        run(e) { const P = e.mk({}); eq([0, 0, 0, 0].map(() => P.connect(0, "A")), [1000, 1001, 1002, "EADDRNOTAVAIL"], "connect"); } },
+      { name: "Theo từng đích", desc: "Dải 1000–1001: A lấy 1000, 1001; B vẫn lấy được 1000 (bộ bốn khác).",
+        run(e) { const P = e.mk({ hi: 1001 }); eq([P.connect(0, "A"), P.connect(0, "A"), P.connect(0, "B"), P.connect(0, "A")], [1000, 1001, 1000, "EADDRNOTAVAIL"], "connect"); } },
+      { name: "Bên kia đóng trước", desc: "close(active=false) → cổng rảnh ngay, không TIME_WAIT.",
+        run(e) { const P = e.mk({}); const p = P.connect(0, "A"); P.close(1, p, "A", false); eq([P.connect(1, "A"), P.timeWaitCount(1)], [1000, 0], "[connect, timeWaitCount]"); } },
+      { name: "TIME_WAIT 60 giây", desc: "Đóng trước ở t=10 → cổng 1000 bị giữ tới t=70: t=69 lấy 1001, t=70 lấy lại 1000.",
+        run(e) { const P = e.mk({}); P.connect(0, "A"); P.close(10, 1000, "A", true);
+          eq(P.timeWaitCount(69), 1, "timeWaitCount(69)"); eq(P.connect(69, "A"), 1001, "connect(69)"); eq(P.timeWaitCount(70), 0, "timeWaitCount(70)"); eq(P.connect(70, "A"), 1000, "connect(70)"); } },
+      { name: "Cạn vì TIME_WAIT", desc: "Cả 3 cổng dùng rồi đóng trước ở t=0,1,2 → t=30 hết cổng; t=60 lấy lại 1000.",
+        run(e) { const P = e.mk({}); for (let i = 0; i < 3; i++) { const p = P.connect(i, "A"); P.close(i, p, "A", true); }
+          eq([P.timeWaitCount(30), P.connect(30, "A"), P.connect(60, "A")], [3, "EADDRNOTAVAIL", 1000], "[timeWaitCount(30), connect(30), connect(60)]"); } },
+      { name: "tcp_tw_reuse", desc: "twReuse: TW lúc t=5, 3, 8 → t=10 dùng lại mục cũ nhất (vào TW lúc 3); mục mới < 1 s thì không được dùng.",
+        run(e) { const P = e.mk({ twReuse: true }); [1000, 1001, 1002].forEach(p => P.connect(0, "A"));
+          P.close(5, 1000, "A", true); P.close(3, 1001, "A", true); P.close(8, 1002, "A", true);
+          eq(P.connect(10, "A"), 1001, "connect(10)");
+          const Q = e.mk({ twReuse: true, hi: 1000 }); Q.connect(0, "A"); Q.close(5, 1000, "A", true);
+          eq(Q.connect(5.5, "A"), "EADDRNOTAVAIL", "connect(5.5) khi TW mới 0,5 s"); eq(Q.connect(6, "A"), 1000, "connect(6)"); } },
+      { name: "Thông lượng tối đa", desc: "100 cổng, mỗi 0,1 s một request (connect rồi đóng trước). Trong 30 giây chỉ 100 request thành công.",
+        run(e) { const P = e.mk({ lo: 20000, hi: 20099 }); let okN = 0;
+          for (let i = 0; i < 300; i++) { const t = i / 10, p = P.connect(t, "A"); if (p !== "EADDRNOTAVAIL") { okN++; P.close(t, p, "A", true); } }
+          eq(okN, 100, "số request thành công"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

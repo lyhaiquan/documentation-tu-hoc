@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.3 Stack, heap và escape analysis · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="2.3">
+<main>
+<div class="crumb">Phần 2 · Bộ nhớ, CPU và runtime · Bài 3</div>
+<h1>Stack và heap: escape analysis quyết định biến nằm ở đâu</h1>
+<p class="lede">Profile cho thấy 30% CPU dành cho bộ gom rác, trong khi code không có <code>new</code> hay <code>make</code> nào đáng ngờ. Mỗi request lặng lẽ cấp phát 40 object trên heap: một <code>&amp;u</code> trả về, một <code>fmt.Sprintf</code>, một closure. Compiler đã quyết định thay bạn, và bạn có thể hỏi nó quyết định thế nào.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một dịch vụ Go xử lý 20.000 request/giây. CPU 70%, trong đó <code>go tool pprof</code> chỉ ra gần một phần ba nằm trong <code>runtime.mallocgc</code> và <code>runtime.gcBgMarkWorker</code>, tức là cấp phát và gom rác. Profile cấp phát (<code>-alloc_objects</code>) cho thấy mỗi request tạo khoảng 40 object trên heap, từ những dòng trông rất vô hại:</p>
+<pre><span class="kw">func</span> <span class="f">parse</span>(b []<span class="kw">byte</span>) *Req { r := Req{}; json.<span class="f">Unmarshal</span>(b, &amp;r); <span class="kw">return</span> &amp;r }  <span class="c">// trả về địa chỉ</span>
+log.<span class="f">Printf</span>(<span class="s">"user %d"</span>, id)                                        <span class="c">// id bị đưa vào interface</span>
+ids := <span class="f">make</span>([]<span class="kw">int64</span>, <span class="s">0</span>, n)                                      <span class="c">// n không biết lúc biên dịch</span>
+sort.<span class="f">Slice</span>(xs, <span class="kw">func</span>(i, j <span class="kw">int</span>) <span class="kw">bool</span> { <span class="kw">return</span> xs[i] &lt; xs[j] })  <span class="c">// closure giữ xs</span></pre>
+<p>Ở Go (và Java, C#), bạn không chọn biến nằm trên stack hay heap. <b>Compiler chọn</b>, bằng một phép phân tích gọi là <b>escape analysis</b>: nếu nó chứng minh được biến không sống lâu hơn hàm tạo ra nó, biến nằm trên stack, được thu hồi miễn phí khi hàm trả về. Nếu không chứng minh được, biến “thoát” ra heap, và bộ gom rác phải theo dõi và dọn nó về sau.</p>
+<p>Animation dưới đây cho thấy ba số phận khác nhau của một biến cục bộ.</p>
+
+<div id="demo"></div>
+
+<p>Một biến trên stack gần như miễn phí: cấp phát chỉ là dịch con trỏ stack, thu hồi tự động khi hàm return. Một object trên heap tốn ba lần: lúc cấp phát (tìm chỗ trống, có thể chờ khóa), lúc GC phải duyệt qua nó, và lúc GC dọn nó. Với 20.000 request/giây × 40 object, đó là gần một triệu object mỗi giây cho GC xử lý.</p>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: hỏi compiler, rồi sửa đúng chỗ</h2>
+<pre>$ go build -gcflags='-m' ./... 2&gt;&amp;1 | grep -E 'escapes|moved to heap'
+./req.go:12:2: moved to heap: r
+./log.go:30:13: id escapes to heap
+./sort.go:8:20: func literal escapes to heap</pre>
+<p><code>-m</code> in ra quyết định của escape analysis cho từng dòng; <code>-m -m</code> giải thích <em>vì sao</em>. Sau đó, dùng benchmark để đo số lần cấp phát mỗi thao tác (<code>allocs/op</code>), rồi sửa những chỗ nằm trên đường nóng:</p>
+<table>
+<tr><th>Mẫu gây thoát</th><th>Sửa</th></tr>
+<tr><td>Trả về <code>&amp;r</code> của biến cục bộ</td><td>Cho người gọi truyền vào chỗ chứa: <code>func parse(b []byte, r *Req) error</code>. Biến của người gọi có thể nằm trên stack của họ</td></tr>
+<tr><td>Đưa giá trị vào <code>interface{}</code>/<code>any</code> (fmt, log)</td><td>Trên đường nóng, dùng logger có kiểu (<code>slog.Int</code>, <code>zap.Int64</code>) hoặc <code>strconv.AppendInt</code> vào buffer có sẵn</td></tr>
+<tr><td><code>make</code> với kích thước không biết trước</td><td>Kích thước hằng nếu đủ nhỏ, hoặc dùng lại buffer (<code>buf = buf[:0]</code>)</td></tr>
+<tr><td>Closure giữ biến bên ngoài và bị lưu lại hoặc chạy trong goroutine</td><td>Truyền biến làm tham số; tránh tạo closure trong vòng lặp nóng</td></tr>
+<tr><td>Nối chuỗi trong vòng lặp</td><td><code>strings.Builder</code> với <code>Grow</code> trước</td></tr>
+</table>
+<div class="callout"><b>Đừng tối ưu mù.</b> Mỗi lần thoát ra heap chỉ tốn vài chục nano giây. Chỉ đáng sửa trên đường xử lý chạy hàng nghìn lần mỗi giây, và luôn đo lại bằng benchmark trước và sau khi sửa.</div>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Tái sử dụng object: <code>sync.Pool</code></h3>
+<p>Với buffer lớn tạo ra rồi bỏ đi liên tục, ví dụ <code>bytes.Buffer</code> để encode JSON, <code>sync.Pool</code> giữ lại các object đã dùng để lần sau lấy ra dùng tiếp, thay vì cấp phát mới. Lưu ý: pool có thể bị GC xóa bất cứ lúc nào; luôn <code>Reset()</code> trước khi trả về pool; và đừng cất vào pool những buffer khổng lồ, kẻo bộ nhớ không bao giờ giảm.</p>
+<h3>b. Giá trị hay con trỏ?</h3>
+<p>Truyền struct nhỏ (dưới vài trăm byte) <b>theo giá trị</b> thường nhanh hơn truyền con trỏ: sao chép vài chục byte trên stack rẻ hơn rủi ro làm nó thoát ra heap. Con trỏ chỉ đáng dùng khi struct lớn, khi cần sửa nội dung, hoặc khi thật sự cần chia sẻ.</p>
+<h3>c. Gom nhiều object nhỏ thành một</h3>
+<p>Một slice <code>[]Item</code> là một lần cấp phát. Một slice <code>[]*Item</code> với 1.000 phần tử là 1.001 lần, và GC phải đi theo 1.000 con trỏ. Cấu trúc dữ liệu ít con trỏ vừa nhanh hơn khi tạo, vừa nhẹ cho GC (bài 2.4).</p>
+<h3>d. Stack của goroutine tự lớn lên</h3>
+<p>Goroutine bắt đầu với stack chỉ 2 KB. Khi hàm cần nhiều hơn, runtime cấp stack gấp đôi và <b>chép toàn bộ</b> stack cũ sang (cập nhật mọi con trỏ trỏ vào stack). Nhờ vậy Go chạy được hàng triệu goroutine. Đệ quy rất sâu thì tốn thêm vài lần chép. Giới hạn mặc định của một stack là 1 GB trên máy 64-bit.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Stack: con trỏ dịch qua dịch lại</h3>
+<p>Mỗi lần gọi hàm, một <b>khung</b> (frame) được đặt lên stack, chứa biến cục bộ, tham số và địa chỉ trả về. Cấp phát chỉ là trừ thanh ghi con trỏ stack đi một khoảng, đã biết lúc biên dịch. Khi hàm return, cộng lại là xong. Không ai cần biết trong khung có gì.</p>
+<h3>Escape analysis hỏi gì</h3>
+<p>Với mỗi biến bị lấy địa chỉ, compiler dựng một đồ thị “ai trỏ tới ai”, rồi hỏi: con trỏ này có thể tới được một nơi sống lâu hơn hàm hiện tại không?</p>
+<ul>
+<li>Được <b>return</b> ra ngoài.</li>
+<li>Được ghi vào <b>biến toàn cục</b>, hay vào một object đã ở trên heap.</li>
+<li>Được truyền vào hàm mà tham số đó <b>bị rò</b> (“leaking param”): compiler đã phân tích hàm đó từ trước và biết nó giữ lại con trỏ.</li>
+<li>Được đưa vào <b>interface</b> mà compiler không nhìn xuyên qua được, hoặc được dùng bởi một <b>closure</b> sống lâu hơn hàm.</li>
+<li>Kích thước <b>không biết lúc biên dịch</b>, hoặc quá lớn so với giới hạn cho stack (khoảng 64 KB với <code>make</code>/<code>new</code> trong Go).</li>
+</ul>
+<p>Có bất kỳ đường nào như vậy thì biến lên heap. Phép phân tích là <em>bảo thủ</em>: không chứng minh được là an toàn thì coi như thoát. Đôi khi một biến lên heap không vì nó thật sự cần, mà vì compiler không nhìn đủ xa, ví dụ qua lời gọi hàm không được inline.</p>
+<h3>Java và C# cũng làm vậy</h3>
+<p>JIT C2 của HotSpot làm escape analysis lúc chạy, và có thể thay một object không thoát bằng các biến rời trong thanh ghi (<em>scalar replacement</em>). Vì đó là tối ưu của JIT, nó chỉ xảy ra sau warm-up (bài 1.8). C# có <code>struct</code> và <code>Span&lt;T&gt;</code> để lập trình viên tự giữ dữ liệu trên stack.</p>
+
+<h2><span class="no">⑤</span>Lab: tự viết escape analysis</h2>
+<p>Bạn sẽ viết <code>analyze(funcs)</code> cho một ngôn ngữ đồ chơi. Mỗi hàm là một danh sách câu lệnh đơn giản. Kết quả là danh sách biến phải nằm trên heap và tham số nào bị rò, đúng loại thông tin <code>go build -gcflags=-m</code> in ra.</p>
+<table class="api">
+<tr><th>Câu lệnh</th><th>Nghĩa</th></tr>
+<tr><td><code>{ addr: "x", to: "p" }</code></td><td><code>p = &amp;x</code>: p trỏ tới x</td></tr>
+<tr><td><code>{ copy: "p", to: "q" }</code></td><td><code>q = p</code>: q trỏ tới cùng chỗ với p</td></tr>
+<tr><td><code>{ ret: "p" }</code></td><td>return p</td></tr>
+<tr><td><code>{ global: "p" }</code></td><td>ghi p vào biến toàn cục</td></tr>
+<tr><td><code>{ iface: "p" }</code></td><td>đưa p vào interface (fmt, log…)</td></tr>
+<tr><td><code>{ call: "f", args: ["p", …] }</code></td><td>gọi f; nếu tham số thứ i của f bị rò thì <code>args[i]</code> thoát</td></tr>
+</table>
+<p>Mỗi hàm: <code>{ name, params: ["p", …], vars: [{ name: "x", size: 32 }], body: [...] }</code>. <code>size</code> là số byte, hoặc <code>null</code> nếu không biết lúc biên dịch. Các hàm được cho theo thứ tự <em>hàm được gọi đứng trước</em>.</p>
+<p>Trả về <code>{ tênHàm: { heap: ["x", …] (sắp xếp), leaks: ["p", …] (sắp xếp) } }</code>.</p>
+<p><b>Yêu cầu:</b></p>
+<ol>
+<li><b>TODO 1:</b> tập con trỏ thoát, khởi đầu từ <code>ret</code>, <code>global</code>, <code>iface</code>, và đối số truyền vào tham số bị rò của hàm được gọi.</li>
+<li><b>TODO 2:</b> lan truyền đến khi không đổi: <code>q = p</code> mà q thoát thì p cũng thoát.</li>
+<li><b>TODO 3:</b> biến x lên heap nếu có <code>p = &amp;x</code> với p thoát, hoặc <code>size</code> là <code>null</code> hay lớn hơn 65536. Tham số bị rò là tham số nằm trong tập thoát.</li>
+</ol>
+
+<div id="ide"></div>
+
+<details class="hint"><summary>Gợi ý 1: vòng lặp điểm bất động</summary>
+<p><code>let changed = true; while (changed) { changed = false; for (const s of body) if (s.copy &amp;&amp; esc.has(s.to) &amp;&amp; !esc.has(s.copy)) { esc.add(s.copy); changed = true; } }</code></p></details>
+<details class="hint"><summary>Gợi ý 2: hàm được gọi</summary>
+<p>Giữ <code>summary[tên] = Set các chỉ số tham số bị rò</code>. Hàm được gọi đứng trước nên lúc xét người gọi, summary của nó đã có. Hàm không có trong danh sách (thư viện ngoài) thì coi như mọi tham số đều rò, vì phân tích phải bảo thủ.</p></details>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy <code>go build -gcflags='-m -m'</code> trên file mục ⑥, đọc giải thích của từng dòng “moved to heap”.</li>
+<li><code>go test -bench . -benchmem</code>: so <code>allocs/op</code> của <code>ParseHeap</code> và <code>ParseInto</code>.</li>
+<li>Thêm <code>//go:noinline</code> vào một hàm nhỏ, xem một biến trước đó ở stack có bị đẩy lên heap không (vì compiler không còn nhìn xuyên qua lời gọi).</li>
+<li><code>go test -bench . -memprofile mem.out</code> rồi <code>go tool pprof -alloc_objects mem.out</code> và gõ <code>top</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">escape_test.go · cùng việc, hai cách cấp phát</div>
+<pre><span class="kw">type</span> Req <span class="kw">struct</span>{ ID <span class="kw">int64</span>; Name <span class="kw">string</span>; Tags [<span class="s">4</span>]<span class="kw">string</span> }
+
+<span class="c">//go:noinline</span>
+<span class="kw">func</span> <span class="f">parseHeap</span>(id <span class="kw">int64</span>) *Req { r := Req{ID: id}; <span class="kw">return</span> &amp;r }   <span class="c">// moved to heap: r</span>
+
+<span class="c">//go:noinline</span>
+<span class="kw">func</span> <span class="f">parseInto</span>(id <span class="kw">int64</span>, r *Req) { r.ID = id }              <span class="c">// r does not escape</span>
+
+<span class="kw">func</span> <span class="f">BenchmarkParseHeap</span>(b *testing.B) {
+    b.<span class="f">ReportAllocs</span>()
+    <span class="kw">for</span> i := <span class="s">0</span>; i &lt; b.N; i++ { _ = <span class="f">parseHeap</span>(<span class="kw">int64</span>(i)) }       <span class="c">// ~1 allocs/op</span>
+}
+<span class="kw">func</span> <span class="f">BenchmarkParseInto</span>(b *testing.B) {
+    b.<span class="f">ReportAllocs</span>()
+    <span class="kw">for</span> i := <span class="s">0</span>; i &lt; b.N; i++ { <span class="kw">var</span> r Req; <span class="f">parseInto</span>(<span class="kw">int64</span>(i), &amp;r) } <span class="c">// 0 allocs/op</span>
+}</pre>
+<div class="file">pool.go · tái sử dụng buffer trên đường nóng</div>
+<pre><span class="kw">var</span> bufPool = sync.Pool{New: <span class="kw">func</span>() any { <span class="kw">return</span> <span class="f">new</span>(bytes.Buffer) }}
+
+<span class="kw">func</span> <span class="f">writeJSON</span>(w io.Writer, v any) <span class="kw">error</span> {
+    buf := bufPool.<span class="f">Get</span>().(*bytes.Buffer)
+    buf.<span class="f">Reset</span>()
+    <span class="kw">defer func</span>() {
+        <span class="kw">if</span> buf.<span class="f">Cap</span>() &lt;= <span class="s">64</span>&lt;&lt;<span class="s">10</span> { bufPool.<span class="f">Put</span>(buf) }            <span class="c">// đừng giữ buffer khổng lồ</span>
+    }()
+    <span class="kw">if</span> err := json.<span class="f">NewEncoder</span>(buf).<span class="f">Encode</span>(v); err != <span class="kw">nil</span> { <span class="kw">return</span> err }
+    _, err := w.<span class="f">Write</span>(buf.<span class="f">Bytes</span>())
+    <span class="kw">return</span> err
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Learning Go 2nd Ed (Jon Bodner).pdf" data-page="154" data-vi="Learning Go 2nd Ed (Jon Bodner).vi.mono.pdf">Learning Go 2nd Ed · Pointer Passing Performance, Reducing the Garbage Collector’s Workload</a><span class="why">Stack và heap trong Go, khi nào nên dùng giá trị thay cho con trỏ.</span></li>
+<li><a class="book" data-file="CSAPP_2016.pdf" data-page="266" data-vi="CSAPP_2016.vi.mono.pdf">CSAPP · 3.7 Procedures</a><span class="why">Khung stack ở mức mã máy: con trỏ stack, địa chỉ trả về, biến cục bộ.</span></li>
+<li><a class="book" data-file="CSAPP_2016.pdf" data-page="864" data-vi="CSAPP_2016.vi.mono.pdf">CSAPP · 9.9 Dynamic Memory Allocation</a><span class="why">Bộ cấp phát heap làm gì bên dưới <code>malloc</code>: danh sách khối trống, phân mảnh.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: ba số phận của một biến cục bộ ---------- */
+const CODE = { x: 16, w: 300 }, ST = { x: 340, w: 224 }, HP = { x: 624, w: 260 };
+const T = (t, c) => [t, c];
+const frameY = k => 300 - k * 66, FH = 56;        // stack mọc lên trên
+function draw(g, S) {
+  g.text(CODE.x + CODE.w / 2, 26, "Code", { anchor: "middle", size: 16, weight: 700 });
+  g.text(ST.x + ST.w / 2, 26, "Stack (của goroutine)", { anchor: "middle", size: 16, weight: 700 });
+  g.text(HP.x + HP.w / 2, 26, "Heap (GC quản lý)", { anchor: "middle", size: 16, weight: 700 });
+  (S.code || []).forEach((t, i) => g.box(CODE.x, 44 + i * 52, CODE.w, 44, { title: t, mono: true, ts: 13.5, state: (S.cst || {})[i], key: "c" + i + t }));
+  (S.frames || []).forEach(([t, s, st], k) => g.box(ST.x, frameY(k), ST.w, FH, { title: t, sub: s, state: st, key: "f" + k + t }));
+  g.box(HP.x, 44, HP.w, 312, { fill: "none" });
+  (S.heap || []).forEach(([t, s, st], k) => g.box(HP.x + 14, 58 + k * 66, HP.w - 28, FH, { title: t, sub: s, state: st, key: "h" + k + t }));
+  for (const [from, to, lab, o] of S.ar || []) g.arrow(from, to, lab, o || {});
+}
+TC.stepper({
+  el: "#demo", vb: [900, 372], aria: "Biến nằm trên stack hay thoát ra heap",
+  legend: [["ent", "khung / object"], ["ok", "thu hồi miễn phí"], ["warn", "thoát ra heap"], ["fail", "GC phải dọn"]],
+  term: true,
+  modes: [
+    { name: "Ở lại stack", sub: "không thoát", steps: [
+      { code: ["func area(w, h int)", "  r := Rect{w, h}", "  return r.W * r.H", "}"], cst: { 0: "hl" }, frames: [["main()", "biến của main"]],
+        n: "main gọi area. Trước khi gọi, stack chỉ có khung của main." },
+      { code: ["func area(w, h int)", "  r := Rect{w, h}", "  return r.W * r.H", "}"], cst: { 1: "hl" }, frames: [["main()", "biến của main"], ["area()", "w, h, r = {3, 4}", "hl"]],
+        term: [T("./area.go:2:2: r does not escape", "ok")],
+        n: "Gọi area: một khung mới được đặt lên stack, bằng cách trừ con trỏ stack đi một khoảng đã biết từ lúc biên dịch. r nằm luôn trong khung đó. Compiler thấy r không đi đâu ra ngoài hàm, nên báo “does not escape”." },
+      { code: ["func area(w, h int)", "  r := Rect{w, h}", "  return r.W * r.H", "}"], cst: { 2: "ok" }, frames: [["main()", "nhận 12"], ["area()", "đã gỡ", "ghost"]],
+        n: "area trả về 12, một giá trị được chép ra, không phải địa chỉ. Khung của area bị gỡ chỉ bằng một phép cộng con trỏ stack. r biến mất mà không tốn gì, và GC không bao giờ biết nó tồn tại." },
+    ] },
+    { name: "Trả về địa chỉ", sub: "moved to heap", steps: [
+      { code: ["func parse() *Req {", "  r := Req{}", "  return &r", "}"], cst: { 2: "warn" }, frames: [["main()", "p := parse()"]],
+        term: [T("$ go build -gcflags=-m"), T("./req.go:2:2: moved to heap: r", "err")],
+        n: "parse trả về &r, địa chỉ của biến cục bộ. Nếu r nằm trên stack, khi parse return khung bị gỡ, và con trỏ đó sẽ trỏ vào vùng nhớ đã bị dùng lại. Compiler phát hiện điều này lúc biên dịch." },
+      { code: ["func parse() *Req {", "  r := Req{}", "  return &r", "}"], cst: { 1: "warn" }, frames: [["main()", "p := parse()"], ["parse()", "chỉ giữ con trỏ", "hl"]],
+        heap: [["Req (r)", "48 byte, mới cấp", "warn"]], ar: [[[ST.x + ST.w, frameY(1) + 28], [HP.x, 86], "trỏ"]],
+        n: "Nên r được đặt thẳng trên heap ngay khi tạo (runtime.newobject). Khung của parse chỉ giữ con trỏ tới nó. Cấp phát này tốn hàng chục ns: phải tìm ô trống của đúng cỡ, và ghi nhận cho GC." },
+      { code: ["func parse() *Req {", "  r := Req{}", "  return &r", "}"], frames: [["main()", "p trỏ tới Req", "hl"], ["parse()", "đã gỡ", "ghost"]],
+        heap: [["Req (r)", "còn sống (p trỏ)", "warn"]], ar: [[[ST.x + ST.w, frameY(0) + 28], [HP.x, 86], "trỏ"]],
+        n: "parse return, khung bị gỡ, nhưng Req vẫn sống trên heap vì main còn giữ p. Đây đúng là lý do nó phải ở heap." },
+      { code: ["// main dùng xong p", "p = nil", "", "// … GC chạy"], frames: [["main()", "không còn trỏ tới"]],
+        heap: [["Req (r)", "rác, chờ GC dọn", "bad"]], term: [T("mỗi request 40 object × 20.000 req/s ≈ 800.000 object/s cho GC", "err")],
+        n: "Khi không còn ai trỏ tới, Req thành rác. Nhưng nó không tự biến mất: phải chờ GC đánh dấu và quét (bài 2.4). Nhân lên với 40 object mỗi request và 20.000 request mỗi giây là gánh nặng thật." },
+    ] },
+    { name: "Thoát ngầm", sub: "interface, closure, make", steps: [
+      { code: ["log.Printf(\"%d\", id)", "", "", ""], cst: { 0: "warn" }, frames: [["handle()", "id int64"]], heap: [["any(id)", "8 byte (interface)", "warn"]],
+        term: [T("./log.go:30:13: id escapes to heap", "err")],
+        n: "Printf nhận ...any. Đưa id vào interface cần một chỗ chứa giá trị, và vì compiler không chắc Printf có giữ lại hay không, chỗ chứa đó lên heap. Một dòng log trên đường nóng là một lần cấp phát." },
+      { code: ["log.Printf(\"%d\", id)", "go func() { use(x) }()", "", ""], cst: { 1: "warn" }, frames: [["handle()", "id, x"]],
+        heap: [["any(id)", "8 byte", "warn"], ["x (closure giữ)", "goroutine giữ", "warn"]],
+        term: [T("./h.go:31:5: moved to heap: x", "err")],
+        n: "Một goroutine dùng x có thể chạy lâu hơn handle. Vì vậy x không thể nằm trong khung của handle, phải lên heap để cả hai cùng thấy." },
+      { code: ["log.Printf(\"%d\", id)", "go func() { use(x) }()", "buf := make([]byte, n)", "big := [1 << 20]byte{}"], cst: { 2: "warn", 3: "warn" }, frames: [["handle()", "giữ header slice"]],
+        heap: [["any(id)", "8 byte", "warn"], ["x (closure giữ)", "", "warn"], ["buf: n byte", "n chưa biết", "warn"], ["big: 1 MB", "quá lớn cho stack", "warn"]],
+        term: [T("./h.go:32:13: make([]byte, n) escapes to heap", "err"), T("./h.go:33:2: moved to heap: big", "err")],
+        n: "make với n chưa biết lúc biên dịch, hay một mảng 1 MB, cũng lên heap: khung stack phải có kích thước biết trước và đủ nhỏ. Cách nhanh nhất để biết là hỏi compiler bằng -gcflags=-m, rồi chỉ sửa trên đường nóng." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: escape analysis đồ chơi ---------- */
+const LAB_START = `// funcs: [{ name, params, vars: [{name, size}], body: [...] }] (hàm được gọi đứng trước)
+function analyze(funcs) {
+  const summary = {};       // tên hàm → Set chỉ số tham số bị rò
+  const out = {};
+  for (const f of funcs) {
+    const esc = new Set();  // các con trỏ "thoát"
+
+    // TODO 1: khởi đầu: ret, global, iface, và đối số của tham số bị rò ở hàm được gọi
+    //         (hàm không có trong summary → coi mọi tham số đều rò)
+
+    // TODO 2: lan truyền: { copy: p, to: q } mà q ∈ esc → thêm p; lặp tới khi không đổi
+
+    // TODO 3: heap = biến x có { addr: x, to: p } với p ∈ esc, hoặc size null hay > 65536
+    //         leaks = tham số nằm trong esc
+    const heap = [], leaks = [];
+
+    summary[f.name] = new Set(f.params.map((p, i) => leaks.includes(p) ? i : -1).filter(i => i >= 0));
+    out[f.name] = { heap: heap.sort(), leaks: leaks.sort() };
+  }
+  return out;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function analyze(funcs) {
+  const summary = {};
+  const out = {};
+  for (const f of funcs) {
+    const esc = new Set();
+    for (const s of f.body) {
+      if (s.ret) esc.add(s.ret);
+      if (s.global) esc.add(s.global);
+      if (s.iface) esc.add(s.iface);
+      if (s.call) {
+        const leaky = summary[s.call];
+        s.args.forEach((a, i) => { if (!leaky || leaky.has(i)) esc.add(a); });   // không biết → bảo thủ
+      }
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const s of f.body)
+        if (s.copy && esc.has(s.to) && !esc.has(s.copy)) { esc.add(s.copy); changed = true; }
+    }
+    const heap = new Set();
+    for (const s of f.body) if (s.addr && esc.has(s.to)) heap.add(s.addr);
+    for (const v of f.vars || []) if (v.size === null || v.size > 65536) heap.add(v.name);
+    const leaks = f.params.filter(p => esc.has(p));
+
+    summary[f.name] = new Set(f.params.map((p, i) => leaks.includes(p) ? i : -1).filter(i => i >= 0));
+    out[f.name] = { heap: [...heap].sort(), leaks: leaks.sort() };
+  }
+  return out;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-2-3", file: "escape-mini.js", ntests: 6, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { const { analyze } = load(code, ["analyze"]); return { run: f => (last = analyze(f)) }; }
+    const V = (name, size = 32) => ({ name, size });
+    const want = (r, fn, heap, leaks) => {
+      ok(r && r[fn], "Không có kết quả cho hàm " + fn + ": " + JSON.stringify(r));
+      ok(JSON.stringify(r[fn].heap) === JSON.stringify(heap), fn + ".heap: mong đợi " + JSON.stringify(heap) + ", nhận được " + JSON.stringify(r[fn].heap));
+      if (leaks) ok(JSON.stringify(r[fn].leaks) === JSON.stringify(leaks), fn + ".leaks: mong đợi " + JSON.stringify(leaks) + ", nhận được " + JSON.stringify(r[fn].leaks));
+    };
+    const TESTS = [
+      { name: "Dùng con trỏ trong hàm: ở lại stack", desc: "p = &r rồi chỉ dùng p trong hàm → r không thoát.",
+        run(e) { want(e.run([{ name: "area", params: [], vars: [V("r")], body: [{ addr: "r", to: "p" }] }]), "area", [], []); } },
+      { name: "return &r", desc: "Trả về địa chỉ biến cục bộ → moved to heap: r.",
+        run(e) { want(e.run([{ name: "parse", params: [], vars: [V("r")], body: [{ addr: "r", to: "p" }, { ret: "p" }] }]), "parse", ["r"], []); } },
+      { name: "Chuỗi sao chép con trỏ", desc: "p = &a; q = p; t = q; ghi t vào biến toàn cục → a thoát; b chỉ dùng cục bộ.",
+        run(e) { want(e.run([{ name: "keep", params: [], vars: [V("a"), V("b")],
+          body: [{ addr: "a", to: "p" }, { copy: "p", to: "q" }, { copy: "q", to: "t" }, { global: "t" }, { addr: "b", to: "u" }] }]), "keep", ["a"], []); } },
+      { name: "Tham số bị rò qua lời gọi", desc: "store(p) ghi p vào biến toàn cục → p rò; gọi store(&x) làm x thoát, gọi peek(&y) thì không.",
+        run(e) { const r = e.run([
+          { name: "store", params: ["p"], vars: [], body: [{ global: "p" }] },
+          { name: "peek", params: ["p"], vars: [], body: [{ copy: "p", to: "tmp" }] },
+          { name: "handle", params: [], vars: [V("x"), V("y")], body: [{ addr: "x", to: "px" }, { call: "store", args: ["px"] }, { addr: "y", to: "py" }, { call: "peek", args: ["py"] }] }]);
+          want(r, "store", [], ["p"]); want(r, "peek", [], []); want(r, "handle", ["x"], []); } },
+      { name: "interface và hàm thư viện lạ", desc: "Đưa &a vào interface (log) → a thoát; gọi hàm không có trong danh sách → coi như rò → b thoát.",
+        run(e) { want(e.run([{ name: "h", params: [], vars: [V("a"), V("b")],
+          body: [{ addr: "a", to: "pa" }, { iface: "pa" }, { addr: "b", to: "pb" }, { call: "external.Do", args: ["pb"] }] }]), "h", ["a", "b"], []); } },
+      { name: "Kích thước: chưa biết hoặc quá lớn", desc: "make([]byte, n) (size null) và mảng 1 MB lên heap dù không thoát; mảng 4 KB ở lại stack.",
+        run(e) { want(e.run([{ name: "buf", params: [], vars: [V("dyn", null), V("big", 1 << 20), V("small", 4096)], body: [] }]), "buf", ["big", "dyn"], []); } },
+    ];
+    function metaOf() { return last ? "kết quả: " + JSON.stringify(last) : ""; }
+  },
+});
+</script>
+</body>
+</html>
