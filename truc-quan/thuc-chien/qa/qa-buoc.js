@@ -40,5 +40,7 @@ window.qaBuoc = async function (svgSel = "#stage", wait = 650) {
       if (found.length) issues.push({ mode: m, step: s + 1, found: [...new Set(found)] });
     }
   }
+  const tran = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+  if (tran > 1) issues.push("TRANG rộng hơn khung " + tran + "px (R4)");
   return { w: innerWidth, minpx: +minpx.toFixed(1), issues };
 };

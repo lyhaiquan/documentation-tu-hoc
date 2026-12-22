@@ -268,57 +268,57 @@ window.KHOA = [
     "id": "5.1",
     "title": "REST, gRPC, GraphQL: chọn theo tiêu chí gì",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-1-rest-grpc-graphql.html",
+    "lab": true
    },
    {
     "id": "5.2",
     "title": "JSON và Protobuf: đóng gói và giải mã tốn bao nhiêu CPU",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-2-json-protobuf.html",
+    "lab": true
    },
    {
     "id": "5.3",
     "title": "Lỗi N+1 qua mạng và kỹ thuật batching theo danh sách ID",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-3-n-cong-1-batching.html",
+    "lab": true
    },
    {
     "id": "5.4",
     "title": "Phân trang theo offset và theo cursor: vì sao trang 10.000 rất chậm",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-4-phan-trang-cursor.html",
+    "lab": true
    },
    {
     "id": "5.5",
     "title": "Idempotency key: bấm \"Thanh toán\" hai lần mà chỉ trừ tiền một lần",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-5-idempotency-key.html",
+    "lab": true
    },
    {
     "id": "5.6",
     "title": "Polling, long polling, SSE, WebSocket: đẩy dữ liệu xuống client",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-6-polling-sse-websocket.html",
+    "lab": true
    },
    {
     "id": "5.7",
     "title": "Phiên bản API: thay đổi mà không làm vỡ client cũ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-7-phien-ban-api.html",
+    "lab": true
    },
    {
     "id": "5.8",
     "title": "Timeout lan truyền: deadline đi qua chuỗi nhiều dịch vụ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-8-deadline-lan-truyen.html",
+    "lab": true
    }
   ]
  },
