@@ -331,8 +331,8 @@ window.KHOA = [
     "id": "6.1",
     "title": "Index B-tree: vì sao có index mà truy vấn vẫn quét cả bảng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-1-index-btree.html",
+    "lab": true
    },
    {
     "id": "6.2",

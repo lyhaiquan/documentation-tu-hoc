@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.1 Index B-tree · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="6.1">
+<main>
+<div class="crumb">Phần 6 · Database bên trong · Bài 1</div>
+<h1>Index B-tree: vì sao có index mà truy vấn vẫn quét cả bảng</h1>
+<p class="lede">Bảng <code>orders</code> có 5 triệu dòng và một index trên <code>created_at</code>. Câu <code>WHERE created_at::date = '2026-03-14'</code> vẫn chạy 610 ms, và <code>EXPLAIN</code> ghi <code>Seq Scan</code>. Index nằm đó, nhưng planner không có đường nào để dùng nó.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Bảng đơn hàng của một cửa hàng online, đã có đủ ba index mà ai cũng nghĩ tới:</p>
+<div class="file">tao-bang.sql</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> orders (
+  id          bigserial <span class="kw">PRIMARY</span> <span class="kw">KEY</span>,
+  customer_id int           <span class="kw">NOT</span> <span class="kw">NULL</span>,   <span class="c">-- 200.000 khách</span>
+  status      text          <span class="kw">NOT</span> <span class="kw">NULL</span>,   <span class="c">-- paid 62%, pending 37,6%, failed 0,4%</span>
+  created_at  timestamp     <span class="kw">NOT</span> <span class="kw">NULL</span>,   <span class="c">-- rải đều trong năm 2026</span>
+  total       numeric(<span class="s">12</span>,<span class="s">2</span>) <span class="kw">NOT</span> <span class="kw">NULL</span>
+);
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_customer_idx <span class="kw">ON</span> orders (customer_id);
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_status_idx   <span class="kw">ON</span> orders (status);
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_created_idx  <span class="kw">ON</span> orders (created_at);</pre>
+<p>5 triệu dòng, mỗi dòng cỡ 100 byte, vậy bảng chiếm khoảng 61.000 trang 8 KB (cỡ 500 MB). Cần lấy đơn của một ngày. Câu đầu tiên ai cũng viết:</p>
+<pre>EXPLAIN ANALYZE SELECT * FROM orders WHERE created_at::date = '2026-03-14';
+
+Seq Scan on orders  (actual time=2.1..598.4 rows=13700)
+  Filter: ((created_at)::date = '2026-03-14'::date)
+  Rows Removed by Filter: 4986300
+Execution Time: 610 ms                    <b>← đọc 61.000 trang để lấy 13.700 dòng</b></pre>
+<p>Đổi sang một khoảng thời gian, cùng kết quả, cùng index:</p>
+<pre>EXPLAIN ANALYZE SELECT * FROM orders
+ WHERE created_at &gt;= '2026-03-14' AND created_at &lt; '2026-03-15';
+
+Index Scan using orders_created_idx on orders  (actual rows=13700)
+  Index Cond: ((created_at &gt;= ...) AND (created_at &lt; ...))
+Execution Time: 9 ms                      <b>← nhanh gấp hơn 60 lần</b></pre>
+<p>Số liệu trên là con số điển hình trên một máy có SSD và dữ liệu đã nằm trong bộ nhớ. Máy bạn sẽ ra số khác, nhưng tỉ lệ thì tương tự. Index không hỏng. Chỉ là câu hỏi đã được viết theo cách mà cây index không trả lời được. Có năm thủ phạm hay gặp:</p>
+<ul>
+<li>Cột bị bọc trong hàm hoặc ép kiểu: <code>created_at::date</code>, <code>lower(email)</code>, <code>extract(year FROM created_at)</code>.</li>
+<li>Tìm theo đuôi hoặc giữa chuỗi: <code>LIKE '%abc'</code>.</li>
+<li>Index ghép đúng cột nhưng sai thứ tự: có <code>(customer_id, created_at)</code> mà lọc riêng theo <code>created_at</code>.</li>
+<li>Lấy quá nhiều dòng: <code>status = 'paid'</code> khớp 62% bảng. Lần này planner quét cả bảng là <b>đúng</b>.</li>
+<li>Thống kê cũ: vừa nạp hàng triệu dòng mà chưa chạy <code>ANALYZE</code>, planner ước lượng sai và chọn sai (chi tiết ở bài 6.2).</li>
+</ul>
+<p>Bốn chế độ trong animation đi qua bốn thủ phạm đầu. Ở mỗi chế độ, nhìn xem <b>đường đi xuống cây</b> có tồn tại hay không.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: viết câu hỏi cho index dùng được</h2>
+<p>Quy tắc gốc: index B-tree trả lời được câu hỏi dạng <b>“cột đã index, so với một giá trị”</b> (<code>=</code>, <code>&lt;</code>, <code>&gt;</code>, <code>BETWEEN</code>, <code>IN</code>, <code>LIKE 'abc%'</code>). Cột phải đứng trần trụi ở một vế. Cứ bọc nó vào biểu thức, planner mất khả năng nhìn ra vị trí trong cây. Phần lớn ca “có index mà vẫn quét bảng” chữa được ngay bằng cách đưa biểu thức sang <b>phía hằng số</b>:</p>
+<table>
+<tr><th>Viết thế này (không dùng được index)</th><th>Viết thế này</th><th>Vì sao</th></tr>
+<tr><td><code>created_at::date = '2026-03-14'</code></td><td><code>created_at &gt;= '2026-03-14' AND created_at &lt; '2026-03-15'</code></td><td>Khóa trong cây là <code>created_at</code>, không phải ngày của nó. Khoảng nửa mở còn đúng với mọi độ chính xác của thời gian.</td></tr>
+<tr><td><code>extract(year FROM created_at) = 2026</code></td><td><code>created_at &gt;= '2026-01-01' AND created_at &lt; '2027-01-01'</code></td><td>Như trên.</td></tr>
+<tr><td><code>customer_id::text = '48213'</code></td><td><code>customer_id = 48213</code></td><td>Ép kiểu cột bằng ép kiểu hằng số.</td></tr>
+<tr><td><code>total + 0 = 100</code>, <code>id - 1 = $1</code></td><td><code>total = 100</code>, <code>id = $1 + 1</code></td><td>Chuyển phép tính sang vế bên kia.</td></tr>
+<tr><td><code>name LIKE '%an'</code></td><td><code>name LIKE 'An%'</code> nếu nghiệp vụ cho phép</td><td>B-tree chỉ đi xuống được khi biết phần <b>đầu</b> của khóa. Và <code>LIKE 'An%'</code> chỉ dùng được B-tree khi cơ sở dữ liệu dùng collation <code>C</code>, hoặc index tạo bằng <code>text_pattern_ops</code> (<code>CREATE INDEX ON t (name text_pattern_ops)</code>). Image <code>postgres:16</code> mặc định dùng <code>en_US.utf8</code>, nên index thường không dùng được.</td></tr>
+</table>
+<div class="callout">Một biến thể khó thấy: so sánh cột <code>bigint</code> với tham số kiểu <code>numeric</code> (một số driver gửi <code>BigDecimal</code> kiểu này). Postgres ép <b>cột</b> sang <code>numeric</code> thay vì ép tham số, và index trên cột <code>bigint</code> hết dùng được. Gặp thì ép tham số về đúng kiểu cột ở phía ứng dụng.</div>
+<h3>Index ghép: so bằng đứng trước, khoảng đứng sau</h3>
+<p>Index <code>(customer_id, created_at)</code> sắp theo <code>customer_id</code> trước, rồi trong cùng một khách mới sắp theo <code>created_at</code>, giống danh bạ xếp theo họ rồi tới tên. Nó phục vụ được <code>customer_id = ?</code> và <code>customer_id = ? AND created_at &gt;= ?</code>. Nó <b>không</b> phục vụ <code>created_at &gt;= ?</code> một mình, vì ngày 21/12 của khách này nằm cách xa ngày 21/12 của khách kia. Thứ tự cột là quyết định thiết kế, không phải chi tiết: cột nào hầu như luôn được lọc bằng <code>=</code> thì đứng đầu, cột lọc theo khoảng đứng sau. Muốn lọc riêng <code>created_at</code> thì cần index riêng.</p>
+<h3>Cho planner số liệu đúng</h3>
+<p>Sau khi nạp hoặc xóa một lượng lớn dòng, chạy <code>ANALYZE orders;</code> để cập nhật thống kê (autovacuum cũng làm việc này nhưng có thể chưa kịp). Planner dựa vào thống kê để ước số dòng khớp, và số dòng khớp quyết định có dùng index hay không (xem mục ④).</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>Index trên biểu thức</h3>
+<p>Nếu thực sự phải lọc theo một biểu thức và không viết lại được, hãy index <b>chính biểu thức đó</b>:</p>
+<pre><span class="kw">CREATE</span> <span class="kw">INDEX</span> users_email_lower_idx <span class="kw">ON</span> users (lower(email));
+<span class="c">-- câu hỏi phải dùng đúng biểu thức: WHERE lower(email) = 'an@x.vn'</span></pre>
+<p>Biểu thức trong index phải là hàm <code>IMMUTABLE</code>. Vì vậy <code>created_at::date</code> chỉ index được khi <code>created_at</code> là <code>timestamp</code> thường. Với <code>timestamptz</code>, kết quả ép sang <code>date</code> phụ thuộc múi giờ của phiên, nên Postgres từ chối. Với <code>timestamptz</code>, cách khuyên dùng vẫn là viết khoảng nửa mở. Phương án khác là index biểu thức có chỉ định múi giờ, ví dụ <code>((created_at AT TIME ZONE 'UTC')::date)</code>, hợp lệ vì biểu thức đó là <code>IMMUTABLE</code>. Nhược điểm: câu hỏi phải viết đúng nguyên văn biểu thức ấy, sai một chữ là mất index.</p>
+<h3>Index một phần (partial index)</h3>
+<p>Phần lớn truy vấn nóng chỉ quan tâm một nhóm nhỏ dòng. Index chỉ chứa nhóm đó thì nhỏ hơn rất nhiều:</p>
+<pre><span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_failed_idx <span class="kw">ON</span> orders (created_at) <span class="kw">WHERE</span> status = <span class="s">'failed'</span>;</pre>
+<p>Chỉ 0,4% dòng là <code>failed</code>, nên index này nhỏ hơn index đầy đủ khoảng 250 lần, và INSERT của đơn <code>paid</code> không phải sửa nó. Câu hỏi phải chứa điều kiện <code>status = 'failed'</code> thì planner mới chứng minh được là dùng index này an toàn.</p>
+<h3>Index phủ và index-only scan</h3>
+<p>Mỗi mục trong lá chỉ có khóa và TID, nên mỗi dòng kết quả vẫn phải nhảy vào bảng. Thêm cột cần lấy vào index bằng <code>INCLUDE</code> thì có thể bỏ hẳn bước đó:</p>
+<pre><span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_customer_cover <span class="kw">ON</span> orders (customer_id) INCLUDE (total);
+<span class="c">-- SELECT sum(total) FROM orders WHERE customer_id = 48213  →  Index Only Scan</span></pre>
+<p>Điều kiện đi kèm: trang heap phải được đánh dấu “toàn bộ nhìn thấy được” (all-visible) trong visibility map, nếu không Postgres vẫn phải vào heap để kiểm tra dòng có còn sống với giao dịch này không. Bảng ghi nhiều mà chưa được VACUUM sẽ có <code>Heap Fetches</code> cao và mất lợi thế (bài 6.4).</p>
+<h3>Khi cần tìm giữa chuỗi</h3>
+<p><code>LIKE '%an%'</code> hay tìm theo từ khóa cần cấu trúc khác: extension <code>pg_trgm</code> với index GIN (hoặc GiST) chia chuỗi thành các nhóm ba ký tự. Chi phí: index to hơn nhiều và chậm khi ghi. Chỉ dùng khi thật sự có truy vấn kiểu đó.</p>
+<h3>Cái giá của index</h3>
+<p>Mỗi <code>INSERT</code> phải thêm một mục vào <b>mọi</b> index của bảng. <code>UPDATE</code> một cột có index (hoặc khi không còn chỗ trống trong trang để làm HOT update) cũng phải sửa index. Index không dùng tới vẫn tốn ổ đĩa, bộ nhớ đệm và thời gian ghi. Tìm chúng bằng:</p>
+<pre><span class="kw">SELECT</span> relname, indexrelname, idx_scan, pg_size_pretty(pg_relation_size(indexrelid)) <span class="kw">AS</span> size
+<span class="kw">FROM</span> pg_stat_user_indexes <span class="kw">WHERE</span> idx_scan = <span class="s">0</span> <span class="kw">ORDER</span> <span class="kw">BY</span> pg_relation_size(indexrelid) <span class="kw">DESC</span>;</pre>
+<p>Đọc kết quả có điều kiện: <code>idx_scan</code> chỉ đếm từ lần reset thống kê gần nhất, và index phục vụ ràng buộc <code>UNIQUE</code> hay khóa ngoại vẫn có việc dù không bao giờ được quét.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Cây trong các trang 8 KB</h3>
+<p>B-tree của Postgres là một cây các trang 8 KB. Trang gốc ở trên cùng, các trang trong ở giữa, các trang lá ở dưới cùng. Trong trang trong, mỗi mục là một khóa ngăn cách cùng con trỏ tới trang con. Trong trang lá, mỗi mục là <b>(khóa, TID)</b>. TID là địa chỉ dòng trong bảng: số trang heap và vị trí trong trang, ví dụ <code>(81204,7)</code>.</p>
+<pre>                    trang gốc    [ 66k | 133k ]
+                  /                 |                \
+        trang trong            trang trong            trang trong
+        [ 22k | 44k ]          [ 88k | 111k ]         [ 155k | 177k ]
+        /     |     \
+  lá 0-22k   lá 22k-44k  ...       mỗi lá: (khóa, TID) (khóa, TID) ...   ⇄ nối hai chiều với lá kế bên
+                                                      │
+                                                      └── TID (81204,7) → trang heap 81204, dòng 7</pre>
+<p>Trang lá nối với trang lá kế bên theo cả hai chiều. Vì thế truy vấn khoảng chỉ cần đi xuống một lần để tìm đầu khoảng, rồi đi <b>ngang</b> theo các lá cho tới hết khoảng. Đây là lý do <code>created_at &gt;= … AND created_at &lt; …</code> rất rẻ.</p>
+<h3>Vì sao cây thấp</h3>
+<p>Một khóa <code>int</code> kèm phần đầu mục và con trỏ dòng chiếm khoảng 20 byte, nên một trang chứa vài trăm mục. Mỗi tầng nhân số nhánh lên vài trăm lần. Với 5 triệu khóa không trùng nhau: khoảng 14.000 trang lá, khoảng 35 trang trong, 1 trang gốc, tổng cộng 3 tầng. (Index <code>orders_customer_idx</code> có nhiều dòng chung một <code>customer_id</code>, nên deduplication của PostgreSQL 13 trở lên gộp các TID của cùng một khóa lại và index nhỏ hơn nhiều; vẫn 3 tầng.) Với 5 tỉ dòng cũng chỉ 4 tầng. Tìm một khóa là đọc 3 trang index rồi 1 trang heap. Trang gốc và trang trong gần như luôn nằm sẵn trong bộ nhớ đệm, nên trên thực tế chỉ lá và heap mới có thể chạm đĩa. Tự đếm số tầng bằng <code>pageinspect</code>:</p>
+<pre><span class="kw">CREATE</span> EXTENSION pageinspect;
+<span class="kw">SELECT</span> level <span class="kw">FROM</span> bt_metap(<span class="s">'orders_customer_idx'</span>);         <span class="c">-- level = 2: gốc ở mức 2, lá ở mức 0, tức 3 tầng</span>
+<span class="kw">SELECT</span> itemoffset, ctid, data <span class="kw">FROM</span> bt_page_items(<span class="s">'orders_customer_idx'</span>, <span class="s">1</span>) <span class="kw">LIMIT</span> <span class="s">5</span>;   <span class="c">-- ctid là TID</span></pre>
+<h3>Chèn và tách trang</h3>
+<p>Khi một lá đầy, Postgres tách nó làm hai và thêm một khóa ngăn cách vào trang cha. Nếu cha cũng đầy thì tách tiếp lên trên, hiếm khi tới gốc. Cây vì thế <b>luôn cân bằng</b>: mọi lá cùng độ sâu. Lá lúc dựng index chỉ được lấp khoảng 90% (<code>fillfactor</code> mặc định của B-tree) để chừa chỗ cho khóa mới. Đổi lại, mỗi lần ghi có thể ghi nhiều trang và ghi cả vào nhật ký WAL, đó là phần chi phí ghi của B-tree mà bài 6.8 so với LSM-tree.</p>
+<h3>Vì sao hàm bọc cột phá đường đi</h3>
+<p>Ở mỗi trang trong, Postgres tìm nhị phân khóa ngăn cách để biết đi nhánh nào. Phép so sánh dùng đúng thứ tự mà index đã dựng: thứ tự của <code>created_at</code>. Khi câu hỏi là <code>created_at::date = '2026-03-14'</code>, planner không có cách chứng minh rằng các dòng thỏa điều kiện nằm liền nhau trong thứ tự đó. Với hàm tùy ý thì chúng có thể nằm rải bất kỳ đâu. Không có điểm bắt đầu và điểm kết thúc, không có đường đi xuống. Chỉ còn cách đọc hết và tính từng dòng.</p>
+<h3>Index ghép: một thứ tự duy nhất</h3>
+<p>Index <code>(customer_id, created_at)</code> chỉ có <b>một</b> thứ tự: so <code>customer_id</code> trước, bằng nhau thì so <code>created_at</code>. Quét theo một khoảng liền của thứ tự đó chỉ đi xuống được khi biết các cột đầu. Quy tắc tiền tố trái: các cột đầu được so bằng <code>=</code>, tối đa một cột khoảng (<code>&lt;</code>, <code>&gt;</code>, <code>BETWEEN</code>, <code>LIKE 'abc%'</code>) ngay sau đó, và mọi cột sau cột khoảng không còn thu hẹp được vùng quét. PostgreSQL 14 không có skip scan: thiếu cột đầu thì index chỉ còn dùng được bằng cách đọc nó từ đầu tới cuối. PostgreSQL 18 (2025) đã thêm skip scan cho B-tree nhiều cột, nhưng chỉ hiệu quả khi cột đầu có ít giá trị khác nhau; đừng thiết kế dựa vào nó.</p>
+<h3>Planner chọn bằng chi phí, không bằng “có index thì dùng”</h3>
+<p>Planner ước chi phí của mỗi đường và chọn đường rẻ nhất. Đơn vị chi phí là đơn vị tự đặt, tính từ vài tham số có sẵn:</p>
+<table>
+<tr><th>Tham số</th><th>Mặc định</th><th>Nghĩa</th></tr>
+<tr><td><code>seq_page_cost</code></td><td>1</td><td>Đọc một trang theo thứ tự</td></tr>
+<tr><td><code>random_page_cost</code></td><td>4</td><td>Đọc một trang ở vị trí bất kỳ</td></tr>
+<tr><td><code>cpu_tuple_cost</code></td><td>0,01</td><td>Xử lý một dòng</td></tr>
+</table>
+<p>Quét tuần tự đọc cả bảng theo thứ tự, nên chi phí cố định: <code>61.000 × 1 + 5.000.000 × 0,01 = 111.000</code>. Quét bằng index mỗi dòng khớp có thể là một lần nhảy vào một trang heap ngẫu nhiên. Mô hình rút gọn dùng trong bài lab: <code>4 × (số tầng + min(số dòng khớp, số trang))</code>.</p>
+<table>
+<tr><th>Số dòng khớp</th><th>Chi phí index</th><th>Chi phí quét bảng</th><th>Planner chọn</th></tr>
+<tr><td>25</td><td>112</td><td>111.000</td><td>index</td></tr>
+<tr><td>20.000</td><td>80.012</td><td>111.000</td><td>index</td></tr>
+<tr><td>27.746</td><td>110.996</td><td>111.000</td><td>index (sát điểm hòa vốn)</td></tr>
+<tr><td>27.747</td><td>111.000</td><td>111.000</td><td>quét bảng (hòa thì bài lab quy ước chọn quét bảng)</td></tr>
+<tr><td>3.100.000</td><td>244.012</td><td>111.000</td><td>quét bảng</td></tr>
+</table>
+<p>Điểm hòa vốn nằm ở khoảng <b>nửa phần trăm</b> số dòng. Đây là mô hình rút gọn. Planner thật còn tính độ <b>tương quan</b> (<code>correlation</code> trong <code>pg_stats</code>: thứ tự khóa có trùng với thứ tự dòng trên đĩa không), bộ nhớ đệm (<code>effective_cache_size</code>), và có đường thứ ba là bitmap scan, đứng giữa hai đường trên: gom TID từ index, sắp theo số trang rồi đọc heap theo thứ tự. Trên SSD, nhiều người hạ <code>random_page_cost</code> xuống khoảng 1,1 vì đọc ngẫu nhiên không còn đắt gấp bốn lần, và điểm hòa vốn dịch lên nhiều phần trăm. Đừng đổi tham số này vì một câu truy vấn: kiểm tra trên cả khối lượng truy vấn thật. Đọc kết quả <code>EXPLAIN</code> và cách ước lượng sai lệch ở bài 6.2.</p>
+
+<h2><span class="no">⑤</span>Lab: dự đoán index có dùng được không</h2>
+<p>Viết bốn hàm trong <code>index-planner.js</code>, mô phỏng cách planner nghĩ. Điều kiện truy vấn là mảng đối tượng <code>{ col, op, val, fn }</code>: <code>col</code> là tên cột, <code>op</code> là <code>"="</code>, <code>"&lt;"</code>, <code>"&lt;="</code>, <code>"&gt;"</code>, <code>"&gt;="</code>, <code>"&lt;&gt;"</code> hoặc <code>"like"</code>, <code>val</code> là giá trị, <code>fn</code> (nếu có) là tên hàm đang bọc cột, ví dụ <code>"lower"</code>.</p>
+<table class=api>
+<tr><th>Hàm</th><th>Việc cần làm</th></tr>
+<tr><td><code>depth(rows, fanout)</code></td><td>Số tầng nhỏ nhất <code>d</code> sao cho <code>fanout^d ≥ rows</code>, tối thiểu 1. Một trang chứa được <code>fanout</code> mục. Tránh dùng <code>Math.log</code>: sai số số thực làm một lũy thừa đúng bị làm tròn lên một tầng.</td></tr>
+<tr><td><code>usableCols(cols, conds)</code></td><td>Số cột <b>đầu</b> của index dùng được để đi xuống cây. Đi lần lượt từng cột index. Có điều kiện <code>=</code> dùng được thì tính cột này và đi tiếp. Có điều kiện khoảng dùng được (<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>like</code> theo tiền tố) thì tính cột này rồi <b>dừng</b>. Không có gì dùng được thì dừng, không tính.</td></tr>
+<tr><td><code>estimate(t, matches)</code></td><td>Trả <code>{ seq, index }</code>. <code>t = { pages, rows, depth }</code>. <code>seq = pages + rows × 0,01</code>. <code>index = 4 × (depth + min(matches, pages))</code>.</td></tr>
+<tr><td><code>pickPlan(t, matches)</code></td><td><code>"index"</code> nếu chi phí index <b>nhỏ hơn hẳn</b>, ngược lại <code>"seq"</code>.</td></tr>
+</table>
+<p>Điều kiện <b>không dùng được</b>: có <code>fn</code> (cột bị bọc hàm), <code>op</code> là <code>"&lt;&gt;"</code>, hoặc <code>like</code> mà <code>val</code> bắt đầu bằng <code>%</code> hay <code>_</code>. Những điều kiện đó coi như không có. <code>like</code> có tiền tố cố định (<code>"An%"</code>) là điều kiện khoảng (lab giả định collation <code>C</code>; với collation thường thì index phải tạo bằng <code>text_pattern_ops</code>). Mỗi cột có thể có nhiều điều kiện: điều kiện <code>=</code> dùng được thì thắng.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: vòng lặp trong usableCols</summary>
+<p>Lọc ra các điều kiện dùng được trước (bỏ <code>fn</code>, <code>&lt;&gt;</code>, <code>like</code> bắt đầu bằng <code>%</code> hoặc <code>_</code>). Rồi duyệt cột index từ trái sang: nếu có điều kiện <code>=</code> trên cột thì tăng đếm và <code>continue</code>; nếu có điều kiện khoảng thì tăng đếm rồi <code>break</code>; nếu không có gì thì <code>break</code> mà không tăng.</p></details>
+<details class="hint"><summary>Gợi ý: depth không dùng log</summary>
+<p>Bắt đầu với <code>d = 1</code> và <code>cap = fanout</code> (số mục tối đa của cây <code>d</code> tầng). Khi <code>cap &lt; rows</code> thì nhân <code>cap</code> với <code>fanout</code> và tăng <code>d</code>. Chỉ dùng phép nhân số nguyên, không có sai số.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy Postgres bằng Docker (<code>docker run -e POSTGRES_PASSWORD=x -p 5432:5432 postgres:16</code>), nạp <code>bench.sql</code> ở mục ⑥. Dữ liệu 5 triệu dòng mất khoảng một phút.</li>
+<li>Chạy bốn câu <code>EXPLAIN (ANALYZE, BUFFERS)</code> trong file. Với mỗi câu, ghi lại: loại scan, <code>Rows Removed by Filter</code>, <code>Buffers: shared hit/read</code>, thời gian. Đổi <code>created_at::date</code> thành khoảng và so sánh số buffer.</li>
+<li>Chạy <code>SELECT level FROM bt_metap('orders_customer_idx')</code>: có đúng 3 tầng không? Rồi thử <code>bt_page_items</code> để thấy cặp (khóa, TID) tận mắt.</li>
+<li>Chạy <code>SET random_page_cost = 1.1;</code> rồi <code>EXPLAIN SELECT * FROM orders WHERE status = 'pending'</code>. Plan có đổi không? Điểm hòa vốn đã dịch đi đâu?</li>
+<li>Chạy <code>fix.sql</code>, rồi truy vấn <code>pg_stat_user_indexes</code> ở cuối: index nào còn <code>idx_scan = 0</code>?</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">bench.sql · tạo 5 triệu dòng và bốn câu hỏi của mục ①</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> orders <span class="kw">AS</span>
+<span class="kw">SELECT</span> g <span class="kw">AS</span> id,
+       <span class="s">1</span> + (random() * <span class="s">199999</span>)::int <span class="kw">AS</span> customer_id,
+       CASE WHEN r &lt; <span class="s">0.62</span> THEN <span class="s">'paid'</span> WHEN r &lt; <span class="s">0.996</span> THEN <span class="s">'pending'</span> ELSE <span class="s">'failed'</span> END <span class="kw">AS</span> status,
+       timestamp <span class="s">'2026-01-01'</span> + make_interval(secs =&gt; g * <span class="s">6.3072</span>) <span class="kw">AS</span> created_at,   <span class="c">-- 5 triệu dòng trải đều một năm</span>
+       (random() * <span class="s">500</span>)::numeric(<span class="s">12</span>,<span class="s">2</span>) <span class="kw">AS</span> total
+<span class="kw">FROM</span> (<span class="kw">SELECT</span> g, random() <span class="kw">AS</span> r <span class="kw">FROM</span> generate_series(<span class="s">1</span>, <span class="s">5000000</span>) <span class="kw">AS</span> g) <span class="kw">AS</span> s;
+
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> <span class="kw">PRIMARY</span> <span class="kw">KEY</span> (id);
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_customer_idx <span class="kw">ON</span> orders (customer_id);
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_status_idx   <span class="kw">ON</span> orders (status);
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_created_idx  <span class="kw">ON</span> orders (created_at);
+<span class="kw">ANALYZE</span> orders;
+
+<span class="c">-- 1. cột bị ép kiểu</span>
+<span class="kw">EXPLAIN</span> (<span class="kw">ANALYZE</span>, BUFFERS) <span class="kw">SELECT</span> * <span class="kw">FROM</span> orders <span class="kw">WHERE</span> created_at::date = <span class="s">'2026-03-14'</span>;
+<span class="c">-- 2. cùng ý nghĩa, viết thành khoảng</span>
+<span class="kw">EXPLAIN</span> (<span class="kw">ANALYZE</span>, BUFFERS) <span class="kw">SELECT</span> * <span class="kw">FROM</span> orders <span class="kw">WHERE</span> created_at &gt;= <span class="s">'2026-03-14'</span> <span class="kw">AND</span> created_at &lt; <span class="s">'2026-03-15'</span>;
+<span class="c">-- 3. khớp quá nhiều dòng</span>
+<span class="kw">EXPLAIN</span> (<span class="kw">ANALYZE</span>, BUFFERS) <span class="kw">SELECT</span> * <span class="kw">FROM</span> orders <span class="kw">WHERE</span> status = <span class="s">'paid'</span>;
+<span class="c">-- 4. khớp ít dòng</span>
+<span class="kw">EXPLAIN</span> (<span class="kw">ANALYZE</span>, BUFFERS) <span class="kw">SELECT</span> * <span class="kw">FROM</span> orders <span class="kw">WHERE</span> status = <span class="s">'failed'</span>;</pre>
+<div class="file">fix.sql · index ghép, index một phần, index phủ</div>
+<pre><span class="c">-- (customer_id, created_at): phục vụ customer_id = ? và customer_id = ? AND created_at &gt;= ?</span>
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_cust_created_idx <span class="kw">ON</span> orders (customer_id, created_at);
+<span class="c">-- chỉ 0,4% dòng</span>
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_failed_idx <span class="kw">ON</span> orders (created_at) <span class="kw">WHERE</span> status = <span class="s">'failed'</span>;
+<span class="c">-- Index Only Scan khi bảng đã được VACUUM</span>
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_cust_cover_idx <span class="kw">ON</span> orders (customer_id) INCLUDE (total);
+VACUUM (<span class="kw">ANALYZE</span>) orders;
+
+<span class="kw">EXPLAIN</span> (<span class="kw">ANALYZE</span>, BUFFERS) <span class="kw">SELECT</span> sum(total) <span class="kw">FROM</span> orders <span class="kw">WHERE</span> customer_id = <span class="s">48213</span>;
+
+<span class="c">-- index nào chưa ai dùng</span>
+<span class="kw">SELECT</span> relname, indexrelname, idx_scan, pg_size_pretty(pg_relation_size(indexrelid)) <span class="kw">AS</span> size
+<span class="kw">FROM</span> pg_stat_user_indexes <span class="kw">WHERE</span> idx_scan = <span class="s">0</span> <span class="kw">ORDER</span> <span class="kw">BY</span> pg_relation_size(indexrelid) <span class="kw">DESC</span>;</pre>
+<div class="file">orders.go · đổi “một ngày” thành khoảng nửa mở ở phía ứng dụng</div>
+<pre><span class="kw">func</span> <span class="f">dayRange</span>(day time.Time) (from, to time.Time) {
+    from = time.<span class="f">Date</span>(day.<span class="f">Year</span>(), day.<span class="f">Month</span>(), day.<span class="f">Day</span>(), <span class="s">0</span>, <span class="s">0</span>, <span class="s">0</span>, <span class="s">0</span>, day.<span class="f">Location</span>())
+    <span class="kw">return</span> from, from.<span class="f">AddDate</span>(<span class="s">0</span>, <span class="s">0</span>, <span class="s">1</span>)
+}
+
+<span class="kw">func</span> <span class="f">ordersOfDay</span>(ctx context.Context, db *pgxpool.Pool, day time.Time) (pgx.Rows, <span class="kw">error</span>) {
+    from, to := <span class="f">dayRange</span>(day)
+    <span class="c">// created_at nằm trần trụi ở vế trái: orders_created_idx dùng được</span>
+    <span class="kw">return</span> db.<span class="f">Query</span>(ctx, <span class="s">`SELECT id, total FROM orders WHERE created_at &gt;= $1 AND created_at &lt; $2`</span>, from, to)
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="101" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA · B-Trees (chương 3)</a><span class="why">Trang, tách trang, và vì sao cây cân bằng; xem tiếp tới So sánh B-tree với LSM-tree.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="421" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · B-tree</a><span class="why">Cấu trúc cây của Postgres, kèm ví dụ với <code>bt_page_items</code>.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="437" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Multicolumn Indexes and Sorting</a><span class="why">Vì sao thứ tự cột trong index ghép quyết định thứ index phục vụ được.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="296" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Sequential Scans, Cost Estimation</a><span class="why">Cách tính chi phí quét tuần tự, so sánh với đọc ngẫu nhiên.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="331" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Index Scan, Cost Estimation</a><span class="why">Chi phí quét bằng index, vai trò của correlation.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="337" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Index-Only Scans</a><span class="why">Index phủ, visibility map và <code>Heap Fetches</code>.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* bốn chế độ: mỗi bước mô tả một cây B-tree 3 tầng (gốc, 3 trang trong, 6 lá) và 20 nhóm trang heap */
+const LX = i => 35 + i * 140, MX = [210, 450, 690];
+const BLK = i => 24 + i * 43;
+TC.stepper({
+  el: "#demo", vb: [900, 396], aria: "Cây B-tree, đường đi từ gốc xuống lá, và các trang heap cần đọc, ở bốn tình huống",
+  legend: [["hl", "đường đi / trang cần đọc"], ["ok", "đọc tuần tự"], ["fail", "tốn công / không đi xuống được"]],
+  term: true,
+  modes: [
+    { name: "Index đúng chỗ", sub: "customer_id = 48213", leaf: ["0-33k", "33-66k", "66-100k", "100-133k", "133-166k", "166-200k"], lsub: "mã khách", steps: [
+      { q: "WHERE customer_id = 48213", tree: false, blk: "bad", v: "61.000 trang để lấy 25 dòng",
+        term: [T("$ EXPLAIN ANALYZE SELECT * FROM orders WHERE customer_id = 48213;", "p"), T("Seq Scan on orders  (cost=0.00..123500.00 rows=25)", "err"), T("  Rows Removed by Filter: 4999975", "err"), T("Execution Time: 380 ms", "err")],
+        n: "Chưa có index trên customer_id: Postgres đọc tất cả 61.000 trang heap, kiểm từng dòng, bỏ 4.999.975 dòng để giữ lại 25 dòng của khách này. Mỗi ô ở hàng dưới đại diện cho khoảng 3.050 trang." },
+      { q: "CREATE INDEX orders_customer_idx ON orders (customer_id);", tree: true,
+        term: [T("$ CREATE INDEX orders_customer_idx ON orders (customer_id);", "p"), T("→ đọc bảng một lượt, xếp (customer_id, TID) theo thứ tự, dựng cây 3 tầng ", "ok")],
+        n: "Tạo index: Postgres đọc cả bảng một lần, sắp các cặp (customer_id, TID) theo thứ tự rồi dựng cây. 5 triệu mục chia vào hàng nghìn trang lá. Ở đây vẽ thu nhỏ còn 6 lá." },
+      { q: "WHERE customer_id = 48213", hl: ["r", "m0", "l1"],
+        n: "Trang gốc có vài khóa ngăn cách. 48213 nằm giữa hai khóa nên đi vào nhánh đầu tiên. Trang trong làm điều tương tự, và dẫn tới đúng một trang lá. Ba trang, mỗi trang tìm nhị phân vài chục lần so sánh." },
+      { q: "WHERE customer_id = 48213", hl: ["r", "m0", "l1"], link: [[1, 2], [1, 6], [1, 9], [1, 13], [1, 17]], blk: [2, 6, 9, 13, 17], good: 1,
+        v: "Khoảng 28 trang thay vì 61.000",
+        term: [T("Index Scan using orders_customer_idx  (cost=0.43..96.2 rows=25)", "ok"), T("Execution Time: 0.2 ms", "ok")],
+        n: "Trang lá chứa 25 mục (customer_id, TID) liền nhau. Mỗi TID chỉ tới một trang heap, và 25 đơn của một khách nằm rải rác nên tối đa 25 trang heap. Tổng cộng khoảng 28 trang, cỡ 0,2 ms khi đã nằm trong bộ nhớ." },
+    ] },
+    { name: "Hàm bọc cột", sub: "created_at::date", leaf: ["T1-T2", "T3-T4", "T5-T6", "T7-T8", "T9-T10", "T11-T12"], lsub: "ngày tạo", steps: [
+      { q: "WHERE created_at::date = '2026-03-14'", tree: true,
+        n: "Đã có index orders_created_idx, cây sắp theo created_at (từ tháng 1 tới tháng 12). Câu hỏi muốn các đơn của ngày 14/3, nhưng lại viết bằng created_at::date. Mỗi lá đại diện cho khoảng 2 tháng." },
+      { q: "WHERE created_at::date = '2026-03-14'", ghost: true, blk: "bad", v: "Index nằm đó, planner không có đường vào",
+        term: [T("$ EXPLAIN ANALYZE SELECT * FROM orders WHERE created_at::date = '2026-03-14';", "p"), T("Seq Scan on orders  (actual rows=13700)", "err"), T("  Filter: ((created_at)::date = '2026-03-14'::date)", "err"), T("Execution Time: 610 ms", "err")],
+        n: "Cây chỉ biết thứ tự của created_at. Planner không thể cho rằng các dòng có created_at::date = 14/3 nằm liền nhau trong thứ tự đó, nên không có điểm bắt đầu để đi xuống. Chỉ còn cách đọc 61.000 trang và tính phép ép kiểu 5 triệu lần." },
+      { q: "WHERE created_at >= '2026-03-14' AND created_at < '2026-03-15'", hl: ["r", "m0", "l1"], link: [[1, 3], [1, 4]], blk: [3, 4], good: 1,
+        v: "Viết thành khoảng: ~170 trang heap liền nhau",
+        term: [T("Index Scan using orders_created_idx  (actual rows=13700)", "ok"), T("  Index Cond: ((created_at >= …) AND (created_at < …))", "ok"), T("Execution Time: 9 ms", "ok")],
+        n: "Cùng ý nghĩa, nhưng created_at đứng trần ở một vế. Đi xuống tới ngày 14/3, rồi đi ngang qua các lá kế nhau. Đơn hàng ghi theo thời gian nên 13.700 dòng nằm liền trên heap, khoảng 170 trang." },
+      { q: "CREATE INDEX ON orders ((created_at::date));", hl: ["r", "m0", "l1"], lsub: "khóa là ngày", link: [[1, 3], [1, 4]], blk: [3, 4], good: 1,
+        v: "Giữ được câu cũ, nhưng thêm một index phải nuôi",
+        term: [T("$ CREATE INDEX ON orders ((created_at::date));", "p"), T("→ cây mới có khóa là created_at::date, câu hỏi cũ đi xuống được", "ok")],
+        n: "Nếu không thể sửa câu truy vấn (code cũ, công cụ báo cáo sinh ra), index chính biểu thức đó: cây mới sắp theo created_at::date. Chỉ hợp lệ khi created_at là timestamp thường. Cái giá là mỗi INSERT phải ghi thêm một index." },
+    ] },
+    { name: "Bỏ cột đầu", sub: "(customer_id, created_at)", leaf: ["0-33k", "33-66k", "66-100k", "100-133k", "133-166k", "166-200k"], lsub: "KH + ngày", steps: [
+      { q: "WHERE customer_id = 48213 AND created_at >= '2026-12-21'", hl: ["r", "m0", "l1"], link: [[1, 9]], blk: [9], good: 1,
+        v: "Cả hai điều kiện thu hẹp vùng quét",
+        term: [T("Index Scan using orders_cust_created_idx  (rows=1)", "ok"), T("  Index Cond: ((customer_id = 48213) AND (created_at >= '2026-12-21'))", "ok")],
+        n: "Index ghép (customer_id, created_at) sắp theo khách trước, trong cùng một khách mới sắp theo ngày, như danh bạ xếp họ rồi tới tên. Biết khách thì ngày nằm liền nhau, đi xuống được cả hai cột." },
+      { q: "WHERE created_at >= '2026-12-21'", bad: ["l0", "l1", "l2", "l3", "l4", "l5"], lsub: "ngày cần tìm", v: "Các dòng khớp rải ở cuối đoạn của MỌI khách",
+        n: "Bỏ customer_id đi thì chuyện khác hẳn. Ngày 21/12 của khách này nằm ở cuối phần của khách đó, ngày 21/12 của khách kế tiếp lại ở chỗ khác, và cứ thế qua 200.000 khách. Không có một đoạn liền nào của cây chứa tất cả." },
+      { q: "WHERE created_at >= '2026-12-21'", ghost: true, blk: "bad", v: "Hoặc đọc cả index, hoặc đọc cả bảng",
+        term: [T("$ EXPLAIN ANALYZE SELECT * FROM orders WHERE created_at >= '2026-12-21';", "p"), T("Seq Scan on orders  (actual rows=27400)", "err"), T("  Rows Removed by Filter: 4972600", "err"), T("Execution Time: 430 ms", "err")],
+        n: "PostgreSQL 14 không có cách bỏ qua cột đầu. Còn lại hai đường: duyệt toàn bộ index ghép rồi nhảy vào heap, hoặc quét bảng. Cả hai đều tệ hơn nhiều so với đi thẳng xuống. Planner chọn quét bảng." },
+      { q: "CREATE INDEX orders_created_idx ON orders (created_at);", leaf: ["T1-T2", "T3-T4", "T5-T6", "T7-T8", "T9-T10", "T11-T12"], lsub: "ngày tạo", hl: ["r", "m2", "l5"], link: [[5, 19]], blk: [19], good: 1,
+        v: "Cần một index riêng cho truy vấn theo ngày",
+        term: [T("Index Scan using orders_created_idx  (actual rows=27400)", "ok"), T("Execution Time: 18 ms", "ok")],
+        n: "Muốn lọc riêng theo ngày thì cần cây sắp theo ngày trước. Hai ngày cuối năm nằm ở cuối cây, và vì đơn được ghi theo thời gian nên chúng cũng nằm liền ở cuối bảng. Quy tắc: cột lọc bằng = đứng đầu, rồi tới cột khoảng." },
+    ] },
+    { name: "Khớp quá nhiều", sub: "status = 'paid'", leaf: ["failed", "paid", "paid", "paid", "paid", "pending"], lsub: "trạng thái", steps: [
+      { q: "WHERE status = 'paid'", hl: ["r", "m0", "m1", "m2", "l1", "l2", "l3", "l4"],
+        term: [T("pg_stats: status = 'paid' chiếm 62% → khoảng 3.100.000 dòng", "warn")],
+        n: "Index orders_status_idx có sẵn, và đi xuống tới 'paid' hoàn toàn được. Vấn đề là sau khi tới đó: 62% dòng khớp, nghĩa là khoảng 3,1 triệu mục lá, trải trên bốn trong sáu lá của hình." },
+      { q: "WHERE status = 'paid'", hl: ["r", "m0", "m1", "m2"], bad: ["l1", "l2", "l3", "l4"], link: [[1, 0], [1, 5], [2, 10], [2, 3], [3, 14], [3, 8], [4, 18], [4, 12]], linkc: "bad", blk: "bad",
+        v: "3,1 triệu lần nhảy ngẫu nhiên vào heap",
+        n: "Mỗi mục lá là một lần nhảy vào heap. Các dòng 'paid' lẫn lộn với dòng khác khắp bảng, nên các lần nhảy tới trang heap theo thứ tự ngẫu nhiên, và cùng một trang bị đọc đi đọc lại. Mỗi lần nhảy tính giá random_page_cost = 4." },
+      { q: "WHERE status = 'paid'", ghost: true, blk: "ok", good: 1, v: "Quét bảng tuần tự là lựa chọn ĐÚNG",
+        term: [T("Chi phí quét bảng ước ~ 111.000; quét bằng index ước ~ 244.000 (mô hình rút gọn)", "warn"), T("Seq Scan on orders  (actual rows=3100000)", "ok"), T("Execution Time: 500 ms", "ok")],
+        n: "Planner so hai chi phí: đọc tuần tự 61.000 trang (chi phí 111.000) rẻ hơn việc đọc ngẫu nhiên, mỗi trang heap ít nhất một lần (4 × 61.000 = 244.000), và còn phải duyệt thêm 3,1 triệu mục lá. Kết quả Seq Scan không phải lỗi. Nếu bạn ép dùng index thì truy vấn chậm đi, không nhanh lên." },
+      { q: "WHERE status = 'failed'", hl: ["r", "m0", "l0"], link: [[0, 1], [0, 5], [0, 9], [0, 12], [0, 16], [0, 19]], blk: [1, 5, 9, 12, 16, 19], good: 1,
+        v: "0,4% số dòng: index thắng",
+        term: [T("Bitmap Heap Scan on orders  (actual rows=20000)", "ok"), T("  ->  Bitmap Index Scan on orders_status_idx", "ok"), T("Execution Time: 45 ms", "ok")],
+        n: "'failed' chỉ có 20.000 dòng, 0,4% bảng. Planner gom TID từ index, sắp theo trang rồi chỉ đọc khoảng một phần tư số trang heap thay vì cả bảng. Cùng một index, cùng một cột: dùng hay không dùng tùy vào bao nhiêu dòng khớp." },
+    ] },
+  ],
+  draw(g, S, M) {
+    const hl = new Set(S.hl || []), bd = new Set(S.bad || []);
+    const st = id => S.ghost ? "ghost" : bd.has(id) ? "bad" : hl.has(id) ? "hl" : undefined;
+    const leaf = S.leaf || M.leaf, lsub = S.lsub || M.lsub;
+    g.text(24, 22, S.q, { size: 15, mono: true, weight: 700, key: "q" + S.q });
+    if (S.tree !== false) {
+      g.box(370, 44, 160, 44, { title: "trang gốc", center: true, ts: 14, state: st("r"), key: "r" + st("r") });
+      MX.forEach((x, j) => {
+        g.line([450, 88], [x, 122], { color: S.ghost ? "line" : (hl.has("m" + j) || bd.has("m" + j)) ? "acc" : "line", width: 2 });
+        g.box(x - 100, 122, 200, 44, { title: "trang trong", center: true, ts: 14, state: st("m" + j), key: "m" + j + st("m" + j) });
+        [2 * j, 2 * j + 1].forEach(i => g.line([x, 166], [LX(i) + 65, 200], { color: S.ghost ? "line" : (hl.has("l" + i) || bd.has("l" + i)) ? "acc" : "line", width: 2 }));
+      });
+      leaf.forEach((t, i) => g.box(LX(i), 200, 130, 56, { title: t, sub: lsub, center: true, ts: 14, ss: 13, state: st("l" + i), key: "l" + i + t + st("l" + i) }));
+    }
+    (S.link || []).forEach(([l, b]) => g.line([LX(l) + 65, 256], [BLK(b) + 19, 298], { color: S.linkc || "acc", width: 2.5 }));
+    for (let i = 0; i < 20; i++) {
+      const b = S.blk, sel = Array.isArray(b) && b.includes(i);
+      g.box(BLK(i), 298, 38, 28, { r: 5, state: b === "bad" ? "bad" : b === "ok" ? "ok" : sel ? "hl" : undefined, key: "b" + i + (b === "bad" ? "x" : b === "ok" ? "o" : sel ? "h" : "") });
+    }
+    g.text(24, 348, "bảng orders (heap): 61.000 trang, mỗi ô ≈ 3.050 trang", { size: 14, color: "mu", key: "hl" });
+    if (S.v) g.text(450, 384, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// index-planner.js: bốn hàm mô phỏng cách database quyết định dùng index
+// Điều kiện: { col, op, val, fn }  (fn: tên hàm bọc cột, ví dụ "lower"; không có thì bỏ qua)
+
+function depth(rows, fanout) {
+  // số tầng của cây (một trang chứa được \`fanout\` mục)
+  return Math.ceil(Math.log(rows) / Math.log(fanout));
+}
+
+function usableCols(cols, conds) {
+  // số cột ĐẦU của index dùng được để đi xuống cây
+  // (đang đếm mọi cột có mặt trong điều kiện: chưa đúng)
+  return cols.filter(c => conds.some(x => x.col === c)).length;
+}
+
+function estimate(t, matches) {
+  // t = { pages, rows, depth }   →   { seq, index }
+  return { seq: 0, index: 0 };
+}
+
+function pickPlan(t, matches) {
+  return "index";
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const SEQ_PAGE = 1, RANDOM_PAGE = 4, CPU_TUPLE = 0.01;
+
+function depth(rows, fanout) {
+  let d = 1, cap = fanout;                      // cây d tầng chứa tối đa fanout^d mục
+  while (cap < rows) { cap *= fanout; d++; }
+  return d;
+}
+
+function usableCols(cols, conds) {
+  // điều kiện không dùng được để đi xuống cây: bọc hàm, <>, LIKE bắt đầu bằng % hoặc _
+  const good = c => !c.fn && c.op !== "<>" && !(c.op === "like" && /^[%_]/.test(c.val));
+  let n = 0;
+  for (const col of cols) {
+    const mine = conds.filter(c => c.col === col && good(c));
+    if (mine.some(c => c.op === "=")) { n++; continue; }   // bằng: đi tiếp cột sau
+    if (mine.length > 0) n++;                              // khoảng: dùng cột này rồi dừng
+    break;
+  }
+  return n;
+}
+
+function estimate(t, matches) {
+  const seq = t.pages * SEQ_PAGE + t.rows * CPU_TUPLE;
+  const index = RANDOM_PAGE * (t.depth + Math.min(matches, t.pages));
+  return { seq, index };
+}
+
+function pickPlan(t, matches) {
+  const c = estimate(t, matches);
+  return c.index < c.seq ? "index" : "seq";
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-6-1", file: "index-planner.js", ntests: 12, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+let last = null;
+function makeEnv(code) { return load(code, ["depth", "usableCols", "estimate", "pickPlan"]); }
+const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+const C = (col, op, val, fn) => (fn ? { col, op, val, fn } : { col, op, val });
+const BIG = { pages: 61000, rows: 5e6, depth: 3 };
+const r2 = x => Math.round(x * 100) / 100;
+const TESTS = [
+  { name: "Số tầng của cây", desc: "5 triệu mục, mỗi trang 300 mục → 3 tầng. Vừa một trang thì 1 tầng, thừa một mục thì 2.",
+    run(e) { eq([e.depth(5e6, 300), e.depth(1, 300), e.depth(300, 300), e.depth(301, 300)], [3, 1, 1, 2], "số tầng"); } },
+  { name: "Lũy thừa đúng không bị làm tròn lên", desc: "125 mục, 5 mục mỗi trang → đúng 3 tầng (Math.log cho 3,0000000000000004).",
+    run(e) { eq([e.depth(125, 5), e.depth(1e6, 100), e.depth(1e6, 10), e.depth(1001, 10)], [3, 3, 6, 4], "số tầng"); } },
+  { name: "Bằng trên các cột đầu", desc: "Index (a, b, c): a=, b=, c= → 3 cột. Chỉ a=, b= → 2 cột.",
+    run(e) { eq(e.usableCols(["a", "b", "c"], [C("a", "=", 1), C("b", "=", 2), C("c", "=", 3)]), 3, "ba cột"); eq(e.usableCols(["a", "b", "c"], [C("b", "=", 2), C("a", "=", 1)]), 2, "hai cột, thứ tự điều kiện bất kỳ"); } },
+  { name: "Thiếu cột đầu là hết đường", desc: "Chỉ có b= thì 0 cột. a= và c= (thiếu b) thì chỉ dùng được a.",
+    run(e) { eq(e.usableCols(["a", "b"], [C("b", "=", 2)]), 0, "thiếu cột đầu"); eq(e.usableCols(["a", "b", "c"], [C("a", "=", 1), C("c", "=", 3)]), 1, "thiếu cột giữa"); } },
+  { name: "Khoảng thì dừng", desc: "a=, b>, c= → 2 cột (c không còn thu hẹp được). a>, b= → chỉ 1 cột.",
+    run(e) { eq(e.usableCols(["a", "b", "c"], [C("a", "=", 1), C("b", ">", 5), C("c", "=", 3)]), 2, "bằng rồi khoảng"); eq(e.usableCols(["a", "b"], [C("a", ">", 1), C("b", "=", 2)]), 1, "khoảng rồi bằng"); } },
+  { name: "Hàm bọc cột", desc: "lower(email) = … trên index email → 0. a=, fn(b)=, c= → 1.",
+    run(e) { eq(e.usableCols(["email"], [C("email", "=", "x", "lower")]), 0, "bọc hàm"); eq(e.usableCols(["a", "b", "c"], [C("a", "=", 1), C("b", "=", 2, "abs"), C("c", "=", 3)]), 1, "bọc hàm ở giữa"); } },
+  { name: "LIKE theo tiền tố", desc: "'An%' là khoảng (dùng được rồi dừng). '%An' và '_n' thì không. 'An' không có ký tự đại diện cũng là khoảng.",
+    run(e) { const cols = ["name", "city"]; const eqc = C("city", "=", "HN");
+      eq(e.usableCols(cols, [C("name", "like", "An%"), eqc]), 1, "tiền tố"); eq(e.usableCols(cols, [C("name", "like", "%An"), eqc]), 0, "bắt đầu bằng %");
+      eq(e.usableCols(cols, [C("name", "like", "_n%"), eqc]), 0, "bắt đầu bằng _"); eq(e.usableCols(cols, [C("name", "like", "An"), eqc]), 1, "không ký tự đại diện"); } },
+  { name: "Không bằng (<>) bị bỏ qua", desc: "a<>1 → 0 cột. a=, b<>, c= → 1 cột. Điều kiện = trên cùng cột thắng điều kiện <>.",
+    run(e) { eq(e.usableCols(["a"], [C("a", "<>", 1)]), 0, "chỉ <>"); eq(e.usableCols(["a", "b", "c"], [C("a", "=", 1), C("b", "<>", 2), C("c", "=", 3)]), 1, "<> ở giữa"); eq(e.usableCols(["a", "b"], [C("a", "<>", 9), C("a", "=", 1), C("b", "=", 2)]), 2, "vừa <> vừa ="); } },
+  { name: "Cùng cột có cả khoảng và bằng", desc: "Index (a, b), điều kiện a>1, a=1, b=2 → 2 cột: điều kiện = trên a được ưu tiên, nên đi tiếp sang b.",
+    run(e) { eq(e.usableCols(["a", "b"], [C("a", ">", 1), C("a", "=", 1), C("b", "=", 2)]), 2, "khoảng và bằng cùng cột"); } },
+  { name: "Bảng chi phí", desc: "61.000 trang, 5 triệu dòng, 3 tầng: quét bảng 111.000. Khớp 25 dòng → index 112. Khớp 3,1 triệu → index bị chặn ở số trang: 244.012.",
+    run(e) { const a = e.estimate(BIG, 25), b = e.estimate(BIG, 3.1e6); eq([r2(a.seq), r2(a.index), r2(b.seq), r2(b.index)], [111000, 112, 111000, 244012], "chi phí"); } },
+  { name: "Điểm hòa vốn", desc: "Khớp 27.746 dòng → index (110.996 < 111.000). 27.747 dòng → hòa 111.000, chọn quét bảng.",
+    run(e) { eq([e.pickPlan(BIG, 25), e.pickPlan(BIG, 20000), e.pickPlan(BIG, 27746), e.pickPlan(BIG, 27747), e.pickPlan(BIG, 3.1e6)], ["index", "index", "index", "seq", "seq"], "plan"); } },
+  { name: "Bảng nhỏ thì quét bảng", desc: "1 trang, 100 dòng: quét bảng chỉ 2, index tối thiểu 8. Có index vẫn không dùng.",
+    run(e) { eq([e.pickPlan({ pages: 1, rows: 100, depth: 1 }, 1), e.pickPlan({ pages: 3, rows: 200, depth: 1 }, 1)], ["seq", "seq"], "plan"); } },
+];
+function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>
