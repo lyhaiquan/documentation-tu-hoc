@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.2 Đọc EXPLAIN · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="6.2">
+<main>
+<div class="crumb">Phần 6 · Database bên trong · Bài 2</div>
+<h1>Đọc <code>EXPLAIN</code>: planner chọn kế hoạch thế nào</h1>
+<p class="lede">Trang “10 đơn thanh toán lỗi gần nhất” chạy 0,6 giây, dù bảng đã có đủ ba index. <code>EXPLAIN ANALYZE</code> in ra chín dòng. Một dòng trong đó, <code>Rows Removed by Filter: 4200385</code>, kể lại toàn bộ chuyện.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Vẫn là bảng <code>orders</code> của bài 6.1: 5 triệu đơn, khoảng 61.000 trang 8 KB, ba index (<code>customer_id</code>, <code>status</code>, <code>created_at</code>). Đầu năm cổng thanh toán lỗi suốt tháng Một và tháng Hai. Sau đó nó ổn. Kết quả: cả 20.000 đơn <code>failed</code> (0,4% bảng) đều có <code>created_at</code> trước ngày 28/2. Trang quản trị cần mười đơn lỗi mới nhất:</p>
+<pre><span class="kw">SELECT</span> * <span class="kw">FROM</span> orders <span class="kw">WHERE</span> status = <span class="s">'failed'</span> <span class="kw">ORDER</span> <span class="kw">BY</span> created_at <span class="kw">DESC</span> <span class="kw">LIMIT</span> <span class="s">10</span>;</pre>
+<p>Câu này chạy 590 ms. Thêm <code>EXPLAIN (ANALYZE, BUFFERS)</code> vào trước:</p>
+<div class="file">EXPLAIN ANALYZE, đo trên PostgreSQL 16, đã bỏ các dòng Buffers và Planning</div>
+<pre>Limit  (cost=0.43..93.76 rows=10 width=65) (actual time=589.789..589.832 rows=10 loops=1)
+  -&gt;  Index Scan Backward using orders_created_idx on orders
+        (cost=0.43..203767.10 rows=21833 width=65) (actual time=589.785..589.826 rows=10 loops=1)
+        Filter: (status = 'failed'::text)
+        <b>Rows Removed by Filter: 4200385</b>        ← đọc 4,2 triệu mục index, vứt 4,2 triệu, giữ 10
+Execution Time: 589.862 ms</pre>
+<p>Planner không ngu. Với những gì nó <b>tin</b>, đây là kế hoạch rẻ nhất: cost 93,76, trong khi cách “tìm mọi đơn failed bằng index status, sắp xếp, lấy 10” có cost 44.587. Nó tin rằng đơn failed rải đều theo thời gian, nên quét ngược index <code>created_at</code> từ đầu mới nhất thì đọc cỡ 2.300 mục là gặp đủ 10 đơn. Dữ liệu thật phá niềm tin đó: mọi đơn failed đều nằm ở cuối index theo chiều quét, và phải đi qua 84% index mới chạm tới đơn đầu tiên.</p>
+<p>Số đo ở đây lấy từ máy phát triển với dữ liệu đã nằm trong cache hệ điều hành. Trên máy bạn thời gian sẽ khác (đĩa nguội thì tệ hơn nhiều), còn dòng <code>Rows Removed by Filter</code> gần như giống hệt. Bài này dạy ba việc: đọc một kế hoạch từ lá lên, hiểu thống kê mà planner dựa vào để đoán, và biết ba cách nối bảng (join) để đọc nốt phần còn lại của những kế hoạch dài.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: đọc EXPLAIN theo năm bước</h2>
+<p><code>EXPLAIN</code> trần chỉ cho kế hoạch dự kiến, không chạy câu lệnh. <code>EXPLAIN ANALYZE</code> chạy thật và ghi thêm số đo. Từ đó có quy trình:</p>
+<ol>
+<li>Chạy <code>EXPLAIN (ANALYZE, BUFFERS)</code>. Câu <code>UPDATE</code>, <code>DELETE</code>, <code>INSERT</code> cũng bị chạy thật, nên bọc trong <code>BEGIN; … ROLLBACK;</code>. Từ PostgreSQL 18, <code>ANALYZE</code> tự thêm <code>BUFFERS</code>.</li>
+<li>Tìm nút tốn thời gian <b>riêng</b> nhiều nhất. Thời gian của mỗi nút đã gồm các nút con, và là thời gian của <b>một</b> lần chạy: nhân với <code>loops</code>, rồi trừ thời gian các con.</li>
+<li>Ở từng nút, so <code>rows</code> ước lượng với <code>rows</code> thật. Từ lá đi lên, nút đầu tiên lệch từ khoảng 10 lần trở lên thường là gốc, vì sai số lan lên các nút cha.</li>
+<li>Nhìn dòng chi tiết dưới nút: <code>Rows Removed by Filter</code>, <code>Heap Fetches</code>, <code>Sort Method</code>, <code>Batches</code>.</li>
+<li>Tìm nguyên nhân: thống kê lệch, thiếu index đúng dạng, hay hằng số chi phí không hợp phần cứng. Mục ③ nói cách sửa từng loại.</li>
+</ol>
+<div class="callout">Hai chỗ dễ đọc sai. Một: &lt;code>rows&lt;/code> và &lt;code>actual time&lt;/code> là trung bình mỗi lần chạy; nút có &lt;code>loops=10000&lt;/code> thì tổng là 10.000 lần số đó. Hai: dưới nút &lt;code>Limit&lt;/code>, nút con dừng sớm khi đủ dòng, nên &lt;code>rows&lt;/code> ước lượng (ước cho trường hợp chạy hết) và &lt;code>rows&lt;/code> thật không so được với nhau, như ở trên (21833 so với 10). Ở chỗ đó phải nhìn dòng bị lọc bỏ.</div>
+<table>
+<tr><th>Dấu hiệu trong kế hoạch</th><th>Nghĩa là</th><th>Thường xử lý bằng</th></tr>
+<tr><td><code>Seq Scan</code> kèm <code>Rows Removed by Filter</code> rất lớn</td><td>Đọc cả bảng để giữ vài dòng</td><td>Index, hoặc viết lại điều kiện (bài 6.1)</td></tr>
+<tr><td><code>Index Scan</code> kèm <code>Rows Removed by Filter</code> rất lớn (như bài này)</td><td>Index đi đúng thứ tự nhưng điều kiện lọc nằm ngoài index</td><td>Index ghép hoặc index một phần có cả cột lọc</td></tr>
+<tr><td>Nút trong của Nested Loop có <code>loops</code> hàng chục nghìn</td><td>Nút ngoài trả nhiều dòng hơn planner nghĩ, hoặc nhiều thật</td><td>Kiểm <code>rows</code> của nút ngoài</td></tr>
+<tr><td><code>Sort Method: external merge  Disk: …kB</code></td><td>Sắp xếp tràn <code>work_mem</code> ra đĩa</td><td>Tăng <code>work_mem</code> cho phiên, hoặc index cho đúng thứ tự</td></tr>
+<tr><td><code>Hash</code> kèm <code>Batches</code> lớn hơn 1</td><td>Bảng băm tràn <code>work_mem</code>, chia làm nhiều lượt</td><td>Như trên, hoặc ước lượng lại phía build</td></tr>
+<tr><td><code>shared read</code> lớn trong <code>Buffers</code></td><td>Phải đọc từ ngoài bộ nhớ đệm của PostgreSQL (có thể là cache hệ điều hành, có thể là đĩa)</td><td>Giảm lượng dữ liệu cần đọc; xem bài 3.3</td></tr>
+<tr><td><code>rows</code> ước lượng lệch 10 lần trở lên so với thật</td><td>Thống kê cũ hoặc giả định độc lập sai</td><td>Mục ③</td></tr>
+</table>
+<p>Dùng <code>EXPLAIN</code> thường xuyên sẽ thấy các nút này lặp đi lặp lại. Phần còn lại của bài là hiểu vì sao planner tin vào những con số đó.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: sửa thứ planner tin, hoặc sửa thứ nó phải làm</h2>
+<h3>a. Giữ thống kê tươi</h3>
+<p>Autovacuum chạy <code>ANALYZE</code> trên một bảng khi số dòng thay đổi vượt <code>autovacuum_analyze_threshold</code> (50) cộng <code>autovacuum_analyze_scale_factor</code> (0,1) nhân số dòng. Bảng 5 triệu dòng phải đổi gần 500.000 dòng mới tới lượt. Nếu vừa nạp hoặc xóa hàng loạt, chạy <code>ANALYZE orders;</code> bằng tay. Bảng lớn thì hạ ngưỡng riêng cho nó: <code>ALTER TABLE orders SET (autovacuum_analyze_scale_factor = 0.02);</code>. Autovacuum bên trong thế nào thì xem bài 6.4.</p>
+<h3>b. Tăng độ chi tiết cho cột lệch</h3>
+<p>Mỗi cột có <code>default_statistics_target</code> (mặc định 100): tối đa 100 giá trị phổ biến và 100 ô histogram. Cột phân phối lệch nhiều, hay có giá trị hiếm quan trọng, cần mịn hơn:</p>
+<pre><span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ALTER</span> <span class="kw">COLUMN</span> status <span class="kw">SET</span> STATISTICS <span class="s">500</span>;
+<span class="kw">ANALYZE</span> orders;</pre>
+<p>Cái giá: <code>ANALYZE</code> đọc mẫu lớn hơn (300 lần mức cao nhất của bảng) và planner đọc nhiều thống kê hơn mỗi lần lập kế hoạch. Chỉ tăng cho cột thật sự cần.</p>
+<h3>c. Thống kê mở rộng cho cột có tương quan</h3>
+<p>Planner nhân xác suất của các điều kiện với nhau, coi như chúng độc lập. Hai cột có quan hệ thì tích đó sai. Bảng <code>customers</code> 200.000 khách: 10% ở Hà Nội, 5% ở quận Cầu Giấy, và quận Cầu Giấy nằm trọn trong Hà Nội. Điều kiện <code>city = 'HN' AND district = 'CG'</code> có thật 10.000 khách, nhưng planner ước 200.000 × 0,10 × 0,05 ≈ 1.000 (EXPLAIN thật ra 980). Khai báo cho nó biết quan hệ:</p>
+<pre><span class="kw">CREATE</span> STATISTICS cust_geo (dependencies) <span class="kw">ON</span> city, district <span class="kw">FROM</span> customers;
+<span class="kw">ANALYZE</span> customers;      <span class="c">-- thống kê mở rộng chỉ có sau lần ANALYZE kế tiếp</span></pre>
+<p>Ước lượng nhảy từ 980 lên 10.360 (thật 10.000). <code>dependencies</code> áp cho điều kiện so bằng; <code>ndistinct</code> giúp ước số nhóm của <code>GROUP BY</code>; <code>mcv</code> (từ PostgreSQL 12) lưu cả các cặp giá trị phổ biến.</p>
+<h3>d. Ước lượng đúng chưa chắc kế hoạch nhanh hơn</h3>
+<p>Với ước lượng 980 khách, planner chọn Nested Loop: 350 ms trên máy tôi. Sau khi ước lượng đúng (10.360 khách), nó chuyển sang Hash Join và câu chạy <b>chậm hơn</b>, khoảng 0,8 đến 1 giây. Planner không sai về số dòng nữa. Cái sai là hằng số: <code>random_page_cost</code> mặc định 4, nghĩa là một lần đọc ngẫu nhiên đắt gấp 4 lần đọc tuần tự, đúng với đĩa quay, quá đắt với SSD và với dữ liệu đã nằm trong cache. Đặt <code>SET random_page_cost = 1.1;</code> thì kế hoạch trở lại Nested Loop và chạy 295 ms. Điểm cần nhớ: cost là mô hình, số dòng chỉ là một đầu vào của nó, và phần cứng của bạn cũng là một đầu vào.</p>
+<h3>e. Sửa gốc: cho index chứa cả điều kiện lọc lẫn thứ tự</h3>
+<p>Với câu của phần ①, vấn đề không nằm ở thống kê. Index <code>created_at</code> cho đúng thứ tự nhưng không biết gì về <code>status</code>, nên điều kiện đó chỉ là <code>Filter</code> chạy sau khi đã đọc dòng. Đưa nó vào index:</p>
+<pre><span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_status_created_idx <span class="kw">ON</span> orders (status, created_at);
+<span class="c">-- hoặc nhỏ hơn nhiều, chỉ phục vụ đúng truy vấn này:</span>
+<span class="c">-- CREATE INDEX orders_failed_idx ON orders (created_at) WHERE status = 'failed';</span></pre>
+<p>Giờ <code>status = 'failed'</code> là <code>Index Cond</code>: kế hoạch đi thẳng tới cuối nhóm failed và đọc ngược 10 mục. 0,04 ms, nhanh hơn khoảng 13.700 lần. Index một phần chỉ chứa 20.000 mục nhưng chỉ dùng được khi câu hỏi có đúng điều kiện <code>status = 'failed'</code> (bài 6.1).</p>
+<h3>f. Câu có tham số: kế hoạch tổng quát</h3>
+<p>Driver dùng prepared statement (<code>pgx</code> của Go mặc định cache câu lệnh). PostgreSQL lập kế hoạch riêng theo giá trị tham số trong 5 lần chạy đầu, rồi có thể chuyển sang kế hoạch tổng quát dùng lại mãi nếu cost của nó không tệ hơn trung bình. Kế hoạch tổng quát không biết <code>$1</code> là gì nên ước theo <code>1 / n_distinct</code>: với cột <code>status</code> (3 giá trị) là 1/3, tức 1.666.735 dòng thay vì 21.501. Xem bằng <code>EXPLAIN (GENERIC_PLAN)</code> (PostgreSQL 16 trở lên). Từ <code>plan_cache_mode</code> (PostgreSQL 12 trở lên) bạn có thể ép luôn lập kế hoạch riêng cho câu có phân phối lệch.</p>
+<h3>g. Không ép, chỉ chẩn đoán</h3>
+<p><code>SET enable_nestloop = off;</code> (và các <code>enable_*</code> khác) giúp bạn thấy kế hoạch thay thế và so cost, nhưng chỉ nên dùng để chẩn đoán trong một phiên. PostgreSQL lõi không có hint; extension <code>pg_hint_plan</code> làm được, đổi lại bạn tự gánh việc kế hoạch cứng đi khi dữ liệu đổi.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Một nút trong kế hoạch</h3>
+<pre>-&gt;  Index Scan using orders_customer_idx on orders o  (cost=0.43..87.82 rows=25 width=65)
+<p>                                                       (actual time=0.004..0.029 rows=25 loops=10000)</p>
+<p>                                                  startup..total          mỗi lần       số lần&lt;/pre></p>
+<ul>
+<li><code>cost=a..b</code>: <code>a</code> là chi phí trước khi trả dòng đầu tiên, <code>b</code> là chi phí trả hết. Đơn vị quy ước: đọc một trang tuần tự là <code>seq_page_cost</code> = 1, một trang ngẫu nhiên là <code>random_page_cost</code> = 4, xử lý một dòng <code>cpu_tuple_cost</code> = 0,01 (bài 6.1). Không phải mili giây. <code>b</code> của nút cha đã cộng <code>b</code> của các con.</li>
+<li><code>rows</code>: số dòng trả ra <b>mỗi lần chạy</b>. <code>width</code>: số byte trung bình mỗi dòng.</li>
+<li><code>actual time=a..b</code>: mili giây tới dòng đầu và tới dòng cuối, <b>mỗi lần chạy</b>. Thời gian thật của nút là <code>b × loops</code>. Muốn biết nút tự tốn bao nhiêu, trừ thời gian các nút con trực tiếp. Cặp số này đo bằng đồng hồ gọi ở mỗi nút nên làm chậm câu lệnh; <code>TIMING OFF</code> tắt nó khi chỉ cần đếm dòng.</li>
+<li><code>Nested Loop</code> chạy nút trong một lần cho mỗi dòng ngoài, nên <code>loops</code> của nút trong bằng số dòng ngoài. Kế hoạch song song (nút <code>Gather</code>) tính trung bình mỗi tiến trình; bài này tắt song song bằng <code>SET max_parallel_workers_per_gather = 0</code> cho dễ đọc.</li>
+</ul>
+<p><b>Limit</b> tính cost theo tỉ lệ: nó hy vọng chỉ cần lấy 10 trong 21.833 dòng nên lấy đúng phần đó của cost nút con.</p>
+<pre>cost của Limit = startup + (10 ÷ 21833) × (total − startup)
+               = 0,43 + 0,000458 × (203767,10 − 0,43) ≈ 93,76</pre>
+<p>Công thức này đúng khi các dòng khớp rải đều. Khi chúng dồn về cuối, cái tỉ lệ nhỏ xíu kia thành phép nhân sai ba bậc độ lớn.</p>
+<h3>Thống kê planner đọc</h3>
+<p>Hai nơi chứa số liệu: <code>pg_class</code> (số dòng <code>reltuples</code>, số trang <code>relpages</code>) và <code>pg_stats</code> (từng cột). <code>ANALYZE</code> đọc một mẫu ngẫu nhiên 300 × <code>default_statistics_target</code> = 30.000 dòng (0,6% của 5 triệu), rồi tính cho mỗi cột:</p>
+<table class="api">
+<tr><th>Cột trong pg_stats</th><th>Nghĩa</th></tr>
+<tr><td><code>null_frac</code></td><td>Tỉ lệ NULL</td></tr>
+<tr><td><code>n_distinct</code></td><td>Số giá trị khác nhau (ước từ mẫu). Số âm là tỉ lệ so với số dòng: <code>-1</code> nghĩa là mọi giá trị đều khác nhau</td></tr>
+<tr><td><code>most_common_vals</code>, <code>most_common_freqs</code></td><td>Các giá trị phổ biến nhất (tối đa 100) và tần suất của chúng. Với <code>status</code>: paid 0,6231, pending 0,3726, failed 0,0043 (thật là 0,004: lệch vì chỉ xem mẫu)</td></tr>
+<tr><td><code>histogram_bounds</code></td><td>Ranh giới các ô cho phần còn lại (không tính giá trị phổ biến và NULL), mỗi ô chứa số dòng bằng nhau. 101 ranh giới là 100 ô</td></tr>
+<tr><td><code>correlation</code></td><td>Từ -1 đến 1: thứ tự giá trị có trùng thứ tự dòng trên đĩa không. <code>created_at</code> ở bài này bằng 1</td></tr>
+</table>
+<p>Từ đó planner tính <b>độ chọn lọc</b> (selectivity, tỉ lệ dòng thỏa), rồi số dòng = độ chọn lọc × <code>reltuples</code>, làm tròn và không bao giờ dưới 1:</p>
+<ul>
+<li><b>Bằng một giá trị phổ biến:</b> lấy thẳng tần suất. <code>status = 'failed'</code>: 0,0043 × 5.000.206 ≈ 21.501 dòng.</li>
+<li><b>Bằng giá trị không phổ biến:</b> chia đều phần còn lại: <code>(1 − null_frac − tổng tần suất phổ biến) ÷ (n_distinct − số giá trị phổ biến)</code>.</li>
+<li><b>Khoảng (&lt;, &gt;, BETWEEN):</b> cộng phần phổ biến thỏa điều kiện với phần histogram. Histogram đếm số ô nằm hẳn một phía, rồi nội suy tuyến tính trong ô chứa giá trị. Ví dụ một ngày của <code>created_at</code>: mỗi ô chứa 1% = 50.000 dòng, trải khoảng 3,65 ngày, nên một ngày ≈ 50.000 ÷ 3,65 ≈ 13.700 dòng. EXPLAIN thật cho 13.390 vì ranh giới tính từ mẫu ngẫu nhiên nên lệch chút.</li>
+<li><b>Nhiều điều kiện:</b> nhân các độ chọn lọc, coi như độc lập. Đây là chỗ sai khi hai cột phụ thuộc nhau (mục ③c).</li>
+</ul>
+<p>Mỗi lần <code>ANALYZE</code> lấy mẫu khác nhau nên số ước lượng nhúc nhích: <code>status = 'failed'</code> ra 21.833 ở lần này, 21.501 ở lần sau. Đừng cố đọc ý nghĩa vào chênh lệch vài phần trăm.</p>
+<h3>Ba kiểu join</h3>
+<table>
+<tr><th></th><th>Nested Loop</th><th>Hash Join</th><th>Merge Join</th></tr>
+<tr><td>Cách làm</td><td>Với mỗi dòng ngoài, tìm dòng khớp ở trong</td><td>Băm bảng build vào bộ nhớ, quét bảng kia một lần và dò</td><td>Hai đầu đã sắp theo khóa, đi song song một lượt</td></tr>
+<tr><td>Cost xấp xỉ</td><td>cost ngoài + số dòng ngoài × cost mỗi lần tìm trong</td><td>cost đọc hai bên + chi phí băm; gần như không đổi theo số dòng một bên nhỏ</td><td>cost đọc hai bên (+ sắp xếp nếu chưa có thứ tự)</td></tr>
+<tr><td>Điều kiện nối</td><td>Bất kỳ</td><td>Chỉ so bằng</td><td>Chỉ so bằng</td></tr>
+<tr><td>Tốt khi</td><td>Ít dòng ngoài, trong có index theo khóa nối</td><td>Hai bên lớn, không sẵn thứ tự</td><td>Hai bên đã có thứ tự (index), hoặc kết quả cần đúng thứ tự đó</td></tr>
+<tr><td>Cái giá</td><td>Cost tăng tuyến tính theo dòng ngoài: ước thiếu nhiều lần là hỏng</td><td>Tốn <code>work_mem</code>; tràn thì chia <code>Batches</code> ghi ra đĩa</td><td>Sắp xếp tốn thêm nếu chưa có thứ tự</td></tr>
+</table>
+<p>Nested Loop là kiểu duy nhất mà cost phụ thuộc <b>tuyến tính</b> vào số dòng ngoài, nên nó là kiểu nhạy nhất với lỗi ước lượng. Ở ví dụ customers, điểm hòa vốn theo cost nằm quanh 1.400 khách ngoài: (129.032 − 4.363) ÷ 87,82 ≈ 1.420. Ước 980 thì Nested Loop thắng, ước 10.360 thì Hash Join thắng. PostgreSQL 14 thêm nút <code>Memoize</code> đặt trước nút trong của Nested Loop, nhớ kết quả theo khóa để dòng ngoài trùng khóa khỏi tìm lại.</p>
+<p>Khi nối nhiều bảng, planner còn phải chọn thứ tự. Nó thử các thứ tự có thể với tối đa <code>join_collapse_limit</code> (8) bảng; quá ngưỡng thì giữ thứ tự bạn viết. Hơn <code>geqo_threshold</code> (12) mục thì chuyển sang tìm kiếm gần đúng (GEQO). Truy vấn nối hàng chục bảng vì thế có thể cho kế hoạch kém ổn định.</p>
+
+<h2><span class="no">⑤</span>Lab: viết bộ đọc EXPLAIN</h2>
+<p>Viết bốn hàm trong <code>explain-reader.js</code>, làm đúng những việc bạn làm bằng mắt ở mục ②. Đầu vào là chữ do <code>EXPLAIN (ANALYZE)</code> in ra.</p>
+<table class="api">
+<tr><th>Hàm</th><th>Việc cần làm</th></tr>
+<tr><td><code>parsePlan(text)</code></td><td>Trả mảng nút theo thứ tự xuất hiện, mỗi nút <code>{ op, depth, est, act, loops, ms, removed }</code>. Một dòng là nút khi chứa <code>(cost=</code>. Nút gốc không có <code>-&gt;</code>. Nút con có dòng bắt đầu bằng <code>-&gt;</code> (sau khoảng trắng), độ thụt là vị trí của <code>-&gt;</code>; cha là nút gần nhất ở trên có độ thụt nhỏ hơn, <code>depth</code> là số tổ tiên (gốc là 0). <code>op</code>: tên nút, bỏ <code>-&gt;</code> và khoảng trắng hai đầu, cắt trước <code>(cost=</code>. <code>est</code>: <code>rows</code> trong cặp <code>(cost=…)</code>. <code>act</code>, <code>loops</code>: trong cặp <code>(actual time=a..b rows=N loops=L)</code>; <code>ms = b × loops</code>. Nút không có <code>(actual</code> (EXPLAIN trần, hoặc <code>(never executed)</code>) thì <code>act</code>, <code>loops</code>, <code>ms</code> bằng 0. <code>removed</code>: số trong dòng <code>Rows Removed by Filter</code> ngay dưới nút, mặc định 0. Số dòng có thể ghi dạng <code>25.00</code>.</td></tr>
+<tr><td><code>exclusiveMs(nodes)</code></td><td>Mảng thời gian riêng của từng nút: <code>ms</code> trừ tổng <code>ms</code> của các nút con <b>trực tiếp</b>, không âm.</td></tr>
+<tr><td><code>firstBadNode(nodes, factor = 10)</code></td><td>Chỉ số nút ước lượng sai gốc, hoặc <code>null</code>. Xét các nút đã chạy (<code>loops</code> &gt; 0). Tỉ lệ lệch = lớn ÷ nhỏ của <code>max(est, 1)</code> và <code>max(act, 1)</code>, tính cả ước thừa. Nút có tỉ lệ ≥ <code>factor</code> là ứng viên; chọn nút <b>sâu nhất</b> (hòa thì nút đứng trước). <b>Bỏ qua</b> nút con trực tiếp của nút có <code>op</code> bắt đầu bằng <code>Limit</code>.</td></tr>
+<tr><td><code>mostWasteful(nodes)</code></td><td>Chỉ số nút vứt nhiều dòng nhất: <code>removed × loops</code> lớn nhất và lớn hơn 0 (hòa thì nút đứng trước), hoặc <code>null</code>.</td></tr>
+</table>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: tìm cha bằng ngăn xếp</summary>
+<p>Giữ một mảng các độ thụt của các nút đang “mở”. Gặp nút mới có độ thụt &lt;code>k&lt;/code>: bỏ khỏi ngăn xếp mọi phần tử có độ thụt &lt;code>&gt;= k&lt;/code>, &lt;code>depth&lt;/code> chính là độ dài ngăn xếp còn lại, rồi đẩy &lt;code>k&lt;/code> vào. Dòng không chứa &lt;code>(cost=&lt;/code> không bao giờ là nút, dù có chữ &lt;code>-&gt;&lt;/code> trong điều kiện (toán tử JSON &lt;code>-&gt;&lt;/code>).</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 25 phút)</h3>
+<div class="lab">
+<ol>
+<li>Cần PostgreSQL 14 trở lên (ví dụ <code>docker run -e POSTGRES_PASSWORD=x -p 5432:5432 postgres:16</code>). Chạy <code>tao-du-lieu.sql</code> ở mục ⑥: khoảng 15 đến 30 giây.</li>
+<li>Chạy <code>SET max_parallel_workers_per_gather = 0;</code> rồi <code>EXPLAIN (ANALYZE, BUFFERS)</code> câu LIMIT của phần ①. Tìm dòng <code>Rows Removed by Filter</code>. Dán kế hoạch vào hàm của bạn và xem <code>mostWasteful</code> chỉ nút nào.</li>
+<li>Xem kế hoạch thay thế: <code>SET enable_indexscan = off;</code> rồi chạy lại. Ghi lại cost và thời gian của hai kế hoạch, đối chiếu với giả định “failed rải đều”.</li>
+<li>Tạo <code>orders_status_created_idx</code>, <code>ANALYZE orders;</code>, chạy lại. <code>status = 'failed'</code> giờ nằm ở dòng nào của kế hoạch?</li>
+<li>Câu join ở cuối <code>tao-du-lieu.sql</code>: ghi ước lượng và số thật của nút <code>Seq Scan on customers</code>. Chạy <code>CREATE STATISTICS</code> rồi <code>ANALYZE customers;</code> và xem ước lượng đổi thế nào, và kế hoạch có đổi không. Thử <code>SET random_page_cost = 1.1;</code>.</li>
+<li>Chạy chương trình Go ở mục ⑥ trên cùng các câu này, xem nó chỉ ra nút nào.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">tao-du-lieu.sql · 5 triệu đơn, đơn failed chỉ có ở hai tháng đầu, 200.000 khách</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> customers (id int <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, city text <span class="kw">NOT</span> <span class="kw">NULL</span>, district text <span class="kw">NOT</span> <span class="kw">NULL</span>, name text <span class="kw">NOT</span> <span class="kw">NULL</span>);
+<span class="kw">INSERT</span> <span class="kw">INTO</span> customers
+<span class="kw">SELECT</span> g,
+  CASE WHEN g % <span class="s">10</span> = <span class="s">0</span> THEN <span class="s">'HN'</span> ELSE <span class="s">'c'</span> || (g % <span class="s">9</span>) END,           <span class="c">-- Hà Nội chiếm 10%</span>
+  CASE WHEN g % <span class="s">20</span> = <span class="s">0</span> THEN <span class="s">'CG'</span> WHEN g % <span class="s">10</span> = <span class="s">0</span> THEN <span class="s">'BD'</span>          <span class="c">-- 'CG' (5%) nằm trọn trong 'HN'</span>
+       ELSE <span class="s">'c'</span> || (g % <span class="s">9</span>) || <span class="s">'-'</span> || (g % <span class="s">4</span>) END,                    <span class="c">-- quận của thành phố khác</span>
+  <span class="s">'khach '</span> || g
+<span class="kw">FROM</span> generate_series(<span class="s">1</span>, <span class="s">200000</span>) g;
+
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> orders (id bigserial <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, customer_id int <span class="kw">NOT</span> <span class="kw">NULL</span>, status text <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  total numeric(<span class="s">12</span>,<span class="s">2</span>) <span class="kw">NOT</span> <span class="kw">NULL</span>, created_at timestamp <span class="kw">NOT</span> <span class="kw">NULL</span>, note text <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> repeat(<span class="s">'x'</span>, <span class="s">30</span>));
+<span class="kw">INSERT</span> <span class="kw">INTO</span> orders (customer_id, status, total, created_at)
+<span class="kw">SELECT</span> <span class="s">1</span> + (g % <span class="s">200000</span>),                                              <span class="c">-- mỗi khách đúng 25 đơn</span>
+  CASE WHEN g &lt; <span class="s">800000</span> <span class="kw">AND</span> (g::bigint * <span class="s">7919</span>) % <span class="s">1000</span> &gt;= <span class="s">975</span> THEN <span class="s">'failed'</span>   <span class="c">-- 20.000 đơn, chỉ ở 16% đầu</span>
+       WHEN (g::bigint * <span class="s">7919</span>) % <span class="s">1000</span> &lt; <span class="s">620</span> THEN <span class="s">'paid'</span> ELSE <span class="s">'pending'</span> END,  <span class="c">-- paid 62%, pending 37,6%</span>
+  (g % <span class="s">100000</span>) + <span class="s">0.99</span>,
+  timestamp <span class="s">'2026-01-01'</span> + make_interval(secs =&gt; g * <span class="s">6.3072</span>)          <span class="c">-- rải đều cả năm 2026</span>
+<span class="kw">FROM</span> generate_series(<span class="s">0</span>, <span class="s">4999999</span>) g;
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_customer_idx <span class="kw">ON</span> orders (customer_id);
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_status_idx   <span class="kw">ON</span> orders (status);
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> orders_created_idx  <span class="kw">ON</span> orders (created_at);
+VACUUM <span class="kw">ANALYZE</span>;
+
+<span class="c">-- Câu LIMIT của phần ①, và câu join của mục ③c:</span>
+<span class="kw">EXPLAIN</span> (<span class="kw">ANALYZE</span>, BUFFERS) <span class="kw">SELECT</span> * <span class="kw">FROM</span> orders <span class="kw">WHERE</span> status = <span class="s">'failed'</span> <span class="kw">ORDER</span> <span class="kw">BY</span> created_at <span class="kw">DESC</span> <span class="kw">LIMIT</span> <span class="s">10</span>;
+<span class="kw">EXPLAIN</span> (<span class="kw">ANALYZE</span>) <span class="kw">SELECT</span> o.* <span class="kw">FROM</span> orders o <span class="kw">JOIN</span> customers c <span class="kw">ON</span> c.id = o.customer_id
+ <span class="kw">WHERE</span> c.city = <span class="s">'HN'</span> <span class="kw">AND</span> c.district = <span class="s">'CG'</span>;</pre>
+<div class="file">explaincheck.go · đọc EXPLAIN (ANALYZE, FORMAT JSON), chỉ ra nút lệch ước lượng và nút bỏ nhiều dòng</div>
+<pre><span class="kw">type</span> node <span class="kw">struct</span> {
+	Type    <span class="kw">string</span>  <span class="s">`json:"Node Type"`</span>
+	Rel     <span class="kw">string</span>  <span class="s">`json:"Relation Name"`</span>
+	Est     float64 <span class="s">`json:"Plan Rows"`</span>
+	Act     float64 <span class="s">`json:"Actual Rows"`</span>
+	Loops   float64 <span class="s">`json:"Actual Loops"`</span>
+	Removed float64 <span class="s">`json:"Rows Removed by Filter"`</span>
+	Plans   []node  <span class="s">`json:"Plans"`</span>
+}
+
+<span class="kw">func</span> <span class="f">walk</span>(n node, parent <span class="kw">string</span>, depth <span class="kw">int</span>) {
+	e, a := math.<span class="f">Max</span>(n.Est, <span class="s">1</span>), math.<span class="f">Max</span>(n.Act, <span class="s">1</span>)
+	ratio := math.<span class="f">Max</span>(e, a) / math.<span class="f">Min</span>(e, a)
+	underLimit := parent == <span class="s">"Limit"</span>                       <span class="c">// Limit dừng sớm: rows thật không so được</span>
+	<span class="kw">if</span> ratio &gt;= <span class="s">10</span> &amp;&amp; n.Loops &gt; <span class="s">0</span> &amp;&amp; !underLimit {
+		fmt.<span class="f">Printf</span>(<span class="s">"%s%s %s: ước %.0f, thật %.0f (lệch %.0f lần)\n"</span>,
+			strings.<span class="f">Repeat</span>(<span class="s">"  "</span>, depth), n.Type, n.Rel, n.Est, n.Act, ratio)
+	}
+	<span class="kw">if</span> wasted := n.Removed * n.Loops; wasted &gt; <span class="s">100000</span> {
+		fmt.<span class="f">Printf</span>(<span class="s">"%s%s %s: bỏ %.0f dòng để giữ %.0f\n"</span>,
+			strings.<span class="f">Repeat</span>(<span class="s">"  "</span>, depth), n.Type, n.Rel, wasted, n.Act*n.Loops)
+	}
+	<span class="kw">for</span> _, c := <span class="kw">range</span> n.Plans {
+		<span class="f">walk</span>(c, n.Type, depth+<span class="s">1</span>)
+	}
+}
+
+<span class="kw">func</span> <span class="f">check</span>(ctx context.Context, db *sql.DB, query <span class="kw">string</span>) <span class="kw">error</span> {
+	<span class="kw">var</span> js <span class="kw">string</span>                                         <span class="c">// một dòng, một cột: mảng JSON</span>
+	<span class="kw">if</span> <span class="kw">err</span> := db.<span class="f">QueryRowContext</span>(ctx, <span class="s">"EXPLAIN (ANALYZE, FORMAT JSON) "</span>+query).<span class="f">Scan</span>(&amp;js); <span class="kw">err</span> != <span class="kw">nil</span> {
+		<span class="kw">return</span> <span class="kw">err</span>
+	}
+	<span class="kw">var</span> out []<span class="kw">struct</span>{ Plan node }
+	<span class="kw">if</span> <span class="kw">err</span> := json.<span class="f">Unmarshal</span>([]<span class="kw">byte</span>(js), &amp;out); <span class="kw">err</span> != <span class="kw">nil</span> {
+		<span class="kw">return</span> <span class="kw">err</span>
+	}
+	<span class="f">walk</span>(out[<span class="s">0</span>].Plan, <span class="s">""</span>, <span class="s">0</span>)
+	<span class="kw">return</span> <span class="kw">nil</span>
+}</pre>
+<p>Đặt hàm này vào bước kiểm thử hoặc công cụ quản trị để cảnh báo sớm. Đừng chạy nó trên production với câu <code>UPDATE</code>: <code>ANALYZE</code> chạy thật.</p>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="257" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 16.3 Planning</a><span class="why">Các bước planner đi: cây kế hoạch, chọn đường, tính cost đệ quy.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="271" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Chương 17: Statistics</a><span class="why">reltuples, relpages và nguồn gốc mọi con số ước lượng.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="277" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 17.4 Most Common Values</a><span class="why">Công thức độ chọn lọc cho giá trị phổ biến và không phổ biến.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="279" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 17.5 Histogram</a><span class="why">Ô histogram và nội suy trong ô.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="288" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 17.10 Multivariate Statistics</a><span class="why">CREATE STATISTICS: dependencies, ndistinct, mcv.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="350" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Chương 21: Nested Loop</a><span class="why">Các kiểu join và cost của Nested Loop.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="367" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 22.1 Hash Joins</a><span class="why">Hash một lượt, hai lượt, và khi nào tràn work_mem.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="387" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 23.1 Merge Joins</a><span class="why">Khi hai đầu đã có thứ tự, và so sánh ba kiểu join.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* một hàng ô: arr = [[chữ, trạng thái, số ô gộp]]; ô thứ i nằm ở cột i */
+const BX = i => 24 + i * 85.4, BW = 80;
+function cells(g, y, title, arr, key) {
+  if (title) g.text(24, y - 12, title, { size: 14, weight: 700 });
+  (arr || []).forEach((c, i) => c && g.box(BX(i), y, BW * (c[2] || 1) + 5.4 * ((c[2] || 1) - 1), 46, { title: c[0], state: c[1], mono: true, center: true, ts: 14, key: key + i + c[0] }));
+}
+const NL = ["Nested Loop  (cost=0.43..90667.63 rows=24501)", "  ->  Seq Scan on customers c  (cost=0.00..4363.00 rows=980)", "  ->  Index Scan using orders_customer_idx on orders o  (cost=0.43..87.82 rows=25)"];
+
+/* kế hoạch ba nút: S.nodes = [[tiêu đề, dòng phụ, trạng thái] × 3] (gốc, trái, phải); S.notes = [dòng trái[], dòng phải[]] */
+function drawPlan(g, S) {
+  const N = S.nodes;
+  g.arrow([450, 80], [240, 148], "", { key: "ar1" });
+  g.arrow([450, 80], [670, 148], "", { key: "ar2" });
+  g.box(220, 12, 460, 68, { title: N[0][0], sub: N[0][1], state: N[0][2], key: "r" + N[0][1] + N[0][2] });
+  g.box(30, 152, 420, 68, { title: N[1][0], sub: N[1][1], state: N[1][2], key: "a" + N[1][1] + N[1][2] });
+  g.box(470, 152, 400, 68, { title: N[2][0], sub: N[2][1], state: N[2][2], key: "b" + N[2][1] + N[2][2] });
+  (S.notes[0] || []).forEach((t, i) => g.text(30, 252 + i * 26, t, { size: 14.5, key: "nl" + i + t }));
+  (S.notes[1] || []).forEach((t, i) => g.text(470, 252 + i * 26, t, { size: 14.5, key: "nr" + i + t }));
+  if (S.v) g.text(450, 394, S.v, { anchor: "middle", size: 15, weight: 700, color: S.vc || "acc" });
+}
+
+/* thống kê */
+function drawStats(g, S) {
+  if (S.k === "sample") {
+    g.box(20, 130, 250, 66, { title: "orders", sub: "5.000.000 dòng", key: "s1" });
+    g.box(350, 130, 200, 66, { title: "mẫu ngẫu nhiên", sub: "30.000 dòng", state: "hl", key: "s2" });
+    g.box(630, 130, 250, 66, { title: "pg_stats", sub: "MCV, histogram…", state: "ok", key: "s3" });
+    g.arrow([270, 163], [350, 163], "đọc", { key: "sa1" });
+    g.arrow([550, 163], [630, 163], "tính", { key: "sa2" });
+    S.lines.forEach((t, i) => g.text(450, 262 + i * 28, t, { anchor: "middle", size: 15, key: "sl" + i + t }));
+  } else if (S.k === "mcv") {
+    g.box(30, 40, 250, 66, { title: "paid", sub: "0,6231", key: "m1" });
+    g.box(325, 40, 250, 66, { title: "pending", sub: "0,3726", key: "m2" });
+    g.box(620, 40, 250, 66, { title: "failed", sub: "0,0043", state: "hl", key: "m3" });
+    g.arrow([745, 106], [745, 176], "", { key: "ma" });
+    g.box(430, 180, 440, 66, { title: "status = 'failed'", sub: "5.000.206 × 0,0043 ≈ 21.501 dòng", state: "ok", key: "m4" });
+    S.lines.forEach((t, i) => g.text(30, 204 + i * 26, t, { size: 14.5, key: "ml" + i + t }));
+  } else {
+    g.text(450, 56, "1 ô histogram = 1% số dòng = 50.000 dòng ≈ 3,65 ngày", { anchor: "middle", size: 15, weight: 700, key: "h0" });
+    g.box(80, 84, 740, 60, { fill: "none", key: "h1" });
+    g.box(310, 84, 203, 60, { title: "1 ngày", state: "hl", center: true, key: "h2" });
+    g.text(80, 174, "created_at ≥ 14/3", { size: 14, key: "h3" });
+    g.text(820, 174, "created_at < 15/3", { size: 14, anchor: "end", key: "h4" });
+    S.lines.forEach((t, i) => g.text(450, 232 + i * 30, t, { anchor: "middle", size: i ? 14.5 : 16, weight: i ? 400 : 700, color: i ? "mu" : "ok", key: "hl" + i + t }));
+  }
+}
+
+/* index theo thời gian: S.ticks = "even" | "clump"; S.scan = [x1, x2] hoặc null */
+function drawIdx(g, S) {
+  g.box(60, 112, 780, 56, { fill: "none", key: "ib" });
+  g.text(60, 196, "1/1", { size: 14, key: "i1" });
+  g.text(185, 196, "28/2", { size: 14, anchor: "middle", key: "i2" });
+  g.text(840, 196, "31/12", { size: 14, anchor: "end", key: "i3" });
+  for (let i = 0; i < 20; i++) {
+    const x = S.ticks === "even" ? 80 + i * 38 : 64 + i * 6.2;
+    g.line([x, 120], [x, 160], { color: "warn", width: 3, key: "t" + S.ticks + i });
+  }
+  if (S.scan) g.arrow([S.scan[0], 140], [S.scan[1], 140], "", { bad: S.scanBad, ok: !S.scanBad, key: "sc" + S.scan[1] });
+  g.text(450, 76, S.cap, { anchor: "middle", size: 15, weight: 700, color: S.capc || "acc", key: "ic" + S.cap });
+  S.lines.forEach((t, i) => g.text(450, 240 + i * 28, t[0], { anchor: "middle", size: 15, color: t[1] || "text", key: "il" + i + t[0] }));
+}
+
+/* ba kiểu join */
+function drawJoin(g, S) {
+  if (S.k === "nl") {
+    ["KH 7", "KH 12", "KH 31"].forEach((t, i) => {
+      g.box(40, 70 + i * 80, 150, 50, { title: t, mono: true, center: true, state: i === S.cur ? "hl" : undefined, key: "o" + t + (i === S.cur) });
+      g.arrow([190, 95 + i * 80], [520, 95 + i * 80], "tra", { key: "n" + i, color: i === S.cur ? "acc" : "mu" });
+    });
+    g.box(520, 70, 330, 210, { title: "orders_customer_idx", sub: "mỗi lần tra ≈ 25 dòng", state: "ok", key: "nx" });
+  } else if (S.k === "hash") {
+    g.box(30, 40, 270, 60, { title: "customers đã lọc", sub: "10.000 dòng", key: "h1" });
+    g.arrow([165, 100], [165, 206], "băm", { key: "h2" });
+    g.box(30, 210, 270, 100, { title: "bảng băm trong RAM", sub: "id → dòng khách", state: "hl", key: "h3" });
+    g.box(620, 210, 250, 100, { title: "orders", sub: "quét một lần", key: "h4" });
+    g.arrow([620, 260], [300, 260], "dò", { key: "h5", ok: true });
+  } else if (S.k === "merge") {
+    cells(g, 110, "customers theo id", [["3", "ok"], ["7", "ok"], ["12", "hl"], ["20", "ghost"], ["31", "ghost"]], "mc");
+    cells(g, 240, "orders theo customer_id", [["3", "ok"], ["3", "ok"], ["7", "ok"], ["12", "hl"], ["12", "hl"], ["12", "hl"], ["31", "ghost"]], "mo");
+    g.arrow([235, 156], [320, 238], "", { key: "mg1", ok: true });
+  } else {
+    /* cost theo số khách ở bảng ngoài: Nested Loop = 4363 + 87,82 × n, Hash Join ≈ 129.032 (không đổi) */
+    g.line([90, 300], [810, 300], { key: "cx" });
+    g.line([90, 300], [90, 50], { key: "cy" });
+    g.text(100, 52, "cost", { size: 14, color: "mu", key: "cl" });
+    g.line([90, 292.2], [515, 60], { color: "bad", width: 3, key: "cn" });
+    g.line([90, 68.9], [810, 68.9], { color: "ok", width: 3, key: "ch" });
+    g.text(430, 232, "Nested Loop", { size: 15, weight: 700, color: "bad", key: "cnl" });
+    g.text(800, 50, "Hash Join: gần như phẳng", { size: 15, weight: 700, color: "ok", anchor: "end", key: "chl" });
+    g.line([372, 300], [372, 138], { dash: "4 4", color: "warn", key: "c980" });
+    g.dot(372, 138, { color: "warn", key: "d980" });
+    g.dot(499, 68.9, { color: "acc", key: "dhv" });
+    g.text(90, 322, "0", { size: 14, anchor: "middle", key: "x0" });
+    g.text(372, 322, "980", { size: 14, anchor: "middle", key: "x1" });
+    g.text(499, 322, "1.420", { size: 14, anchor: "middle", key: "x2" });
+    g.text(700, 322, "số khách ở bảng ngoài →", { size: 14, anchor: "middle", color: "mu", key: "xt" });
+    g.text(450, 352, "ước 980 → Nested Loop thắng · ước 10.360 → Hash Join thắng", { size: 15, anchor: "middle", key: "cc" });
+  }
+  if (S.v) g.text(450, 394, S.v, { anchor: "middle", size: 15, weight: 700, color: S.vc || "acc", key: "jv" + S.v });
+}
+
+TC.stepper({
+  el: "#demo", vb: [900, 420], aria: "Đọc kế hoạch EXPLAIN, thống kê của planner, một ước lượng sai và ba kiểu join",
+  legend: [["hl", "đang xét"], ["ok", "đúng / tốt"], ["fail", "sai / tốn"], ["warn", "dòng failed"]],
+  term: true,
+  modes: [
+    { name: "Đọc kế hoạch", sub: "cây, cost, loops", steps: [
+      { nodes: [["Nested Loop", "ghép từng dòng ngoài với trong"], ["Seq Scan · customers", "lọc city và district"], ["Index Scan · orders", "qua orders_customer_idx"]],
+        notes: [["① chạy trước: nút ngoài"], ["② chạy cho từng dòng của ①"]], v: "Đọc từ lá lên: lá chạy trước, nút cha ghép kết quả",
+        term: [T("EXPLAIN SELECT o.* FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.city = 'HN' AND c.district = 'CG';", "p"), T(NL[0]), T(NL[1]), T(NL[2])],
+        n: "Kế hoạch là một cây thụt vào. Nested Loop lấy từng dòng từ nút con đầu (Seq Scan customers), rồi với mỗi dòng đó chạy nút con thứ hai (Index Scan orders) để tìm các đơn khớp. Nút ở sâu nhất chạy trước." },
+      { nodes: [["Nested Loop", "cost=0.43..90667.63", "hl"], ["Seq Scan · customers", "cost=0.00..4363.00", "hl"], ["Index Scan · orders", "cost=0.43..87.82", "hl"]],
+        notes: [["a..b: trước dòng đầu .. tổng"], ["đơn vị cost, không phải ms"]], v: "b của nút cha đã cộng b của các con",
+        term: [T("cost=a..b: a trước khi ra dòng đầu, b là tổng, tính cả các nút con", "warn")],
+        n: "cost là chi phí ước tính theo đơn vị quy ước (đọc một trang tuần tự = 1, ngẫu nhiên = 4, bài 6.1), không phải mili giây. Hai con số là chi phí tới dòng đầu và tới dòng cuối; của nút cha đã gồm các nút con." },
+      { nodes: [["Nested Loop", "rows=24501", "hl"], ["Seq Scan · customers", "rows=980", "hl"], ["Index Scan · orders", "rows=25", "hl"]],
+        notes: [["ước: 980 khách thỏa", "city = 'HN' AND district = 'CG'"], ["ước: 25 đơn mỗi lần tra", "(5.000.000 đơn ÷ 200.000 khách)"]], v: "980 khách ngoài × 25 đơn ≈ 24.500 dòng ra",
+        term: [T("rows là số dòng mỗi lần chạy của nút: 980 × 25 ≈ 24501", "warn")],
+        n: "rows là số dòng ước lượng mỗi lần chạy. Nút ngoài ước 980 khách thì nút trong sẽ được gọi khoảng 980 lần, mỗi lần ra 25 đơn, cộng lại khoảng 24.500 dòng." },
+      { nodes: [["Nested Loop", "ước 24.501 · thật 250.000", "bad"], ["Seq Scan · customers", "ước 980 · thật 10.000", "bad"], ["Index Scan · orders", "ước 25 · thật 25 · loops 10.000", "ok"]],
+        notes: [["lá ước sai 10 lần, sai số", "lan lên nút cha"], ["0,029 ms × 10.000 lần ≈ 290 ms,", "khoảng 83% thời gian cả câu"]], v: "Tổng 350 ms: ước sai 10 lần mà kế hoạch vẫn ổn", vc: "ok",
+        term: [T("Nested Loop  (cost…) (actual time=0.022..340.411 rows=250000 loops=1)"), T("  -> Seq Scan on customers c  (cost…) (actual time=0.011..19.705 rows=10000 loops=1)"), T("  -> Index Scan using orders_customer_idx …  (actual time=0.004..0.029 rows=25 loops=10000)"), T("Execution Time: 349.920 ms", "ok")],
+        n: "EXPLAIN ANALYZE chạy thật và thêm actual. Nút lá có 10.000 dòng thay vì 980, nên nút trong chạy 10.000 lần (loops), mỗi lần 0,029 ms, tức khoảng 290 ms. Lệch 10 lần nhưng kế hoạch vẫn nhanh: sai số chỉ đáng lo khi nó đổi kế hoạch." },
+    ] },
+    { name: "Thống kê", sub: "mẫu → ước lượng", steps: [
+      { k: "sample", lines: ["300 × default_statistics_target (100) = 30.000 dòng", "chạy tay bằng ANALYZE, hoặc autovacuum chạy khi số dòng đổi", "vượt 50 + 10% số dòng của bảng"],
+        term: [T("SELECT reltuples, relpages FROM pg_class WHERE relname = 'orders';", "p"), T("  reltuples = 5.000206e+06   relpages = 61412")],
+        n: "Planner không nhìn dữ liệu thật. ANALYZE đọc một mẫu ngẫu nhiên 30.000 dòng, tức 0,6% của 5 triệu, và ghi các con số tóm tắt vào pg_stats. Mọi ước lượng sau này đều tính từ bản tóm tắt đó." },
+      { k: "mcv", lines: ["thật là 20.000 dòng (0,4%):", "lệch vì mẫu, cũng là lý do", "số ước lượng đổi sau mỗi ANALYZE"],
+        term: [T("SELECT most_common_vals, most_common_freqs FROM pg_stats WHERE attname = 'status';", "p"), T("  {paid,pending,failed}  {0.6231,0.3726,0.0043}"), T("EXPLAIN SELECT * FROM orders WHERE status = 'failed';", "p"), T("  Bitmap Heap Scan on orders  (cost=243.07..43739.81 rows=21501 width=65)")],
+        n: "Giá trị phổ biến được lưu kèm tần suất. Điều kiện status = 'failed' khớp thẳng một giá trị trong danh sách: độ chọn lọc 0,0043, nhân với số dòng của bảng ra 21.501. EXPLAIN thật in đúng số đó." },
+      { k: "hist", lines: ["1 ÷ 3,65 × 50.000 ≈ 13.700 dòng", "EXPLAIN thật ra 13.390: ranh giới ô tính từ mẫu nên lệch chút"],
+        term: [T("EXPLAIN SELECT * FROM orders WHERE created_at >= '2026-03-14' AND created_at < '2026-03-15';", "p"), T("  Index Scan using orders_created_idx  (cost=0.43..584.23 rows=13390 width=65)")],
+        n: "Với khoảng giá trị, planner dùng histogram: 100 ô có số dòng bằng nhau. Một ngày chiếm khoảng 27% của ô chứa nó, nên nó nội suy 27% của 50.000 dòng. Hai điều kiện trên hai cột thì độ chọn lọc được nhân với nhau, như thể hai cột không liên quan." },
+    ] },
+    { name: "Ước lượng sai", sub: "LIMIT 10", steps: [
+      { ticks: "even", scan: [840, 826], cap: "planner tin: đơn failed rải đều theo thời gian", lines: [["quét ngược index created_at từ đầu mới nhất,", "mu"], ["cỡ 2.300 mục là đủ 10 đơn failed → cost 93,76", "mu"], ["cách bitmap rồi sắp xếp có cost 44.587", "mu"]],
+        term: [T("SELECT * FROM orders WHERE status = 'failed' ORDER BY created_at DESC LIMIT 10;", "p"), T("Limit  (cost=0.43..93.76 rows=10)  ← 0,43 + 10/21833 × (203767,10 − 0,43)", "warn")],
+        n: "Với 21.833 đơn failed ước lượng, nếu chúng rải đều thì cứ khoảng 230 mục index có một đơn lỗi, nên đọc cỡ 2.300 mục là đủ 10 đơn. Planner so với cách tìm mọi đơn failed rồi sắp xếp (cost 44.587) và chọn quét ngược index." },
+      { ticks: "clump", scan: [840, 186], scanBad: true, cap: "thực tế: đơn failed chỉ có trước 28/2", capc: "bad", lines: [["đi qua 4.200.395 mục (84% index)", "bad"], ["mới gặp đơn failed đầu tiên", "bad"]],
+        term: [T("Index Scan Backward using orders_created_idx on orders  (…) (actual time=589.785..589.826 rows=10 loops=1)"), T("  Filter: (status = 'failed'::text)")],
+        n: "Cổng thanh toán chỉ lỗi ở hai tháng đầu năm, nên 20.000 đơn failed đều nằm ở đầu index. Quét ngược từ cuối năm, PostgreSQL phải đi qua gần như cả index, đọc từng dòng trong bảng để kiểm tra status, rồi mới gặp đơn đầu tiên." },
+      { ticks: "clump", scan: [840, 186], scanBad: true, cap: "Rows Removed by Filter: 4200385", capc: "bad", lines: [["Execution Time: 589.862 ms", "bad"], ["ước 21833 so với thật 10 ở nút này không so được: Limit dừng sớm", "mu"]],
+        term: [T("        Rows Removed by Filter: 4200385", "err"), T("Execution Time: 589.862 ms", "err")],
+        n: "Dòng Rows Removed by Filter kể hết: 4,2 triệu dòng bị đọc rồi vứt, chỉ 10 dòng được giữ. Chỗ này rows ước lượng và rows thật không so được, vì nút con dừng ngay khi Limit đủ 10 dòng." },
+      { ticks: "clump", scan: [186, 168], cap: "index (status, created_at): đi thẳng tới nhóm failed", capc: "ok", lines: [["status = 'failed' giờ là Index Cond, không phải Filter", "ok"], ["đọc ngược 10 mục: 0,043 ms", "ok"]],
+        term: [T("CREATE INDEX orders_status_created_idx ON orders (status, created_at);", "p"), T("Limit  (cost=0.43..29.32 rows=10)"), T("  -> Index Scan Backward using orders_status_created_idx on orders  (…)"), T("  Index Cond: (status = 'failed'::text)", "ok"), T("Execution Time: 0.043 ms", "ok")],
+        n: "Đưa status vào index trước created_at. Giờ index tự tìm tới nhóm failed và đọc ngược 10 mục, không còn quét qua 4 triệu mục không liên quan. 590 ms giảm còn 0,043 ms." },
+    ] },
+    { name: "Ba kiểu join", sub: "lồng, băm, trộn", steps: [
+      { k: "nl", cur: 1, v: "3 dòng ngoài = 3 lần tra: cost tăng theo số dòng ngoài",
+        term: [T("Nested Loop → for mỗi dòng ngoài: tra index của bảng trong", "p")],
+        n: "Nested Loop: với mỗi dòng của bảng ngoài, đi xuống index của bảng trong để lấy các dòng khớp. Rẻ khi bảng ngoài ít dòng và bảng trong có index theo khóa nối. 10.000 dòng ngoài nghĩa là 10.000 lần tra." },
+      { k: "hash", v: "băm bảng nhỏ, quét bảng lớn một lần: cost gần như cố định",
+        term: [T("Hash Join → build bảng băm từ bảng nhỏ, dò bằng bảng lớn", "p")],
+        n: "Hash Join: băm bảng nhỏ (customers đã lọc) vào bộ nhớ, rồi quét bảng lớn đúng một lần và dò từng dòng vào bảng băm. Chi phí gần như không phụ thuộc vào số dòng bảng nhỏ. Nếu bảng băm vượt work_mem, nó chia thành nhiều lượt ghi ra đĩa." },
+      { k: "merge", v: "hai đầu đã sắp: đi một lượt, không cần băm",
+        term: [T("Merge Join → hai đầu đã sắp theo khóa, đi song song", "p")],
+        n: "Merge Join: khi hai đầu vào đã có thứ tự theo khóa nối (từ index, hoặc sau một bước Sort), chỉ cần đi một lượt, nhích bên nào đang nhỏ hơn. Kết quả ra cũng đúng thứ tự đó. Chỉ dùng được cho điều kiện so bằng." },
+      { k: "pick", pick: 1, v: "Planner tính cost cả ba, chọn rẻ nhất. rows sai thì chọn sai.", vc: "bad",
+        term: [T("Điểm hòa vốn (cost): (129032 − 4363) ÷ 87,82 ≈ 1.420 khách ngoài", "warn"), T("ước 980 → Nested Loop · ước 10.360 → Hash Join", "ok")],
+        n: "Ở ví dụ customers, cost của Nested Loop tăng đều theo số khách ngoài, còn Hash Join gần như phẳng; hai đường cắt nhau quanh 1.420 khách. Ước 980 thì Nested Loop thắng, ước 10.360 thì Hash Join thắng. Vì thế ước lượng số dòng quyết định cả kiểu join." },
+    ] },
+  ],
+  draw(g, S, M, i, mi) {
+    if (mi === 0) drawPlan(g, S);
+    else if (mi === 1) drawStats(g, S);
+    else if (mi === 2) drawIdx(g, S);
+    else drawJoin(g, S);
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `function parsePlan(text) {
+  // Mới đọc được dòng đầu tiên. Hãy đọc mọi nút (kể cả nút con thụt vào), số thật, loops và dòng bị lọc.
+  const line = text.split("\\n")[0];
+  const est = Number(line.match(/rows=(\\d+)/)[1]);
+  return [{ op: line.split("(cost=")[0].trim(), depth: 0, est, act: 0, loops: 0, ms: 0, removed: 0 }];
+}
+
+function exclusiveMs(nodes) {
+  return nodes.map(n => n.ms);
+}
+
+function firstBadNode(nodes, factor = 10) {
+  return null;
+}
+
+function mostWasteful(nodes) {
+  return null;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function parsePlan(text) {
+  const nodes = [], stack = [];                          // stack: độ thụt của các nút đang "mở"
+  for (const line of text.split("\\n")) {
+    if (line.includes("(cost=")) {                       // dòng có (cost= mới là nút
+      const body = line.trim();
+      const indent = body.startsWith("->") ? line.indexOf("->") : 0;
+      while (stack.length && stack[stack.length - 1] >= indent) stack.pop();
+      const node = {
+        op: body.replace(/^->\\s*/, "").split("(cost=")[0].trim(),
+        depth: stack.length,
+        est: Number(line.match(/\\(cost=[\\d.]+\\.\\.[\\d.]+ rows=([\\d.]+)/)[1]),
+        act: 0, loops: 0, ms: 0, removed: 0,
+      };
+      stack.push(indent);
+      const a = line.match(/\\(actual time=[\\d.]+\\.\\.([\\d.]+) rows=([\\d.]+) loops=(\\d+)\\)/);
+      if (a) { node.act = Number(a[2]); node.loops = Number(a[3]); node.ms = Number(a[1]) * node.loops; }
+      nodes.push(node);
+    } else {
+      const r = line.match(/Rows Removed by Filter: (\\d+)/);
+      if (r && nodes.length) nodes[nodes.length - 1].removed = Number(r[1]);
+    }
+  }
+  return nodes;
+}
+
+function exclusiveMs(nodes) {
+  return nodes.map((n, i) => {
+    let kids = 0;
+    for (let j = i + 1; j < nodes.length && nodes[j].depth > n.depth; j++)
+      if (nodes[j].depth === n.depth + 1) kids += nodes[j].ms;   // chỉ con trực tiếp
+    return Math.max(0, n.ms - kids);
+  });
+}
+
+function firstBadNode(nodes, factor = 10) {
+  let best = null;
+  nodes.forEach((n, i) => {
+    if (!n.loops) return;                                 // chưa chạy: không có số thật
+    let p = i - 1;
+    while (p >= 0 && nodes[p].depth >= n.depth) p--;      // cha: nút gần nhất ở trên, nông hơn
+    if (p >= 0 && nodes[p].op.startsWith("Limit")) return; // Limit dừng sớm: rows thật không so được
+    const e = Math.max(n.est, 1), a = Math.max(n.act, 1);
+    const ratio = Math.max(e, a) / Math.min(e, a);        // ước thừa cũng là sai
+    if (ratio >= factor && (best === null || n.depth > nodes[best].depth)) best = i;
+  });
+  return best;
+}
+
+function mostWasteful(nodes) {
+  let best = null, top = 0;
+  nodes.forEach((n, i) => {
+    const wasted = n.removed * n.loops;                   // số dòng bỏ là trung bình mỗi vòng
+    if (wasted > top) { top = wasted; best = i; }
+  });
+  return best;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-6-2", file: "explain-reader.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const R = x => Math.round(x * 1000) / 1000;
+    const strip = ns => ns.map(n => ({ op: n.op, depth: n.depth, est: n.est, act: n.act, loops: n.loops, ms: R(n.ms), removed: n.removed }));
+    const N = (op, depth, est, act, loops, ms = 0, removed = 0) => ({ op, depth, est, act, loops, ms, removed });
+    function makeEnv(code) { return load(code, ["parsePlan", "exclusiveMs", "firstBadNode", "mostWasteful"]); }
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+
+    const PLAN_NL = [
+      "Nested Loop  (cost=0.43..90667.63 rows=24501 width=65) (actual time=0.022..340.411 rows=250000 loops=1)",
+      "  ->  Seq Scan on customers c  (cost=0.00..4363.00 rows=980 width=4) (actual time=0.011..19.705 rows=10000 loops=1)",
+      "        Filter: ((city = 'HN'::text) AND (district = 'CG'::text))",
+      "        Rows Removed by Filter: 190000",
+      "  ->  Index Scan using orders_customer_idx on orders o  (cost=0.43..87.82 rows=25 width=65) (actual time=0.004..0.029 rows=25 loops=10000)",
+      "        Index Cond: (customer_id = c.id)",
+      "Planning Time: 0.3 ms",
+      "Execution Time: 349.920 ms",
+    ].join("\n");
+    const PLAN_HASH = [
+      "Hash Join  (cost=4492.50..129032.38 rows=259011 width=65) (actual time=20.111..775.950 rows=250000 loops=1)",
+      "  Hash Cond: (o.customer_id = c.id)",
+      "  ->  Seq Scan on orders o  (cost=0.00..111414.06 rows=5000206 width=65) (actual time=0.025..338.072 rows=5000000 loops=1)",
+      "  ->  Hash  (cost=4363.00..4363.00 rows=10360 width=4) (actual time=20.023..20.027 rows=10000 loops=1)",
+      "        Buckets: 16384  Batches: 1  Memory Usage: 480kB",
+      "        ->  Seq Scan on customers c  (cost=0.00..4363.00 rows=10360 width=4) (actual time=5.749..18.588 rows=10000 loops=1)",
+      "              Filter: ((city = 'HN'::text) AND (district = 'CG'::text))",
+      "              Rows Removed by Filter: 190000",
+      "Execution Time: 797.061 ms",
+    ].join("\n");
+    const PLAN_LIMIT = [
+      "Limit  (cost=0.43..93.76 rows=10 width=65) (actual time=589.789..589.832 rows=10 loops=1)",
+      "  ->  Index Scan Backward using orders_created_idx on orders  (cost=0.43..203767.10 rows=21833 width=65) (actual time=589.785..589.826 rows=10 loops=1)",
+      "        Filter: (status = 'failed'::text)",
+      "        Rows Removed by Filter: 4200385",
+      "Execution Time: 589.862 ms",
+    ].join("\n");
+
+    const TESTS = [
+      { name: "Một nút, đủ trường", desc: "Một dòng gốc có (cost=…) và (actual time=…) → một nút với op, depth 0, est, act, loops, ms.",
+        run(e) { eq(strip(e.parsePlan("Seq Scan on orders  (cost=0.00..111414.06 rows=5000206 width=65) (actual time=0.030..356.575 rows=5000000 loops=1)")), [N("Seq Scan on orders", 0, 5000206, 5000000, 1, 356.575)], "nút"); } },
+      { name: "Cây ba nút, đủ số", desc: "Nested Loop với hai con cùng độ thụt: depth 0, 1, 1; op bỏ -> và bỏ phần (cost…).",
+        run(e) { const ns = e.parsePlan(PLAN_NL); eq(ns.map(n => [n.op, n.depth, n.est, n.act, n.loops]), [["Nested Loop", 0, 24501, 250000, 1], ["Seq Scan on customers c", 1, 980, 10000, 1], ["Index Scan using orders_customer_idx on orders o", 1, 25, 25, 10000]], "nút"); } },
+      { name: "ms bằng thời gian mỗi vòng nhân loops", desc: "actual time là của một lần chạy: nút có loops=10000 và 0.029 ms mỗi lần thì ms = 290.",
+        run(e) { eq(e.parsePlan(PLAN_NL).map(n => R(n.ms)), [340.411, 19.705, 290], "ms"); } },
+      { name: "Hash lồng hai tầng, dòng bị lọc", desc: "Seq Scan thụt sâu dưới Hash: depth 2. Dòng Rows Removed by Filter gắn vào đúng nút phía trên nó.",
+        run(e) { const ns = e.parsePlan(PLAN_HASH); eq(ns.map(n => [n.depth, n.removed]), [[0, 0], [1, 0], [1, 0], [2, 190000]], "depth và removed"); } },
+      { name: "Dòng điều kiện có chữ ->", desc: "Toán tử JSON -> trong Filter hoặc Sort Key không tạo nút mới; chỉ dòng có (cost= mới là nút.",
+        run(e) { const t = ["Sort  (cost=1200.00..1200.12 rows=50 width=40) (actual time=14.000..14.100 rows=40 loops=1)", "  Sort Key: ((payload -> 'k'::text))", "  ->  Seq Scan on events  (cost=0.00..1000.00 rows=50 width=40) (actual time=0.020..12.500 rows=40 loops=1)", "        Filter: ((payload -> 'k'::text) = '\"1\"'::jsonb)", "        Rows Removed by Filter: 9960"].join("\n");
+          eq(e.parsePlan(t).map(n => [n.op, n.depth, n.removed]), [["Sort", 0, 0], ["Seq Scan on events", 1, 9960]], "nút"); } },
+      { name: "Không có số đo thật", desc: "EXPLAIN trần và (never executed): act, loops, ms đều 0; est vẫn đọc được.",
+        run(e) { const t = ["Nested Loop  (cost=0.43..90667.63 rows=24501 width=65)", "  ->  Seq Scan on customers c  (cost=0.00..4363.00 rows=980 width=4)", "  ->  Index Scan using orders_customer_idx on orders o  (cost=0.43..87.82 rows=25 width=65) (never executed)"].join("\n");
+          eq(e.parsePlan(t).map(n => [n.est, n.act, n.loops, n.ms]), [[24501, 0, 0, 0], [980, 0, 0, 0], [25, 0, 0, 0]], "nút"); } },
+      { name: "Thời gian riêng của nút", desc: "exclusiveMs trừ các nút con trực tiếp, không trừ cháu; kết quả không bao giờ âm.",
+        run(e) { eq(e.exclusiveMs(e.parsePlan(PLAN_NL)).map(R), [30.706, 19.705, 290], "NL"); eq(e.exclusiveMs(e.parsePlan(PLAN_HASH)).map(R), [417.851, 338.072, 1.439, 18.588], "Hash");
+          eq(e.exclusiveMs([N("A", 0, 1, 1, 1, 5), N("B", 1, 1, 1, 1, 9)]).map(R), [0, 9], "âm"); } },
+      { name: "Nút ước lượng sai gốc", desc: "Join NL: gốc và lá customers đều lệch 10 lần, chọn lá (sâu hơn). Join Hash không nút nào lệch.",
+        run(e) { eq(e.firstBadNode(e.parsePlan(PLAN_NL)), 1, "NL"); eq(e.firstBadNode(e.parsePlan(PLAN_HASH)), null, "Hash"); } },
+      { name: "Ước thừa, số thật bằng 0, ngưỡng", desc: "Ước 50000 thật 50 cũng là sai; ước 1 thật 0 thì không; đúng bằng ngưỡng vẫn tính; factor tùy chọn; hòa độ sâu thì lấy nút đứng trước.",
+        run(e) { const root = N("Hash Join", 0, 100, 100, 1);
+          eq(e.firstBadNode([root, N("Seq Scan on a", 1, 50000, 50, 1), N("Seq Scan on b", 1, 1, 0, 1)]), 1, "ước thừa");
+          eq(e.firstBadNode([root, N("Seq Scan on b", 1, 1, 0, 1)]), null, "thật 0");
+          eq(e.firstBadNode([root, N("Seq Scan on a", 1, 100, 30, 1)]), null, "3,3 lần, ngưỡng 10");
+          eq(e.firstBadNode([root, N("Seq Scan on a", 1, 100, 30, 1)], 3), 1, "3,3 lần, ngưỡng 3");
+          eq(e.firstBadNode([root, N("A", 1, 1, 500, 1), N("B", 1, 500, 1, 1)]), 1, "hòa độ sâu");
+          eq(e.firstBadNode([root, N("A", 1, 10, 100, 1)]), 1, "đúng ngưỡng"); } },
+      { name: "Dưới Limit đừng so rows", desc: "Nút con trực tiếp của Limit dừng sớm nên ước 21833 so với thật 10 không phải lỗi ước lượng. Nút chưa chạy cũng bị bỏ qua.",
+        run(e) { eq(e.firstBadNode(e.parsePlan(PLAN_LIMIT)), null, "Limit");
+          eq(e.firstBadNode([N("Nested Loop", 0, 10, 10, 1), N("Seq Scan on a", 1, 5000, 1, 0)]), null, "chưa chạy"); } },
+      { name: "Nút vứt nhiều dòng nhất", desc: "removed là trung bình mỗi vòng: nhân với loops. 5 dòng × 10.000 vòng nhiều hơn 40.000 dòng một vòng.",
+        run(e) { eq(e.mostWasteful(e.parsePlan(PLAN_LIMIT)), 1, "Limit"); eq(e.mostWasteful(e.parsePlan(PLAN_NL)), 1, "NL");
+          eq(e.mostWasteful([N("A", 0, 1, 1, 1, 0, 40000), N("B", 1, 1, 1, 10000, 0, 5)]), 1, "nhân loops");
+          eq(e.mostWasteful([N("A", 0, 1, 1, 1)]), null, "không có"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

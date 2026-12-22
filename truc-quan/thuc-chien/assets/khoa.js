@@ -338,8 +338,8 @@ window.KHOA = [
     "id": "6.2",
     "title": "Đọc `EXPLAIN`: planner chọn kế hoạch thế nào",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-2-doc-explain.html",
+    "lab": true
    },
    {
     "id": "6.3",
