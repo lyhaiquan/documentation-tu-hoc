@@ -1,0 +1,46 @@
+/* QA cho animation dạng từng bước (có #modes .mode và #stepbar button).
+   Nạp trong console:  const s=document.createElement('script'); s.src='../qa/qa-buoc.js?'+Date.now(); document.body.append(s)
+   Rồi chạy:           await qaBuoc()        → { w, minpx, issues: [...] }   (issues rỗng = đạt)
+   Kiểm ở MỌI chế độ, MỌI bước:
+     - chữ đè chữ (R2)                      - chữ tràn khỏi khung SVG (R4)
+     - chữ tràn khỏi ô chứa nó (R2/R3)       - chữ nhỏ hơn 12 px trên màn hình (R3)
+     - nhãn mũi tên đè lên ô (R2)                                                    */
+window.qaBuoc = async function (svgSel = "#stage", wait = 650) {
+  const svg = document.querySelector(svgSel);
+  const vb = svg.viewBox.baseVal.width;
+  const ov = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+  const inside = (a, b) => a.left >= b.left - 1 && a.right <= b.right + 1 && a.top >= b.top - 1 && a.bottom <= b.bottom + 1;
+  const issues = []; let minpx = 99;
+  const modes = [...document.querySelectorAll("#modes .mode")];
+  for (let m = 0; m < Math.max(1, modes.length); m++) {
+    if (modes[m]) modes[m].click();
+    const n = document.querySelectorAll("#stepbar button").length;
+    for (let s = 0; s < n; s++) {
+      document.querySelectorAll("#stepbar button")[s].click();
+      await new Promise(r => setTimeout(r, wait));
+      const sr = svg.getBoundingClientRect();
+      const texts = [...svg.querySelectorAll("text")].filter(t => t.textContent.trim());
+      const tb = texts.map(t => t.getBoundingClientRect());
+      const rects = [...svg.querySelectorAll("rect")].map(r => r.getBoundingClientRect());
+      const found = [];
+      texts.forEach((t, i) => {
+        const px = +t.getAttribute("font-size") * sr.width / vb;
+        minpx = Math.min(minpx, px);
+        if (px < 12) found.push("chữ nhỏ " + px.toFixed(1) + "px: " + t.textContent);
+        const b = tb[i];
+        if (!inside(b, sr)) found.push("tràn khung SVG: " + t.textContent);
+        const cx = (b.left + b.right) / 2, cy = (b.top + b.bottom) / 2;
+        const host = rects.filter(r => cx > r.left && cx < r.right && cy > r.top && cy < r.bottom)
+                          .sort((a, c) => a.width * a.height - c.width * c.height)[0];
+        if (host && !inside(b, host)) found.push("tràn khỏi ô: " + t.textContent);
+        if (!host) rects.forEach(r => { if (ov(b, r) && !inside(r, b)) found.push("nhãn đè ô: " + t.textContent); });
+      });
+      for (let a = 0; a < tb.length; a++) for (let b = a + 1; b < tb.length; b++)
+        if (ov(tb[a], tb[b])) found.push("chữ đè chữ: " + texts[a].textContent + " / " + texts[b].textContent);
+      if (found.length) issues.push({ mode: m, step: s + 1, found: [...new Set(found)] });
+    }
+  }
+  const tran = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+  if (tran > 1) issues.push("TRANG rộng hơn khung " + tran + "px (R4)");
+  return { w: innerWidth, minpx: +minpx.toFixed(1), issues };
+};

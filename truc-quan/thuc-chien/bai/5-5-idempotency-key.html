@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5.5 Idempotency key · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="5.5">
+<main>
+<div class="crumb">Phần 5 · API và giao tiếp giữa dịch vụ · Bài 5</div>
+<h1>Idempotency key: bấm “Thanh toán” hai lần mà chỉ trừ tiền một lần</h1>
+<p class="lede">Khách bấm “Thanh toán”, vòng xoay quay 10 giây rồi báo lỗi mạng. Khách bấm lại. Thẻ bị trừ hai lần. Server xử lý đúng cả hai request, và đó chính là lỗi.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Trích log của một ngày mạng chập chờn:</p>
+<pre>10:02:11.040  POST /payments  user=42 amount=350000   → 201  charge=ch_901
+10:02:11.090  <b>write response: broken pipe</b>              ← tiền đã trừ, câu trả lời không tới được app
+10:02:21.310  POST /payments  user=42 amount=350000   → 201  charge=ch_902   ← trừ lần hai</pre>
+<p>Khi một lời gọi mạng thất bại, bên gọi <b>không thể biết</b> chuyện gì đã xảy ra. Ba khả năng trông giống hệt nhau từ phía app:</p>
+<ol>
+<li>Request chưa tới server. Gửi lại là đúng.</li>
+<li>Server nhận rồi nhưng hỏng giữa chừng. Không rõ.</li>
+<li>Server làm xong, chỉ có câu trả lời bị mất. Gửi lại là trừ tiền hai lần.</li>
+</ol>
+<p>Không gửi lại thì mất đơn, gửi lại thì có thể trừ hai lần. Và không chỉ người dùng gửi lại: thư viện HTTP, load balancer, service mesh và hàng đợi tin nhắn đều có thể tự thử lại mà bạn không để ý.</p>
+<p>Tắt nút bấm trên giao diện giúp giảm số lần, nhưng không giải quyết được gì: nó không chặn được lần thử lại do mạng.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: client đặt tên cho ý định</h2>
+<p>Cho mỗi <em>ý định</em> thanh toán một mã duy nhất do client sinh ra, và gửi cùng mã đó trong mọi lần thử:</p>
+<pre>POST /payments
+Idempotency-Key: 5f1c0b9e-7c1d-4d0e-9a51-2f6a3f1b8e77</pre>
+<p>Server ghi nhớ mã và kết quả. Gặp lại mã cũ thì trả lại kết quả đã lưu, không làm lại.</p>
+<p>Phần khó nằm ở chữ “gặp lại”. Cách viết đầu tiên ai cũng nghĩ tới là sai:</p>
+<pre><span class="kw">if</span> res, ok := store.<span class="f">Get</span>(key); ok { <span class="kw">return</span> res }   <span class="c">// A và B cùng kiểm: chưa có</span>
+res := <span class="f">charge</span>(req)                                <span class="c">// cả hai cùng trừ tiền</span>
+store.<span class="f">Put</span>(key, res)</pre>
+<p>Hai request tới cách nhau 5 ms cùng thấy “chưa có”. Kiểm tra và ghi phải là <b>một thao tác không chia cắt</b>, và phải xảy ra <b>trước</b> khi trừ tiền. Ràng buộc duy nhất của database làm đúng việc đó:</p>
+<pre><span class="kw">INSERT</span> <span class="kw">INTO</span> idempotency_keys (user_id, key, fingerprint, state)
+<span class="kw">VALUES</span> ($<span class="s">1</span>, $<span class="s">2</span>, $<span class="s">3</span>, <span class="s">'running'</span>)
+<span class="kw">ON</span> <span class="kw">CONFLICT</span> (user_id, key) <span class="kw">DO</span> <span class="kw">NOTHING</span>;      <span class="c">-- 1 dòng: tôi là người làm · 0 dòng: đã có người làm</span></pre>
+<p>Từ đó có bốn nhánh:</p>
+<table>
+<tr><th>Tình huống</th><th>Trả lời</th></tr>
+<tr><td>Chèn được</td><td>Làm việc, lưu kết quả, trả kết quả</td></tr>
+<tr><td>Đã có, trạng thái <code>done</code></td><td>Trả lại <b>đúng</b> kết quả đã lưu</td></tr>
+<tr><td>Đã có, trạng thái <code>running</code></td><td><code>409</code>: lần trước còn đang chạy, thử lại sau</td></tr>
+<tr><td>Đã có, nhưng nội dung request khác</td><td><code>422</code>: dùng lại mã cho một ý định khác, đây là lỗi của client</td></tr>
+</table>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Kết quả nào được lưu</h3>
+<ul>
+<li><b>Thành công</b> và <b>từ chối rõ ràng</b> (thẻ hết hạn mức): lưu. Thử lại cùng mã phải nhận cùng câu trả lời.</li>
+<li><b>Chắc chắn chưa làm gì</b> (không kết nối được tới cổng thanh toán): xóa mã, cho phép thử lại.</li>
+<li><b>Không biết</b> (gọi cổng thanh toán bị timeout): đây là bài toán ban đầu lặp lại một tầng sâu hơn, và lời giải cũng lặp lại: <b>gửi idempotency key của bạn sang cổng thanh toán</b>. Nhờ vậy lần thử sau dùng cùng mã, và cổng trả lại giao dịch cũ thay vì trừ thêm.</li>
+</ul>
+<h3>b. Server chết khi đang ở trạng thái <code>running</code></h3>
+<p>Mã sẽ kẹt mãi ở <code>running</code> và mọi lần thử lại đều nhận 409. Lưu thêm <code>locked_at</code>; quá một khoảng (dài hơn hẳn thời gian xử lý tối đa) thì cho phép người sau nhận lại việc. Việc nhận lại chỉ an toàn khi các bước bên trong cũng idempotent.</p>
+<h3>c. Việc nằm trọn trong một database thì đơn giản hơn nhiều</h3>
+<p>Nếu thao tác chỉ ghi vào chính database chứa bảng mã, hãy đặt cả hai trong <b>cùng một transaction</b>. Cùng commit hoặc cùng mất, không có trạng thái lửng lơ, không cần <code>running</code>.</p>
+<h3>d. Giữ bao lâu, và phạm vi nào</h3>
+<p>Giữ mã dài hơn khoảng thời gian client còn có thể thử lại: 24 giờ là con số hay gặp với thanh toán. Mã luôn gắn với người dùng: nếu không, hai khách vô tình (hoặc cố ý) trùng mã sẽ nhận hóa đơn của nhau.</p>
+<h3>e. Có khi không cần mã</h3>
+<p><code>PUT /cart/items/7 {"qty": 2}</code> gọi mấy lần cũng ra cùng kết quả. <code>POST /cart/items/7/increment</code> thì không. Thiết kế thao tác theo kiểu “đặt thành” thay vì “cộng thêm” giúp nhiều API tự nhiên an toàn khi thử lại.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>“Đúng một lần” là gì</h3>
+<p>Qua mạng không thể bảo đảm một thông điệp được <em>giao</em> đúng một lần. Chỉ có hai lựa chọn: gửi nhiều nhất một lần (có thể mất), hoặc ít nhất một lần (có thể trùng). Cái ta thật sự cần là <b>hiệu ứng</b> đúng một lần, và nó ghép từ hai nửa:</p>
+<p><code>thử lại tới khi có câu trả lời</code> + <code>bên nhận bỏ qua lần trùng</code> = <code>hiệu ứng đúng một lần</code></p>
+<h3>Vì sao chèn trước an toàn khi chạy đua</h3>
+<p>Hai transaction cùng chèn một khóa vào unique index. Transaction thứ hai tìm thấy mục của transaction thứ nhất chưa commit, nên phải <b>chờ</b>. Khi cái đầu commit, cái sau biết là trùng và <code>DO NOTHING</code> trả về 0 dòng. Nếu cái đầu rollback thì cái sau chèn được. Không có khe hở nào để cả hai cùng nghĩ mình là người đầu tiên.</p>
+<p>Vì vậy hãy commit dòng <code>running</code> ngay, trước khi gọi ra ngoài. Giữ transaction mở suốt lời gọi tới cổng thanh toán sẽ giữ luôn một kết nối database trong vài giây.</p>
+<h3>Dấu vân tay của request</h3>
+<p>Lưu mã băm của nội dung request cùng với mã. Client có lỗi, dùng lại một mã cho hai đơn khác nhau, sẽ nhận 422 ngay thay vì nhận nhầm kết quả của đơn trước và tin là đơn sau đã thanh toán.</p>
+
+<h2><span class="no">⑤</span>Lab: viết handler thanh toán</h2>
+<p>Viết <code>async function pay(store, charge, req)</code>, trả <code>{ status, body }</code>. <code>req = { user, key, body }</code>.</p>
+<table class=api>
+<tr><th>Có sẵn</th><th>Ý nghĩa</th></tr>
+<tr><td><code>store.insert(k, rec)</code></td><td>Promise <code>true</code> nếu chèn được, <code>false</code> nếu khóa đã có. Không chia cắt</td></tr>
+<tr><td><code>store.get(k)</code></td><td>Promise ra bản ghi, hoặc <code>null</code></td></tr>
+<tr><td><code>store.update(k, rec)</code></td><td>Ghi đè bản ghi</td></tr>
+<tr><td><code>store.remove(k)</code></td><td>Xóa bản ghi</td></tr>
+<tr><td><code>charge(body, key)</code></td><td>Gọi cổng thanh toán (50 ms), ra <code>{ chargeId }</code>. Cổng cũng nhớ theo <code>key</code>: cùng <code>key</code> thì trả giao dịch cũ. Có thể ném lỗi có <code>code</code>: <code>"DECLINED"</code> (từ chối rõ ràng) hoặc <code>"TIMEOUT"</code> (không biết đã trừ hay chưa)</td></tr>
+</table>
+<p><b>Yêu cầu:</b></p>
+<ol>
+<li>Thiếu <code>key</code> → <code>400</code>, không gọi <code>charge</code>.</li>
+<li>Thành công → <code>201</code> với <code>body</code> là <code>{ chargeId }</code>. Gọi lại cùng khóa → đúng câu trả lời đó, <code>charge</code> không chạy thêm.</li>
+<li>Hai request cùng lúc → một cái <code>201</code>, cái kia <code>409</code>.</li>
+<li>Cùng khóa, khác <code>body</code> → <code>422</code>.</li>
+<li><code>DECLINED</code> → <code>402</code>, và được lưu như một kết quả.</li>
+<li>Lỗi khác → <code>503</code> và xóa khóa để thử lại được. Lần thử lại phải gửi sang cổng cùng một khóa.</li>
+<li>Khóa thuộc về từng người dùng: hai người trùng khóa không đụng nhau, kể cả ở cổng thanh toán.</li>
+</ol>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý 1: thứ tự các bước</summary>
+<p><code>k = user + ":" + key</code>. Chèn <code>{ state: "running", fp }</code> trước. Chèn được thì gọi <code>charge(body, k)</code>. Không chèn được thì <code>get</code>, so <code>fp</code> trước rồi mới xem <code>state</code>.</p></details>
+<details class="hint"><summary>Gợi ý 2: get trả null</summary>
+<p>Khóa có thể vừa bị xóa giữa lúc <code>insert</code> thất bại và lúc <code>get</code>. Trả <code>409</code> là đủ: client sẽ thử lại.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Tạo bảng <code>idempotency_keys</code> với <code>UNIQUE (user_id, key)</code>. Mở hai cửa sổ <code>psql</code>, <code>BEGIN</code> ở cả hai, chạy cùng câu <code>INSERT … ON CONFLICT DO NOTHING</code>. Cửa sổ thứ hai đứng chờ; <code>COMMIT</code> ở cửa sổ đầu và xem kết quả.</li>
+<li>Viết handler thật, rồi bắn 50 request cùng một mã: <code>seq 50 | xargs -P 50 -I{} curl -s -o /dev/null -w "%{http_code}\n" -H "Idempotency-Key: abc" -d '…' localhost:8080/payments | sort | uniq -c</code>. Phải có đúng một lần làm việc thật.</li>
+<li>Giết tiến trình ngay sau khi trừ tiền và trước khi lưu kết quả. Hệ thống của bạn phục hồi thế nào?</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">schema.sql</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> idempotency_keys (
+  user_id     bigint      <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  key         text        <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">CHECK</span> (length(key) &lt;= <span class="s">255</span>),
+  fingerprint bytea       <span class="kw">NOT</span> <span class="kw">NULL</span>,              <span class="c">-- sha256 của nội dung request</span>
+  state       text        <span class="kw">NOT</span> <span class="kw">NULL</span>,              <span class="c">-- running | done</span>
+  status      int,
+  response    jsonb,
+  locked_at   timestamptz <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> now(),
+  created_at  timestamptz <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> now(),
+  <span class="kw">PRIMARY</span> <span class="kw">KEY</span> (user_id, key)
+);</pre>
+<div class="file">claim.go · nhận việc: chèn mới, hoặc nhận lại việc bị bỏ dở</div>
+<pre><span class="kw">func</span> (s *Store) <span class="f">Claim</span>(ctx context.Context, user int64, key <span class="kw">string</span>, fp []<span class="kw">byte</span>) (<span class="kw">bool</span>, <span class="kw">error</span>) {
+    tag, <span class="kw">err</span> := s.db.<span class="f">Exec</span>(ctx, <span class="s">`
+        INSERT INTO idempotency_keys (user_id, key, fingerprint, state)
+        VALUES ($1, $2, $3, 'running')
+        ON CONFLICT (user_id, key) DO UPDATE SET locked_at = now()
+        WHERE idempotency_keys.state = 'running'
+          AND idempotency_keys.fingerprint = EXCLUDED.fingerprint
+          AND idempotency_keys.locked_at &lt; now() - interval '5 minutes'`</span>, user, key, fp)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">false</span>, <span class="kw">err</span> }
+    <span class="kw">return</span> tag.<span class="f">RowsAffected</span>() == <span class="s">1</span>, <span class="kw">nil</span>            <span class="c">// 1: việc của tôi · 0: đã có người làm</span>
+}</pre>
+<div class="file">client.js · mã sinh một lần cho mỗi ý định, giữ nguyên qua các lần thử</div>
+<pre><span class="kw">async</span> <span class="kw">function</span> <span class="f">submitOrder</span>(order) {
+  order.payKey ??= crypto.<span class="f">randomUUID</span>();            <span class="c">// lưu cùng đơn: tắt app mở lại vẫn cùng mã</span>
+  <span class="kw">for</span> (<span class="kw">let</span> i = <span class="s">0</span>; i &lt; <span class="s">4</span>; i++) {
+    <span class="kw">try</span> {
+      <span class="kw">const</span> r = <span class="kw">await</span> <span class="f">fetch</span>(<span class="s">"/payments"</span>, { method: <span class="s">"POST"</span>, headers: { <span class="s">"Idempotency-Key"</span>: order.payKey }, body: JSON.<span class="f">stringify</span>(order.pay) });
+      <span class="kw">if</span> (r.status !== <span class="s">409</span> &amp;&amp; r.status &lt; <span class="s">500</span>) <span class="kw">return</span> r.<span class="f">json</span>();
+    } <span class="kw">catch</span> { /* lỗi mạng: thử lại cùng mã */ }
+    <span class="kw">await</span> <span class="f">sleep</span>(<span class="s">500</span> * <span class="s">2</span> ** i * (<span class="s">0.5</span> + Math.<span class="f">random</span>()));
+  }
+  <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"Chưa xác nhận được. Đơn vẫn giữ mã cũ, thử lại là an toàn."</span>);
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="540" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA · The end-to-end argument: operation identifier</a><span class="why">Vì sao TCP và transaction không tự loại được request trùng, cần mã đi từ client tới database.</span></li>
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="227" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · 6.1.6 Idempotent message processing</a><span class="why">Ghi mã tin nhắn đã xử lý trong cùng transaction với dữ liệu.</span></li>
+<li><a class="book" data-file="Enterprise Integration Patterns (Hohpe, Woolf).pdf" data-page="469" data-vi="Enterprise Integration Patterns (Hohpe, Woolf).vi.mono.pdf">Enterprise Integration Patterns · Idempotent Receiver</a><span class="why">Mẫu gốc: bên nhận an toàn với tin nhắn trùng.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="130">Cloud Native Go · What Is Idempotence and Why Does It Matter?</a><span class="why">Idempotent trong thiết kế dịch vụ, kèm ví dụ Go.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const L3 = [{ x: 170, t: "app" }, { x: 480, t: "API thanh toán" }, { x: 790, t: "cổng thẻ" }];
+const A1 = ["POST 350.000đ", 0, 1, "", ""], A2 = ["trừ 350.000đ", 1, 2, "", ""], A3 = ["ch_901", 2, 1, "ok", ""];
+const K1 = ["POST · key=5f1c", 0, 1, "", ""], K2 = ["trừ 350.000đ", 1, 2, "", ""], K3 = ["ch_901", 2, 1, "ok", ""];
+TC.stepper({
+  el: "#demo", vb: [900, 420], aria: "Thanh toán không có khóa, có khóa, và hai request chạy đua",
+  legend: [["hl", "request"], ["ok", "kết quả"], ["fail", "lỗi / trừ thừa"], ["warn", "khóa đang running"]],
+  term: true,
+  modes: [
+    { name: "Không có khóa", sub: "trừ hai lần", steps: [
+      { msgs: [A1, A2, A3, ["201 (mất giữa đường)", 1, 0, "bad", "10 s"]],
+        term: [T("write response: broken pipe", "err")],
+        n: "App gửi yêu cầu, API trừ tiền thành công, nhưng câu trả lời bị mất trên đường về. App chờ 10 giây rồi báo lỗi mạng. Nó không có cách nào biết tiền đã bị trừ." },
+      { msgs: [A1, A2, A3, ["201 (mất giữa đường)", 1, 0, "bad", "10 s"], A1, ["trừ 350.000đ", 1, 2, "bad", ""], ["ch_902", 2, 1, "bad", ""]],
+        v: "Hai request giống hệt nhau: server không biết là một ý định",
+        term: [T("charge=ch_901, charge=ch_902", "err")],
+        n: "Khách bấm lại. Với server, đây là một request hoàn toàn mới. Không có gì trong nó nói rằng “đây vẫn là lần mua lúc nãy”. Tiền bị trừ lần hai." },
+    ] },
+    { name: "Có idempotency key", sub: "trả lại kết quả cũ", steps: [
+      { msgs: [K1], st: { 1: "warn" }, term: [T("INSERT (42, 5f1c, 'running') → 1 dòng: việc của tôi", "ok")],
+        n: "App sinh một mã cho lần mua này và gửi kèm. Trước khi làm bất cứ điều gì, API chèn mã vào bảng có ràng buộc duy nhất. Chèn được nghĩa là chưa ai làm việc này." },
+      { msgs: [K1, K2, K3, ["201 (mất giữa đường)", 1, 0, "bad", "10 s"]],
+        term: [T("UPDATE state='done', response={ch_901}", "ok")],
+        n: "Trừ tiền xong, API lưu kết quả cùng với mã, rồi trả lời. Câu trả lời vẫn bị mất như trước. Mạng không tốt hơn chút nào." },
+      { msgs: [K1, K2, K3, ["201 (mất giữa đường)", 1, 0, "bad", "10 s"], ["POST · key=5f1c (lần 2)", 0, 1, "", ""], ["201 ch_901 (đã lưu)", 1, 0, "ok", "10,1 s"]], good: 1,
+        v: "Trừ tiền một lần, khách nhận đúng hóa đơn của lần đầu",
+        term: [T("INSERT → 0 dòng · state=done → trả kết quả cũ", "ok")],
+        n: "App thử lại với cùng mã. Lần này chèn không được, API đọc bản ghi, thấy đã xong và trả lại đúng kết quả cũ. Cổng thẻ không hề được gọi lần hai." },
+    ] },
+    { name: "Hai lần bấm cùng lúc", sub: "chạy đua", steps: [
+      { msgs: [["POST · key=5f1c (A)", 0, 1, "", ""], ["POST · key=5f1c (B)", 0, 1, "", "+5 ms"], ["trừ tiền (A)", 1, 2, "bad", ""], ["trừ tiền (B)", 1, 2, "bad", ""]],
+        v: "Kiểm rồi mới ghi: cả hai cùng thấy “chưa có”",
+        term: [T("A: Get(5f1c) → chưa có", "warn"), T("B: Get(5f1c) → chưa có", "err")],
+        n: "Cách viết sai: kiểm xem mã đã có chưa, chưa có thì làm. Hai request cách nhau 5 ms đều kiểm trước khi bên nào kịp ghi. Có mã mà vẫn trừ tiền hai lần." },
+      { msgs: [["POST · key=5f1c (A)", 0, 1, "", ""], ["POST · key=5f1c (B)", 0, 1, "", "+5 ms"], ["409: đang xử lý (B)", 1, 0, "", ""], ["trừ tiền (A)", 1, 2, "", ""], ["ch_901", 2, 1, "ok", ""], ["201 ch_901 (A)", 1, 0, "ok", "60 ms"]], good: 1, st: { 1: "warn" },
+        v: "Chèn trước, làm sau: chỉ một request được nhận việc",
+        term: [T("A: INSERT → 1 dòng", "ok"), T("B: INSERT → 0 dòng, state=running → 409", "ok")],
+        n: "Cách đúng: để database quyết định ai là người đầu tiên. A chèn được, B thì không. B thấy trạng thái running nên trả 409, app chờ một chút rồi thử lại và sẽ nhận kết quả của A." },
+    ] },
+  ],
+  draw(g, S) { seq(g, S, L3, { h: 420, dy: 41, w: 190 }); },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `async function pay(store, charge, req) {
+  // Kiểm rồi mới ghi: trượt khi hai request tới cùng lúc. Hãy sửa.
+  const old = await store.get(req.key);
+  if (old) return old.res;
+  const r = await charge(req.body, req.key);
+  const res = { status: 201, body: { chargeId: r.chargeId } };
+  await store.update(req.key, { res });
+  return res;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu: chèn trước, làm sau
+async function pay(store, charge, req) {
+  if (!req.key) return { status: 400, body: { error: "thiếu Idempotency-Key" } };
+  const k = req.user + ":" + req.key;                      // khóa thuộc về người dùng
+  const fp = JSON.stringify(req.body);
+
+  if (!(await store.insert(k, { state: "running", fp }))) {
+    const old = await store.get(k);
+    if (old && old.fp !== fp) return { status: 422, body: { error: "khóa đã dùng cho request khác" } };
+    if (old && old.state === "done") return old.res;
+    return { status: 409, body: { error: "đang xử lý, thử lại sau" } };
+  }
+
+  let res;
+  try {
+    const r = await charge(req.body, k);                   // cùng khóa cho mọi lần thử
+    res = { status: 201, body: { chargeId: r.chargeId } };
+  } catch (err) {
+    if (err.code !== "DECLINED") {
+      await store.remove(k);                               // cho phép thử lại
+      return { status: 503, body: { error: "thử lại sau" } };
+    }
+    res = { status: 402, body: { error: "thẻ bị từ chối" } };
+  }
+  await store.update(k, { state: "done", fp, res });
+  return res;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-5-5", file: "pay.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) {
+      const { pay } = load(code, ["pay"]);
+      return { mk(mode) {
+        const m = new Map(), copy = x => x === undefined ? null : JSON.parse(JSON.stringify(x));
+        const store = {
+          insert: async (k, r) => { await sleep(1); if (m.has(k)) return false; m.set(k, copy(r)); return true; },
+          get: async k => { await sleep(1); return copy(m.get(k)); },
+          update: async (k, r) => { await sleep(1); m.set(k, copy(r)); },
+          remove: async k => { await sleep(1); m.delete(k); },
+        };
+        const ledger = new Map(), w = { calls: 0, ledger, mode };
+        const charge = async (body, key) => {
+          w.calls++; await sleep(50);
+          if (w.mode === "declined") throw Object.assign(new Error("declined"), { code: "DECLINED" });
+          const id = key === undefined || !ledger.has(key) ? "ch_" + (901 + ledger.size) : ledger.get(key);
+          ledger.set(key === undefined ? Symbol() : key, id);
+          if (w.mode === "lost") { w.mode = ""; throw Object.assign(new Error("timeout"), { code: "TIMEOUT" }); }
+          return { chargeId: id };
+        };
+        w.pay = req => pay(store, charge, req); return w;
+      } };
+    }
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const R = (o = {}) => Object.assign({ user: 42, key: "5f1c", body: { amount: 350000 } }, o);
+    const TESTS = [
+      { name: "Gọi lại cùng khóa", desc: "Lần 1 → 201 ch_901; lần 2 → đúng câu trả lời đó, cổng thẻ chỉ được gọi 1 lần.",
+        run: async e => { const w = e.mk(); const a = await w.pay(R()), b = await w.pay(R()); eq([a, b], [{ status: 201, body: { chargeId: "ch_901" } }, { status: 201, body: { chargeId: "ch_901" } }], "hai câu trả lời"); eq(w.calls, 1, "số lần gọi charge"); } },
+      { name: "Hai request cùng lúc", desc: "Cùng khóa, cùng thời điểm → một 201, một 409; trừ tiền 1 lần.",
+        run: async e => { const w = e.mk(); const r = await Promise.all([w.pay(R()), w.pay(R())]); eq(r.map(x => x.status).sort(), [201, 409], "status"); eq(w.calls, 1, "số lần gọi charge"); eq((await w.pay(R())).body, { chargeId: "ch_901" }, "thử lại sau 409"); } },
+      { name: "Dùng lại khóa cho đơn khác", desc: "Cùng khóa, số tiền khác → 422, dù lần đầu đã xong hay còn đang chạy.",
+        run: async e => { const w = e.mk(); const p = w.pay(R()); await sleep(10); eq((await w.pay(R({ body: { amount: 1 } }))).status, 422, "khi lần đầu đang chạy"); await p; eq((await w.pay(R({ body: { amount: 1 } }))).status, 422, "khi lần đầu đã xong"); eq(w.calls, 1, "số lần gọi charge"); } },
+      { name: "Thẻ bị từ chối", desc: "DECLINED là một kết quả: 402, gọi lại vẫn 402 và không hỏi cổng thẻ nữa.",
+        run: async e => { const w = e.mk("declined"); const a = await w.pay(R()), b = await w.pay(R()); eq([a.status, b.status, w.calls], [402, 402, 1], "[lần 1, lần 2, số lần gọi charge]"); } },
+      { name: "Mất câu trả lời của cổng thẻ", desc: "Cổng đã trừ tiền nhưng ta nhận TIMEOUT → 503; thử lại → 201, và tổng cộng chỉ có MỘT giao dịch.",
+        run: async e => { const w = e.mk("lost"); const a = await w.pay(R()), b = await w.pay(R()); eq([a.status, b.status], [503, 201], "status"); eq(w.ledger.size, 1, "số giao dịch ở cổng thẻ"); } },
+      { name: "Thiếu khóa", desc: "Không có Idempotency-Key → 400, không trừ tiền.",
+        run: async e => { const w = e.mk(); eq([(await w.pay(R({ key: undefined }))).status, (await w.pay(R({ key: "" }))).status, w.calls], [400, 400, 0], "[status, status, số lần gọi charge]"); } },
+      { name: "Hai người trùng khóa", desc: "user 42 và user 7 cùng gửi khóa 5f1c → hai giao dịch riêng, không ai thấy hóa đơn của ai.",
+        run: async e => { const w = e.mk(); const a = await w.pay(R()), b = await w.pay(R({ user: 7 })); eq([a.status, b.status], [201, 201], "status"); ok(a.body.chargeId !== b.body.chargeId, "Hai người nhận cùng giao dịch " + a.body.chargeId + "."); eq(w.ledger.size, 2, "số giao dịch ở cổng thẻ"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

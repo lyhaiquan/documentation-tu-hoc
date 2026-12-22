@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3.2 File descriptor · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="3.2">
+<main>
+<div class="crumb">Phần 3 · Hệ điều hành bên dưới ứng dụng · Bài 2</div>
+<h1>File descriptor: vì sao gặp lỗi “too many open files”</h1>
+<p class="lede">Đúng giờ cao điểm, dịch vụ bắt đầu báo <code>accept: too many open files</code> và từ chối mọi kết nối mới. Cùng tuần, ổ đĩa báo đầy 100% dù <code>du</code> chỉ đếm được 40%. Cả hai là chuyện của cùng một bảng nhỏ trong kernel: bảng file descriptor.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một dịch vụ Go gọi API của bên thứ ba cho mỗi đơn hàng. Chạy ổn một tuần, rồi trong giờ cao điểm:</p>
+<pre>2026/12/19 11:02:41 http: Accept error: accept tcp [::]:8080: accept4: too many open files; retrying in 1s
+2026/12/19 11:02:41 Post "https://partner.example.com/v1/orders": dial tcp 203.0.113.10:443: socket: too many open files</pre>
+<pre>$ ls /proc/$(pgrep api)/fd | wc -l
+1024
+$ ulimit -n
+1024</pre>
+<p>Trên một máy khác, cảnh báo “disk 100%” réo mà không ai tìm ra file nào lớn:</p>
+<pre>$ df -h /var    →  50G  50G  0  100% /var
+$ du -sh /var   →  20G  /var</pre>
+<p>30 GB biến mất. Hôm trước có người đã <code>rm</code> một file log 30 GB trong khi dịch vụ vẫn đang ghi vào nó.</p>
+<p>Với Unix, “mọi thứ là file”: file thường, socket mạng, pipe, kết nối tới database, thậm chí timer và tín hiệu. Mỗi thứ đang mở là một <b>file descriptor</b> (fd): một số nguyên nhỏ, là chỉ số vào bảng fd của tiến trình. Bảng này có giới hạn. Và kernel chỉ thật sự giải phóng một file khi <em>không còn tên nào</em> trỏ tới nó và <em>không còn fd nào</em> đang mở nó. Animation cho thấy cả hai.</p>
+
+<div id="demo"></div>
+
+<p>Nguyên nhân của vụ “too many open files” là một dòng bị quên: <code>resp.Body.Close()</code>. Mỗi response không đóng body thì kết nối TCP không được trả về pool để dùng lại, và socket của nó cứ mở mãi. Nguyên nhân vụ “ổ đầy mà không thấy file” là tiến trình vẫn giữ fd tới file đã bị xóa tên.</p>
+
+<h2><span class="no">②</span>Giải pháp ban đầu</h2>
+<h3>a. Tìm ai đang giữ fd</h3>
+<pre><span class="c"># số fd và loại của từng fd</span>
+ls -l /proc/&lt;pid&gt;/fd | awk '{print $NF}' | sed -E 's/[0-9]+/N/g' | sort | uniq -c | sort -rn | head
+   1003 socket:[N]          <span class="c">← socket là thủ phạm</span>
+     12 /var/log/app.log
+<span class="c"># socket đang nối tới đâu, trạng thái gì</span>
+ss -tanp | grep 'pid=&lt;pid&gt;' | awk '{print $1, $5}' | sort | uniq -c | sort -rn | head
+<span class="c"># file đã bị xóa nhưng vẫn mở (thủ phạm của ổ đầy)</span>
+lsof -nP +L1</pre>
+<h3>b. Sửa chỗ rò</h3>
+<table>
+<tr><th>Rò ở đâu</th><th>Sửa</th></tr>
+<tr><td>Go: <code>resp.Body</code> không đóng</td><td><code>defer resp.Body.Close()</code> ngay sau khi kiểm <code>err</code>. Đọc hết body (<code>io.Copy(io.Discard, resp.Body)</code>) để kết nối được dùng lại</td></tr>
+<tr><td>File mở trong vòng lặp với <code>defer</code></td><td><code>defer</code> chỉ chạy khi <em>hàm</em> kết thúc; mở 10.000 file trong một vòng lặp là 10.000 fd cùng lúc. Tách thân vòng lặp ra một hàm riêng</td></tr>
+<tr><td>Java: stream, connection không đóng</td><td><code>try (var in = …) { }</code> (try-with-resources)</td></tr>
+<tr><td>Python</td><td><code>with open(…) as f:</code>; <code>requests.Session</code> dùng chung thay vì tạo mới mỗi lần</td></tr>
+</table>
+<h3>c. Nâng giới hạn cho đúng nhu cầu</h3>
+<p>Mặc định 1024 là quá thấp cho một server giữ hàng nghìn kết nối. Nâng giới hạn <em>sau khi</em> đã chắc không có rò, vì nâng giới hạn chỉ làm rò chết chậm hơn:</p>
+<pre><span class="c"># systemd</span>
+[Service]
+LimitNOFILE=1048576
+<span class="c"># Docker / Kubernetes: thường đã cao; kiểm tra bằng</span>
+docker run --rm my/api sh -c 'ulimit -n'</pre>
+<p>Go từ 1.19 tự nâng giới hạn mềm lên bằng giới hạn cứng khi khởi động, nên với Go thường chỉ cần nâng giới hạn cứng.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Theo dõi số fd như một chỉ số</h3>
+<p>Thư viện Prometheus cho Go và Java xuất sẵn <code>process_open_fds</code> và <code>process_max_fds</code>. Đặt cảnh báo khi tỉ lệ vượt 80%, và cảnh báo khi số fd <em>tăng đều</em> theo thời gian mà không theo tải: dấu hiệu của rò, giống bài 2.7.</p>
+<h3>b. Xoay log đúng cách</h3>
+<p>Xóa hoặc đổi tên file log không làm dịch vụ đang ghi chuyển sang file mới. Nó vẫn ghi vào fd cũ, tức là vào inode đã mất tên. Hai cách xoay đúng:</p>
+<ul>
+<li><b>Đổi tên + báo cho dịch vụ</b> (<code>create</code> trong logrotate): đổi tên file, rồi gửi tín hiệu (thường là SIGHUP hoặc USR1) để dịch vụ đóng fd cũ và mở file mới.</li>
+<li><b><code>copytruncate</code></b>: chép nội dung rồi cắt file gốc về 0 byte. Không cần báo dịch vụ, nhưng có thể mất vài dòng ghi đúng lúc chép.</li>
+</ul>
+<p>Trong container, cách đơn giản nhất là ghi log ra stdout và để runtime lo việc xoay.</p>
+<h3>c. Đừng để fd rò sang tiến trình con</h3>
+<p>Như bài 1.6: <code>exec</code> giữ mọi fd không có cờ <code>O_CLOEXEC</code>. Một tiến trình con sống lâu có thể vô tình giữ socket đang lắng nghe của cha, làm cổng không giải phóng được khi cha khởi động lại (“address already in use”).</p>
+<h3>d. Giới hạn ở nhiều tầng</h3>
+<table>
+<tr><th>Tầng</th><th>Ở đâu</th></tr>
+<tr><td>Mỗi tiến trình (mềm/cứng)</td><td><code>ulimit -n</code>, <code>/proc/&lt;pid&gt;/limits</code>, <code>LimitNOFILE</code></td></tr>
+<tr><td>Toàn hệ thống</td><td><code>fs.file-max</code>, <code>fs.nr_open</code> (trần của giới hạn cứng)</td></tr>
+<tr><td>Theo người dùng</td><td><code>/etc/security/limits.conf</code> (chỉ áp dụng khi đăng nhập qua PAM, không áp dụng cho dịch vụ systemd)</td></tr>
+</table>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Ba tầng: fd → mô tả file đang mở → inode</h3>
+<ol>
+<li><b>Bảng fd của tiến trình:</b> mảng mà chỉ số là số fd. 0, 1, 2 là stdin, stdout, stderr. <code>open</code> luôn trả về <b>số nhỏ nhất còn trống</b>.</li>
+<li><b>Mô tả file đang mở</b> (open file description), dùng chung trong cả hệ thống: giữ <b>vị trí đọc/ghi hiện tại</b> (offset) và cờ mở (chỉ đọc, append, non-blocking…). Mỗi lần gọi <code>open</code> tạo một mô tả mới. <code>dup</code> và <code>fork</code> tạo fd mới trỏ vào <em>cùng</em> mô tả, nên dùng chung offset.</li>
+<li><b>Inode:</b> bản thân file: kích thước, quyền, vị trí các khối dữ liệu trên đĩa, và <b>số tên</b> (hard link) trỏ tới nó.</li>
+</ol>
+<h3>Khi nào file thật sự bị xóa</h3>
+<p><code>rm</code> gọi <code>unlink</code>: chỉ xóa một <em>tên</em> trong thư mục và giảm số liên kết của inode. Kernel chỉ giải phóng các khối dữ liệu khi số liên kết về 0 <b>và</b> không còn mô tả file đang mở nào trỏ tới inode. Vì vậy <code>du</code> (đi theo tên trong cây thư mục) không thấy file, còn <code>df</code> (hỏi hệ thống file còn bao nhiêu khối) thì vẫn thấy dung lượng bị chiếm. Cùng cơ chế này lại có ích: chương trình có thể tạo file tạm, mở, rồi <code>unlink</code> ngay; file tự biến mất khi chương trình thoát, kể cả khi thoát vì sập.</p>
+<h3>Socket cũng là fd</h3>
+<p>Mỗi kết nối TCP, mỗi socket lắng nghe, mỗi kết nối tới database hay Redis đều chiếm một fd. Một server có 10.000 client cùng lúc cần ít nhất 10.000 fd, cộng thêm kết nối ra ngoài. Đó là lý do giới hạn 1024 mặc định từ thời xa xưa không còn hợp với server ngày nay.</p>
+
+<h2><span class="no">⑤</span>Lab: tự viết bảng fd của kernel</h2>
+<p>Bạn sẽ viết <code>makeKernel(limit)</code>, một kernel đồ chơi quản lý bảng fd của từng tiến trình, các mô tả file đang mở dùng chung, và inode. Bộ kiểm tra dựng lại đúng các tình huống ở mục ①: fd nhỏ nhất, EMFILE, EBADF, offset dùng chung qua <code>dup</code>/<code>fork</code>, và file đã xóa vẫn chiếm ổ.</p>
+<table class="api">
+<tr><th>Hàm</th><th>Hành vi</th></tr>
+<tr><td><code>makeKernel(limit)</code></td><td>Tạo kernel có sẵn tiến trình PID 1 với fd 0, 1, 2 đang mở (trỏ tới <code>"/dev/tty"</code>). <code>limit</code>: số fd tối đa mỗi tiến trình.</td></tr>
+<tr><td><code>open(pid, path)</code></td><td>Trả về fd nhỏ nhất còn trống. Tạo file (kích thước 0) nếu chưa có tên. Mỗi lần gọi là một mô tả mới, offset 0. Đầy thì <code>throw new Error("EMFILE")</code>.</td></tr>
+<tr><td><code>write(pid, fd, n)</code></td><td>Ghi n byte tại offset của mô tả, tăng offset, kích thước file = max(kích thước, offset). Trả về offset mới. Fd không mở thì <code>throw new Error("EBADF")</code>.</td></tr>
+<tr><td><code>close(pid, fd)</code>, <code>dup(pid, fd)</code></td><td>Đóng fd (EBADF nếu không mở). <code>dup</code>: fd nhỏ nhất còn trống, trỏ tới <em>cùng</em> mô tả.</td></tr>
+<tr><td><code>fork(pid)</code></td><td>Tạo tiến trình mới (PID tăng dần từ 2) với bảng fd là bản sao, trỏ tới cùng các mô tả. Trả về PID mới.</td></tr>
+<tr><td><code>unlink(path)</code>, <code>usage()</code></td><td>Xóa tên. <code>usage()</code>: tổng kích thước các inode còn tồn tại, tức còn tên hoặc còn ít nhất một fd ở bất kỳ tiến trình nào trỏ tới.</td></tr>
+</table>
+
+<div id="ide"></div>
+
+<details class="hint"><summary>Gợi ý 1: ba cấu trúc dữ liệu</summary>
+<p><code>names = { path: inode }</code>; inode là <code>{ size, linked: true }</code>; mô tả là <code>{ inode, offset }</code>; mỗi tiến trình có <code>fds = []</code> mà phần tử là mô tả hoặc <code>undefined</code>. <code>dup</code> và <code>fork</code> chép <em>tham chiếu</em> tới mô tả, không chép nội dung.</p></details>
+<details class="hint"><summary>Gợi ý 2: fd nhỏ nhất còn trống</summary>
+<p><code>let fd = 0; while (fds[fd]) fd++; if (fd &gt;= limit) throw new Error("EMFILE");</code></p></details>
+<details class="hint"><summary>Gợi ý 3: usage</summary>
+<p>Gom mọi inode đang được mô tả trỏ tới từ mọi tiến trình vào một <code>Set</code>, thêm các inode còn tên, rồi cộng kích thước. Mỗi inode chỉ tính một lần.</p></details>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy dịch vụ rò ở mục ⑥ với <code>ulimit -n 256</code>, bắn tải, xem <code>ls /proc/&lt;pid&gt;/fd | wc -l</code> tăng tới 256 rồi gặp lỗi.</li>
+<li>Thêm <code>defer resp.Body.Close()</code>, chạy lại: số fd đứng yên ở vài chục (pool kết nối).</li>
+<li>Tạo file 1 GB (<code>fallocate -l 1G big</code>), <code>tail -f big &amp;</code>, rồi <code>rm big</code>. So <code>df</code> với <code>du</code>, tìm bằng <code>lsof +L1</code>, rồi <code>kill %1</code> và xem <code>df</code> trở lại.</li>
+<li>Thử <code>: &gt; /proc/&lt;pid&gt;/fd/&lt;n&gt;</code> để cắt một file đã xóa về 0 byte mà không cần khởi động lại tiến trình.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">partner.go · rò socket và cách sửa</div>
+<pre><span class="kw">var</span> client = &amp;http.Client{Timeout: <span class="s">5</span> * time.Second}  <span class="c">// dùng chung: có pool kết nối</span>
+
+<span class="kw">func</span> <span class="f">notifyLeaky</span>(o Order) <span class="kw">error</span> {
+    resp, err := client.<span class="f">Post</span>(partnerURL, <span class="s">"application/json"</span>, <span class="f">body</span>(o))
+    <span class="kw">if</span> err != <span class="kw">nil</span> { <span class="kw">return</span> err }
+    <span class="kw">if</span> resp.StatusCode != <span class="s">200</span> { <span class="kw">return</span> fmt.<span class="f">Errorf</span>(<span class="s">"partner: %d"</span>, resp.StatusCode) }  <span class="c">// ← quên Close: rò 1 socket</span>
+    <span class="kw">return nil</span>                                                                       <span class="c">// ← rò 1 socket</span>
+}
+
+<span class="kw">func</span> <span class="f">notify</span>(o Order) <span class="kw">error</span> {
+    resp, err := client.<span class="f">Post</span>(partnerURL, <span class="s">"application/json"</span>, <span class="f">body</span>(o))
+    <span class="kw">if</span> err != <span class="kw">nil</span> { <span class="kw">return</span> err }
+    <span class="kw">defer</span> resp.Body.<span class="f">Close</span>()                         <span class="c">// luôn đóng, mọi nhánh</span>
+    <span class="kw">defer</span> io.<span class="f">Copy</span>(io.Discard, resp.Body)            <span class="c">// đọc hết để kết nối được dùng lại</span>
+    <span class="kw">if</span> resp.StatusCode != <span class="s">200</span> { <span class="kw">return</span> fmt.<span class="f">Errorf</span>(<span class="s">"partner: %d"</span>, resp.StatusCode) }
+    <span class="kw">return nil</span>
+}</pre>
+<div class="file">fd-watch.sh · theo dõi số fd của một tiến trình</div>
+<pre>pid=${1:?dùng: ./fd-watch.sh &lt;pid&gt;}
+<span class="kw">while</span> sleep 5; <span class="kw">do</span>
+  n=$(ls /proc/$pid/fd | wc -l)
+  max=$(awk '/Max open files/{print $4}' /proc/$pid/limits)
+  echo "$(date +%T) fd=$n/$max ($(( n * 100 / max ))%)"
+<span class="kw">done</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="138" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · 5.4 Relationship Between File Descriptors and Open Files, 5.5 Duplicating</a><span class="why">Đúng ba tầng fd → mô tả → inode, có hình minh họa.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="388" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · 18.3 link() và unlink()</a><span class="why">Vì sao file đã xóa vẫn chiếm chỗ khi còn được mở.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="799" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · 36.2–36.3 Process Resource Limits</a><span class="why">RLIMIT_NOFILE, giới hạn mềm và cứng.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: bảng fd, rò socket, file đã xóa ---------- */
+const FD = { x: 16, w: 240 }, OF = { x: 310, w: 260 }, IN = { x: 630, w: 254 };
+const RY = i => 44 + i * 46, RH = 40;
+const T = (t, c) => [t, c];
+function draw(g, S) {
+  g.text(FD.x + FD.w / 2, 26, S.fdTitle || "Bảng fd (PID 1)", { anchor: "middle", size: 15, weight: 700 });
+  g.text(OF.x + OF.w / 2, 26, "Mô tả file đang mở", { anchor: "middle", size: 15, weight: 700 });
+  g.text(IN.x + IN.w / 2, 26, "Inode / socket", { anchor: "middle", size: 15, weight: 700 });
+  (S.fd || []).forEach(([n, st], i) => g.box(FD.x, RY(i), FD.w, RH, { title: n, ts: 14, state: st, mono: true, key: "fd" + i + n }));
+  (S.of || []).forEach(([t, s, st], i) => g.box(OF.x, RY(i * 2), OF.w, RH * 2 + 6, { title: t, sub: s, state: st, key: "of" + i + t }));
+  (S.ino || []).forEach(([t, s, st], i) => g.box(IN.x, RY(i * 2), IN.w, RH * 2 + 6, { title: t, sub: s, state: st, key: "in" + i + t }));
+  for (const [a, b, o] of S.l1 || []) g.arrow([FD.x + FD.w, RY(a) + RH / 2], [OF.x, RY(b * 2) + RH + 3], "", { still: 1, ...(o || {}) });
+  for (const [a, b, o] of S.l2 || []) g.arrow([OF.x + OF.w, RY(a * 2) + RH + 3], [IN.x, RY(b * 2) + RH + 3], "", { still: 1, ...(o || {}) });
+  if (S.note) g.text(450, 364, S.note, { anchor: "middle", size: 14.5, weight: 700, color: S.noteBad ? "bad" : "acc" });
+}
+const STD = [["0 stdin", ""], ["1 stdout", ""], ["2 stderr", ""]];
+TC.stepper({
+  el: "#demo", vb: [900, 372], aria: "Bảng file descriptor, rò socket, file đã xóa vẫn chiếm ổ",
+  legend: [["ent", "đang mở"], ["hl", "vừa thay đổi"], ["orphan", "trống / đã đóng"], ["fail", "rò / lỗi"]],
+  term: true,
+  modes: [
+    { name: "Bảng fd", sub: "số nhỏ nhất còn trống", steps: [
+      { fd: [...STD, ["3 app.log", "hl"]], of: [["offset 0", "chỉ ghi, append"]], ino: [["inode 812", "app.log · 0 byte"]], l1: [[3, 0]], l2: [[0, 0]],
+        term: [T("fd = open(\"app.log\", O_WRONLY|O_APPEND|O_CREAT)  → 3")],
+        n: "0, 1, 2 luôn là stdin, stdout, stderr. open trả về số nhỏ nhất còn trống: 3. Ba tầng: fd 3 trỏ tới một mô tả file đang mở (giữ offset, cờ), mô tả đó trỏ tới inode (bản thân file)." },
+      { fd: [...STD, ["3 app.log", ""], ["4 socket", "hl"]], of: [["offset 1.204", "app.log"], ["socket TCP", "→ 203.0.113.10:443"]], ino: [["inode 812", "1.204 byte"], ["socket", "ESTABLISHED"]],
+        l1: [[3, 0], [4, 1]], l2: [[0, 0], [1, 1]], term: [T("conn = socket() + connect()  → 4")],
+        n: "Kết nối HTTPS tới đối tác cũng là một fd: socket là số 4. Mọi kết nối mạng, mọi file, mọi pipe đều lấy một ô trong bảng này." },
+      { fd: [...STD, ["3 trống", "ghost"], ["4 socket", ""]], of: [["(đã giải phóng)", "", "ghost"], ["socket TCP", ""]], ino: [["inode 812", "vẫn còn tên app.log"], ["socket", "ESTABLISHED"]],
+        l1: [[4, 1]], l2: [[1, 1]], term: [T("close(3)")],
+        n: "close(3): ô 3 trống, mô tả không còn ai trỏ tới nên được giải phóng. Inode vẫn còn vì vẫn còn tên app.log trong thư mục." },
+      { fd: [...STD, ["3 config.yml", "hl"], ["4 socket", ""]], of: [["offset 0", "config.yml"], ["socket TCP", ""]], ino: [["inode 990", "config.yml"], ["socket", ""]],
+        l1: [[3, 0], [4, 1]], l2: [[0, 0], [1, 1]], term: [T("open(\"config.yml\")  → 3  (số nhỏ nhất còn trống, không phải 5)")],
+        n: "Mở file tiếp theo được 3 chứ không phải 5: luôn là số nhỏ nhất còn trống. Đó là lý do code cũ có thể close(1) rồi open(file) để chuyển hướng stdout ra file." },
+    ] },
+    { name: "Rò socket", sub: "quên resp.Body.Close()", steps: [
+      { fdTitle: "Bảng fd (limit 1024)", fd: [...STD, ["3 listener :8080", ""], ["4 socket (đã dùng)", "warn"], ["5 socket (đã dùng)", "warn"]],
+        of: [["listener", ":8080"], ["2 socket tới partner", "không ai đóng", "warn"]], ino: [["socket lắng nghe", ""], ["2 kết nối TCP", "chờ được đọc tiếp", "warn"]],
+        l1: [[3, 0], [4, 1], [5, 1]], l2: [[0, 0], [1, 1]], term: [T("POST partner → 500 → return lỗi, quên resp.Body.Close()")],
+        n: "Mỗi lần đối tác trả lỗi, code return ngay mà không đóng resp.Body. Kết nối không được trả về pool, và socket của nó vẫn mở. Mỗi đơn hàng lỗi là một fd rò." },
+      { fdTitle: "Bảng fd (limit 1024)", fd: [...STD, ["3 listener :8080", ""], ["4 … 1022 socket", "bad"], ["1023 socket", "bad"]],
+        of: [["listener", ":8080"], ["1.020 socket rò", "", "bad"]], ino: [["socket lắng nghe", ""], ["1.020 kết nối", "CLOSE_WAIT", "bad"]],
+        l1: [[3, 0], [4, 1], [5, 1]], l2: [[0, 0], [1, 1, { bad: 1 }]], note: "1024 / 1024 fd đã dùng", noteBad: 1,
+        term: [T("$ ls /proc/2137/fd | wc -l"), T("1024", "err")],
+        n: "Sau vài giờ cao điểm, bảng đầy. Nhiều socket ở trạng thái CLOSE_WAIT: đối tác đã đóng phía bên kia, nhưng phía mình chưa bao giờ close." },
+      { fdTitle: "Bảng fd (limit 1024)", fd: [...STD, ["3 listener :8080", "warn"], ["4 … 1022 socket", "bad"], ["1023 socket", "bad"]],
+        of: [["listener", "accept() thất bại", "bad"], ["1.020 socket rò", "", "bad"]], ino: [["client mới", "bị từ chối", "bad"]],
+        l1: [[3, 0], [4, 1], [5, 1]], l2: [[0, 0, { bad: 1 }]], note: "EMFILE: accept, dial, open đều thất bại", noteBad: 1,
+        term: [T("accept4: too many open files", "err"), T("dial tcp: socket: too many open files", "err")],
+        n: "Không còn ô trống: accept (nhận client mới), socket (gọi đối tác), open (đọc file) đều trả EMFILE. Dịch vụ “sống” nhưng không làm được gì. Nâng limit chỉ làm nó chết chậm hơn; phải đóng resp.Body." },
+    ] },
+    { name: "File đã xóa", sub: "df ≠ du", steps: [
+      { fd: [...STD, ["3 app.log", ""]], of: [["offset 30 GB", "chỉ ghi, append"]], ino: [["inode 812", "30 GB · tên app.log"]], l1: [[3, 0]], l2: [[0, 0]],
+        term: [T("$ df -h /var  →  50G 40G used"), T("$ du -sh /var →  40G")], note: "inode sống vì: có tên + có fd",
+        n: "Dịch vụ ghi log vào app.log (fd 3). File đã lên 30 GB. df và du khớp nhau: 40 GB đã dùng." },
+      { fd: [...STD, ["3 app.log (xóa)", "warn"]], of: [["offset 30 GB", "vẫn đang ghi", "warn"]], ino: [["inode 812", "30 GB · 0 tên", "warn"]], l1: [[3, 0]], l2: [[0, 0, { bad: 1 }]],
+        term: [T("$ rm /var/log/app.log"), T("$ du -sh /var →  10G"), T("$ df -h /var  →  50G 40G used   (?!)", "err")], note: "inode vẫn sống vì: còn fd 3", noteBad: 1,
+        n: "Ai đó rm app.log để giải phóng chỗ. unlink chỉ xóa tên; inode còn 0 tên nhưng vẫn có fd 3 đang mở, nên kernel không giải phóng 30 GB. du đi theo tên, không thấy; df hỏi hệ thống file, vẫn thấy chỗ bị chiếm. Dịch vụ vẫn ghi tiếp vào file vô hình đó." },
+      { fd: [...STD, ["3 app.log (xóa)", "warn"]], of: [["offset 30 GB", "", "warn"]], ino: [["inode 812", "30 GB · 0 tên", "warn"]], l1: [[3, 0]], l2: [[0, 0]],
+        term: [T("$ lsof -nP +L1"), T("api  2137  app  3w  REG  259,1  32212254720  0  812 /var/log/app.log (deleted)", "err")],
+        n: "lsof +L1 liệt kê các file đang mở mà số liên kết dưới 1: đúng thủ phạm, kèm PID và số fd." },
+      { fd: [...STD, ["3 trống", "ghost"]], of: [["(đã giải phóng)", "", "ghost"]], ino: [["inode 812", "đã giải phóng 30 GB", "ok"]],
+        term: [T("$ systemctl reload api   (dịch vụ đóng fd 3, mở file log mới)"), T("$ df -h /var  →  50G 10G used", "ok")], note: "0 tên + 0 fd → kernel trả lại các khối",
+        n: "Khi dịch vụ đóng fd 3 (khởi động lại, hoặc nhận tín hiệu xoay log), inode không còn tên lẫn fd: kernel trả lại 30 GB. Lần sau, xoay log bằng logrotate kèm tín hiệu, hoặc copytruncate, thay vì rm tay." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: bảng fd đồ chơi ---------- */
+const LAB_START = `function makeKernel(limit) {
+  const names = {};                    // path → inode { size, linked }
+  const procs = {};                    // pid → { fds: [mô tả | undefined] }
+  let nextPid = 2;
+  const tty = { size: 0, linked: true };
+  names["/dev/tty"] = tty;
+  const ttyDesc = { inode: tty, offset: 0 };
+  procs[1] = { fds: [ttyDesc, ttyDesc, ttyDesc] };
+
+  function open(pid, path) {
+    // TODO 1: fd nhỏ nhất còn trống (EMFILE nếu >= limit); tạo inode nếu chưa có tên;
+    //         mô tả MỚI { inode, offset: 0 }
+  }
+  function write(pid, fd, n) {
+    // TODO 2: EBADF nếu không mở; tăng offset; size = max(size, offset); trả offset
+  }
+  function close(pid, fd) { /* TODO 3: EBADF nếu không mở */ }
+  function dup(pid, fd) { /* TODO 4: fd nhỏ nhất còn trống, CÙNG mô tả */ }
+  function fork(pid) { /* TODO 5: tiến trình mới, bảng fd là bản sao (cùng mô tả) */ }
+  function unlink(path) { /* TODO 6: xóa tên, inode.linked = false */ }
+  function usage() { /* TODO 7: tổng size của inode còn tên hoặc còn fd trỏ tới */ return 0; }
+  return { open, write, close, dup, fork, unlink, usage };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function makeKernel(limit) {
+  const names = {};
+  const procs = {};
+  let nextPid = 2;
+  const tty = { size: 0, linked: true };
+  names["/dev/tty"] = tty;
+  const ttyDesc = { inode: tty, offset: 0 };
+  procs[1] = { fds: [ttyDesc, ttyDesc, ttyDesc] };
+
+  const lowest = fds => { let fd = 0; while (fds[fd]) fd++; if (fd >= limit) throw new Error("EMFILE"); return fd; };
+  const desc = (pid, fd) => { const d = procs[pid] && procs[pid].fds[fd]; if (!d) throw new Error("EBADF"); return d; };
+
+  function open(pid, path) {
+    const fds = procs[pid].fds, fd = lowest(fds);
+    if (!names[path]) names[path] = { size: 0, linked: true };
+    fds[fd] = { inode: names[path], offset: 0 };          // mỗi open: một mô tả mới
+    return fd;
+  }
+  function write(pid, fd, n) {
+    const d = desc(pid, fd);
+    d.offset += n;
+    d.inode.size = Math.max(d.inode.size, d.offset);
+    return d.offset;
+  }
+  function close(pid, fd) { desc(pid, fd); procs[pid].fds[fd] = undefined; }
+  function dup(pid, fd) {
+    const d = desc(pid, fd), fds = procs[pid].fds, nfd = lowest(fds);
+    fds[nfd] = d;                                         // cùng mô tả → cùng offset
+    return nfd;
+  }
+  function fork(pid) {
+    const child = nextPid++;
+    procs[child] = { fds: procs[pid].fds.slice() };       // chép bảng, không chép mô tả
+    return child;
+  }
+  function unlink(path) {
+    if (!names[path]) throw new Error("ENOENT");
+    names[path].linked = false;
+    delete names[path];
+  }
+  function usage() {
+    const alive = new Set(Object.values(names));
+    for (const p of Object.values(procs)) for (const d of p.fds) if (d) alive.add(d.inode);
+    let s = 0; for (const i of alive) s += i.size; return s;
+  }
+  return { open, write, close, dup, fork, unlink, usage };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-3-2", file: "fd-table.js", ntests: 6, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { const { makeKernel } = load(code, ["makeKernel"]); return { mk: l => makeKernel(l) }; }
+    const eq = (got, want, what) => { last = { [what]: got }; ok(got === want, what + ": mong đợi " + want + ", nhận được " + got); };
+    const throws = (f, msg, what) => { let m = null; try { f(); } catch (x) { m = x.message; } last = { [what]: m }; ok(m === msg, what + ": phải throw Error(\"" + msg + "\"), nhận được " + (m === null ? "không throw" : "\"" + m + "\"")); };
+    const TESTS = [
+      { name: "fd nhỏ nhất còn trống", desc: "open → 3, open → 4, close(3), open → 3 (không phải 5).",
+        run(e) { const k = e.mk(1024); eq(k.open(1, "/a"), 3, "open thứ nhất"); eq(k.open(1, "/b"), 4, "open thứ hai"); k.close(1, 3); eq(k.open(1, "/c"), 3, "open sau close(3)"); } },
+      { name: "EMFILE", desc: "limit = 5: fd 0–4 đã dùng → open thứ ba phải throw EMFILE.",
+        run(e) { const k = e.mk(5); k.open(1, "/a"); k.open(1, "/b"); throws(() => k.open(1, "/c"), "EMFILE", "open khi đầy"); } },
+      { name: "EBADF", desc: "close fd chưa mở, close hai lần, write vào fd đã đóng → EBADF.",
+        run(e) { const k = e.mk(64); throws(() => k.close(1, 9), "EBADF", "close(9)"); const fd = k.open(1, "/a"); k.close(1, fd);
+          throws(() => k.close(1, fd), "EBADF", "close hai lần"); throws(() => k.write(1, fd, 1), "EBADF", "write sau close"); } },
+      { name: "dup dùng chung offset, open thì không", desc: "fd3 ghi 10 → 10; dup → fd4; ghi 5 qua fd4 → 15; ghi 1 qua fd3 → 16. open lại cùng file → mô tả mới, offset 0 → ghi 1 → 1.",
+        run(e) { const k = e.mk(64); const a = k.open(1, "/log"); eq(k.write(1, a, 10), 10, "offset sau ghi 10");
+          const b = k.dup(1, a); eq(b, 4, "dup trả về"); eq(k.write(1, b, 5), 15, "offset dùng chung qua dup"); eq(k.write(1, a, 1), 16, "ghi tiếp qua fd gốc (offset phải dùng chung)");
+          const c = k.open(1, "/log"); eq(k.write(1, c, 1), 1, "open mới có offset riêng"); } },
+      { name: "fork dùng chung mô tả", desc: "Cha ghi 10, con ghi 5 → 15, cha ghi 1 → 16. Con close không ảnh hưởng cha.",
+        run(e) { const k = e.mk(64); const fd = k.open(1, "/out"); k.write(1, fd, 10); const c = k.fork(1); eq(c, 2, "PID con");
+          eq(k.write(c, fd, 5), 15, "con ghi"); eq(k.write(1, fd, 1), 16, "cha ghi tiếp"); k.close(c, fd); eq(k.write(1, fd, 4), 20, "cha vẫn ghi được sau khi con close"); } },
+      { name: "File đã xóa vẫn chiếm ổ", desc: "Ghi 100 byte vào app.log, rm → usage vẫn 100 (còn fd). Close → 0. File còn tên thì vẫn tính.",
+        run(e) { const k = e.mk(64); const fd = k.open(1, "/var/log/app.log"); k.write(1, fd, 100); const f2 = k.open(1, "/keep"); k.write(1, f2, 7); k.close(1, f2);
+          eq(k.usage(), 107, "usage trước khi xóa"); k.unlink("/var/log/app.log"); eq(k.usage(), 107, "usage sau rm (vẫn còn fd)");
+          const c = k.fork(1); k.close(1, fd); eq(k.usage(), 107, "cha close nhưng con (fork) vẫn giữ fd"); k.close(c, fd); eq(k.usage(), 7, "usage sau khi mọi fd đóng"); } },
+    ];
+    function metaOf() { return last ? "kết quả cuối: " + JSON.stringify(last) : ""; }
+  },
+});
+</script>
+</body>
+</html>

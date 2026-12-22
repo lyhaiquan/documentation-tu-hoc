@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3.5 epoll và I/O không chặn · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="3.5">
+<main>
+<div class="crumb">Phần 3 · Hệ điều hành bên dưới ứng dụng · Bài 5</div>
+<h1><code>epoll</code> và I/O không chặn: một luồng phục vụ mười nghìn kết nối</h1>
+<p class="lede">Server chat viết theo kiểu mỗi kết nối một luồng chạy tốt với 500 người, rồi gục ở 8.000: hết RAM cho stack và CPU chỉ lo chuyển qua chuyển lại giữa các luồng. Nginx, Redis và Node.js phục vụ hàng chục nghìn kết nối chỉ bằng vài luồng. Bí quyết là một câu hỏi khác gửi cho kernel: “kết nối nào đang có dữ liệu?”</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một server thông báo đẩy (push) giữ kết nối mở với mọi thiết bị đang online. Phiên bản đầu viết theo cách tự nhiên nhất: mỗi kết nối một luồng, luồng gọi <code>read</code> và nằm chờ cho tới khi có dữ liệu.</p>
+<pre><span class="kw">while</span> True:
+    conn, _ = sock.accept()
+    threading.Thread(target=handle, args=(conn,)).start()   <span class="c"># 1 luồng / kết nối</span></pre>
+<p>Ở 8.000 kết nối, máy 16 GB bắt đầu swap, độ trễ tăng vọt dù 99% kết nối đang ngồi im. Đây chính là bài toán <b>C10K</b> nổi tiếng cuối thập niên 1990: làm sao một máy phục vụ mười nghìn kết nối đồng thời?</p>
+<ul>
+<li>Mỗi luồng giữ một stack (mặc định 8 MB ảo, thực dùng vài chục KB tới vài trăm KB) và một mục trong bộ lập lịch của kernel.</li>
+<li>Hàng nghìn luồng đang ngủ chờ <code>read</code> vẫn là gánh nặng: mỗi lần có dữ liệu, kernel phải đánh thức đúng luồng, chuyển ngữ cảnh, làm nguội cache.</li>
+</ul>
+<p>Cách làm của Nginx, Redis, Node.js và runtime của Go (bài 2.5) là đảo ngược câu hỏi. Thay vì mỗi luồng hỏi kernel “cho tôi dữ liệu của <em>một</em> kết nối, tôi chờ”, một luồng hỏi “trong <em>tất cả</em> các kết nối tôi quan tâm, cái nào đang sẵn sàng?”. Rồi nó chỉ xử lý đúng những cái đó, không bao giờ chờ. Animation so sánh ba cách hỏi.</p>
+
+<div id="demo"></div>
+
+<p>Điểm mấu chốt của <code>epoll</code>: chi phí mỗi lần hỏi tỉ lệ với số kết nối <b>đang có dữ liệu</b>, không phải với tổng số kết nối. 10.000 kết nối mà chỉ 20 cái đang nói chuyện thì <code>epoll_wait</code> chỉ trả về 20 cái đó. <code>select</code> và <code>poll</code> thì mỗi lần phải duyệt cả 10.000.</p>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: dùng mô hình event loop có sẵn</h2>
+<p>Hiếm khi cần tự gọi <code>epoll</code>. Hãy chọn nền tảng đã làm sẵn:</p>
+<table>
+<tr><th>Nền tảng</th><th>Bên dưới</th><th>Bạn viết</th></tr>
+<tr><td>Go</td><td>netpoller dùng epoll (bài 2.5)</td><td>Code tuần tự, mỗi kết nối một goroutine: rẻ</td></tr>
+<tr><td>Node.js</td><td>libuv dùng epoll</td><td>Callback / <code>async</code></td></tr>
+<tr><td>Python</td><td><code>asyncio</code> (selectors → epoll)</td><td><code>async def</code> + <code>await</code></td></tr>
+<tr><td>Java</td><td>NIO <code>Selector</code>, Netty; virtual thread (21+)</td><td>Netty handler, hoặc code tuần tự với virtual thread</td></tr>
+<tr><td>Rust</td><td>tokio (mio → epoll)</td><td><code>async</code> + <code>.await</code></td></tr>
+</table>
+<p>Ví dụ trên viết lại bằng <code>asyncio</code> giữ được 50.000 kết nối với một luồng và vài trăm MB RAM.</p>
+<div class="callout"><b>Một luồng event loop thì không được chặn.</b> Một lời gọi chặn (đọc file đồng bộ, <code>time.sleep</code>, truy vấn database bằng driver không async, một vòng lặp tính toán 200 ms) làm đứng <em>mọi</em> kết nối đang được luồng đó phục vụ. Việc nặng phải đẩy sang pool luồng riêng (<code>run_in_executor</code>, <code>worker_threads</code>).</div>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Level-triggered và edge-triggered</h3>
+<table>
+<tr><th>Chế độ</th><th><code>epoll_wait</code> báo khi</th><th>Hệ quả</th></tr>
+<tr><td>Level-triggered (mặc định)</td><td>Socket <em>đang</em> có dữ liệu chưa đọc</td><td>Đọc dở cũng không sao: lần sau vẫn được báo lại</td></tr>
+<tr><td>Edge-triggered (<code>EPOLLET</code>)</td><td>Có dữ liệu <em>mới tới</em>, chỉ một lần</td><td>Phải đọc tới khi gặp <code>EAGAIN</code>; đọc dở mà không có dữ liệu mới tới thì sẽ không bao giờ được báo nữa, và kết nối “treo”</td></tr>
+</table>
+<p>Edge-triggered giảm số lần thức dậy không cần thiết, nhưng đòi code phải đúng tuyệt đối. Lab của bài này cho bạn viết đúng vòng đọc đó.</p>
+<h3>b. Nhiều luồng, mỗi luồng một event loop</h3>
+<p>Một luồng chỉ dùng được một nhân. Nginx chạy một tiến trình worker cho mỗi nhân, mỗi worker có epoll riêng. Để chia kết nối mới đều cho các worker, dùng <code>SO_REUSEPORT</code> (mỗi worker một socket lắng nghe cùng cổng, kernel chia đều) hoặc <code>EPOLLEXCLUSIVE</code> (chỉ đánh thức một worker cho mỗi kết nối mới, tránh “bầy đàn” cùng thức dậy).</p>
+<h3>c. File thường không “sẵn sàng” theo nghĩa của epoll</h3>
+<p><code>epoll</code> làm việc với socket, pipe, terminal. Một file thường trên đĩa luôn được coi là “sẵn sàng”, nên <code>read</code> vẫn chặn khi phải chờ đĩa. Đó là lý do Node.js dùng một pool luồng cho thao tác file, Go phải giữ một luồng hệ điều hành trong lúc đọc file (bài 2.5), và lý do <code>io_uring</code> ra đời (bài 3.6).</p>
+<h3>d. Các hệ điều hành khác</h3>
+<p>BSD và macOS có <code>kqueue</code>, Windows có IOCP (mô hình hoàn tất: “báo khi đã đọc xong” thay vì “báo khi có thể đọc”). Các thư viện như libuv, mio, Netty che các khác biệt này.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3><code>select</code> và <code>poll</code>: hỏi lại từ đầu mỗi lần</h3>
+<p>Mỗi lần gọi, chương trình truyền vào <em>toàn bộ</em> danh sách fd quan tâm. Kernel chép danh sách vào, duyệt từng fd hỏi “có dữ liệu chưa?”, gắn luồng vào hàng chờ của từng fd, ngủ, rồi khi thức dậy lại duyệt cả danh sách để đánh dấu cái nào sẵn sàng. Chương trình nhận kết quả rồi lại duyệt cả danh sách để tìm. Mọi bước đều O(n). Với 10.000 fd và vài nghìn lần gọi mỗi giây, CPU chỉ dùng để duyệt danh sách. <code>select</code> còn bị giới hạn 1024 fd.</p>
+<h3><code>epoll</code>: đăng ký một lần, kernel tự giữ danh sách sẵn sàng</h3>
+<ol>
+<li><code>epoll_create</code> tạo một đối tượng epoll trong kernel, chứa một <b>danh sách quan tâm</b> (cây đỏ-đen) và một <b>danh sách sẵn sàng</b> (danh sách liên kết).</li>
+<li><code>epoll_ctl(ADD, fd)</code> đăng ký fd <em>một lần</em>. Kernel gắn một callback vào hàng chờ của socket đó.</li>
+<li>Khi gói tin tới và socket có dữ liệu, callback đưa fd vào danh sách sẵn sàng. Việc này làm lúc xử lý gói tin, không ai phải duyệt gì.</li>
+<li><code>epoll_wait</code> chỉ việc lấy ra danh sách sẵn sàng (tối đa <code>maxevents</code> phần tử). Chi phí O(số fd sẵn sàng).</li>
+</ol>
+<h3>Non-blocking là bắt buộc</h3>
+<p>Fd trong event loop phải được đặt <code>O_NONBLOCK</code>. Khi không có gì để đọc, <code>read</code> trả về lỗi <code>EAGAIN</code> ngay thay vì ngủ. Nếu không, một lần đọc thừa (ví dụ sau khi đã đọc hết) sẽ chặn cả event loop.</p>
+
+<h2><span class="no">⑤</span>Lab: viết vòng đọc đúng cho edge-triggered</h2>
+<p>Bạn sẽ viết <code>makeHandler(onLine, onClose)</code> cho một server dòng lệnh (mỗi tin nhắn kết thúc bằng <code>\n</code>). Bộ kiểm tra là một poller <b>edge-triggered</b>: nó chỉ gọi <code>onReadable(conn)</code> khi có dữ liệu <em>mới tới</em>, không nhắc lại. Mỗi lần <code>conn.read</code> trả về tối đa vài byte, tin nhắn bị cắt ngang giữa các lần đọc, và nhiều kết nối đan xen nhau.</p>
+<table class="api">
+<tr><th>API</th><th>Ý nghĩa</th></tr>
+<tr><td><code>conn.id</code></td><td>Định danh kết nối</td></tr>
+<tr><td><code>conn.read()</code></td><td>Trả về một đoạn chuỗi (có thể rất ngắn); <code>""</code> nghĩa là bên kia đã đóng (EOF); không còn gì để đọc lúc này thì <code>throw { code: "EAGAIN" }</code></td></tr>
+<tr><td><code>onLine(id, line)</code></td><td>Gọi cho mỗi dòng hoàn chỉnh (không gồm <code>\n</code>), theo đúng thứ tự</td></tr>
+<tr><td><code>onClose(id)</code></td><td>Gọi đúng một lần khi gặp EOF; phần dòng dở dang chưa có <code>\n</code> thì bỏ</td></tr>
+</table>
+<p><b>Yêu cầu:</b></p>
+<ol>
+<li>Mỗi kết nối có bộ đệm riêng cho phần dòng chưa hoàn chỉnh.</li>
+<li>Trong <code>onReadable</code>: đọc <b>tới khi gặp EAGAIN</b> (hoặc EOF). Đọc một lần rồi thôi là trượt bài kiểm 3.</li>
+<li>Cắt bộ đệm theo <code>\n</code>, gọi <code>onLine</code> cho từng dòng hoàn chỉnh, giữ lại phần dở dang.</li>
+</ol>
+
+<div id="ide"></div>
+
+<details class="hint"><summary>Gợi ý 1: khung vòng đọc</summary>
+<p><code>for (;;) { let chunk; try { chunk = conn.read(); } catch (e) { if (e.code === "EAGAIN") return; throw e; } if (chunk === "") { … onClose; return; } … }</code></p></details>
+<details class="hint"><summary>Gợi ý 2: cắt dòng</summary>
+<p><code>buf += chunk; let i; while ((i = buf.indexOf("\n")) &gt;= 0) { onLine(conn.id, buf.slice(0, i)); buf = buf.slice(i + 1); }</code>. Nhớ lưu <code>buf</code> vào <code>Map</code> theo <code>conn.id</code> giữa các lần gọi.</p></details>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy server ở mục ⑥, mở 10.000 kết nối bằng một script Python asyncio hoặc <code>tcpkali</code>. Xem RSS và số luồng (<code>ps -o rss,nlwp</code>).</li>
+<li>So với phiên bản mỗi kết nối một luồng: đo RSS ở 1.000, 5.000, 10.000 kết nối.</li>
+<li><code>strace -c -f</code> server asyncio trong lúc tải: đếm <code>epoll_wait</code> so với <code>recvfrom</code>.</li>
+<li>Thêm một <code>time.sleep(0.5)</code> vào handler, đo độ trễ của các kết nối <em>khác</em> trong lúc đó.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">push.py · 50.000 kết nối, một luồng, asyncio (epoll bên dưới)</div>
+<pre><span class="kw">import</span> asyncio
+
+clients: set[asyncio.StreamWriter] = set()
+
+<span class="kw">async def</span> <span class="f">handle</span>(reader, writer):
+    clients.add(writer)
+    <span class="kw">try</span>:
+        <span class="kw">while</span> line := <span class="kw">await</span> reader.readline():        <span class="c"># await: nhường event loop, không chặn</span>
+            <span class="kw">if</span> line.strip() == b<span class="s">"ping"</span>:
+                writer.write(b<span class="s">"pong\n"</span>)
+                <span class="kw">await</span> writer.drain()                       <span class="c"># chờ khi bộ đệm gửi đầy (backpressure)</span>
+    <span class="kw">finally</span>:
+        clients.discard(writer); writer.close()
+
+<span class="kw">async def</span> <span class="f">main</span>():
+    srv = <span class="kw">await</span> asyncio.start_server(handle, <span class="s">"0.0.0.0"</span>, <span class="s">9000</span>, reuse_port=<span class="kw">True</span>, backlog=<span class="s">4096</span>)
+    <span class="kw">async with</span> srv: <span class="kw">await</span> srv.serve_forever()
+
+asyncio.run(main())</pre>
+<div class="file">epoll_et.c · vòng đọc đúng cho edge-triggered</div>
+<pre><span class="kw">for</span> (;;) {
+    <span class="kw">ssize_t</span> n = <span class="f">read</span>(fd, buf, <span class="kw">sizeof</span> buf);
+    <span class="kw">if</span> (n &gt; <span class="s">0</span>) { <span class="f">consume</span>(conn, buf, n); <span class="kw">continue</span>; }   <span class="c">// còn nữa: đọc tiếp</span>
+    <span class="kw">if</span> (n == <span class="s">0</span>) { <span class="f">close_conn</span>(conn); <span class="kw">break</span>; }          <span class="c">// EOF</span>
+    <span class="kw">if</span> (errno == EAGAIN || errno == EWOULDBLOCK) <span class="kw">break</span>;  <span class="c">// hết thật: chờ sự kiện tiếp theo</span>
+    <span class="kw">if</span> (errno == EINTR) <span class="kw">continue</span>;
+    <span class="f">close_conn</span>(conn); <span class="kw">break</span>;                             <span class="c">// lỗi khác</span>
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="1369" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · Chương 63: Alternative I/O Models</a><span class="why">select, poll, signal-driven I/O, epoll; level và edge-triggered (63.1.1, 63.4.6); so sánh hiệu năng (63.4.5).</span></li>
+<li><a class="book" data-file="UNIX Network Programming Vol 1 3rd Ed (Stevens, Fenner, Rudoff).pdf" data-page="202">UNP Vol 1 · Chương 6: I/O Multiplexing</a><span class="why">Năm mô hình I/O của Unix (6.2), nền tảng để hiểu mọi event loop.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="147" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · 5.9 Nonblocking I/O</a><span class="why">O_NONBLOCK và EAGAIN.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: luồng/kết nối, poll, epoll ---------- */
+const APP = { x: 16, w: 236 }, KER = { x: 304, w: 266 }, SOCK = { x: 626, w: 258 };
+const SY = i => 44 + i * 36, SH = 30;
+const T = (t, c) => [t, c];
+function draw(g, S) {
+  g.text(APP.x + APP.w / 2, 26, S.appTitle || "Ứng dụng", { anchor: "middle", size: 15, weight: 700 });
+  g.text(KER.x + KER.w / 2, 26, "Kernel", { anchor: "middle", size: 15, weight: 700 });
+  g.text(SOCK.x + SOCK.w / 2, 26, "8 kết nối (đại diện 10.000)", { anchor: "middle", size: 14, weight: 700 });
+  for (let i = 0; i < 8; i++) {
+    const st = (S.sock || {})[i];
+    g.box(SOCK.x, SY(i), SOCK.w, SH, { title: "fd " + (10 + i) + (st === "ok" ? " · có dữ liệu" : " · im lặng"), ts: 13.5, state: st || "", key: "s" + i + st });
+  }
+  (S.app || []).forEach(([t, s, st], i) => g.box(APP.x, 44 + i * (S.appH || 74), APP.w, (S.appH || 74) - 8, { title: t, sub: s, state: st, key: "a" + i + t }));
+  (S.ker || []).forEach(([t, s, st], i) => g.box(KER.x, 44 + i * 80, KER.w, 70, { title: t, sub: s, state: st, key: "k" + i + t }));
+  for (const [a, b, lab, o] of S.ar || []) g.arrow(a, b, lab, o || {});
+  if (S.cost) g.text(450, 354, S.cost, { anchor: "middle", size: 14.5, weight: 700, color: S.costBad ? "bad" : "ok" });
+}
+const toSock = i => [SOCK.x, SY(i) + SH / 2], kerR = y => [KER.x + KER.w, y];
+TC.stepper({
+  el: "#demo", vb: [900, 372], aria: "Mỗi kết nối một luồng, poll, và epoll",
+  legend: [["ent", "kết nối im lặng"], ["ok", "có dữ liệu"], ["warn", "luồng đang ngủ chờ"], ["fail", "tốn kém"]],
+  term: true,
+  modes: [
+    { name: "Mỗi kết nối một luồng", sub: "chặn ở read()", steps: [
+      { appTitle: "8 luồng (đại diện 10.000)", appH: 36, app: Array.from({ length: 8 }, (_, i) => ["luồng " + (i + 1) + ": chờ read", "", "warn"]),
+        ker: [["10.000 luồng đang ngủ", "mỗi luồng một stack", "bad"]], cost: "RAM: 10.000 stack · CPU: chuyển ngữ cảnh liên tục", costBad: 1,
+        n: "Mỗi kết nối một luồng, mỗi luồng ngủ trong read() chờ dữ liệu. 10.000 kết nối là 10.000 luồng, phần lớn chỉ ngồi im, nhưng vẫn giữ stack và vẫn là việc của bộ lập lịch." },
+      { appTitle: "8 luồng (đại diện 10.000)", appH: 36, app: Array.from({ length: 8 }, (_, i) => i === 2 ? ["luồng 3: thức dậy", "", "hl"] : ["luồng " + (i + 1) + ": chờ read", "", "warn"]),
+        sock: { 2: "ok" }, ker: [["đánh thức luồng 3", "chuyển ngữ cảnh", "warn"]], ar: [[toSock(2), kerR(79), "gói", { ok: 1 }]],
+        n: "Có tin nhắn ở fd 12: kernel đánh thức đúng luồng 3, chuyển ngữ cảnh sang nó. Mỗi tin nhắn nhỏ là một lần đánh thức, một lần chuyển, cache CPU nguội đi. Nhân lên cho hàng nghìn tin nhắn mỗi giây." },
+    ] },
+    { name: "poll()", sub: "duyệt hết mỗi lần", steps: [
+      { appTitle: "1 luồng, event loop", app: [["poll(10.000 fd)", "chép cả danh sách", "hl"]], ker: [["duyệt 10.000 fd", "cái nào có dữ liệu?", "bad"]],
+        ar: [[[APP.x + APP.w, 80], [KER.x, 80], "10k", { bad: 1 }]], cost: "mỗi lần gọi: O(10.000)", costBad: 1,
+        n: "Một luồng gọi poll với cả danh sách 10.000 fd. Kernel phải chép cả danh sách vào và hỏi từng fd một: có dữ liệu chưa?" },
+      { appTitle: "1 luồng, event loop", app: [["poll trả về", "2 fd sẵn sàng", "ok"], ["duyệt 10k kết quả", "tìm 2 cái đó", "bad"]], sock: { 2: "ok", 5: "ok" },
+        ker: [["duyệt 10.000 fd", "đánh dấu 2 cái", "bad"]], cost: "2 kết nối có việc · 20.000 lần kiểm tra", costBad: 1,
+        n: "Chỉ 2 kết nối có dữ liệu, nhưng kernel đã kiểm tra 10.000 cái, và chương trình lại duyệt 10.000 kết quả để tìm ra 2 cái đó. Lần gọi sau lặp lại từ đầu. Với hàng nghìn lần gọi mỗi giây, CPU chỉ để duyệt danh sách." },
+    ] },
+    { name: "epoll", sub: "chỉ trả cái sẵn sàng", steps: [
+      { appTitle: "1 luồng, event loop", app: [["epoll_ctl ADD ×10k", "đăng ký một lần", "hl"]], ker: [["danh sách quan tâm", "10.000 fd, cây đỏ-đen", "ok"], ["danh sách sẵn sàng", "(trống)", ""]],
+        ar: [[[APP.x + APP.w, 80], [KER.x, 80], "ADD"]],
+        n: "Đăng ký mỗi fd một lần với epoll_ctl. Kernel giữ danh sách quan tâm và gắn một callback vào từng socket. Không phải chép lại danh sách ở mỗi lần chờ." },
+      { appTitle: "1 luồng, event loop", app: [["epoll_wait()", "ngủ, không tốn CPU", "warn"]], sock: { 2: "ok", 5: "ok" }, ker: [["danh sách quan tâm", "10.000 fd", "ok"], ["danh sách sẵn sàng", "fd 12, fd 15", "hl"]],
+        ar: [[toSock(2), kerR(159), "báo", { ok: 1 }]],
+        n: "Gói tin tới fd 12 và fd 15. Ngay lúc xử lý gói tin, callback của socket tự đưa fd vào danh sách sẵn sàng. Không ai phải duyệt 10.000 fd." },
+      { appTitle: "1 luồng, event loop", app: [["epoll_wait trả về", "[fd 12, fd 15]", "ok"], ["xử lý 2 kết nối", "đọc tới EAGAIN", "ok"]], sock: { 2: "ok", 5: "ok" },
+        ker: [["danh sách sẵn sàng", "lấy ra 2 phần tử", "ok"]], ar: [[[KER.x, 80], [APP.x + APP.w, 80], "2", { ok: 1 }]], cost: "mỗi lần gọi: O(số fd sẵn sàng) = 2",
+        term: [T("epoll_wait(5, [{EPOLLIN, fd=12}, {EPOLLIN, fd=15}], 1024, -1) = 2", "ok")],
+        n: "epoll_wait chỉ lấy ra danh sách sẵn sàng: 2 phần tử, chi phí 2 chứ không phải 10.000. Một luồng xử lý xong rồi quay lại chờ. Nginx, Redis, Node.js, và netpoller của Go đều dựa trên vòng lặp này." },
+      { appTitle: "1 luồng, event loop", app: [["đọc fd 12 MỘT lần", "vẫn còn dữ liệu", "bad"]], sock: { 2: "warn" }, ker: [["edge-triggered", "chỉ báo dữ liệu mới", "warn"]],
+        cost: "ET + đọc dở → không bao giờ được báo lại → kết nối treo", costBad: 1,
+        n: "Cái bẫy của chế độ edge-triggered: nó chỉ báo khi có dữ liệu mới tới. Nếu chỉ đọc một lần rồi quay lại chờ, phần còn lại nằm im trong socket, và nếu client không gửi thêm, kết nối treo mãi. Phải đọc tới khi gặp EAGAIN. Đó chính là lab." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: vòng đọc edge-triggered ---------- */
+const LAB_START = `// conn.read() → chuỗi | "" (EOF) | throw { code: "EAGAIN" }
+function makeHandler(onLine, onClose) {
+  const bufs = new Map();     // conn.id → phần dòng chưa hoàn chỉnh
+
+  function onReadable(conn) {
+    // TODO: đọc TỚI KHI EAGAIN (edge-triggered chỉ báo một lần!)
+    //   chunk === "" → bỏ bộ đệm, onClose(conn.id), return
+    //   cộng vào bộ đệm, cắt theo "\\n", gọi onLine(conn.id, dòng) cho từng dòng hoàn chỉnh
+    const chunk = conn.read();   // đọc một lần: chưa đủ!
+  }
+  return { onReadable };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function makeHandler(onLine, onClose) {
+  const bufs = new Map();
+
+  function onReadable(conn) {
+    for (;;) {
+      let chunk;
+      try { chunk = conn.read(); }
+      catch (e) { if (e && e.code === "EAGAIN") return; throw e; }   // hết thật: chờ sự kiện mới
+      if (chunk === "") {                                              // EOF
+        bufs.delete(conn.id);
+        onClose(conn.id);
+        return;
+      }
+      let buf = (bufs.get(conn.id) || "") + chunk, i;
+      while ((i = buf.indexOf("\\n")) >= 0) {
+        onLine(conn.id, buf.slice(0, i));
+        buf = buf.slice(i + 1);
+      }
+      bufs.set(conn.id, buf);
+    }
+  }
+  return { onReadable };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-3-5", file: "et-reader.js", ntests: 6, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    // Socket giả: dữ liệu tới theo đợt; read() trả tối đa `max` ký tự
+    function sock(id, max) { let q = "", eof = false; return { id, push(s) { q += s; }, close() { eof = true; },
+      read() { if (q.length) { const c = q.slice(0, max); q = q.slice(max); return c; } if (eof) return ""; throw { code: "EAGAIN" }; } }; }
+    let last = null;
+    function makeEnv(code) { const { makeHandler } = load(code, ["makeHandler"]); return { mk: () => { const lines = [], closed = []; const h = makeHandler((id, l) => lines.push(id + ":" + l), id => closed.push(id)); return { h, lines, closed }; } }; }
+    // Poller edge-triggered: chỉ gọi onReadable khi có dữ liệu MỚI tới
+    const arrive = (h, c, s) => { c.push(s); h.onReadable(c); };
+    const eq = (got, want, what) => { last = got; ok(JSON.stringify(got) === JSON.stringify(want), what + ": mong đợi " + JSON.stringify(want) + ", nhận được " + JSON.stringify(got)); };
+    const TESTS = [
+      { name: "Hai dòng trong một đợt", desc: "\"ping\\nhello\\n\" tới một lần, read trả cả chuỗi → 2 dòng.",
+        run(e) { const t = e.mk(), c = sock("A", 100); arrive(t.h, c, "ping\nhello\n"); eq(t.lines, ["A:ping", "A:hello"], "dòng"); } },
+      { name: "Dòng bị cắt giữa hai đợt", desc: "\"he\" rồi sau đó \"llo\\nwor\" rồi \"ld\\n\" → hello, world.",
+        run(e) { const t = e.mk(), c = sock("A", 100); arrive(t.h, c, "he"); eq(t.lines, [], "sau đợt 1"); arrive(t.h, c, "llo\nwor"); arrive(t.h, c, "ld\n"); eq(t.lines, ["A:hello", "A:world"], "dòng"); } },
+      { name: "Edge-triggered: phải đọc tới EAGAIN", desc: "Một đợt 30 ký tự nhưng mỗi read chỉ trả 4 ký tự; poller chỉ báo MỘT lần → vẫn phải ra đủ 3 dòng.",
+        run(e) { const t = e.mk(), c = sock("A", 4); arrive(t.h, c, "subscribe news\nping\nbye now\n"); eq(t.lines, ["A:subscribe news", "A:ping", "A:bye now"], "dòng (đọc dở sẽ thiếu)"); } },
+      { name: "Nhiều kết nối đan xen", desc: "A và B gửi xen kẽ, mỗi kết nối có bộ đệm riêng; không được trộn dòng của nhau.",
+        run(e) { const t = e.mk(), a = sock("A", 3), b = sock("B", 3);
+          arrive(t.h, a, "hel"); arrive(t.h, b, "pi"); arrive(t.h, a, "lo\n"); arrive(t.h, b, "ng\nx"); arrive(t.h, b, "y\n");
+          eq(t.lines, ["A:hello", "B:ping", "B:xy"], "dòng"); } },
+      { name: "EOF", desc: "Gửi \"a\\nb\" rồi đóng → dòng a; phần \"b\" dở dang bị bỏ; onClose gọi đúng một lần.",
+        run(e) { const t = e.mk(), c = sock("A", 100); arrive(t.h, c, "a\nb"); c.close(); t.h.onReadable(c);
+          eq(t.lines, ["A:a"], "dòng"); eq(t.closed, ["A"], "onClose"); } },
+      { name: "Khối lớn", desc: "1.000 dòng tới trong một đợt, read trả 7 ký tự mỗi lần → đủ 1.000 dòng, đúng thứ tự.",
+        run(e) { const t = e.mk(), c = sock("A", 7); const want = []; let s = ""; for (let i = 0; i < 1000; i++) { s += "msg " + i + "\n"; want.push("A:msg " + i); }
+          arrive(t.h, c, s); ok(t.lines.length === 1000, "Phải có 1000 dòng, nhận được " + t.lines.length); eq(t.lines.slice(-3), want.slice(-3), "3 dòng cuối"); } },
+    ];
+    function metaOf() { return last ? "kết quả: " + JSON.stringify(last).slice(0, 200) : ""; }
+  },
+});
+</script>
+</body>
+</html>

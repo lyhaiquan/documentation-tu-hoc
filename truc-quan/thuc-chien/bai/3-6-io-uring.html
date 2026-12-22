@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3.6 io_uring · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="3.6">
+<main>
+<div class="crumb">Phần 3 · Hệ điều hành bên dưới ứng dụng · Bài 6</div>
+<h1><code>io_uring</code>: I/O bất đồng bộ thế hệ mới của Linux</h1>
+<p class="lede">Bài 3.5 cho thấy epoll giải được bài toán nhiều kết nối, nhưng vẫn còn hai chỗ hở. Thứ nhất, mỗi lần đọc vẫn là một system call. Thứ hai, đọc file trên đĩa thì vẫn chặn. <code>io_uring</code> vá cả hai bằng một ý tưởng đơn giản: ứng dụng và kernel nói chuyện qua hai hàng đợi vòng nằm trong vùng nhớ dùng chung.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một dịch vụ lưu trữ đối tượng (object storage) phục vụ ảnh nhỏ 4–16 KB nằm rải rác trên NVMe. Ổ đĩa làm được 800.000 IOPS, nhưng dịch vụ dừng ở 180.000 lượt đọc mỗi giây, với CPU 100%. <code>perf</code> cho thấy:</p>
+<pre>  31%  [kernel] entry_SYSCALL_64 / syscall_return  ← chỉ để ra vào kernel
+  22%  [kernel] pread64 → … → nvme_queue_rq
+  14%  thread pool: futex wake / chuyển ngữ cảnh
+   …</pre>
+<p>Ba vấn đề chồng lên nhau:</p>
+<ol>
+<li><b>Mỗi thao tác một system call.</b> Sau các bản vá Meltdown/Spectre (2018), mỗi lần vào ra kernel đắt hơn hẳn (bài 3.1). Ở hàng trăm nghìn thao tác mỗi giây, riêng việc ra vào đã chiếm phần lớn CPU.</li>
+<li><b>Đọc file vẫn chặn.</b> epoll báo file thường lúc nào cũng “sẵn sàng” (bài 3.5), nên muốn đọc song song nhiều file phải dùng pool luồng, kéo theo chuyển ngữ cảnh.</li>
+<li><b>Linux AIO cũ (<code>io_submit</code>)</b> chỉ thật sự bất đồng bộ với <code>O_DIRECT</code>, không dùng được cho socket, và vẫn có thể chặn trong nhiều trường hợp.</li>
+</ol>
+<p>Năm 2019, Jens Axboe (người bảo trì tầng block của Linux) đưa vào Linux 5.1 một giao diện mới. Animation so sánh ba cách đọc 4 file.</p>
+
+<div id="demo"></div>
+
+<p>Hai vòng đệm (ring) nằm trong bộ nhớ chia sẻ giữa ứng dụng và kernel:</p>
+<ul>
+<li><b>SQ (submission queue):</b> ứng dụng ghi các yêu cầu (SQE) vào đuôi, kernel đọc từ đầu.</li>
+<li><b>CQ (completion queue):</b> kernel ghi kết quả (CQE) vào đuôi, ứng dụng đọc từ đầu.</li>
+</ul>
+<p>Mỗi bên chỉ ghi vào chỉ số của riêng mình, nên không cần khóa. Một lời gọi <code>io_uring_enter</code> có thể gửi đi hàng trăm yêu cầu cùng lúc; với chế độ SQPOLL thì không cần lời gọi nào.</p>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: dùng qua thư viện hoặc runtime có sẵn</h2>
+<table>
+<tr><th>Nơi dùng</th><th>Ghi chú</th></tr>
+<tr><td><code>liburing</code> (C)</td><td>Thư viện chính thức của tác giả, che phần thao tác trực tiếp với ring</td></tr>
+<tr><td>Rust: <code>tokio-uring</code>, <code>glommio</code>, <code>monoio</code></td><td>Runtime async thiết kế quanh io_uring, mỗi nhân một luồng</td></tr>
+<tr><td>PostgreSQL 18</td><td>Tùy chọn <code>io_method = io_uring</code> cho đọc dữ liệu bất đồng bộ</td></tr>
+<tr><td>Database chuyên tốc độ (TigerBeetle, ScyllaDB…)</td><td>Dùng io_uring hoặc AIO cho đường I/O chính</td></tr>
+<tr><td>Go</td><td>Runtime chuẩn chưa dùng io_uring; có thư viện bên ngoài nhưng không tích hợp với netpoller</td></tr>
+</table>
+<p>Với phần lớn dịch vụ web, epoll cùng pool luồng cho file là đủ. io_uring đáng công khi I/O là nút thắt thật sự: hàng trăm nghìn thao tác mỗi giây, ổ NVMe nhanh, hoặc proxy chuyển dữ liệu khối lớn.</p>
+<div class="callout"><b>Về bảo mật:</b> io_uring là một bề mặt tấn công lớn và mới. Năm 2023, Google cho biết phần lớn lỗ hổng kernel được gửi tới chương trình thưởng lỗi của họ nhắm vào io_uring, và họ đã tắt io_uring trên ChromeOS, Android và máy chủ nội bộ. Nhiều hồ sơ seccomp mặc định cho container cũng chặn các system call của io_uring. Kiểm tra môi trường chạy trước khi chọn nó.</div>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. SQPOLL: không cần system call nào</h3>
+<p>Với cờ <code>IORING_SETUP_SQPOLL</code>, kernel tạo một luồng riêng liên tục quét SQ. Ứng dụng chỉ việc ghi SQE và cập nhật chỉ số đuôi, luồng kernel tự nhặt lên. Đổi lại, luồng đó chiếm gần trọn một nhân CPU khi có tải (nó ngủ sau một khoảng thời gian rảnh do bạn đặt).</p>
+<h3>b. Đăng ký trước file và bộ đệm</h3>
+<p>Mỗi thao tác bình thường phải tra fd trong bảng của tiến trình và ánh xạ bộ đệm của người dùng. <code>io_uring_register</code> cho phép đăng ký trước một tập fd và bộ đệm (<em>fixed files</em>, <em>fixed buffers</em>); các SQE sau đó dùng chỉ số, kernel bỏ qua bước tra cứu và ghim trang nhớ mỗi lần.</p>
+<h3>c. Chuỗi thao tác và thao tác nhiều lần</h3>
+<ul>
+<li><b>Linked SQE</b> (<code>IOSQE_IO_LINK</code>): “đọc file rồi ghi ra socket rồi đóng”: thao tác sau chỉ chạy khi thao tác trước thành công. Cả chuỗi gửi đi một lần.</li>
+<li><b>Multishot</b> (<code>accept</code>, <code>recv</code>): một SQE sinh ra nhiều CQE, mỗi kết nối mới hoặc mỗi gói dữ liệu một CQE, không phải gửi lại yêu cầu.</li>
+</ul>
+<h3>d. Không chỉ đọc ghi</h3>
+<p>io_uring hỗ trợ vài chục loại thao tác: <code>openat</code>, <code>statx</code>, <code>fsync</code> (bài 3.4), <code>accept</code>, <code>connect</code>, <code>send</code>, <code>recv</code>, <code>splice</code>, timeout… Một chương trình có thể chạy gần như toàn bộ I/O qua một cặp ring.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Vòng đệm với chỉ số chạy tự do</h3>
+<p>Mỗi ring có kích thước là lũy thừa của 2 (ví dụ 8). Hai chỉ số <code>head</code> và <code>tail</code> là số nguyên 32 bit chỉ tăng, không bao giờ quay về 0 khi hết vòng. Vị trí thật là <code>tail &amp; (size − 1)</code>. Số phần tử đang có là <code>tail − head</code>; ring đầy khi hiệu này bằng <code>size</code>. Cách này không cần ô trống để phân biệt rỗng với đầy, và phép trừ vẫn đúng khi số nguyên tràn vòng.</p>
+<h3>Ai ghi chỉ số nào</h3>
+<table>
+<tr><th>Ring</th><th>Ứng dụng</th><th>Kernel</th></tr>
+<tr><td>SQ</td><td>ghi SQE, tăng <code>tail</code></td><td>đọc SQE, tăng <code>head</code></td></tr>
+<tr><td>CQ</td><td>đọc CQE, tăng <code>head</code></td><td>ghi CQE, tăng <code>tail</code></td></tr>
+</table>
+<p>Mỗi chỉ số chỉ có một bên ghi, nên chỉ cần rào bộ nhớ (memory barrier, dạng store-release / load-acquire) để bảo đảm dữ liệu SQE được ghi xong trước khi <code>tail</code> mới được nhìn thấy. Không có khóa, không có system call cho việc trao đổi dữ liệu.</p>
+<h3>Hoàn tất không theo thứ tự</h3>
+<p>Kết quả trở về theo thứ tự thiết bị làm xong, không theo thứ tự gửi. Mỗi SQE mang một trường <code>user_data</code> 64 bit do ứng dụng tự đặt (thường là con trỏ tới đối tượng đang chờ, hoặc một chỉ số). CQE tương ứng trả lại đúng giá trị đó, cùng <code>res</code>: số byte, hoặc một mã lỗi âm (<code>-EBADF</code>, <code>-ENOENT</code>…). Ghép kết quả theo <code>user_data</code> là việc của ứng dụng; đó cũng là lab.</p>
+<h3><code>io_uring_enter(to_submit, min_complete, flags)</code></h3>
+<p>Một system call làm hai việc: báo kernel nhặt <code>to_submit</code> SQE mới, và (với cờ <code>GETEVENTS</code>) ngủ tới khi có ít nhất <code>min_complete</code> CQE. Gửi 64 yêu cầu và chờ kết quả chỉ tốn một lần vào kernel.</p>
+
+<h2><span class="no">⑤</span>Lab: đọc nhiều file qua một cặp ring</h2>
+<p>Bạn sẽ viết <code>readAll(io, fds)</code>: đọc toàn bộ danh sách file và trả về mảng kết quả <b>đúng thứ tự của <code>fds</code></b>. Ring giả lập có SQ chỉ 8 ô, trong khi danh sách có thể dài hàng chục file. Kernel hoàn tất các yêu cầu theo thứ tự bất kỳ.</p>
+<table class="api">
+<tr><th>API (<code>io</code>)</th><th>Ý nghĩa</th></tr>
+<tr><td><code>io.sqSpace()</code></td><td>Số ô trống trong SQ (không phải system call)</td></tr>
+<tr><td><code>io.prep({ fd, user_data })</code></td><td>Ghi một SQE đọc vào SQ (không phải system call). SQ đầy thì ném lỗi</td></tr>
+<tr><td><code>io.enter(minComplete)</code></td><td><b>System call</b>: kernel nhặt hết SQE đang chờ, rồi ngủ tới khi có ít nhất <code>minComplete</code> CQE. Gọi với <code>minComplete &gt; 0</code> khi không còn gì đang chạy là treo mãi (bộ kiểm tra báo lỗi deadlock)</td></tr>
+<tr><td><code>io.reap()</code></td><td>Lấy một CQE <code>{ user_data, res, data }</code> hoặc <code>null</code> nếu CQ rỗng (không phải system call)</td></tr>
+</table>
+<p><b>Kết quả:</b> với CQE có <code>res &gt;= 0</code>, kết quả là <code>data</code> (chuỗi nội dung). Với <code>res &lt; 0</code> thì kết quả là chuỗi <code>"ERR " + res</code>, ví dụ <code>"ERR -9"</code>.</p>
+<p><b>Ràng buộc:</b> 50 file với SQ 8 ô phải xong trong không quá <b>10</b> lần <code>enter</code>. Gửi từng cái một (50 lần) là trượt.</p>
+
+<div id="ide"></div>
+
+<details class="hint"><summary>Gợi ý 1: vòng lặp chính</summary>
+<p>Lặp tới khi đã nhận đủ kết quả: (1) nhét SQE vào SQ khi còn chỗ và còn file; (2) một lần <code>enter(1)</code>; (3) gặt hết CQE đang có.</p></details>
+<details class="hint"><summary>Gợi ý 2: đặt kết quả về đúng chỗ</summary>
+<p>Dùng chỉ số của file trong <code>fds</code> làm <code>user_data</code>. Khi gặt: <code>out[c.user_data] = …</code>. Đừng dùng thứ tự CQE về.</p></details>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 45 phút)</h3>
+<div class="lab">
+<ol>
+<li>Kiểm tra kernel: <code>uname -r</code> (cần 5.10 trở lên cho các tính năng phổ biến), và <code>cat /proc/sys/kernel/io_uring_disabled</code> (6.6+).</li>
+<li><code>fio --ioengine=psync</code> rồi <code>--ioengine=io_uring</code>, cùng <code>--rw=randread --bs=4k --iodepth=32</code> trên một file 2 GB. So IOPS và CPU.</li>
+<li>Thêm <code>--sqthread_poll=1</code> (SQPOLL). Chạy <code>strace -c -f</code> trên fio để thấy số system call gần như về 0, và <code>top</code> để thấy luồng <code>iou-sqp-…</code> chiếm CPU.</li>
+<li>Biên dịch ví dụ ở mục ⑥ với <code>-luring</code>, đọc 1.000 file nhỏ, đo bằng <code>perf stat -e syscalls:sys_enter_io_uring_enter</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">read_many.c · đọc nhiều file qua liburing, gặt theo user_data</div>
+<pre><span class="kw">#include</span> <span class="s">&lt;liburing.h&gt;</span>
+
+<span class="kw">int</span> <span class="f">read_many</span>(<span class="kw">int</span> *fds, <span class="kw">char</span> **bufs, <span class="kw">int</span> n) {
+    <span class="kw">struct</span> io_uring ring;
+    <span class="f">io_uring_queue_init</span>(<span class="s">64</span>, &amp;ring, <span class="s">0</span>);               <span class="c">// SQ 64 ô, CQ 128 ô</span>
+    <span class="kw">int</span> next = <span class="s">0</span>, done = <span class="s">0</span>, inflight = <span class="s">0</span>;
+    <span class="kw">while</span> (done &lt; n) {
+        <span class="kw">struct</span> io_uring_sqe *sqe;
+        <span class="kw">while</span> (next &lt; n &amp;&amp; (sqe = <span class="f">io_uring_get_sqe</span>(&amp;ring))) {      <span class="c">// NULL khi SQ đầy</span>
+            <span class="f">io_uring_prep_read</span>(sqe, fds[next], bufs[next], <span class="s">16384</span>, <span class="s">0</span>);
+            <span class="f">io_uring_sqe_set_data64</span>(sqe, next);              <span class="c">// user_data = chỉ số</span>
+            next++; inflight++;
+        }
+        <span class="f">io_uring_submit_and_wait</span>(&amp;ring, <span class="s">1</span>);            <span class="c">// MỘT system call cho cả lô</span>
+        <span class="kw">struct</span> io_uring_cqe *cqe; <span class="kw">unsigned</span> head, seen = <span class="s">0</span>;
+        <span class="f">io_uring_for_each_cqe</span>(&amp;ring, head, cqe) {
+            <span class="kw">int</span> i = (<span class="kw">int</span>) <span class="f">io_uring_cqe_get_data64</span>(cqe);
+            <span class="kw">if</span> (cqe-&gt;res &lt; <span class="s">0</span>) <span class="f">fprintf</span>(stderr, <span class="s">"file %d: %s\n"</span>, i, <span class="f">strerror</span>(-cqe-&gt;res));
+            seen++; done++; inflight--;
+        }
+        <span class="f">io_uring_cq_advance</span>(&amp;ring, seen);                  <span class="c">// trả ô CQ cho kernel</span>
+    }
+    <span class="f">io_uring_queue_exit</span>(&amp;ring);
+    <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="220" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · 5.2.6 Non-Blocking I/O</a><span class="why">Vị trí của io_uring giữa các mô hình I/O của ứng dụng.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="405" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · 8.3.7–8.3.9: Synchronous, Direct và Non-Blocking I/O</a><span class="why">Ghi đồng bộ, O_DIRECT, và giao diện I/O bất đồng bộ của hệ thống file.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="1369" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · Chương 63: Alternative I/O Models</a><span class="why">Nền tảng trước io_uring: select, poll, epoll, signal-driven I/O.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: read từng cái, io_uring, SQPOLL ---------- */
+const APP = { x: 16, w: 214 }, KER = { x: 676, w: 208 }, R0 = 280, ST = 43, SW = 38, SQY = 80, CQY = 206;
+const T = (t, c) => [t, c];
+function ring(g, y, title, items, ht, who) {
+  g.text(R0 + (8 * ST - 5) / 2, y - 12, title, { anchor: "middle", size: 13.5, weight: 700 });
+  for (let i = 0; i < 8; i++) {
+    const it = (items || {})[i];
+    g.box(R0 + i * ST, y, SW, 40, { title: it ? it[0] : "", state: it ? it[1] : "ghost", mono: true, key: who + i + (it ? it.join("") : "") });
+  }
+  g.text(R0 + (8 * ST - 5) / 2, y + 62, ht, { anchor: "middle", size: 13 });
+}
+function draw(g, S) {
+  g.text(APP.x + APP.w / 2, 26, "Ứng dụng", { anchor: "middle", size: 15, weight: 700 });
+  g.text(KER.x + KER.w / 2, 26, "Kernel", { anchor: "middle", size: 15, weight: 700 });
+  if (S.ring) {
+    g.text(R0 + (8 * ST - 5) / 2, 26, "Bộ nhớ dùng chung", { anchor: "middle", size: 15, weight: 700 });
+    ring(g, SQY, "SQ: app ghi, kernel đọc", S.sq, S.sqht, "q");
+    ring(g, CQY, "CQ: kernel ghi, app đọc", S.cq, S.cqht, "c");
+  }
+  (S.app || []).forEach(([t, s, st], i) => g.box(APP.x, 44 + i * 78, APP.w, 66, { title: t, sub: s, state: st, key: "a" + i + t }));
+  (S.ker || []).forEach(([t, s, st], i) => g.box(KER.x, 44 + i * 78, KER.w, 66, { title: t, sub: s, state: st, key: "k" + i + t }));
+  for (const [a, b, lab, o] of S.ar || []) g.arrow(a, b, lab, o || {});
+  if (S.count) g.text(450, 340, S.count, { anchor: "middle", size: 15, weight: 700, color: S.countBad ? "bad" : "ok" });
+}
+const SQ = (arr, st) => Object.fromEntries(arr.map((v, i) => [i, [v, st]]));
+const appR = y => [APP.x + APP.w, y], kerL = y => [KER.x, y];
+TC.stepper({
+  el: "#demo", vb: [900, 360], aria: "Đọc 4 file: từng system call, io_uring, và SQPOLL",
+  legend: [["ent", "ô trống"], ["hl", "SQE vừa ghi"], ["ok", "CQE / xong"], ["warn", "đang chạy"], ["fail", "tốn kém"]],
+  term: true,
+  modes: [
+    { name: "pread từng cái", sub: "mỗi lần một syscall", steps: [
+      { app: [["pread(fd 3)", "chặn tới khi xong", "hl"]], ker: [["đọc fd 3", "chờ đĩa ~80 µs", "warn"]],
+        ar: [[appR(77), kerL(77), "syscall: pread(3, buf, 16K)", { bad: 1 }]], term: [T("pread64(3, …, 16384, 0) = 9120   <0.083 ms>")],
+        n: "Cách truyền thống: mỗi lần đọc một file là một system call pread, và luồng nằm chờ cho tới khi đĩa trả về. Muốn đọc 4 file song song thì cần 4 luồng." },
+      { app: [["pread × 4", "4 luồng chờ", "bad"], ["futex", "chuyển ngữ cảnh", "bad"]], ker: [["4 lần vào ra", "kernel", "bad"]],
+        ar: [[appR(60), kerL(60), "pread(3)", { bad: 1 }], [appR(90), kerL(90), "pread(5)", { bad: 1 }], [appR(120), kerL(120), "pread(7)", { bad: 1 }], [appR(150), kerL(150), "pread(9)", { bad: 1 }]],
+        count: "4 file = 4 syscall + 4 luồng + chuyển ngữ cảnh", countBad: 1,
+        term: [T("pread64(5, …) = 4410"), T("pread64(7, …) = 15872"), T("pread64(9, …) = 6650")],
+        n: "Bốn file là bốn system call, bốn luồng, cộng chi phí đánh thức và chuyển ngữ cảnh. Ở 200.000 lần đọc mỗi giây, phần ra vào kernel và chuyển luồng ăn phần lớn CPU." },
+    ] },
+    { name: "io_uring", sub: "ghi SQ, một lần enter", steps: [
+      { ring: 1, sq: SQ(["3", "5", "7", "9"], "hl"), sqht: "head 0 · tail 4", cqht: "head 0 · tail 0",
+        app: [["ghi 4 SQE", "chỉ là ghi bộ nhớ", "hl"]], ker: [["(chưa biết gì)", "", ""]], ar: [[appR(100), [R0, 100], "ghi"]],
+        term: [T("// 4 SQE: READ fd 3, 5, 7, 9 · user_data 0..3 · 0 syscall")],
+        n: "Ứng dụng ghi 4 yêu cầu (SQE) vào SQ: mỗi ô ghi loại thao tác, fd, địa chỉ bộ đệm và user_data. Rồi tăng tail từ 0 lên 4. Tất cả chỉ là ghi bộ nhớ thường, chưa có system call nào." },
+      { ring: 1, sq: SQ(["3", "5", "7", "9"], "ent"), sqht: "head 4 · tail 4", cqht: "head 0 · tail 0",
+        app: [["io_uring_enter", "(4, min 1): ngủ", "warn"]], ker: [["nhặt 4 SQE", "gửi 4 lệnh NVMe", "warn"]], ar: [[[R0 + 8 * ST - 5, 100], kerL(100), "lấy"]],
+        term: [T("io_uring_enter(5, 4, 1, GETEVENTS) …")],
+        n: "Một system call duy nhất io_uring_enter: kernel nhặt cả 4 SQE (head 0 → 4), gửi 4 lệnh đọc xuống ổ cùng lúc, rồi cho luồng ngủ tới khi có ít nhất 1 kết quả." },
+      { ring: 1, sq: {}, cq: SQ(["2", "0", "3"], "ok"), sqht: "head 4 · tail 4", cqht: "head 0 · tail 3",
+        app: [["(đang ngủ)", "", ""]], ker: [["fd 7, 3, 9 xong", "fd 5 còn chạy", "ok"]], ar: [[kerL(226), [R0 + 8 * ST - 5, 226], "đưa", { ok: 1 }]],
+        n: "Ổ đĩa trả về không theo thứ tự gửi: file thứ 2 (fd 7) xong trước, rồi 0, rồi 3. Kernel ghi mỗi kết quả thành một CQE mang lại đúng user_data, và tăng tail của CQ." },
+      { ring: 1, sq: {}, cq: SQ(["2", "0", "3"], "ent"), sqht: "head 4 · tail 4", cqht: "head 3 · tail 3",
+        app: [["gặt 3 CQE", "user_data 2, 0, 3", "ok"], ["đặt vào out[i]", "i = user_data", "ok"]], ker: [["fd 5 còn chạy", "", "warn"]],
+        ar: [[[R0, 226], appR(122), "đọc", { ok: 1 }]], count: "1 syscall gửi cả 4 lần đọc · không thêm luồng",
+        term: [T("= 4   (đã nhặt 4 SQE; lúc thức dậy có 3 CQE)", "ok")],
+        n: "Ứng dụng thức dậy, đọc 3 CQE (head 0 → 3) và đặt mỗi kết quả vào đúng chỗ theo user_data, không theo thứ tự về. CQE của fd 5 sẽ tự xuất hiện trong CQ khi ổ đọc xong; chỉ cần gọi enter nữa nếu ứng dụng muốn ngủ chờ nó. Một luồng, một system call để gửi cả lô." },
+    ] },
+    { name: "SQPOLL", sub: "không cần syscall", steps: [
+      { ring: 1, sq: SQ(["3", "5", "7", "9"], "hl"), sqht: "head 0 · tail 4", cqht: "head 0 · tail 0",
+        app: [["ghi 4 SQE", "tăng tail, xong", "hl"]], ker: [["luồng SQPOLL", "quét SQ liên tục", "warn"]], ar: [[appR(100), [R0, 100], "ghi"], [[R0 + 8 * ST - 5, 100], kerL(77), "quét"]],
+        n: "Với IORING_SETUP_SQPOLL, kernel có một luồng riêng (iou-sqp) liên tục nhìn vào tail của SQ. Ứng dụng ghi SQE và tăng tail là xong, luồng kernel tự nhặt lên." },
+      { ring: 1, sq: {}, cq: SQ(["1", "0", "2", "3"], "ok"), sqht: "head 4 · tail 4", cqht: "head 0 · tail 4",
+        app: [["đọc CQ khi rảnh", "không vào kernel", "ok"]], ker: [["SQPOLL", "chiếm ~1 nhân CPU", "bad"]], ar: [[kerL(226), [R0 + 8 * ST - 5, 226], "đưa", { ok: 1 }]],
+        count: "0 syscall · đổi lại một nhân CPU luôn bận",
+        n: "Kết quả xuất hiện trong CQ, ứng dụng chỉ việc đọc bộ nhớ: không có system call nào. Cái giá là luồng SQPOLL quay vòng, chiếm gần trọn một nhân khi có tải. Hợp với máy chuyên làm I/O, không hợp với máy chia sẻ." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: đọc nhiều file qua một cặp ring ---------- */
+const LAB_START = `// io.sqSpace() · io.prep({ fd, user_data }) · io.enter(minComplete) [syscall] · io.reap() → cqe | null
+// cqe = { user_data, res, data }; res < 0 → kết quả là "ERR " + res
+function readAll(io, fds) {
+  const out = new Array(fds.length);
+  // TODO: vòng lặp tới khi đủ fds.length kết quả:
+  //   1. prep SQE khi còn chỗ trong SQ (user_data = chỉ số trong fds)
+  //   2. một lần io.enter(1)
+  //   3. gặt hết CQE: out[cqe.user_data] = …
+  return out;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu: gửi theo lô, gặt theo user_data
+function readAll(io, fds) {
+  const out = new Array(fds.length);
+  let next = 0, done = 0;
+  while (done < fds.length) {
+    while (next < fds.length && io.sqSpace() > 0) {
+      io.prep({ fd: fds[next], user_data: next });
+      next++;
+    }
+    io.enter(1);                              // một syscall cho cả lô
+    let c;
+    while ((c = io.reap()) !== null) {
+      out[c.user_data] = c.res < 0 ? "ERR " + c.res : c.data;
+      done++;
+    }
+  }
+  return out;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-3-6", file: "read-all.js", ntests: 6, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const content = fd => "<nội dung file " + fd + ">";
+    // Ring giả: SQ 8 ô, CQ 16 ô, CQ tràn thì kernel giữ lại (không mất CQE)
+    function makeIO(opt = {}) {
+      const SQN = 8, CQN = 16, sq = [], cq = [], backlog = [];
+      let inflight = [], enters = 0, seed = opt.seed || 7;
+      const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+      const flush = () => { while (backlog.length && cq.length < CQN) cq.push(backlog.shift()); };
+      const io = {
+        sqSpace: () => SQN - sq.length,
+        prep(e) { if (sq.length >= SQN) throw new Error("SQ đầy (8 ô): kiểm tra io.sqSpace() trước khi prep"); if (!e || typeof e.fd !== "number") throw new Error("prep cần { fd, user_data }"); sq.push({ fd: e.fd, user_data: e.user_data }); },
+        enter(min) {
+          enters++; if (enters > 500) throw new Error("Gọi enter quá 500 lần: có vòng lặp vô tận?");
+          inflight.push(...sq.splice(0));
+          flush();
+          if (min > 0 && cq.length === 0 && inflight.length === 0) throw new Error("Deadlock: enter(" + min + ") khi không còn thao tác nào đang chạy và CQ rỗng");
+          // kernel hoàn tất tất cả thao tác đang chạy, theo thứ tự xáo trộn (hoặc đảo ngược)
+          const batch = inflight.splice(0);
+          if (opt.reverse) batch.reverse(); else for (let i = batch.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [batch[i], batch[j]] = [batch[j], batch[i]]; }
+          for (const s of batch) {
+            const bad = (opt.badFds || []).includes(s.fd);
+            backlog.push({ user_data: s.user_data, res: bad ? -9 : content(s.fd).length, data: bad ? undefined : content(s.fd) });
+          }
+          flush();
+          return batch.length;
+        },
+        reap() { const c = cq.shift(); flush(); return c === undefined ? null : c; },
+      };
+      return { io, enters: () => enters };
+    }
+    let last = null;
+    function makeEnv(code) { const { readAll } = load(code, ["readAll"]); return { readAll }; }
+    const want = (fds, bad = []) => fds.map(fd => bad.includes(fd) ? "ERR -9" : content(fd));
+    function check(e, fds, opt, label) {
+      const m = makeIO(opt); const got = e.readAll(m.io, fds);
+      last = { "số enter (syscall)": m.enters(), "kết quả đầu": (got || []).slice(0, 3) };
+      ok(Array.isArray(got) && got.length === fds.length, label + ": phải trả về mảng " + fds.length + " phần tử, nhận được " + (Array.isArray(got) ? got.length + " phần tử" : typeof got));
+      const w = want(fds, opt.badFds);
+      for (let i = 0; i < fds.length; i++) ok(got[i] === w[i], label + ": kết quả thứ " + i + " (fd " + fds[i] + ") là " + JSON.stringify(got[i]) + ", phải là " + JSON.stringify(w[i]));
+      return m;
+    }
+    const range = (a, n) => Array.from({ length: n }, (_, i) => a + i);
+    const TESTS = [
+      { name: "Bốn file", desc: "fds = [3, 5, 7, 9], SQ còn dư chỗ.", run(e) { check(e, [3, 5, 7, 9], {}, "4 file"); } },
+      { name: "Hoàn tất đảo ngược", desc: "Kernel trả CQE theo thứ tự ngược với lúc gửi: kết quả vẫn phải theo thứ tự fds.", run(e) { check(e, [11, 12, 13, 14, 15, 16], { reverse: true }, "đảo ngược"); } },
+      { name: "Nhiều hơn SQ", desc: "50 file, SQ chỉ 8 ô: không được prep khi SQ đầy.", run(e) { check(e, range(100, 50), { seed: 3 }, "50 file"); } },
+      { name: "Gửi theo lô", desc: "50 file với SQ 8 ô: tối đa 10 lần enter (system call).",
+        run(e) { const m = check(e, range(200, 50), { seed: 11 }, "lô"); ok(m.enters() <= 10, "Dùng " + m.enters() + " lần enter cho 50 file; phải ≤ 10. Hãy lấp đầy SQ trước mỗi lần enter."); } },
+      { name: "File lỗi", desc: "fd 42 không hợp lệ: kết quả của nó là \"ERR -9\", các file khác vẫn đọc bình thường.", run(e) { check(e, [40, 41, 42, 43], { badFds: [42] }, "lỗi"); } },
+      { name: "Danh sách rỗng", desc: "fds = []: trả về [] và không gọi enter (không có gì để chờ).",
+        run(e) { const m = makeIO(); const got = e.readAll(m.io, []); last = { got, enters: m.enters() };
+          ok(Array.isArray(got) && got.length === 0, "Phải trả về [], nhận được " + JSON.stringify(got)); ok(m.enters() === 0, "Gọi enter " + m.enters() + " lần dù không có file nào."); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.8 NAT và conntrack · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="4.8">
+<main>
+<div class="crumb">Phần 4 · Mạng bên dưới HTTP · Bài 8</div>
+<h1>NAT và conntrack: bảng conntrack đầy là mất gói không rõ lý do</h1>
+<p class="lede">Giờ cao điểm, khoảng 1% request ra ngoài từ một node Kubernetes bị timeout. Ứng dụng khỏe, mạng khỏe, đích khỏe. Dòng giải thích duy nhất nằm trong log của kernel: <code>nf_conntrack: table full, dropping packet</code>. Kernel phải nhớ mọi kết nối đi qua, và trí nhớ đó có giới hạn.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một node chạy 40 pod. Các pod gọi API bên ngoài và gọi nhau qua Service. Đúng giờ cao điểm:</p>
+<pre>$ dmesg -T | tail -2
+[Fri Dec 18 20:14:07] nf_conntrack: nf_conntrack: table full, dropping packet
+[Fri Dec 18 20:14:07] nf_conntrack: nf_conntrack: table full, dropping packet
+$ cat /proc/sys/net/netfilter/nf_conntrack_count /proc/sys/net/netfilter/nf_conntrack_max
+262144
+262144
+$ conntrack -L 2&gt;/dev/null | awk '{print $4}' | sort | uniq -c | sort -rn | head -3
+ 201377 TIME_WAIT
+  48210 ESTABLISHED
+   9802 (UDP, không trạng thái)</pre>
+<p>Mỗi gói đi qua node (vào pod, ra ngoài, giữa các pod qua Service) đều được <b>conntrack</b> ghi lại: kết nối nào, đã đổi địa chỉ (NAT) ra sao. NAT không làm việc được nếu thiếu bảng này: gói trả lời quay về phải được đổi ngược lại đúng địa chỉ của pod. Bảng có kích thước cố định. Khi đầy, kernel <b>bỏ gói của kết nối mới</b>, không gửi lỗi gì về: client chỉ thấy SYN không ai trả lời, rồi timeout.</p>
+<p>Ba phần tư bảng là TIME_WAIT. Lý do: một dịch vụ gọi API ngoài, mỗi request một kết nối (bài 4.2, 4.3). Kết nối xong vẫn chiếm một mục trong conntrack thêm 120 giây.</p>
+
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu</h2>
+<ol>
+<li><b>Theo dõi:</b> cảnh báo khi <code>nf_conntrack_count / nf_conntrack_max</code> vượt 70–80%. node_exporter có sẵn <code>node_nf_conntrack_entries</code> và <code>node_nf_conntrack_entries_limit</code>. <code>conntrack -S</code> cho số lần <code>drop</code> và <code>insert_failed</code>.</li>
+<li><b>Giảm số kết nối:</b> nguyên nhân gốc thường là không dùng lại kết nối. Bật keep-alive và connection pool (bài 4.3): 10.000 request trên 20 kết nối chỉ chiếm 20 mục thay vì 10.000.</li>
+<li><b>Tăng kích thước bảng</b> nếu RAM cho phép (mỗi mục khoảng 300 byte; 1 triệu mục khoảng 300 MB): tăng <code>nf_conntrack_max</code>, và kích thước bảng băm (<code>nf_conntrack_buckets</code>) theo tỉ lệ để tra cứu vẫn nhanh. kube-proxy tự đặt giá trị này theo số nhân CPU khi khởi động.</li>
+<li><b>Rút ngắn thời gian giữ mục:</b> <code>nf_conntrack_tcp_timeout_time_wait</code> (mặc định 120 s) có thể giảm còn 30–60 s; <code>nf_conntrack_tcp_timeout_established</code> mặc định tới 5 ngày, giảm xuống vài giờ giúp dọn các kết nối “chết mà không ai đóng”.</li>
+</ol>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Không theo dõi những gì không cần</h3>
+<p>Lưu lượng không cần NAT và không cần firewall theo trạng thái (ví dụ máy chủ DNS cache, máy chủ memcached nhận hàng trăm nghìn gói UDP mỗi giây) có thể bỏ qua conntrack bằng bảng <code>raw</code>: <code>iptables -t raw -A PREROUTING -p udp --dport 53 -j NOTRACK</code> (hoặc <code>notrack</code> trong nftables). Đổi lại, các quy tắc firewall dựa trên trạng thái không còn áp dụng cho lưu lượng đó.</p>
+<h3>b. Lỗi DNS trễ đúng 5 giây trong Kubernetes</h3>
+<p>glibc gửi truy vấn A và AAAA song song từ <em>cùng một</em> socket UDP. Hai gói đi qua DNAT của Service gần như cùng lúc, cả hai tạo mục conntrack cho cùng bộ bốn và một trong hai thua cuộc đua chèn vào bảng (<code>insert_failed</code> tăng). Gói đó bị bỏ, glibc chờ hết timeout 5 giây mới gửi lại. Cách sửa: <code>options single-request-reopen</code> trong <code>resolv.conf</code>, hoặc NodeLocal DNSCache (DNS cache chạy trên mỗi node, nói chuyện với pod không qua DNAT).</p>
+<h3>c. NAT gateway cũng có giới hạn cổng</h3>
+<p>Mọi pod ra Internet qua một địa chỉ IP NAT (SNAT): mỗi kết nối ra ngoài cần một cổng nguồn của IP đó, giới hạn theo từng đích (bài 4.2). NAT gateway của đám mây thường cho khoảng 55.000 kết nối đồng thời tới cùng một đích từ mỗi IP; vượt mức là lỗi cấp cổng. Thêm IP cho NAT gateway, hoặc dùng lại kết nối.</p>
+<h3>d. Mạng không dùng iptables</h3>
+<p>Các plugin mạng dựa trên eBPF (Cilium) tự quản lý bảng kết nối riêng, có thể thay kube-proxy và tránh một phần chi phí của conntrack; bảng của chúng vẫn có giới hạn kích thước cần theo dõi.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Một kết nối đi qua NAT</h3>
+<ol>
+<li>Pod <code>10.244.1.5:40000</code> gửi SYN tới <code>93.184.216.34:443</code>. Netfilter tra conntrack: chưa có, tạo mục mới ở trạng thái NEW.</li>
+<li>Quy tắc SNAT (MASQUERADE) đổi nguồn thành IP của node <code>192.168.1.10:32001</code>. Mục conntrack ghi cả hai chiều: chiều đi (gốc) và chiều về (sau khi đổi).</li>
+<li>Gói trả lời tới <code>192.168.1.10:32001</code>. Conntrack tra theo chiều về, tìm thấy mục, đổi đích ngược lại thành <code>10.244.1.5:40000</code>, chuyển vào pod.</li>
+<li>Mục chuyển qua các trạng thái ESTABLISHED, FIN_WAIT…, TIME_WAIT theo các gói nó thấy, mỗi trạng thái có thời hạn riêng. Hết hạn thì mục bị xóa.</li>
+</ol>
+<p>Không có mục conntrack, bước 3 không thể làm được: đó là lý do bảng đầy thì gói mới bị bỏ chứ không được “đi đại”.</p>
+<table>
+<tr><th>Tham số</th><th>Mặc định thường gặp</th></tr>
+<tr><td><code>nf_conntrack_tcp_timeout_established</code></td><td>432.000 s (5 ngày)</td></tr>
+<tr><td><code>nf_conntrack_tcp_timeout_time_wait</code></td><td>120 s</td></tr>
+<tr><td><code>nf_conntrack_udp_timeout</code> / <code>_udp_timeout_stream</code></td><td>30 s / 120 s</td></tr>
+<tr><td><code>nf_conntrack_max</code></td><td>Tính theo RAM lúc khởi động, hoặc do kube-proxy đặt</td></tr>
+</table>
+
+<h2><span class="no">⑤</span>Lab: viết bảng conntrack</h2>
+<p>Viết <code>makeConntrack({ max, timeouts })</code> với <code>timeouts = { est, timeWait, udp }</code> (giây). Mỗi gói là <code>{ proto: "tcp" | "udp", a, b, flag }</code>: <code>a</code> và <code>b</code> là hai đầu (chuỗi <code>"ip:cổng"</code>), gói chiều về thì <code>a</code>, <code>b</code> đổi chỗ; <code>flag</code> là <code>"SYN"</code>, <code>"ACK"</code> hoặc <code>"FIN"</code> (UDP thì bỏ qua).</p>
+<table class="api">
+<tr><th>Hàm</th><th>Quy tắc</th></tr>
+<tr><td><code>packet(t, p)</code></td><td>Trước hết xóa mọi mục đã hết hạn (<code>t ≥ hếtHạn</code>). Khóa của kết nối không phụ thuộc chiều: ví dụ <code>proto + "|" + [a, b].sort().join("|")</code>. Có mục: cập nhật hạn. Không có: bảng đủ <code>max</code> mục thì trả <code>"drop"</code>, không thì tạo mục. Hạn mới: UDP → <code>t + udp</code>; TCP gói FIN (hoặc mục đã từng thấy FIN) → <code>t + timeWait</code>; TCP khác → <code>t + est</code>. Trả <code>"ok"</code></td></tr>
+<tr><td><code>count(t)</code></td><td>Số mục còn hạn tại <code>t</code></td></tr>
+<tr><td><code>drops()</code></td><td>Số gói đã bị bỏ</td></tr>
+</table>
+
+<div id="ide"></div>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút, trên máy ảo thử)</h3>
+<div class="lab">
+<ol>
+<li><code>sysctl -w net.netfilter.nf_conntrack_max=2000</code> (máy thử!), bật một quy tắc MASQUERADE hoặc chạy Docker để conntrack được nạp.</li>
+<li>Từ một container: <code>for i in $(seq 3000); do curl -s -o /dev/null http://host-ngoai/; done</code>. Theo dõi <code>watch cat /proc/sys/net/netfilter/nf_conntrack_count</code> và <code>dmesg -w</code>.</li>
+<li><code>conntrack -L | grep TIME_WAIT | wc -l</code>; giảm <code>nf_conntrack_tcp_timeout_time_wait</code> xuống 10 và lặp lại.</li>
+<li>Chạy lại với <code>curl</code> dùng lại kết nối (nhiều URL trong một lệnh): số mục gần như không tăng. Khôi phục <code>nf_conntrack_max</code> khi xong.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">99-conntrack.conf · /etc/sysctl.d/ trên node</div>
+<pre>net.netfilter.nf_conntrack_max = 1048576                 <span class="c"># ~300 MB RAM khi đầy</span>
+net.netfilter.nf_conntrack_buckets = 262144              <span class="c"># max / 4 (một số kernel chỉ đặt được qua tham số module hashsize)</span>
+net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_established = 86400</pre>
+<div class="file">alert.yaml · cảnh báo Prometheus</div>
+<pre>- <span class="kw">alert</span>: ConntrackNearlyFull
+  <span class="kw">expr</span>: node_nf_conntrack_entries / node_nf_conntrack_entries_limit &gt; 0.75
+  <span class="kw">for</span>: 5m
+  <span class="kw">annotations</span>:
+    <span class="kw">summary</span>: <span class="s">"Bảng conntrack của {{ $labels.instance }} trên 75%: gói mới sắp bị bỏ"</span></pre>
+<div class="file">pod.yaml · tránh lỗi DNS trễ 5 giây (glibc)</div>
+<pre><span class="kw">spec</span>:
+  <span class="kw">dnsConfig</span>:
+    <span class="kw">options</span>:
+    - { <span class="kw">name</span>: single-request-reopen }      <span class="c"># A và AAAA dùng hai socket khác nhau</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Network Programming with Go (Adam Woodbeck).pdf" data-page="46">Network Programming with Go · Network Address Translation</a><span class="why">NAT đổi địa chỉ thế nào và vì sao cần nhớ trạng thái.</span></li>
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="191" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security · iptables</a><span class="why">Các bảng và chuỗi của iptables mà container và kube-proxy dùng.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="198" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · 4.3.10 Other Observability Sources: netfilter conntrack</a><span class="why">Theo dõi conntrack như một nguồn số liệu của hệ thống.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: bảng conntrack 12 ô ---------- */
+const LB = { x: 16, w: 200 }, RB = { x: 684, w: 200 }, GX = i => 250 + (i % 4) * 100, GY = i => 134 + Math.floor(i / 4) * 54, T = (t, c) => [t, c];
+function draw(g, S) {
+  g.box(LB.x, 30, LB.w, 66, { title: S.lt || "pod 10.244.1.5", sub: S.ls || "gọi API ngoài", state: S.lst || "", key: "l" + S.lt + S.ls + S.lst });
+  g.box(RB.x, 30, RB.w, 66, { title: S.rt || "api.partner.com", sub: S.rs || "93.184.216.34", state: S.rst || "", key: "r" + S.rt + S.rs });
+  for (const [lab, o] of S.ar || []) g.arrow(o.back ? [RB.x, 63] : [LB.x + LB.w, 63], o.back ? [LB.x + LB.w, 63] : [RB.x, 63], lab, o);
+  if (S.grid !== false) {
+    g.text(250, 120, S.gt || "Bảng conntrack của node (thu nhỏ: 12 mục · TW = TIME_WAIT)", { size: 13.5, weight: 700 });
+    for (let i = 0; i < 12; i++) {
+      const st = (S.slots || {})[i];
+      const lab = st === "tw" ? "TW" : st === "es" ? "ES" : st === "udp" ? "UDP" : st === "new" ? "NEW" : "trống";
+      g.box(GX(i), GY(i), 90, 44, { title: lab, ts: 12.5, state: st === "tw" ? "warn" : st === "es" || st === "new" ? "hl" : st === "udp" ? "ok" : "ghost", key: "s" + i + st });
+    }
+  }
+  if (S.mid) S.mid.forEach(([t, s, st], i) => g.box(250 + i * 212, 150, 200, 60, { title: t, sub: s, state: st, key: "m" + i + t }));
+  if (S.note) g.text(16, 150, S.note, { size: 13, weight: 700, color: "mu" });
+  if (S.verdict) g.text(450, 318, S.verdict, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const fill = (n, st, extra) => Object.assign(Object.fromEntries(Array.from({ length: n }, (_, i) => [i, st])), extra || {});
+TC.stepper({
+  el: "#demo", vb: [900, 336], aria: "NAT dựa vào conntrack, bảng conntrack đầy vì TIME_WAIT, và cách sửa",
+  legend: [["hl", "đang mở"], ["warn", "TIME_WAIT 120 s"], ["ok", "dùng lại / UDP"], ["fail", "bị bỏ"]],
+  term: true,
+  modes: [
+    { name: "NAT cần conntrack", sub: "đi và về", steps: [
+      { grid: false, ar: [["SYN", {}]], mid: [["gốc", "pod :40000", "hl"], ["sau SNAT", "node :32001", "hl"], ["đích", "93.184.216.34", ""]],
+        verdict: "Conntrack ghi: (pod:40000 → đích) ⇄ (node:32001 → đích)",
+        term: [T("conntrack -E: [NEW] tcp src=10.244.1.5 sport=40000 dst=93.184.216.34 dport=443", "p")],
+        n: "Pod gửi SYN ra ngoài. Địa chỉ 10.244.x chỉ có nghĩa trong cụm, nên quy tắc SNAT đổi nguồn thành IP của node, cổng 32001. Conntrack ghi lại cả chiều đi lẫn chiều về của kết nối này." },
+      { grid: false, ar: [["SYN-ACK", { back: 1, ok: 1 }]], mid: [["đích trả về", "node :32001", "hl"], ["tra conntrack", "tìm thấy mục", "ok"], ["đổi ngược", "pod :40000", "ok"]], good: 1,
+        verdict: "Không có mục conntrack thì không biết trả gói này cho pod nào",
+        n: "Gói trả lời tới node, đích là 192.168.1.10:32001. Conntrack tra theo chiều về, thấy mục vừa ghi, đổi đích ngược lại thành pod 10.244.1.5:40000. Không có bảng này, gói trả về không có đường vào pod." },
+    ] },
+    { name: "Bảng đầy", sub: "TIME_WAIT 120 s", steps: [
+      { slots: { 0: "tw", 1: "es" }, ar: [["GET", {}]], ls: "1 kết nối / request",
+        n: "Pod gọi API ngoài, mỗi request một kết nối mới. Mỗi kết nối chiếm một mục. Kết nối đóng xong, mục vẫn nằm ở trạng thái TIME_WAIT thêm 120 giây (thời hạn của conntrack, tách biệt với TIME_WAIT của socket)." },
+      { slots: fill(10, "tw", { 10: "es", 11: "udp" }), ar: [["GET", {}]], ls: "400 request/giây", note: "120 s × 400/s",
+        term: [T("nf_conntrack_count 245760 / max 262144", "warn")],
+        n: "400 request mỗi giây × 120 giây = 48.000 mục chỉ cho một pod. Thêm các pod khác, các truy vấn DNS (UDP, 30 giây), các kết nối giữa pod với nhau. Bảng 262.144 mục đầy dần." },
+      { slots: fill(12, "tw", { 10: "es", 11: "udp" }), ar: [["SYN", { bad: 1 }]], lst: "bad", ls: "connect timeout", verdict: "Bảng đầy: SYN mới bị bỏ im lặng, không có lỗi nào gửi về",
+        term: [T("nf_conntrack: table full, dropping packet", "err"), T("curl: (28) Connection timed out after 3001 ms", "err")],
+        n: "Bảng đầy. SYN của kết nối mới không thể có mục, nên kernel bỏ gói. Không có RST, không có ICMP: client chỉ thấy im lặng, gửi lại SYN sau 1 giây, 3 giây (bài 4.1), rồi timeout. Kết nối cũ vẫn chạy bình thường, nên chỉ một phần request lỗi." },
+    ] },
+    { name: "Sửa", sub: "ít kết nối, hạn ngắn", steps: [
+      { slots: { 0: "es", 1: "es", 2: "es", 3: "es" }, ar: [["GET", { ok: 1 }]], ls: "pool 4 kết nối", good: 1,
+        verdict: "Keep-alive: 400 request/giây trên 4 kết nối = 4 mục",
+        term: [T("nf_conntrack_count 51200 / max 262144", "ok")],
+        n: "Sửa gốc: dùng lại kết nối (bài 4.3). 400 request mỗi giây đi qua 4 kết nối giữ sống: 4 mục ESTABLISHED thay vì 48.000 mục TIME_WAIT." },
+      { slots: { 0: "es", 1: "es", 2: "es", 3: "es", 4: "tw" }, ar: [["GET", { ok: 1 }]], ls: "pool 4 kết nối", good: 1, gt: "Bảng 1.048.576 mục · TIME_WAIT 30 s",
+        verdict: "Thêm chỗ và rút ngắn hạn: còn dư địa cho đợt tăng tải",
+        term: [T("sysctl nf_conntrack_max=1048576 tcp_timeout_time_wait=30", "ok"), T("cảnh báo: count/max > 75% trong 5 phút", "ok")],
+        n: "Sau đó mới tăng kích thước bảng, rút ngắn thời hạn TIME_WAIT trong conntrack, và đặt cảnh báo trước khi bảng đầy. Tăng bảng mà không giảm số kết nối chỉ đẩy lùi lần sự cố tiếp theo." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: bảng conntrack ---------- */
+const LAB_START = `function makeConntrack({ max, timeouts }) {
+  const table = new Map();          // khóa → { expires, fin }
+  let dropped = 0;
+
+  function packet(t, p) {
+    // TODO: dọn mục hết hạn · khóa không phụ thuộc chiều · đầy thì "drop"
+    //       hạn: udp → timeouts.udp · tcp đã thấy FIN → timeWait · tcp khác → est
+    const key = p.proto + "|" + p.a + "|" + p.b;
+    table.set(key, { expires: t + timeouts.est });
+    return "ok";
+  }
+  function count(t) { return table.size; }
+  return { packet, count, drops: () => dropped };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function makeConntrack({ max, timeouts }) {
+  const table = new Map();
+  let dropped = 0;
+  const gc = t => { for (const [k, e] of table) if (t >= e.expires) table.delete(k); };
+
+  function packet(t, p) {
+    gc(t);
+    const key = p.proto + "|" + [p.a, p.b].sort().join("|");
+    let e = table.get(key);
+    if (!e) {
+      if (table.size >= max) { dropped++; return "drop"; }
+      e = { fin: false };
+      table.set(key, e);
+    }
+    if (p.proto === "udp") e.expires = t + timeouts.udp;
+    else {
+      if (p.flag === "FIN") e.fin = true;
+      e.expires = t + (e.fin ? timeouts.timeWait : timeouts.est);
+    }
+    return "ok";
+  }
+  function count(t) { gc(t); return table.size; }
+  return { packet, count, drops: () => dropped };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-4-8", file: "conntrack.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { const { makeConntrack } = load(code, ["makeConntrack"]); return { mk: o => makeConntrack(Object.assign({ max: 4, timeouts: { est: 3600, timeWait: 120, udp: 30 } }, o)) }; }
+    const tcp = (a, b, flag) => ({ proto: "tcp", a, b, flag }), udp = (a, b) => ({ proto: "udp", a, b });
+    const P = "10.244.1.5:", S = "93.184.216.34:443";
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    // một kết nối ngắn: SYN, SYN-ACK (chiều về), FIN
+    const shortConn = (C, t, port) => [C.packet(t, tcp(P + port, S, "SYN")), C.packet(t, tcp(S, P + port, "ACK")), C.packet(t, tcp(P + port, S, "FIN"))];
+    const TESTS = [
+      { name: "Hai chiều, một mục", desc: "SYN đi và SYN-ACK về của cùng kết nối → chỉ 1 mục.",
+        run(e) { const C = e.mk({}); C.packet(0, tcp(P + "40000", S, "SYN")); C.packet(0, tcp(S, P + "40000", "ACK")); eq(C.count(0), 1, "count"); } },
+      { name: "Bảng đầy bỏ kết nối mới", desc: "max 4: 4 kết nối mở; kết nối thứ 5 → drop; kết nối cũ vẫn ok.",
+        run(e) { const C = e.mk({}); for (let i = 0; i < 4; i++) C.packet(0, tcp(P + (40000 + i), S, "SYN"));
+          eq(C.packet(1, tcp(P + "40009", S, "SYN")), "drop", "kết nối mới"); eq(C.packet(1, tcp(S, P + "40001", "ACK")), "ok", "gói của kết nối cũ"); eq(C.drops(), 1, "drops"); } },
+      { name: "FIN → hạn TIME_WAIT", desc: "Kết nối đóng lúc t=10: còn ở t=129, hết ở t=130 (timeWait 120).",
+        run(e) { const C = e.mk({}); shortConn(C, 10, 40000); eq([C.count(129), C.count(130)], [1, 0], "[count(129), count(130)]"); } },
+      { name: "Gói sau FIN vẫn giữ hạn ngắn", desc: "FIN lúc t=0 rồi ACK cuối lúc t=1 → hạn tính lại từ t=1 nhưng vẫn là timeWait: hết ở t=121.",
+        run(e) { const C = e.mk({}); C.packet(0, tcp(P + "1", S, "SYN")); C.packet(0, tcp(P + "1", S, "FIN")); C.packet(1, tcp(S, P + "1", "ACK"));
+          eq([C.count(120), C.count(121)], [1, 0], "[count(120), count(121)]"); } },
+      { name: "UDP 30 giây", desc: "Truy vấn DNS lúc t=0 → mục hết ở t=30; kết nối TCP đang mở thì giữ (est 3600).",
+        run(e) { const C = e.mk({}); C.packet(0, udp(P + "5353", "10.96.0.10:53")); C.packet(0, tcp(P + "2", S, "SYN"));
+          eq([C.count(29), C.count(30)], [2, 1], "[count(29), count(30)]"); } },
+      { name: "Hết hạn thì có chỗ lại", desc: "max 4, 4 kết nối đóng lúc t=0 → t=60 vẫn đầy (drop); t=120 kết nối mới ok.",
+        run(e) { const C = e.mk({}); for (let i = 0; i < 4; i++) shortConn(C, 0, 41000 + i);
+          eq(C.packet(60, tcp(P + "42000", S, "SYN")), "drop", "t=60"); eq(C.packet(120, tcp(P + "42001", S, "SYN")), "ok", "t=120"); } },
+      { name: "Không keep-alive so với keep-alive", desc: "max 1000, mỗi giây 20 request trong 100 giây. Mỗi request một kết nối → bắt đầu bị drop; dùng lại 4 kết nối → 0 drop.",
+        run(e) { const A = e.mk({ max: 1000 }), B = e.mk({ max: 1000 }); let firstDrop = null;
+          for (let t = 0; t < 100; t++) for (let r = 0; r < 20; r++) {
+            const res = shortConn(A, t, 10000 + t * 20 + r); if (firstDrop === null && res.includes("drop")) firstDrop = t;
+            B.packet(t, tcp(P + (50000 + (r % 4)), S, "ACK"));
+          }
+          last = { "drop đầu tiên lúc": firstDrop, "drops A": A.drops(), "drops B": B.drops() };
+          ok(firstDrop === 50, "Không keep-alive: bảng 1000 mục, 20 mục/giây, giữ 120 s → phải bắt đầu drop lúc t=50, nhận " + firstDrop);
+          ok(B.drops() === 0 && B.count(99) === 4, "Keep-alive: phải 0 drop và 4 mục, nhận drops=" + B.drops() + " count=" + B.count(99)); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>
