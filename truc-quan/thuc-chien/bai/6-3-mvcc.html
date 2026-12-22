@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.3 MVCC và ảnh chụp · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="6.3">
+<main>
+<div class="crumb">Phần 6 · Database bên trong · Bài 3</div>
+<h1>MVCC: mỗi giao dịch nhìn thấy một ảnh chụp riêng</h1>
+<p class="lede">Báo cáo đối soát cuối ngày quét bảng <code>accounts</code> 2 triệu dòng và chạy 40 giây, trong lúc app vẫn xử lý khoảng 500 lệnh chuyển tiền mỗi giây. Không lệnh chuyển tiền nào phải chờ báo cáo, và tổng số dư báo cáo in ra vẫn khớp từng đồng.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Bảng của một ví điện tử nhỏ có ba cột:</p>
+<div class="file">tao-bang.sql</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> accounts (
+  id      bigint <span class="kw">PRIMARY</span> <span class="kw">KEY</span>,
+  owner   text <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  balance numeric(<span class="s">14</span>,<span class="s">2</span>) <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">CHECK</span> (balance &gt;= <span class="s">0</span>)
+);</pre>
+<p>Mỗi lệnh chuyển tiền là một giao dịch hai câu <code>UPDATE</code>. Báo cáo cuối ngày là một câu quét cả bảng:</p>
+<pre><span class="c">-- chuyển tiền: khoảng 500 giao dịch như vậy mỗi giây</span>
+<span class="kw">BEGIN</span>;
+<span class="kw">UPDATE</span> accounts <span class="kw">SET</span> balance = balance - <span class="s">100</span> <span class="kw">WHERE</span> id = <span class="s">7</span>;
+<span class="kw">UPDATE</span> accounts <span class="kw">SET</span> balance = balance + <span class="s">100</span> <span class="kw">WHERE</span> id = <span class="s">1900000</span>;
+<span class="kw">COMMIT</span>;
+
+<span class="c">-- báo cáo đối soát: quét 2 triệu dòng, khoảng 40 giây</span>
+<span class="kw">SELECT</span> sum(balance) <span class="kw">FROM</span> accounts;</pre>
+<p>Chuyển tiền không làm đổi tổng số dư, nên báo cáo phải ra đúng con số của sáng nay. Nhưng báo cáo chạy 40 giây, và trong 40 giây đó tiền vẫn đang chạy. Nếu báo cáo cứ đọc dòng nào thì lấy giá trị hiện có của dòng đó:</p>
+<pre>giây 0,1   báo cáo đọc dòng 7 (đầu bảng)             → 1.000
+giây 20    có lệnh chuyển 100: dòng 7 còn 900, dòng 1.900.000 từ 600 lên 700
+giây 38    báo cáo đọc dòng 1.900.000 (cuối bảng)    → 700
+           <b>100 đồng bị đếm hai lần: tổng thừa 100</b></pre>
+<p>Đảo thứ tự (đọc dòng nhận tiền trước, dòng gửi tiền sau) thì tổng thiếu 100. Hai cách chữa quen thuộc đều dở:</p>
+<ul>
+<li>Đọc gì lấy nấy: nhanh, nhưng tổng sai như trên.</li>
+<li>Khóa cả bảng cho báo cáo: tổng đúng, nhưng 40 giây không ai chuyển được tiền. 500 lệnh mỗi giây × 40 giây là 20.000 lệnh xếp hàng.</li>
+</ul>
+<p>Thứ cần có là một cách để báo cáo thấy bảng đúng như nó đã là tại một thời điểm, trong khi bảng vẫn bị sửa. PostgreSQL làm việc đó bằng MVCC (multi-version concurrency control, kiểm soát đồng thời bằng nhiều phiên bản). Bài này đi theo một dòng dữ liệu: nó đổi thế nào khi bị <code>UPDATE</code>, người đọc chọn phiên bản nào, và cái giá phải trả.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: khóa đọc và khóa ghi</h2>
+<p>Cách cổ điển là khóa hai pha (two-phase locking). Người đọc xin khóa chia sẻ trên từng dòng, người ghi xin khóa độc quyền, hai loại này loại trừ nhau, và mọi khóa giữ tới hết giao dịch. Báo cáo giữ khóa đọc trên mọi dòng đã quét, nên không lệnh chuyển nào sửa được những dòng đó cho tới khi báo cáo xong.</p>
+<table>
+<tr><th>Cách</th><th>Tổng của báo cáo</th><th>Lệnh chuyển tiền</th><th>Cái giá</th></tr>
+<tr><td>Không khóa khi đọc</td><td>sai, thừa hoặc thiếu</td><td>không phải chờ</td><td>báo cáo thấy trạng thái dở dang</td></tr>
+<tr><td>Khóa đọc tới hết giao dịch</td><td>đúng</td><td>chờ nếu đụng dòng báo cáo đã quét</td><td>tới 40 giây không chuyển được tiền, và dễ có deadlock (bài 6.6)</td></tr>
+</table>
+<p>Cách thứ hai cho kết quả đúng và dễ hiểu, nhưng người đọc và người ghi chặn nhau. Với bảng có cả tải ghi dày lẫn truy vấn dài thì đây là nút cổ chai.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: không sửa tại chỗ, thêm phiên bản</h2>
+<p>Đổi cách nghĩ: <code>UPDATE</code> không ghi đè dòng cũ. Nó viết một <b>phiên bản mới</b> của dòng và để nguyên phiên bản cũ. Mỗi phiên bản ghi lại giao dịch nào tạo ra nó (<code>xmin</code>) và giao dịch nào xóa nó (<code>xmax</code>). Khi bắt đầu đọc, giao dịch nhận một <b>ảnh chụp</b>: danh sách những giao dịch được tính là đã xong. Với mỗi dòng, nó chọn phiên bản hợp với ảnh chụp đó.</p>
+<p>Kleppmann gọi hệ quả là nguyên tắc cốt lõi của snapshot isolation: người đọc không chặn người ghi, người ghi không chặn người đọc.</p>
+<p>Áp vào báo cáo: câu <code>SELECT sum(balance)</code> chụp ảnh ngay khi bắt đầu. Lệnh chuyển tiền ở giây 20 viết phiên bản mới của dòng 7 và dòng 1.900.000; báo cáo cầm ảnh chụp từ giây 0 nên bỏ qua cả hai phiên bản mới, đọc phiên bản cũ. Tổng khớp, và không lệnh chuyển nào phải chờ. Trong 40 giây đó có khoảng 20.000 lệnh chuyển (ước lượng: 500 × 40), tức khoảng 40.000 phiên bản mới mà báo cáo không nhìn thấy cái nào.</p>
+<h3>a. Lúc nào thì chụp ảnh</h3>
+<table>
+<tr><th>Mức cô lập</th><th>Chụp ảnh khi nào</th><th>Hệ quả</th></tr>
+<tr><td>Read Committed (mặc định)</td><td>đầu mỗi câu lệnh</td><td>hai câu <code>SELECT</code> liên tiếp trong cùng giao dịch có thể thấy hai trạng thái khác nhau</td></tr>
+<tr><td>Repeatable Read, Serializable</td><td>đầu câu lệnh đầu tiên của giao dịch, dùng tới hết giao dịch</td><td>cả giao dịch thấy một trạng thái duy nhất</td></tr>
+</table>
+<p>Báo cáo một câu <code>SELECT sum(...)</code> thì Read Committed đã đủ, vì một câu lệnh chỉ có một ảnh chụp. Nếu báo cáo gồm nhiều câu (tổng, số tài khoản, mười tài khoản lớn nhất) mà các con số phải khớp nhau, hãy mở <code>BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY</code> (code ở mục ⑥). Ở PostgreSQL, Read Uncommitted chạy y hệt Read Committed, không có đọc bẩn.</p>
+<h3>b. Cái giá của nhiều phiên bản</h3>
+<ol>
+<li>Bản cũ ở lại trong bảng cho tới khi có người dọn (VACUUM, bài 6.4). Bảng bị <code>UPDATE</code> nhiều sẽ phình.</li>
+<li>Hai giao dịch cùng sửa một dòng vẫn xếp hàng. Ở Read Committed, người đến sau chờ rồi làm tiếp trên bản mới nhất. Ở Repeatable Read, người đến sau nhận lỗi <code>could not serialize access due to concurrent update</code> và phải làm lại cả giao dịch (bài 6.5 và 6.6).</li>
+<li>Mỗi phiên bản mới là một dòng vật lý mới, nên index có thể phải thêm mục trỏ tới nó (bài 6.1). HOT update tránh được việc này khi không cột nào có index bị đổi và trang còn chỗ; chi tiết ở chương 5 sách PostgreSQL 14 Internals.</li>
+<li>Giao dịch mở lâu giữ chân mọi phiên bản mà nó còn có thể cần, nên chặn việc dọn dẹp (mục ④).</li>
+</ol>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Phiên bản dòng và hai con số xmin, xmax</h3>
+<p>Mỗi phiên bản dòng (tuple) nằm trong một trang heap 8 KB. Phần đầu của nó, khoảng 23 byte, gồm <code>xmin</code> (xid của giao dịch tạo ra), <code>xmax</code> (xid của giao dịch xóa, 0 nếu chưa ai xóa), <code>ctid</code> (trỏ tới phiên bản mới hơn của cùng dòng) và các bit trạng thái. Xid là số nguyên 32 bit tăng dần, nên cuối cùng sẽ quay vòng; VACUUM xử lý bằng cách đóng băng các phiên bản đủ cũ (bài 6.4).</p>
+<table>
+<tr><th>Lệnh</th><th>Việc xảy ra trong trang</th></tr>
+<tr><td>INSERT</td><td>thêm một phiên bản với <code>xmin</code> = xid của lệnh, <code>xmax</code> = 0</td></tr>
+<tr><td>DELETE</td><td>chỉ ghi <code>xmax</code> = xid của lệnh vào phiên bản hiện tại; dòng vẫn nằm trong trang</td></tr>
+<tr><td>UPDATE</td><td>như DELETE phiên bản cũ rồi INSERT phiên bản mới: <code>xmax</code> của bản cũ bằng <code>xmin</code> của bản mới, và <code>ctid</code> bản cũ trỏ sang bản mới</td></tr>
+<tr><td>ROLLBACK</td><td>không sửa trang nào; chỉ đánh dấu xid là đã hủy. Các phiên bản do nó tạo ra thành rác</td></tr>
+</table>
+<p>Xem được bằng <code>SELECT xmin, xmax, ctid, * FROM accounts</code>. Dòng còn sống nhưng <code>xmax</code> khác 0 vẫn gặp được: giao dịch định xóa đã bị hủy, hoặc dòng đang bị khóa bởi <code>SELECT … FOR UPDATE</code>.</p>
+<h3>Trạng thái commit nằm ở pg_xact, không nằm ở dòng</h3>
+<p>Tuple chỉ ghi xid, không ghi "đã commit chưa". Trạng thái đó nằm ở một cấu trúc riêng tên <code>pg_xact</code> (trước bản 10 gọi là <code>pg_clog</code>), hai bit cho mỗi giao dịch. Hỏi <code>pg_xact</code> cho từng phiên bản ở mỗi lần đọc thì đắt, nên người đầu tiên hỏi xong sẽ ghi kết quả vào các hint bit ngay trong tuple, và những người sau không cần hỏi nữa. Hệ quả hơi bất ngờ: một câu <code>SELECT</code> thuần đọc cũng có thể làm bẩn trang.</p>
+<h3>Ảnh chụp là ba con số</h3>
+<p>Ảnh chụp không phải bản sao dữ liệu. Nó gồm <code>xmin</code> (xid nhỏ nhất còn đang chạy lúc chụp), <code>xmax</code> (xid đã kết thúc lớn nhất cộng 1) và <code>xip_list</code> (các xid đang chạy nằm giữa hai số đó). Lấy bằng <code>SELECT pg_current_snapshot()</code> (từ bản 13; trước đó là <code>txid_current_snapshot()</code>), in ra dạng <code>xmin:xmax:xip_list</code>, ví dụ <code>790:792:790</code>.</p>
+<pre>xid        … 788  789 │ 790●  791✓ │ 792  793 …
+                ◄ xong ►│◄── cần xét ──►│◄ ngoài ảnh chụp ►
+                  xmin = 790         xmax = 792        xip_list = {790}
+● đang chạy lúc chụp   ✓ đã commit lúc chụp</pre>
+<p>Vì sao phải ghi cả <code>xip_list</code>? PostgreSQL biết một giao dịch bắt đầu lúc nào (xid tăng dần) nhưng không lưu nó kết thúc lúc nào, chỉ tra được trạng thái hiện tại. Nếu lúc chụp không ghi lại giao dịch 790 đang chạy, thì khi 790 commit rồi, không còn cách nào biết ảnh chụp cũ phải bỏ qua nó. Cũng vì vậy PostgreSQL không dựng lại được ảnh chụp của một thời điểm đã qua, nên không có truy vấn "bảng này hồi 9 giờ sáng" kiểu flashback.</p>
+<p>Một giao dịch có xid là X được <b>tính</b> vào ảnh chụp theo thứ tự sau:</p>
+<ol>
+<li>X &lt; <code>xmin</code> của ảnh chụp: đã kết thúc từ trước. Tra <code>pg_xact</code>: commit thì tính, hủy thì không.</li>
+<li>X ≥ <code>xmax</code>: bắt đầu sau lúc chụp, không tính (dù sau đó đã commit).</li>
+<li>Ở giữa: nằm trong <code>xip_list</code> thì không tính; không thì tra <code>pg_xact</code> như ở bước 1.</li>
+</ol>
+<p>Một phiên bản dòng hiện ra khi <code>xmin</code> của nó được tính và <code>xmax</code> của nó không được tính (hoặc bằng 0). Hai mốc đó không giao nhau giữa các phiên bản của cùng một dòng, nên mỗi dòng hiện ra đúng một phiên bản. Ngoại lệ: giao dịch luôn thấy thay đổi của chính nó. Trong cùng giao dịch, con trỏ (cursor) mở trước một <code>INSERT</code> không được thấy dòng vừa chèn, nên tuple còn mang số thứ tự lệnh (<code>cmin</code>, <code>cmax</code>) cho việc đó.</p>
+<h3>Mức cô lập quyết định việc chụp lại</h3>
+<p>PostgreSQL gọi <code>GetSnapshotData</code> ở đầu mỗi câu lệnh (Read Committed) hoặc chỉ một lần ở câu lệnh đầu tiên (Repeatable Read, Serializable). Repeatable Read của PostgreSQL chặn cả đọc không lặp lại lẫn phantom, nhưng chưa phải serializable: còn các dị thường như write skew (bài 6.5).</p>
+<h3>Đường chân trời của giao dịch</h3>
+<p><code>xmin</code> của ảnh chụp cũng là "đường chân trời" của giao dịch: mọi xid nhỏ hơn đều đã xong. Khi dọn, VACUUM lấy đường chân trời thấp nhất trong toàn hệ thống. Phiên bản nào bị xóa bởi giao dịch có xid từ đường đó trở lên thì vẫn có thể có người cần, nên phải giữ, kể cả khi chắc chắn không ai đọc tới nó. Ai giữ đường chân trời thấp:</p>
+<ul>
+<li>giao dịch Repeatable Read mở lâu, hoặc một câu lệnh chạy lâu;</li>
+<li>giao dịch ở trạng thái <code>idle in transaction</code>: app mở <code>BEGIN</code> rồi quên <code>COMMIT</code>, hoặc chờ một lệnh gọi mạng;</li>
+<li>replication slot, prepared transaction, và replica bật <code>hot_standby_feedback</code>.</li>
+</ul>
+<p>Xem bằng cột <code>backend_xmin</code> của <code>pg_stat_activity</code>. Biện pháp rẻ nhất là <code>idle_in_transaction_session_timeout</code>.</p>
+<h3>So với InnoDB và Oracle</h3>
+<p>Không phải hệ nào cũng để bản cũ trong bảng. InnoDB và Oracle sửa dòng tại chỗ và đưa bản cũ sang vùng undo; người đọc cần bản cũ thì dựng lại từ đó. PostgreSQL đổi hướng: rollback gần như miễn phí (chỉ đánh dấu xid là đã hủy) và đọc bản cũ không cần dựng lại gì, nhưng bảng phải chứa cả rác và cần VACUUM.</p>
+
+<h2><span class="no">⑤</span>Lab: viết ba hàm của bộ máy MVCC thu nhỏ</h2>
+<p>Bạn sẽ viết đúng phần lõi mà PostgreSQL chạy cho mỗi dòng: lập ảnh chụp, quyết định một phiên bản có hiện ra không, và chọn lúc nào chụp lại.</p>
+<b>Quy tắc:</b>
+<ol>
+<li><code>takeSnapshot(active, latestCompleted)</code>: <code>active</code> là mảng xid đang chạy (thứ tự bất kỳ), <code>latestCompleted</code> là xid lớn nhất đã kết thúc (commit hoặc hủy). Trả <code>{ xmin, xmax, xip }</code>: <code>xmax</code> = <code>latestCompleted</code> + 1; <code>xip</code> là các xid đang chạy mà nhỏ hơn <code>xmax</code>, sắp tăng dần; <code>xmin</code> là phần tử nhỏ nhất của <code>xip</code>, hoặc <code>xmax</code> nếu <code>xip</code> rỗng.</li>
+<li><code>visible(tuple, snap, status, me)</code>: <code>tuple</code> là <code>{ xmin, xmax }</code> (<code>xmax</code> = 0 nghĩa là chưa ai xóa). <code>status(xid)</code> trả <code>"committed"</code>, <code>"aborted"</code> hoặc <code>"active"</code> (tra <code>pg_xact</code>; chỉ gọi với xid thật). <code>me</code> là xid của giao dịch đang đọc. Một xid được <b>tính</b> nếu là <code>me</code>, hoặc nếu nó nhỏ hơn <code>snap.xmax</code>, không nằm trong <code>snap.xip</code> và <code>status</code> là <code>"committed"</code>. Phiên bản hiện ra khi <code>xmin</code> được tính và (<code>xmax</code> bằng 0 hoặc <code>xmax</code> không được tính).</li>
+<li><code>currentSnapshot(tx, level, takeNow)</code>: trả ảnh chụp mà câu lệnh sắp chạy phải dùng. <code>level</code> là <code>"read uncommitted"</code>, <code>"read committed"</code>, <code>"repeatable read"</code> hoặc <code>"serializable"</code>. <code>takeNow()</code> lập ảnh chụp mới. <code>tx</code> là một object của giao dịch, bạn có thể cất ảnh chụp vào đó.</li>
+</ol>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: xid nhỏ hơn xmin có chắc là đã commit không</summary>
+<p>Không. "Nhỏ hơn xmin" chỉ nói giao dịch đó đã kết thúc, kể cả kết thúc bằng hủy. Một phiên bản do giao dịch đã hủy tạo ra không bao giờ được hiện, dù xid của nó cũ đến đâu. Cho mọi xid qua cùng một đường: loại xid ≥ xmax, loại xid trong xip, rồi mới tra <code>status</code>.</p></details>
+<details class="hint"><summary>Gợi ý: xid đang chạy mà lớn hơn xmax</summary>
+<p>Một giao dịch bắt đầu sau lần commit cuối cùng vẫn đang chạy lúc chụp, nhưng xid của nó đã ≥ <code>xmax</code> nên mặc nhiên không được tính. Đừng đưa nó vào <code>xip</code>, và đừng để nó kéo <code>xmin</code> lên cao hơn <code>xmax</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 25 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy <code>docker run --rm -d --name pg -e POSTGRES_PASSWORD=pw postgres:16</code>, rồi mở hai cửa sổ: <code>docker exec -it pg psql -U postgres</code>. Tạo bảng <code>accounts</code> ở mục ① và chèn ba dòng.</li>
+<li>Ở cửa sổ A: <code>SELECT xmin, xmax, ctid, * FROM accounts;</code>. Ở cửa sổ B: <code>UPDATE accounts SET balance = balance + 50 WHERE id = 1;</code>. Chạy lại ở A: dòng 1 có <code>xmin</code> mới và <code>ctid</code> mới. Rồi <code>CREATE EXTENSION pageinspect;</code> và chạy câu <code>heap_page_items</code> ở mục ⑥: thấy cả hai phiên bản của dòng 1.</li>
+<li>So sánh hai mức. Ở A: <code>BEGIN;</code> (Read Committed), <code>SELECT balance FROM accounts WHERE id = 1;</code>. Ở B: <code>UPDATE … SET balance = 0 WHERE id = 1;</code>. Ở A đọc lại: thấy 0. Làm lại với <code>BEGIN ISOLATION LEVEL REPEATABLE READ;</code>: A vẫn thấy giá trị cũ; thử <code>UPDATE</code> dòng đó ở A và đọc thông báo lỗi.</li>
+<li>Giữ chân bản cũ. Ở A: <code>BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 FROM accounts LIMIT 1;</code> rồi để yên. Ở B: chạy <code>UPDATE</code> dòng 1 ba lần rồi <code>VACUUM VERBOSE accounts;</code>: tìm dòng báo các phiên bản "chết nhưng chưa dọn được" (<code>not yet removable</code>; ở bản cũ ghi <code>cannot be removed yet</code>). <code>COMMIT</code> ở A rồi chạy <code>VACUUM</code> lại: các phiên bản đó được dọn.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<p>Xem hai phiên bản của một dòng bằng <code>pageinspect</code>:</p>
+<div class="file">xem-trang.sql</div>
+<pre><span class="kw">CREATE</span> EXTENSION IF <span class="kw">NOT</span> EXISTS pageinspect;
+
+<span class="kw">SELECT</span> lp <span class="kw">AS</span> ctid_so, t_xmin, t_xmax, t_ctid
+<span class="kw">FROM</span> heap_page_items(get_raw_page(<span class="s">'accounts'</span>, <span class="s">0</span>));
+<span class="c">-- sau một UPDATE: bản cũ có t_xmax = xid của UPDATE và t_ctid trỏ sang bản mới</span></pre>
+<p>Tìm giao dịch đang giữ đường chân trời, và chặn việc quên COMMIT:</p>
+<div class="file">chan-trowi.sql</div>
+<pre><span class="kw">SELECT</span> pid, state, now() - xact_start <span class="kw">AS</span> tuoi, age(backend_xmin) <span class="kw">AS</span> xid_giu, left(query, <span class="s">50</span>) <span class="kw">AS</span> query
+<span class="kw">FROM</span> pg_stat_activity
+<span class="kw">WHERE</span> backend_xmin <span class="kw">IS</span> <span class="kw">NOT</span> <span class="kw">NULL</span>
+<span class="kw">ORDER</span> <span class="kw">BY</span> age(backend_xmin) <span class="kw">DESC</span>;
+
+<span class="kw">ALTER</span> ROLE app <span class="kw">SET</span> idle_in_transaction_session_timeout = <span class="s">'30s'</span>;</pre>
+<p>Báo cáo nhiều câu cần cùng một ảnh chụp, và giao dịch ghi phải sẵn sàng làm lại khi gặp lỗi tuần tự hóa (pgx v5):</p>
+<div class="file">bao-cao.go</div>
+<pre><span class="kw">package</span> main
+
+<span class="kw">import</span> (
+	<span class="s">"context"</span>
+	<span class="s">"errors"</span>
+
+	<span class="s">"github.com/jackc/pgx/v5"</span>
+	<span class="s">"github.com/jackc/pgx/v5/pgconn"</span>
+	<span class="s">"github.com/jackc/pgx/v5/pgxpool"</span>
+)
+
+<span class="c">// Repeatable Read + chỉ đọc: cả hai câu thấy cùng một ảnh chụp, không giữ khóa của ai.</span>
+<span class="kw">func</span> <span class="f">report</span>(ctx context.Context, pool *pgxpool.Pool) (sum <span class="kw">string</span>, n int64, <span class="kw">err</span> <span class="kw">error</span>) {
+	tx, <span class="kw">err</span> := pool.<span class="f">BeginTx</span>(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+		<span class="kw">return</span>
+	}
+	<span class="kw">defer</span> tx.<span class="f">Rollback</span>(ctx) <span class="c">// kết thúc sớm: giao dịch mở lâu giữ đường chân trời</span>
+	<span class="kw">if</span> <span class="kw">err</span> = tx.<span class="f">QueryRow</span>(ctx, <span class="s">"SELECT sum(balance)::text FROM accounts"</span>).<span class="f">Scan</span>(&amp;sum); <span class="kw">err</span> != <span class="kw">nil</span> {
+		<span class="kw">return</span>
+	}
+	<span class="kw">if</span> <span class="kw">err</span> = tx.<span class="f">QueryRow</span>(ctx, <span class="s">"SELECT count(*) FROM accounts"</span>).<span class="f">Scan</span>(&amp;n); <span class="kw">err</span> != <span class="kw">nil</span> {
+		<span class="kw">return</span>
+	}
+	<span class="kw">return</span> sum, n, tx.<span class="f">Commit</span>(ctx)
+}
+
+<span class="c">// Ghi ở Repeatable Read: gặp 40001 (serialization_failure) thì làm lại cả giao dịch.</span>
+<span class="kw">func</span> <span class="f">withRetry</span>(ctx context.Context, pool *pgxpool.Pool, fn <span class="kw">func</span>(pgx.Tx) <span class="kw">error</span>) <span class="kw">error</span> {
+	<span class="kw">for</span> attempt := <span class="s">0</span>; attempt &lt; <span class="s">5</span>; attempt++ {
+		<span class="kw">err</span> := pgx.<span class="f">BeginTxFunc</span>(ctx, pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, fn)
+		<span class="kw">var</span> pe *pgconn.PgError
+		<span class="kw">if</span> errors.<span class="f">As</span>(<span class="kw">err</span>, &amp;pe) &amp;&amp; pe.Code == <span class="s">"40001"</span> {
+			<span class="kw">continue</span>
+		}
+		<span class="kw">return</span> <span class="kw">err</span>
+	}
+	<span class="kw">return</span> errors.<span class="f">New</span>(<span class="s">"quá 5 lần thử lại"</span>)
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="259" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA ch7 · Snapshot Isolation and Repeatable Read</a><span class="why">Vì sao cần ảnh chụp: backup, truy vấn phân tích, đọc không lặp lại (read skew).</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="261" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA ch7 · Implementing snapshot isolation</a><span class="why">Nguyên tắc "người đọc không chặn người ghi", created_by và deleted_by, luật hiển thị.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="66" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 3.3 Operations on Tuples</a><span class="why">INSERT, UPDATE, DELETE đổi xmin và xmax ra sao, kèm pg_xact và hint bit.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="80" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 4. Snapshots</a><span class="why">Ảnh chụp, luật hiển thị phiên bản, cấu trúc xmin:xmax:xip_list với ví dụ chạy được.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="87" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 4.5 Transaction Horizon</a><span class="why">Đường chân trời của giao dịch và backend_xmin, nền cho bài VACUUM.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="45" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · 2.3 Isolation Levels in PostgreSQL</a><span class="why">Read Committed và Repeatable Read nhìn từ phía người dùng, kèm lỗi tuần tự hóa.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const COL = [{ x: 14, w: 96 }, { x: 118, w: 190 }, { x: 316, w: 74 }, { x: 398, w: 74 }, { x: 480, w: 406 }];
+const R = (c, d, a, b, v, o) => ({ c, d, a, b, v, ...o });
+const OK = t => ["✓ " + t, "ok"], NO = t => ["✕ " + t, "bad"];
+TC.stepper({
+  el: "#demo", vb: [900, 380], aria: "Các phiên bản của một dòng và ảnh chụp quyết định người đọc thấy phiên bản nào",
+  legend: [["ok", "người đọc thấy"], ["fail", "bị ẩn"], ["hl", "vừa đổi"], ["warn", "ảnh chụp"]],
+  term: true,
+  modes: [
+    { name: "INSERT, UPDATE, DELETE", sub: "phiên bản của một dòng", steps: [
+      { col: "người đọc bắt đầu sau giao dịch này", rows: [R("(0,1)", "bob · 100", 500, 0, OK("xmin 500 đã commit, xmax = 0"), { na: 1 })],
+        snap: ["INSERT bởi giao dịch 500 tạo một phiên bản", "xmin = 500, xmax = 0: chưa ai xóa"],
+        term: [T("500> INSERT INTO accounts VALUES (2, 'bob', 100); COMMIT;", "p")],
+        n: "Chèn một dòng thì trang heap có thêm một phiên bản. Phần đầu của nó ghi xmin = 500, là xid của giao dịch vừa chèn. xmax = 0 nghĩa là chưa ai xóa." },
+      { col: "người đọc bắt đầu sau giao dịch này", rows: [R("(0,1)", "bob · 100", 500, 501, NO("xmax 501 đã commit: bị xóa"), { nb: 1, dead: 1 }), R("(0,2)", "bob · 150", 501, 0, OK("xmin 501 đã commit"), { na: 1 })],
+        snap: ["UPDATE bởi 501 = đóng bản cũ + mở bản mới", "xmax của (0,1) = xmin của (0,2) = 501; ctid của (0,1) trỏ sang (0,2)"],
+        term: [T("501> UPDATE accounts SET balance = balance + 50 WHERE id = 2; COMMIT;", "p")],
+        n: "UPDATE không ghi đè. Nó đóng phiên bản cũ bằng cách ghi xmax = 501, rồi thêm phiên bản mới với xmin = 501. Người đọc bắt đầu sau đó chỉ thấy phiên bản mới, còn bản cũ nằm yên trong trang." },
+      { col: "người đọc bắt đầu sau giao dịch này", rows: [R("(0,1)", "bob · 100", 500, 501, NO("xmax 501 đã commit: bị xóa"), { dead: 1 }), R("(0,2)", "bob · 150", 501, 502, NO("xmax 502 đã commit: bị xóa"), { nb: 1, dead: 1 })],
+        snap: ["DELETE chỉ ghi xmax = 502, dòng vẫn nằm trong trang", "SELECT trả 0 dòng, hai phiên bản chờ VACUUM dọn (bài 6.4)"],
+        term: [T("502> DELETE FROM accounts WHERE id = 2; COMMIT;", "p"), T("SELECT * FROM accounts WHERE id = 2;  → 0 dòng", "ok")],
+        n: "DELETE cũng chỉ ghi xmax. Với người đọc mới, cả hai phiên bản đều đã bị xóa nên bảng trông như trống. Nhưng trên đĩa vẫn còn hai phiên bản, và chỗ của chúng chỉ được trả lại khi VACUUM chạy." },
+      { col: "người đọc bắt đầu sau giao dịch này", rows: [R("(0,1)", "bob · 100", 500, 501, NO("xmax 501 đã commit: bị xóa"), { dead: 1 }), R("(0,2)", "bob · 150", 501, 502, NO("xmax 502 đã commit: bị xóa"), { dead: 1 }), R("(0,3)", "bob · 999", 503, 0, NO("xmin 503 đã bị hủy"), { na: 1, dead: 1 })],
+        snap: ["ROLLBACK không xóa gì cả", "pg_xact đánh dấu 503 là đã hủy; phiên bản vẫn nằm đó và mọi người đọc bỏ qua nó"],
+        term: [T("503> BEGIN; INSERT INTO accounts VALUES (2, 'bob', 999); ROLLBACK;", "p")],
+        n: "Hủy giao dịch rất rẻ vì không phải hoàn tác gì: chỉ cần đánh dấu xid 503 là đã hủy. Phiên bản bob · 999 vẫn nằm trong trang, nhưng không ảnh chụp nào tính giao dịch 503 nên không ai thấy nó. Cái giá là rác chờ dọn." },
+    ] },
+    { name: "Ảnh chụp", sub: "xmin, xmax, xip_list", steps: [
+      { col: "người đọc R: chưa bắt đầu", rows: [R("(0,1)", "alice · 1000", 790, 0), R("(0,2)", "bob · 100", 791, 0)],
+        snap: ["Chưa có ảnh chụp nào", "Giao dịch 790 đang chạy (chưa commit), giao dịch 791 đã commit"],
+        term: [T("790> BEGIN; INSERT INTO accounts VALUES (1, 'alice', 1000);  -- chưa commit", "p"), T("791> BEGIN; INSERT INTO accounts VALUES (2, 'bob', 100); COMMIT;", "p")],
+        n: "Hai giao dịch chèn hai dòng. 790 chèn alice rồi để đó, chưa commit. 791 chèn bob và commit ngay. Cả hai dòng đã nằm trong trang, nhưng người đọc chưa biết nên thấy dòng nào." },
+      { col: "người đọc R, ảnh chụp 790:792:790", rows: [R("(0,1)", "alice · 1000", 790, 0, NO("xmin 790 nằm trong xip_list")), R("(0,2)", "bob · 100", 791, 0, OK("xmin 791 đã commit, trong ảnh"))],
+        snap: ["R chụp ảnh: 790:792:790", "xmin 790 · xmax 792 · xip_list {790} (790 đang chạy lúc chụp)", "warn"],
+        term: [T("R> BEGIN ISOLATION LEVEL REPEATABLE READ;", "p"), T("R> SELECT pg_current_snapshot();  → 790:792:790", "ok")],
+        n: "R chụp ảnh: xmin = 790 là giao dịch cũ nhất còn chạy, xmax = 792 vì 791 là giao dịch xong gần nhất, xip_list = {790} vì 790 đang chạy. Dòng alice do 790 chèn mà 790 nằm trong xip_list, nên R không thấy. Dòng bob do 791 đã commit chèn, nên R thấy." },
+      { col: "người đọc R, ảnh chụp 790:792:790", rows: [R("(0,1)", "alice · 1000", 790, 0, NO("xmin 790 vẫn nằm trong xip_list")), R("(0,2)", "bob · 100", 791, 792, OK("xmax 792 nằm ngoài ảnh chụp"), { nb: 1 }), R("(0,3)", "bob · 200", 792, 0, NO("xmin 792 nằm ngoài ảnh chụp"), { na: 1 })],
+        snap: ["Vẫn ảnh chụp 790:792:790, dù 790 đã commit và 792 đã sửa", "Ảnh chụp không đổi: R thấy đúng như lúc chụp", "warn"],
+        term: [T("790> COMMIT;", "p"), T("792> UPDATE accounts SET balance = 200 WHERE id = 2; COMMIT;", "p"), T("R> SELECT * FROM accounts;  → bob · 100", "ok")],
+        n: "790 commit, rồi 792 sửa bob thành 200 và commit. R vẫn cầm ảnh chụp cũ. Alice vẫn ẩn vì 790 nằm trong xip_list của ảnh chụp. Bản bob · 100 bị xóa bởi 792 nhưng 792 ≥ xmax nên với R nó chưa bị xóa. Bản bob · 200 do 792 tạo, ngoài ảnh chụp nên ẩn." },
+      { col: "người đọc mới R2, ảnh chụp 793:793:", rows: [R("(0,1)", "alice · 1000", 790, 0, OK("xmin 790 < 793, đã commit")), R("(0,2)", "bob · 100", 791, 792, NO("xmax 792 < 793, đã commit")), R("(0,3)", "bob · 200", 792, 0, OK("xmin 792 < 793, đã commit"))],
+        snap: ["R2 chụp ảnh mới: 793:793:", "xmin 793 · xmax 793 · xip_list {}: không giao dịch ghi nào đang chạy", "warn"],
+        term: [T("R2> SELECT pg_current_snapshot();  → 793:793:", "ok"), T("R2> SELECT * FROM accounts;  → alice · 1000, bob · 200", "ok")],
+        n: "Một người đọc đến sau chụp ảnh khi mọi giao dịch đã xong. Mọi xid đều nhỏ hơn xmin = 793 và đã commit, nên R2 thấy alice và bob · 200, còn bob · 100 đã bị xóa. Hai người đọc, trên cùng ba phiên bản trong trang, thấy hai thế giới khác nhau." },
+    ] },
+    { name: "Read Committed", sub: "mỗi câu lệnh một ảnh", steps: [
+      { col: "người đọc A, câu lệnh 1 (501:501:)", rows: [R("(0,1)", "bob · 100", 500, 0, OK("xmin 500 < 501, đã commit"))],
+        snap: ["Câu lệnh 1 chụp ảnh: 501:501:", "xmin 501 · xmax 501 · xip_list {}: đã xong tới 500, chưa ai đang chạy", "warn"],
+        term: [T("A> BEGIN;  -- Read Committed, mức mặc định", "p"), T("A> SELECT balance FROM accounts WHERE id = 2;  → 100", "ok")],
+        n: "Giao dịch A ở mức mặc định Read Committed. Câu SELECT đầu chụp một ảnh chụp riêng cho nó, rồi đọc thấy bob = 100." },
+      { col: "người đọc A: đang giữa hai câu lệnh", rows: [R("(0,1)", "bob · 100", 500, 501, undefined, { nb: 1 }), R("(0,2)", "bob · 150", 501, 0, undefined, { na: 1 })],
+        snap: ["Ảnh chụp của câu lệnh 1 đã bỏ", "Read Committed chỉ giữ ảnh chụp trong lúc một câu lệnh chạy"],
+        term: [T("B> BEGIN; UPDATE accounts SET balance = 150 WHERE id = 2;  -- xid 501, chưa commit", "p")],
+        n: "Giao dịch B nhận xid 501 và sửa bob thành 150, nhưng chưa commit. Trang đã có hai phiên bản. Giao dịch A lúc này không chạy câu lệnh nào nên không cầm ảnh chụp nào." },
+      { col: "người đọc A, câu lệnh 2 (501:501:)", rows: [R("(0,1)", "bob · 100", 500, 501, OK("xmax 501 nằm ngoài ảnh chụp")), R("(0,2)", "bob · 150", 501, 0, NO("xmin 501 nằm ngoài ảnh chụp"))],
+        snap: ["Câu lệnh 2 chụp ảnh mới: vẫn 501:501:", "B còn chạy nên chưa tính: xid 501 ≥ xmax", "warn"],
+        term: [T("A> SELECT balance FROM accounts WHERE id = 2;  → 100", "ok")],
+        n: "Câu lệnh thứ hai của A chụp ảnh mới. B chưa commit nên 501 chưa nằm trong những giao dịch đã xong: xmax vẫn là 501. Việc xóa bản cũ của B không được tính, còn bản mới của B bị ẩn. A vẫn đọc 100, nên không có đọc bẩn." },
+      { col: "người đọc A, câu lệnh 3 (502:502:)", rows: [R("(0,1)", "bob · 100", 500, 501, NO("xmax 501 < 502, đã commit")), R("(0,2)", "bob · 150", 501, 0, OK("xmin 501 < 502, đã commit"))],
+        snap: ["Câu lệnh 3 chụp ảnh mới: 502:502:", "B đã commit nên 501 nằm trong những giao dịch đã xong", "warn"],
+        term: [T("B> COMMIT;", "p"), T("A> SELECT balance FROM accounts WHERE id = 2;  → 150", "warn"), T("cùng giao dịch A, cùng một câu lệnh, hai kết quả khác nhau", "err")],
+        n: "B commit. Câu lệnh tiếp theo của A chụp ảnh mới và thấy 150. Trong cùng một giao dịch, cùng một câu SELECT cho hai kết quả. Ở Read Committed điều đó được phép (non-repeatable read, bài 6.5); muốn một kết quả duy nhất thì cần Repeatable Read." },
+    ] },
+    { name: "Repeatable Read", sub: "một ảnh cho cả giao dịch", steps: [
+      { col: "người đọc A (ảnh chụp 501:501:)", rows: [R("(0,1)", "bob · 100", 500, 0, OK("xmin 500 < 501, đã commit"))],
+        snap: ["Câu lệnh đầu tiên chụp ảnh: 501:501:", "A giữ ảnh chụp này tới hết giao dịch", "warn"],
+        term: [T("A> BEGIN ISOLATION LEVEL REPEATABLE READ;", "p"), T("A> SELECT balance FROM accounts WHERE id = 2;  → 100", "ok")],
+        n: "Giao dịch A mở ở Repeatable Read. Ảnh chụp được lập ở câu lệnh đầu tiên và sẽ dùng cho mọi câu lệnh sau, tới khi A kết thúc." },
+      { col: "người đọc A (ảnh chụp 501:501:)", rows: [R("(0,1)", "bob · 100", 500, 501, OK("xmax 501 nằm ngoài ảnh chụp"), { nb: 1 }), R("(0,2)", "bob · 150", 501, 0, NO("xmin 501 nằm ngoài ảnh chụp"), { na: 1 })],
+        snap: ["B sửa và commit, ảnh chụp của A không đổi", "Xid 501 ≥ xmax = 501 của ảnh chụp: B coi như chưa tồn tại với A", "warn"],
+        term: [T("B> UPDATE accounts SET balance = 150 WHERE id = 2; COMMIT;  -- xid 501", "p")],
+        n: "B sửa bob thành 150 và commit hẳn. Với A thì chẳng có gì xảy ra: xid 501 lớn hơn hoặc bằng xmax của ảnh chụp, nên bản cũ vẫn chưa bị xóa và bản mới vẫn chưa tồn tại." },
+      { col: "người đọc A (ảnh chụp 501:501:)", rows: [R("(0,1)", "bob · 100", 500, 501, OK("xmax 501 nằm ngoài ảnh chụp")), R("(0,2)", "bob · 150", 501, 0, NO("xmin 501 nằm ngoài ảnh chụp"))],
+        snap: ["A đọc lại: vẫn 100", "Một phiên làm việc khác bắt đầu bây giờ sẽ đọc 150", "warn"],
+        term: [T("A> SELECT balance FROM accounts WHERE id = 2;  → 100", "ok"), T("C> SELECT balance FROM accounts WHERE id = 2;  → 150  (phiên khác, ảnh chụp mới)", "ok")],
+        n: "Đọc lại bao nhiêu lần A cũng thấy 100: cùng ảnh chụp, cùng luật, cùng kết quả. Một phiên C bắt đầu sau B thì chụp ảnh mới và thấy 150. Đây là điều Read Committed không đảm bảo." },
+      { col: "người đọc A (ảnh chụp 501:501:)", rows: [R("(0,1)", "bob · 100", 500, 501, OK("A thấy, nhưng xmax 501 đã commit"), { nb: 1 }), R("(0,2)", "bob · 150", 501, 0, NO("bản mới nhất, A không thấy"))],
+        snap: ["A thử UPDATE: ERROR could not serialize access", "UPDATE phải sửa bản mới nhất, mà A không được phép thấy nó", "bad"],
+        term: [T("A> UPDATE accounts SET balance = balance + 10 WHERE id = 2;", "p"), T("ERROR:  could not serialize access due to concurrent update", "err")],
+        n: "A muốn cộng 10 vào dòng mà nó đang thấy là 100. Nhưng dòng đó đã bị B sửa sau ảnh chụp của A. Ghi đè lên bản của B nghĩa là mất thay đổi của B, nên PostgreSQL từ chối bằng lỗi 40001 và ứng dụng phải làm lại cả giao dịch từ đầu (bài 6.5)." },
+    ] },
+    { name: "Giao dịch dài", sub: "giữ chân bản cũ", steps: [
+      { col: "người đọc L (ảnh chụp 600:600:)", rows: [R("(0,1)", "bob · 100", 590, 0, OK("xmin 590 < 600, đã commit"))],
+        snap: ["L chụp ảnh 600:600: rồi nằm im", "backend_xmin của L = 600; trạng thái idle in transaction", "warn"],
+        term: [T("L> BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT balance FROM accounts WHERE id = 2;  → 100", "p"), T("L không làm gì nữa (idle in transaction)", "warn")],
+        n: "Một phiên L mở giao dịch Repeatable Read, đọc một lần rồi nằm im, có thể vì app quên COMMIT. Ảnh chụp 600:600: được giữ, và backend_xmin của L là 600." },
+      { col: "người đọc L (ảnh chụp 600:600:)", rows: [R("(0,1)", "bob · 100", 590, 601, OK("xmax 601 nằm ngoài ảnh chụp"), { nb: 1 }), R("(0,2)", "bob · 110", 601, 602, NO("xmin 601 nằm ngoài ảnh chụp"), { na: 1, nb: 1 }), R("(0,3)", "bob · 120", 602, 603, NO("xmin 602 nằm ngoài ảnh chụp"), { na: 1, nb: 1 }), R("(0,4)", "bob · 130", 603, 0, NO("xmin 603 nằm ngoài ảnh chụp"), { na: 1 })],
+        snap: ["App sửa dòng 3 lần: giao dịch 601, 602, 603", "Mỗi lần thêm một phiên bản; L vẫn chỉ thấy phiên bản đầu", "warn"],
+        term: [T("app> UPDATE accounts SET balance = 110 WHERE id = 2;  -- xid 601", "p"), T("app> UPDATE … 120 (xid 602), UPDATE … 130 (xid 603)", "p")],
+        n: "Trong lúc L nằm im, app sửa cùng một dòng ba lần. Trang có bốn phiên bản của một dòng. L chỉ thấy bản đầu; ba bản sau nằm ngoài ảnh chụp của L." },
+      { col: "VACUUM dọn được? (horizon 600)", rows: [R("(0,1)", "bob · 100", 590, 601, NO("giữ: xmax 601 ≥ horizon 600")), R("(0,2)", "bob · 110", 601, 602, NO("giữ: xmax 602 ≥ horizon 600")), R("(0,3)", "bob · 120", 602, 603, NO("giữ: xmax 603 ≥ horizon 600")), R("(0,4)", "bob · 130", 603, 0, ["— bản hiện hành, không dọn"])],
+        snap: ["VACUUM chạy: không dọn được bản nào", "Chỉ dọn bản có xmax < horizon; L còn mở nên horizon kẹt ở 600", "warn"],
+        term: [T("SELECT backend_xmin FROM pg_stat_activity WHERE pid = <pid của L>;  → 600", "p"), T("VACUUM VERBOSE accounts;  → 3 phiên bản chết, chưa dọn được", "warn")],
+        n: "VACUUM chỉ được xóa phiên bản mà không ai có thể cần. Nó lấy horizon thấp nhất, ở đây là 600 của L, và giữ mọi bản bị xóa bởi giao dịch từ 600 trở lên. Cả ba bản cũ đều bị xóa bởi 601, 602, 603, nên cả ba phải ở lại. Một dòng mà thành bốn phiên bản." },
+      { col: "VACUUM dọn được? (horizon 604)", rows: [R("(0,1)", "bob · 100", 590, 601, OK("dọn được: xmax 601 < 604"), { dead: 1 }), R("(0,2)", "bob · 110", 601, 602, OK("dọn được: xmax 602 < 604"), { dead: 1 }), R("(0,3)", "bob · 120", 602, 603, OK("dọn được: xmax 603 < 604"), { dead: 1 }), R("(0,4)", "bob · 130", 603, 0, ["— bản hiện hành, giữ lại"])],
+        snap: ["L COMMIT: horizon nhảy lên 604", "Không còn ai có thể cần bản cũ, VACUUM dọn được cả ba", "warn"],
+        term: [T("L> COMMIT;", "p"), T("VACUUM VERBOSE accounts;  → dọn 3 phiên bản", "ok")],
+        n: "L kết thúc, không còn giao dịch nào giữ ảnh chụp cũ, horizon nhảy lên 604. Cả ba bản cũ bị xóa bởi xid nhỏ hơn 604 nên VACUUM dọn được. Nếu L nằm im cả giờ trong lúc app vẫn sửa dòng này, số bản cũ bị giữ lại tăng theo từng lần sửa. Đó là câu chuyện của bài 6.4." },
+    ] },
+  ],
+  draw(g, S) {
+    ["ctid", "dữ liệu", "xmin", "xmax", S.col].forEach((h, i) => g.text(COL[i].x + 4, 46, h, { size: 14, weight: 700, color: "mu", key: "h" + i + h }));
+    (S.rows || []).forEach((r, i) => {
+      const y = 62 + i * 54, st = r.dead ? "ghost" : undefined;
+      g.box(COL[0].x, y, COL[0].w, 46, { title: r.c, mono: true, center: true, ts: 15, state: st, key: "c" + i + r.c });
+      g.box(COL[1].x, y, COL[1].w, 46, { title: r.d, center: true, ts: 15, state: r.na ? "hl" : st, key: "d" + i + r.d + (r.dead || "") });
+      g.box(COL[2].x, y, COL[2].w, 46, { title: String(r.a), mono: true, center: true, ts: 15, state: r.na ? "hl" : st, key: "a" + i + r.a + (r.dead || "") });
+      g.box(COL[3].x, y, COL[3].w, 46, { title: String(r.b), mono: true, center: true, ts: 15, state: r.nb ? "hl" : st, key: "b" + i + r.b + (r.dead || "") });
+      if (r.v) g.box(COL[4].x, y, COL[4].w, 46, { title: r.v[0], ts: 14.5, state: r.v[1], key: "v" + i + r.v[0] });
+    });
+    g.box(14, 292, 872, 76, { title: S.snap[0], sub: S.snap[1], state: S.snap[2], ts: 16, ss: 14, key: "s" + S.snap[0] });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `function takeSnapshot(active, latestCompleted) {
+  // Bản ngây thơ: chưa biết xmin, xip_list; xmax đang thiếu một.
+  return { xmin: 0, xmax: latestCompleted, xip: [] };
+}
+
+function visible(tuple, snap, status, me) {
+  // Chỉ so xid với xmax của ảnh chụp: chưa nhìn xip_list, chưa tra pg_xact,
+  // chưa tính thay đổi của chính mình. Hãy viết lại cho đủ quy tắc.
+  return tuple.xmin < snap.xmax && (tuple.xmax === 0 || tuple.xmax >= snap.xmax);
+}
+
+function currentSnapshot(tx, level, takeNow) {
+  return takeNow();
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function takeSnapshot(active, latestCompleted) {
+  const xmax = latestCompleted + 1;
+  const xip = active.filter(x => x < xmax).sort((a, b) => a - b);   // xid >= xmax vốn đã nằm ngoài ảnh chụp
+  const xmin = xip.length ? xip[0] : xmax;
+  return { xmin, xmax, xip };
+}
+
+function visible(tuple, snap, status, me) {
+  // xid có được "tính" vào ảnh chụp không
+  function counted(xid) {
+    if (xid === me) return true;                          // thay đổi của chính mình
+    if (xid >= snap.xmax) return false;                   // bắt đầu sau lúc chụp
+    if (snap.xip.includes(xid)) return false;             // đang chạy lúc chụp
+    return status(xid) === "committed";                   // còn lại: tra pg_xact, đã hủy thì bỏ
+  }
+  if (!counted(tuple.xmin)) return false;                 // chưa chèn, hoặc chèn bị hủy
+  if (tuple.xmax === 0) return true;                      // chưa ai xóa
+  return !counted(tuple.xmax);                            // xóa đã tính thì phiên bản biến mất
+}
+
+function currentSnapshot(tx, level, takeNow) {
+  const oneForAll = level === "repeatable read" || level === "serializable";
+  if (!oneForAll) return takeNow();                       // read committed (và read uncommitted): mỗi câu lệnh một ảnh
+  if (!tx.snap) tx.snap = takeNow();                      // các mức còn lại: chụp một lần, dùng lại
+  return tx.snap;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-6-3", file: "mvcc-visibility.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) {
+      const f = load(code, ["takeSnapshot", "visible", "currentSnapshot"]);
+      return {
+        take: (active, done) => f.takeSnapshot(active.slice(), done),
+        vis(tuple, snap, st, me = 0) {
+          const status = xid => {
+            if (!xid) throw { fail: "status(0): xmax = 0 nghĩa là chưa ai xóa, không có giao dịch nào để tra trạng thái." };
+            return st[xid] || "active";
+          };
+          return f.visible({ xmin: tuple.xmin, xmax: tuple.xmax }, snap, status, me);
+        },
+        cur: f.currentSnapshot,
+      };
+    }
+    const J = JSON.stringify;
+    const eq = (got, want, what) => { last = { [what]: got }; ok(J(got) === J(want), what + ": nhận " + J(got) + ", phải là " + J(want)); };
+    const S = (xmin, xmax, ...xip) => ({ xmin, xmax, xip });
+    const eqSnap = (got, want, what) => { const g = got && typeof got === "object" ? { xmin: got.xmin, xmax: got.xmax, xip: got.xip } : got; eq(g, want, what); };
+    const C = "committed", A = "aborted", R = "active";
+    const TESTS = [
+      { name: "Ảnh chụp trong ví dụ của sách", desc: "790 đang chạy, 791 đã commit → ảnh chụp 790:792:790.",
+        run(e) { eqSnap(e.take([790], 791), S(790, 792, 790), "ảnh chụp"); } },
+      { name: "Không ai đang chạy", desc: "xmin = xmax = xid đã xong lớn nhất + 1, xip_list rỗng.",
+        run(e) { eqSnap(e.take([], 800), S(801, 801), "ảnh chụp"); } },
+      { name: "Xid lộn xộn và xid sinh sau lần commit cuối", desc: "Mảng đưa vào không theo thứ tự; xid ≥ xmax không vào xip_list và không được kéo xmin lên quá xmax.",
+        run(e) { eqSnap(e.take([805, 802], 803), S(802, 804, 802), "active = [805, 802], xong tới 803"); eqSnap(e.take([810], 800), S(801, 801), "active = [810], xong tới 800"); } },
+      { name: "Bản ghi cũ đã commit, bản ghi sinh sau ảnh chụp", desc: "Giao dịch commit sau lúc chụp (xid ≥ xmax) không được tính, dù pg_xact đã ghi là commit.",
+        run(e) { const snap = S(501, 501), st = { 500: C, 502: C }; eq(e.vis({ xmin: 500, xmax: 0 }, snap, st), true, "xmin 500"); eq(e.vis({ xmin: 502, xmax: 0 }, snap, st), false, "xmin 502 (commit sau lúc chụp)"); } },
+      { name: "Đang chạy lúc chụp thì không thấy, dù sau đó đã commit", desc: "Ba phiên bản của ví dụ sách: alice (xmin 790), bob (791 → 792), bob mới (792).",
+        run(e) { const snap = S(790, 792, 790), st = { 790: C, 791: C, 792: C }; eq([{ xmin: 790, xmax: 0 }, { xmin: 791, xmax: 792 }, { xmin: 792, xmax: 0 }].map(t => e.vis(t, snap, st)), [false, true, false], "ba phiên bản"); } },
+      { name: "Xóa: khi nào phiên bản biến mất", desc: "Xóa bởi giao dịch đã commit trước lúc chụp thì biến mất; xóa bởi giao dịch đang chạy lúc chụp hoặc bắt đầu sau lúc chụp thì chưa.",
+        run(e) { const snap = S(790, 792, 790), st = { 500: C, 790: C, 791: C, 793: C };
+          eq(e.vis({ xmin: 500, xmax: 791 }, snap, st), false, "xóa bởi 791 (đã commit trước lúc chụp)");
+          eq(e.vis({ xmin: 500, xmax: 790 }, snap, st), true, "xóa bởi 790 (đang chạy lúc chụp)");
+          eq(e.vis({ xmin: 500, xmax: 793 }, snap, st), true, "xóa bởi 793 (sau lúc chụp)"); } },
+      { name: "Giao dịch đã hủy", desc: "Hủy thì không bao giờ được tính, kể cả khi xid nhỏ hơn xmin của ảnh chụp. Xóa bởi giao dịch đã hủy thì dòng vẫn còn.",
+        run(e) { const snap = S(700, 710), st = { 600: C, 650: A, 705: A };
+          eq(e.vis({ xmin: 650, xmax: 0 }, snap, st), false, "xmin 650 đã hủy (nhỏ hơn xmin của ảnh)");
+          eq(e.vis({ xmin: 705, xmax: 0 }, snap, st), false, "xmin 705 đã hủy (ở giữa)");
+          eq(e.vis({ xmin: 600, xmax: 705 }, snap, st), true, "xóa bởi 705 đã hủy"); } },
+      { name: "Thay đổi của chính mình", desc: "Giao dịch thấy dòng nó vừa chèn, không thấy dòng nó vừa xóa; thay đổi của giao dịch khác đang chạy thì không tính.",
+        run(e) { const snap = S(790, 800, 790), st = { 500: C, 790: R, 800: R, 801: R }, me = 800;
+          eq(e.vis({ xmin: 800, xmax: 0 }, snap, st, me), true, "tôi chèn");
+          eq(e.vis({ xmin: 800, xmax: 800 }, snap, st, me), false, "tôi chèn rồi xóa");
+          eq(e.vis({ xmin: 500, xmax: 800 }, snap, st, me), false, "tôi xóa dòng cũ");
+          eq(e.vis({ xmin: 500, xmax: 801 }, snap, st, me), true, "giao dịch 801 đang chạy xóa");
+          eq(e.vis({ xmin: 800, xmax: 0 }, S(790, 805, 790, 800), st, me), true, "tôi chèn, và xid của tôi nằm trong xip"); } },
+      { name: "Read Committed: mỗi câu lệnh một ảnh chụp", desc: "Ba câu lệnh liên tiếp → takeNow gọi ba lần. Read Uncommitted của PostgreSQL cũng vậy.",
+        run(e) { for (const lv of ["read committed", "read uncommitted"]) { let n = 0; const tx = {}; const take = () => ({ n: ++n }); eq([1, 2, 3].map(() => e.cur(tx, lv, take).n), [1, 2, 3], lv + ": ảnh chụp ở ba câu lệnh"); } } },
+      { name: "Repeatable Read và Serializable: một ảnh chụp cả giao dịch", desc: "Ba câu lệnh dùng chung một ảnh chụp, giao dịch khác thì chụp riêng.",
+        run(e) { for (const lv of ["repeatable read", "serializable"]) { let n = 0; const take = () => ({ n: ++n }); const tx = {}; eq([1, 2, 3].map(() => e.cur(tx, lv, take).n), [1, 1, 1], lv + ": ảnh chụp ở ba câu lệnh"); eq(e.cur({}, lv, take).n, 2, lv + ": giao dịch thứ hai"); } } },
+      { name: "Cùng một câu hỏi, hai mức cô lập", desc: "Bob 100; B sửa thành 150 và commit giữa hai lần đọc. Read Committed đọc 100 rồi 150, Repeatable Read đọc 100 rồi 100.",
+        run(e) {
+          const read = (tx, lv, tuples, st, done) => { const snap = e.cur(tx, lv, () => e.take([], done)); return tuples.filter(t => e.vis(t, snap, st)).map(t => t.v); };
+          const t1 = [{ xmin: 500, xmax: 0, v: 100 }];
+          const t2 = [{ xmin: 500, xmax: 501, v: 100 }, { xmin: 501, xmax: 0, v: 150 }];
+          for (const [lv, want] of [["read committed", [100, 150]], ["repeatable read", [100, 100]]]) {
+            const tx = {};
+            const a = read(tx, lv, t1, { 500: C }, 500), b = read(tx, lv, t2, { 500: C, 501: C }, 501);
+            eq([a[0], b[0]], want, lv + ": hai lần đọc");
+          }
+        } },
+    ];
+    function metaOf() { return last ? J(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

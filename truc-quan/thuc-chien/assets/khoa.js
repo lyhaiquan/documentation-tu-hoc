@@ -345,8 +345,8 @@ window.KHOA = [
     "id": "6.3",
     "title": "MVCC: mỗi giao dịch nhìn thấy một ảnh chụp riêng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-3-mvcc.html",
+    "lab": true
    },
    {
     "id": "6.4",
