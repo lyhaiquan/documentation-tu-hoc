@@ -28,6 +28,9 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Hàng nút chế độ (`.modes`) phải tự xuống dòng, không được cuộn ngang. Lỗi gốc: bài 6.2 có 5 chế độ, khung hẹp hiện thanh cuộn trắng và giấu mất nút cuối.
 - Ô terminal hoặc bảng đứng một mình dưới cảnh phải kín cả hàng. Lỗi gốc: các bài chỉ có terminal bỏ trống nửa phải ở khung rộng hơn 700 px. `qaBuoc` nay báo lỗi này.
 - Ô trong SVG phải cách mép trái, phải của viewBox ít nhất 3 đơn vị. Lỗi gốc: ô "origin" bài 8.7 dính mép phải, mất viền. `qaBuoc` nay báo lỗi này.
+- Chữ trong SVG phải hiện đúng màu và font được đặt, và đủ tương phản với nền (từ 4 trở lên). Lỗi gốc: `.stage text{fill;font-family}` trong `tc.css`
+  đè mọi màu chữ, nên chú giải "monolith / microservice" bài 10.1 ra chữ trắng, không biết đường nào của ai. CSS chỉ được đặt giá trị mặc định
+  (`:not([fill])`). Chữ có màu dùng sắc `--*-t`, không dùng thẳng màu viền. `qaBuoc` nay báo cả hai lỗi này.
 - Kiểm hàng loạt mọi bài ở một cỡ khung: nạp `thuc-chien/qa/qa-tat-ca.js`, chạy `await qaTatCa(1024, 768)`.
 - Kiểm **cả hai chế độ**: đặt `localStorage['thuc-chien-theme']` = `'giay'` (Sổ tay) rồi `'toi'` (Phòng tối), chạy `qaTatCa` mỗi chế độ.
   Font Be Vietnam Pro của Sổ tay có khung chữ cao và rộng hơn Inter: dòng phụ viết HOA có dấu chồng (Ộ, Ớ) dễ đè dòng tiêu đề,

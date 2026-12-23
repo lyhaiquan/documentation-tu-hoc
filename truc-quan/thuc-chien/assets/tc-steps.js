@@ -48,6 +48,8 @@
       ent: css("--ent"), line: css("--entline"), mu: css("--muted"), text: css("--text"), acc: css("--accent"),
       ok: css("--hit"), bad: css("--fail"), warn: css("--miss"), purple: css("--refresh"), blue: css("--wait"),
       panel: css("--panel"), panel2: css("--panel2"), mono: css("--mono"),
+      // sắc riêng cho CHỮ có màu: đủ tương phản trên nền ô ở cả hai chế độ
+      t: { acc: css("--accent-t"), ok: css("--hit-t"), warn: css("--miss-t"), bad: css("--fail-t"), purple: css("--refresh-t"), blue: css("--wait-t") },
     });
     let col = C();
     const wrap = key => {
@@ -59,7 +61,7 @@
       text(x, y, s, o = {}) {
         const p = wrap(o.key);
         const t = el("text", { x, y, "text-anchor": o.anchor || "start", "font-size": o.size || 16, "font-weight": o.weight || 400,
-          fill: o.color ? g.c(o.color) : col.text, ...(o.mono ? { "font-family": col.mono } : {}),
+          fill: o.color ? col.t[o.color] || g.c(o.color) : col.text, ...(o.mono ? { "font-family": col.mono } : {}),
           ...(o.halo ? { "paint-order": "stroke", stroke: col.panel, "stroke-width": 5 } : {}) }, p);
         t.textContent = s; return t;
       },
@@ -72,7 +74,7 @@
           opacity: st === "ghost" ? 0.6 : 1 }, p);
         const pad = o.pad ?? 14, cx = o.center ? x + w / 2 : x + pad, an = o.center ? "middle" : "start";
         if (o.title && o.sub) {
-          el("text", { x: cx, y: y + h / 2 - 6, "text-anchor": an, "font-size": o.ts || 15, "font-weight": 700, fill: st === "ghost" ? col.mu : col.text,
+          el("text", { x: cx, y: y + h / 2 - (o.mono ? 8 : 6), "text-anchor": an, "font-size": o.ts || 15, "font-weight": 700, fill: st === "ghost" ? col.mu : col.text,
             ...(o.mono ? { "font-family": col.mono } : {}) }, p).textContent = o.title;
           el("text", { x: cx, y: y + h / 2 + 20, "text-anchor": an, "font-size": o.ss || 13.5, fill: col.mu }, p).textContent = o.sub;
         } else if (o.title) {
@@ -80,7 +82,7 @@
             fill: st === "ghost" ? col.mu : col.text, ...(o.mono ? { "font-family": col.mono } : {}) }, p).textContent = o.title;
         }
         if (o.mark) el("text", { x: x + w - 10, y: y + h / 2 + 7, "text-anchor": "end", "font-size": 18, "font-weight": 700,
-          fill: o.mark === "✕" ? col.bad : col.ok }, p).textContent = o.mark;
+          fill: o.mark === "✕" ? col.t.bad : col.t.ok }, p).textContent = o.mark;
         return p;
       },
       line(a, b, o = {}) {
@@ -98,7 +100,7 @@
         el("line", { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: c, "stroke-width": 2.5, class: o.still ? "" : "flow", "marker-end": `url(#${id})` }, p);
         if (label) {
           const mx = o.lx ?? (a[0] + b[0]) / 2, my = o.ly ?? (a[1] + b[1]) / 2 - 10;
-          el("text", { x: mx, y: my, "text-anchor": "middle", "font-size": o.size || 15, "font-weight": 700, fill: c,
+          el("text", { x: mx, y: my, "text-anchor": "middle", "font-size": o.size || 15, "font-weight": 700, fill: col.t[o.bad ? "bad" : o.ok ? "ok" : o.color || "acc"] || c,
             "paint-order": "stroke", stroke: col.panel, "stroke-width": 5 }, p).textContent = label;
         }
       },
