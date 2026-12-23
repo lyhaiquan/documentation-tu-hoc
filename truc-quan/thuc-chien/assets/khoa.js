@@ -366,29 +366,29 @@ window.KHOA = [
     "id": "6.6",
     "title": "Khóa và deadlock: đọc `pg_locks` khi hệ thống treo",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-6-khoa-deadlock.html",
+    "lab": true
    },
    {
     "id": "6.7",
     "title": "Kích thước connection pool: vì sao pool nhỏ hơn lại nhanh hơn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-7-connection-pool-size.html",
+    "lab": true
    },
    {
     "id": "6.8",
     "title": "LSM-tree và B-tree: vì sao Cassandra và RocksDB ghi nhanh",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-8-lsm-tree.html",
+    "lab": true
    },
    {
     "id": "6.9",
     "title": "Độ trễ của read replica: ghi xong, đọc lại không thấy",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-9-replica-lag.html",
+    "lab": true
    }
   ]
  },
