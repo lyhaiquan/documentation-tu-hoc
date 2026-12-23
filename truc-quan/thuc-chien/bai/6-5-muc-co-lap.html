@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.5 Mức cô lập · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="6.5">
+<main>
+<div class="crumb">Phần 6 · Database bên trong · Bài 5</div>
+<h1>Mức cô lập và các dị thường: lost update, write skew, gặp trong code thật</h1>
+<p class="lede">Ví có 1.000.000đ. Hai request cùng rút 800.000đ, cả hai đều kiểm số dư, cả hai đều nằm trong transaction, và cả hai đều thành công. Hệ thống chi ra 1.600.000đ mà ví vẫn còn 200.000đ. Không có dòng lỗi nào trong log.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Hàm rút tiền viết bằng ORM, đã bọc trong transaction, đã kiểm số dư:</p>
+<pre><span class="kw">await</span> prisma.$<span class="f">transaction</span>(<span class="kw">async</span> tx =&gt; {
+  <span class="kw">const</span> w = <span class="kw">await</span> tx.wallet.<span class="f">findUnique</span>({ where: { id: <span class="s">7</span> } });      <span class="c">// SELECT</span>
+  <span class="kw">if</span> (w.balance &lt; amount) <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"không đủ tiền"</span>);
+  <span class="kw">await</span> tx.withdrawal.<span class="f">create</span>({ data: { walletId: <span class="s">7</span>, amount } });   <span class="c">// INSERT vào sổ rút</span>
+  <span class="kw">await</span> tx.wallet.<span class="f">update</span>({ where: { id: <span class="s">7</span> },
+    data: { balance: w.balance - amount } });                       <span class="c">// UPDATE bằng số đã tính sẵn</span>
+});</pre>
+<p>Người dùng bấm "Rút" trên điện thoại và trên web cùng lúc. Log SQL của PostgreSQL ở mức mặc định, <code>READ COMMITTED</code> (minh họa, ví bắt đầu với 1.000.000):</p>
+<pre>A: BEGIN
+B: BEGIN
+A: SELECT balance FROM wallets WHERE id = 7          → 1000000
+B: SELECT balance FROM wallets WHERE id = 7          → <b>1000000</b>
+A: INSERT INTO withdrawals …
+A: UPDATE wallets SET balance = 200000 WHERE id = 7  → UPDATE 1
+B: INSERT INTO withdrawals …
+B: UPDATE wallets SET balance = 200000 WHERE id = 7  (chờ A)
+A: COMMIT
+B:                                                   → <b>UPDATE 1</b>
+B: COMMIT</pre>
+<p>Đối soát sổ rút với số dư:</p>
+<pre>SELECT balance FROM wallets WHERE id = 7;                        →  200000
+SELECT count(*), sum(amount) FROM withdrawals WHERE wallet_id=7;  →  2 | <b>1600000</b></pre>
+<p>Đúng ra 1.000.000 − 1.600.000 = −600.000, tức lần rút thứ hai phải bị từ chối. Số dư lại là 200.000: lần ghi của B đè lên lần ghi của A, và 800.000đ biến mất khỏi số dư. Đây là <b>lost update</b> (mất cập nhật). <code>CHECK (balance &gt;= 0)</code> không bắt được, vì con số được ghi xuống không hề âm.</p>
+<p>Transaction đảm bảo các lệnh cùng thành hoặc cùng bại. Còn nó <b>nhìn thấy gì</b> của giao dịch chạy song song là do <b>mức cô lập</b> quyết định.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: những cách trông đúng mà vẫn hỏng</h2>
+<table>
+<tr><th>Cách</th><th>Vì sao vẫn hỏng</th></tr>
+<tr><td>Bọc transaction rồi kiểm số dư trong code</td><td>B vẫn đọc số cũ khi A chưa commit, và kiểm trên số cũ đó</td></tr>
+<tr><td><code>CHECK (balance &gt;= 0)</code></td><td>Chặn được số âm, không chặn được việc đè lên nhau</td></tr>
+<tr><td>Mutex trong ứng dụng</td><td>Chỉ có tác dụng trong một tiến trình. Chạy hai instance là hai mutex</td></tr>
+</table>
+<p>Mẫu chung của lỗi là <b>đọc, tính trong ứng dụng, rồi ghi</b>. ORM làm mẫu này trông rất tự nhiên: <code>wallet.balance -= amount; wallet.save()</code>. Nhiều ORM khi <code>save()</code> còn ghi lại cả những cột bạn không sửa, nên hai request sửa hai cột khác nhau cũng có thể đè nhau.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: bốn cách sửa lost update</h2>
+<h3>a. UPDATE nguyên tử: để database tự tính</h3>
+<pre><span class="kw">UPDATE</span> wallets <span class="kw">SET</span> balance = balance - <span class="s">800000</span>
+<span class="kw">WHERE</span> id = <span class="s">7</span> <span class="kw">AND</span> balance &gt;= <span class="s">800000</span>;</pre>
+<p>Lệnh <code>UPDATE</code> thứ hai chờ lệnh thứ nhất, rồi ở <code>READ COMMITTED</code> PostgreSQL <b>kiểm lại <code>WHERE</code> trên bản mới nhất</b> của dòng. Số dư lúc đó là 200.000, điều kiện sai:</p>
+<pre>A: UPDATE wallets … AND balance &gt;= 800000   → UPDATE 1
+B: UPDATE wallets … AND balance &gt;= 800000   (chờ A commit)  → <b>UPDATE 0</b>
+
+balance  →  200000          count | sum  →  1 | 800000</pre>
+<p><code>UPDATE 0</code> nghĩa là từ chối. Code <b>phải đọc số dòng bị ảnh hưởng</b>, không thì B vẫn tưởng mình rút được. ORM: Django dùng <code>F()</code> trong <code>update()</code>, Prisma dùng <code>updateMany</code> với <code>decrement</code>.</p>
+<h3>b. SELECT FOR UPDATE: khóa dòng ngay lúc đọc</h3>
+<pre><span class="kw">BEGIN</span>;
+<span class="kw">SELECT</span> balance <span class="kw">FROM</span> wallets <span class="kw">WHERE</span> id = <span class="s">7</span> <span class="kw">FOR</span> <span class="kw">UPDATE</span>;   <span class="c">-- B đứng chờ ở đây</span>
+<span class="c">-- tính toán, kiểm tra trong ứng dụng</span>
+<span class="kw">UPDATE</span> wallets <span class="kw">SET</span> balance = <span class="s">200000</span> <span class="kw">WHERE</span> id = <span class="s">7</span>;
+<span class="kw">COMMIT</span>;                                                <span class="c">-- giờ B mới đọc, thấy 200000</span></pre>
+<p>Khóa giữ tới khi commit, nên đừng gọi API ngoài trong lúc giữ. Khóa nhiều dòng thì theo một thứ tự cố định để tránh deadlock (bài 6.6).</p>
+<h3>c. Cột version: khóa lạc quan</h3>
+<pre><span class="kw">SELECT</span> balance, version <span class="kw">FROM</span> wallets <span class="kw">WHERE</span> id = <span class="s">7</span>;          <span class="c">-- 1000000, 3</span>
+<span class="kw">UPDATE</span> wallets <span class="kw">SET</span> balance = <span class="s">200000</span>, version = <span class="s">4</span>
+<span class="kw">WHERE</span> id = <span class="s">7</span> <span class="kw">AND</span> version = <span class="s">3</span>;                               <span class="c">-- UPDATE 0 nghĩa là có người sửa trước</span></pre>
+<p>JPA có <code>@Version</code>, Rails có <code>lock_version</code>. Mọi chỗ ghi vào dòng đó đều phải tăng version, một câu SQL viết tay quên tăng là thủng.</p>
+<h3>d. Nâng mức cô lập</h3>
+<p>Trên PostgreSQL, chạy đoạn code đầu bài ở <code>REPEATABLE READ</code> thì B không đè được nữa. <code>UPDATE</code> của B báo lỗi:</p>
+<pre>ERROR:  <b>40001</b>: could not serialize access due to concurrent update</pre>
+<p>Không phải đổi câu SQL, nhưng <b>bắt buộc</b> chạy lại cả transaction (mục ④).</p>
+<table>
+<tr><th>Cách</th><th>Khi B đụng A</th><th>Hợp khi</th></tr>
+<tr><td>UPDATE nguyên tử</td><td>Chờ, rồi <code>UPDATE 0</code> hoặc <code>UPDATE 1</code></td><td>Cộng, trừ, đổi trạng thái có điều kiện. Chọn cách này trước</td></tr>
+<tr><td><code>FOR UPDATE</code></td><td>Chờ từ lúc đọc</td><td>Logic phức tạp, hay tranh chấp</td></tr>
+<tr><td>Cột version</td><td><code>UPDATE 0</code>, làm lại</td><td>Ít tranh chấp, sửa kéo dài qua nhiều request</td></tr>
+<tr><td><code>REPEATABLE READ</code> (Postgres)</td><td>Lỗi 40001, làm lại</td><td>Nhiều dòng, đã có sẵn hàm thử lại</td></tr>
+</table>
+<h3>e. Write skew: khi hai giao dịch ghi hai dòng khác nhau</h3>
+<p>Ca trực 123 phải có ít nhất một bác sĩ. An và Bình đang trực, cả hai cùng bấm "Xin nghỉ":</p>
+<pre><span class="kw">SELECT</span> count(*) <span class="kw">FROM</span> oncall <span class="kw">WHERE</span> shift = <span class="s">123</span> <span class="kw">AND</span> on_duty;                 <span class="c">-- cả hai thấy 2</span>
+<span class="kw">UPDATE</span> oncall <span class="kw">SET</span> on_duty = false <span class="kw">WHERE</span> shift = <span class="s">123</span> <span class="kw">AND</span> doctor = <span class="s">'an'</span>;     <span class="c">-- Bình sửa dòng của Bình</span></pre>
+<p>Kết quả: 0 người trực. Đây là <b>write skew</b>: mỗi giao dịch đọc một tập dòng, quyết định dựa trên tập đó, rồi ghi vào dòng làm cho quyết định của bên kia sai. Không ai đè lên ai, nên <code>REPEATABLE READ</code> không thấy xung đột nào.</p>
+<p>Khóa <b>dòng của chính mình</b> (<code>FOR UPDATE</code> trên dòng của An) không ngăn được gì, vì Bình không đụng tới dòng đó. Ba cách đúng:</p>
+<ol>
+<li><b>Khóa mọi dòng mà quyết định dựa vào</b> (ở <code>READ COMMITTED</code>), rồi đếm trong ứng dụng.</li>
+<li><b>Khóa một dòng chung</b> (dòng của ca trong bảng <code>shifts</code>) trước khi đếm. Trên PostgreSQL đúng ở <code>READ COMMITTED</code>, <b>sai</b> ở <code>REPEATABLE READ</code>: ảnh chụp lấy trước khi đứng chờ khóa, nên chờ xong vẫn đếm trên dữ liệu cũ.</li>
+<li><b><code>SERIALIZABLE</code></b> cho mọi giao dịch liên quan, kèm thử lại.</li>
+</ol>
+<p>Câu lệnh của cách 1 (PostgreSQL không cho viết <code>SELECT count(*) … FOR UPDATE</code>):</p>
+<pre><span class="kw">SELECT</span> doctor <span class="kw">FROM</span> oncall <span class="kw">WHERE</span> shift = <span class="s">123</span> <span class="kw">AND</span> on_duty
+<span class="kw">ORDER</span> <span class="kw">BY</span> doctor <span class="kw">FOR</span> <span class="kw">UPDATE</span>;</pre>
+<p>Cách 1 chỉ dùng được khi các dòng cần khóa <b>đã tồn tại</b>. Đặt phòng họp kiểu "không có lịch nào trùng giờ thì thêm lịch mới" đọc ra 0 dòng, nên không có gì để khóa. Khi đó dùng ràng buộc (<code>UNIQUE</code>, hoặc <code>EXCLUDE</code> cho khoảng thời gian), khóa dòng của phòng, hoặc <code>SERIALIZABLE</code>.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Mức cô lập cho phép những gì</h3>
+<table>
+<tr><th>Dị thường</th><th><code>READ COMMITTED</code></th><th><code>REPEATABLE READ</code> (Postgres)</th><th><code>REPEATABLE READ</code> (InnoDB)</th><th><code>SERIALIZABLE</code></th></tr>
+<tr><td>Đọc dữ liệu chưa commit</td><td>Không</td><td>Không</td><td>Không</td><td>Không</td></tr>
+<tr><td>Đọc lại một dòng thấy khác</td><td>Có</td><td>Không</td><td>Không với <code>SELECT</code> thường</td><td>Không</td></tr>
+<tr><td>Lost update kiểu đọc rồi ghi</td><td>Có</td><td>Không, báo 40001</td><td><b>Có</b></td><td>Không</td></tr>
+<tr><td>Write skew</td><td>Có</td><td>Có</td><td>Có</td><td>Không</td></tr>
+</table>
+<p>Bảng này nói về PostgreSQL và MySQL InnoDB. Cùng một tên mức cô lập, database khác có thể cho phép những thứ khác.</p>
+<p><code>READ COMMITTED</code> là mặc định của PostgreSQL: <b>mỗi câu lệnh</b> lấy một ảnh chụp mới. <code>REPEATABLE READ</code> lấy một ảnh chụp ở câu lệnh đầu tiên và dùng cho cả giao dịch. Ảnh chụp được dựng thế nào thì xem bài 6.3.</p>
+<h3>REPEATABLE READ của InnoDB khác ở đâu</h3>
+<p>InnoDB (mặc định <code>REPEATABLE READ</code>) có hai kiểu đọc trong cùng một giao dịch:</p>
+<ul>
+<li><code>SELECT</code> thường đọc từ <b>ảnh chụp</b>.</li>
+<li><code>UPDATE</code>, <code>DELETE</code>, <code>SELECT … FOR UPDATE</code> đọc <b>bản mới nhất đã commit</b>, và không báo lỗi.</li>
+</ul>
+<p>Vì vậy đoạn code đầu bài vẫn mất cập nhật âm thầm trên MySQL: <code>SELECT</code> thấy 1.000.000 từ ảnh chụp, <code>UPDATE balance = 200000</code> chờ rồi ghi đè. Dùng <code>UPDATE</code> nguyên tử hoặc <code>FOR UPDATE</code>. Code dựa vào lỗi 40001 để chống đè sẽ hỏng khi chuyển sang MySQL.</p>
+<h3>SERIALIZABLE của PostgreSQL: SSI</h3>
+<p>PostgreSQL không chạy các giao dịch lần lượt. Nó cho chạy song song trên ảnh chụp như <code>REPEATABLE READ</code>, đồng thời <b>ghi nhớ mỗi giao dịch đã đọc gì</b> (các mục <code>SIReadLock</code> trong <code>pg_locks</code>, không chặn ai). Khi các phụ thuộc "A đọc cái B đã sửa, B đọc cái A đã sửa" tạo thành hình nguy hiểm, nó hủy một giao dịch:</p>
+<pre>ERROR:  40001: could not serialize access due to read/write dependencies among transactions</pre>
+<ul>
+<li>Lỗi có thể đến ở <b>bất kỳ câu lệnh nào, kể cả <code>COMMIT</code></b>. Dữ liệu đã đọc chỉ đáng tin sau khi commit thành công.</li>
+<li>Chỉ bảo vệ khi <b>mọi</b> giao dịch liên quan đều <code>SERIALIZABLE</code>.</li>
+<li>Có hủy nhầm. Bảng nhỏ hoặc truy vấn quét tuần tự làm database ghi nhớ rộng hơn mức cần (cả page, cả bảng), nên hai ca trực khác nhau cũng có thể đụng nhau.</li>
+</ul>
+<h3>Thử lại cho đúng</h3>
+<ol>
+<li>Chỉ thử lại lỗi tạm thời: <code>40001</code> (không tuần tự hóa được) và <code>40P01</code> (deadlock, bài 6.6). Lỗi nghiệp vụ, lỗi ràng buộc thì ném ra ngay.</li>
+<li><code>ROLLBACK</code>, rồi chạy lại <b>cả hàm</b> trong giao dịch mới, kể cả các lệnh đọc và các câu <code>if</code>. Gửi lại riêng câu <code>UPDATE</code> cuối là quay về lost update.</li>
+<li><code>COMMIT</code> phải nằm trong khối bắt lỗi.</li>
+<li>Có số lần tối đa, giữa các lần chờ một lúc và chờ lâu dần.</li>
+<li>Trong hàm không gửi email, không gọi cổng thanh toán. Hàm có thể chạy nhiều lần. Việc ra ngoài thì làm sau khi commit, hoặc dùng idempotency key (bài 5.5).</li>
+</ol>
+<div class="callout">Với framework dùng annotation (ví dụ <code>@Transactional</code> của Spring), vòng thử lại phải bọc <b>bên ngoài</b> transaction. Đặt bên trong thì các lần thử chạy trên một giao dịch đã hỏng.</div>
+
+<h2><span class="no">⑤</span>Lab: ba mức cô lập, ba hàm</h2>
+<p>Lab có một mini database bất đồng bộ. Mỗi lệnh tốn 1 ms đồng hồ ảo nên các request chạy xen nhau thật. Bạn viết <code>runTx</code>, rồi sửa <code>withdraw</code> và <code>goOffCall</code>.</p>
+<table>
+<tr><th>Lệnh</th><th>Ý nghĩa</th></tr>
+<tr><td><code>db.begin(level)</code></td><td>Mở giao dịch. <code>level</code> là <code>"rc"</code>, <code>"rr"</code> hoặc <code>"ser"</code></td></tr>
+<tr><td><code>await tx.get(table, id)</code></td><td>Đọc một dòng</td></tr>
+<tr><td><code>await tx.find(table, row =&gt; …)</code></td><td>Đọc các dòng thỏa điều kiện</td></tr>
+<tr><td><code>await tx.getForUpdate(table, id)</code></td><td>Đọc và khóa một dòng</td></tr>
+<tr><td><code>await tx.findForUpdate(table, row =&gt; …)</code></td><td>Đọc và khóa các dòng thỏa điều kiện</td></tr>
+<tr><td><code>await tx.update(table, id, patch, where)</code></td><td>Trả <code>1</code> hoặc <code>0</code>. <code>patch</code> là object hoặc hàm <code>row =&gt; object</code>; <code>where</code> tùy chọn, kiểm trên bản sẽ bị sửa</td></tr>
+<tr><td><code>await tx.commit()</code> / <code>await tx.rollback()</code></td><td>Kết thúc và nhả khóa</td></tr>
+</table>
+<p>Dữ liệu: <code>wallets {id, balance, version}</code>, <code>shifts {id}</code>, <code>oncall {id, shift, doctor, on}</code>. Lỗi của database có <code>e.code</code> là <code>"40001"</code> hoặc <code>"40P01"</code>. Có sẵn <code>sleep(ms)</code>.</p>
+<p><b>Yêu cầu:</b></p>
+<ol>
+<li><code>runTx(db, level, work)</code>: chạy <code>await work(tx)</code> rồi commit, trả về kết quả của <code>work</code>. Gặp <code>40001</code> hoặc <code>40P01</code> thì rollback, chờ lâu dần, chạy lại trong giao dịch mới. Tối đa <b>5 lần chạy</b>, hết thì ném lỗi cuối. Lỗi khác: rollback và ném ngay.</li>
+<li><code>withdraw(db, walletId, amount)</code>: đủ tiền (kể cả vừa hết) thì trừ và trả <code>true</code>, không đủ thì trả <code>false</code>.</li>
+<li><code>goOffCall(db, shiftId, doctor)</code>: bác sĩ đang trực và ca còn người khác thì cho nghỉ, trả <code>true</code>. Ngược lại trả <code>false</code>.</li>
+</ol>
+<p>Mọi giao dịch đã mở phải được kết thúc. Cách nào giữ đúng dữ liệu đều được chấp nhận.</p>
+<div class="callout">Khác với PostgreSQL thật: <code>"ser"</code> trong lab đơn giản hơn SSI. Nó hủy lúc commit mọi giao dịch có dữ liệu đã đọc bị giao dịch khác commit đè, kể cả giao dịch chỉ đọc, nên hủy nhiều hơn thật.</div>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: khung của runTx</summary>
+<p>Vòng <code>for</code> đếm lần chạy. <code>db.begin</code> nằm <b>trong</b> vòng lặp. Trong <code>try</code>: <code>await work(tx)</code>, <code>await tx.commit()</code>, <code>return</code>. Trong <code>catch</code>: <code>await tx.rollback()</code>, xét <code>e.code</code> và số lần, rồi <code>await sleep(…)</code>.</p></details>
+<details class="hint"><summary>Gợi ý: withdraw ngắn nhất</summary>
+<p>Một lệnh <code>update</code> với <code>patch</code> là hàm và <code>where</code> kiểm số dư, rồi nhìn kết quả <code>0</code> hay <code>1</code>.</p></details>
+<details class="hint"><summary>Gợi ý: vì sao goOffCall ở "rr" vẫn sai</summary>
+<p>Hai người ghi hai dòng khác nhau, không ai chạm dòng của ai. Hoặc khóa mọi dòng đang trực của ca ở <code>"rc"</code>, hoặc chạy ở <code>"ser"</code> bằng <code>runTx</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 25 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy PostgreSQL và chờ nó sẵn sàng: <code>docker run -d --name pg65 -e POSTGRES_PASSWORD=pg postgres:17</code>, rồi <code>until docker exec pg65 pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done</code> (cú pháp bash).</li>
+<li>Mở <b>hai</b> terminal, mỗi cái chạy <code>docker exec -it pg65 psql -U postgres</code>. Gõ <code>\set VERBOSITY verbose</code> ở cả hai để thấy mã lỗi. Dán <code>setup.sql</code> (mục ⑥) vào terminal thứ nhất.</li>
+<li><b>Lost update:</b> ở cả hai, <code>BEGIN;</code> rồi <code>SELECT balance FROM wallets WHERE id = 7;</code>. Ở terminal 1: <code>UPDATE wallets SET balance = 200000 WHERE id = 7;</code>. Ở terminal 2 chạy đúng câu đó (nó đứng chờ). Terminal 1 <code>COMMIT;</code>, rồi terminal 2 <code>COMMIT;</code>.</li>
+<li>Đặt lại <code>UPDATE wallets SET balance = 1000000;</code>, làm lại bước 3 với <code>BEGIN ISOLATION LEVEL REPEATABLE READ;</code>. Terminal 2 nhận lỗi ngay khi terminal 1 commit. Gõ <code>ROLLBACK;</code>.</li>
+<li><b>Write skew:</b> ở cả hai, <code>BEGIN ISOLATION LEVEL REPEATABLE READ;</code> và <code>SELECT count(*) FROM oncall WHERE shift = 123 AND on_duty;</code>. Mỗi bên <code>UPDATE oncall SET on_duty = false WHERE shift = 123 AND doctor = 'an';</code> (bên kia là <code>'binh'</code>), rồi <code>COMMIT;</code> cả hai. Đếm lại: 0.</li>
+<li><code>UPDATE oncall SET on_duty = true;</code> rồi làm lại bước 5 với <code>SERIALIZABLE</code>. Một bên nhận lỗi 40001, thường ở <code>COMMIT</code> thứ hai.</li>
+<li>Dọn: <code>docker rm -f pg65</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">setup.sql · dữ liệu để thử</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> wallets (id int <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, balance bigint <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">CHECK</span> (balance &gt;= <span class="s">0</span>), version int <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> <span class="s">0</span>);
+<span class="kw">INSERT</span> <span class="kw">INTO</span> wallets (id, balance) <span class="kw">VALUES</span> (<span class="s">7</span>, <span class="s">1000000</span>);
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> withdrawals (wallet_id int <span class="kw">NOT</span> <span class="kw">NULL</span>, amount bigint <span class="kw">NOT</span> <span class="kw">NULL</span>);
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> oncall (shift int, doctor text, on_duty boolean <span class="kw">NOT</span> <span class="kw">NULL</span>, <span class="kw">PRIMARY</span> <span class="kw">KEY</span> (shift, doctor));
+<span class="kw">INSERT</span> <span class="kw">INTO</span> oncall <span class="kw">VALUES</span> (<span class="s">123</span>, <span class="s">'an'</span>, true), (<span class="s">123</span>, <span class="s">'binh'</span>, true);</pre>
+<div class="file">run-tx.js · node-postgres</div>
+<pre><span class="kw">async</span> <span class="kw">function</span> <span class="f">runTx</span>(pool, level, work, max = <span class="s">5</span>) {
+  <span class="kw">for</span> (<span class="kw">let</span> i = <span class="s">1</span>; ; i++) {
+    <span class="kw">const</span> c = <span class="kw">await</span> pool.<span class="f">connect</span>();
+    <span class="kw">try</span> {
+      <span class="kw">await</span> c.<span class="f">query</span>(<span class="s">`BEGIN ISOLATION LEVEL ${level}`</span>);    <span class="c">// level là hằng trong code, không lấy từ người dùng</span>
+      <span class="kw">const</span> result = <span class="kw">await</span> <span class="f">work</span>(c);
+      <span class="kw">await</span> c.<span class="f">query</span>(<span class="s">"COMMIT"</span>);                            <span class="c">// 40001 có thể đến ở đây</span>
+      <span class="kw">return</span> result;
+    } <span class="kw">catch</span> (e) {
+      <span class="kw">await</span> c.<span class="f">query</span>(<span class="s">"ROLLBACK"</span>).<span class="kw">catch</span>(() =&gt; {});
+      <span class="kw">if</span> (![<span class="s">"40001"</span>, <span class="s">"40P01"</span>].<span class="f">includes</span>(e.code) || i &gt;= max) <span class="kw">throw</span> e;
+    } finally {
+      c.<span class="f">release</span>();
+    }
+    <span class="kw">await</span> <span class="kw">new</span> <span class="f">Promise</span>(r =&gt; <span class="f">setTimeout</span>(r, Math.<span class="f">random</span>() * <span class="s">10</span> * <span class="s">2</span> ** i));
+  }
+}</pre>
+<div class="file">withdraw.js · UPDATE nguyên tử, ghi sổ trong cùng giao dịch</div>
+<pre><span class="kw">const</span> withdraw = (pool, id, amount) =&gt; <span class="f">runTx</span>(pool, <span class="s">"READ COMMITTED"</span>, <span class="kw">async</span> c =&gt; {
+  <span class="kw">const</span> r = <span class="kw">await</span> c.<span class="f">query</span>(
+    <span class="s">"UPDATE wallets SET balance = balance - $2 WHERE id = $1 AND balance &gt;= $2"</span>, [id, amount]);
+  <span class="kw">if</span> (r.rowCount === <span class="s">0</span>) <span class="kw">return</span> <span class="kw">false</span>;                     <span class="c">// không đủ tiền: không ghi sổ</span>
+  <span class="kw">await</span> c.<span class="f">query</span>(<span class="s">"INSERT INTO withdrawals (wallet_id, amount) VALUES ($1, $2)"</span>, [id, amount]);
+  <span class="kw">return</span> <span class="kw">true</span>;
+});</pre>
+<div class="callout">Đừng để code nuốt lỗi của một câu SQL bên trong transaction: PostgreSQL đã đánh dấu giao dịch hỏng, và <code>COMMIT</code> sau đó chỉ rollback mà không báo lỗi.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="264" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Preventing Lost Updates</a><span class="why">Thao tác nguyên tử, khóa tường minh, tự phát hiện mất cập nhật, compare-and-set.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="268" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Write Skew and Phantoms</a><span class="why">Ví dụ bác sĩ trực, đặt phòng, và vì sao khóa dòng có lúc không có gì để khóa.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="283" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Serializable Snapshot Isolation</a><span class="why">Cách SSI phát hiện một giao dịch đã quyết định trên dữ liệu cũ.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="52" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Read Committed và lost update</a><span class="why">Tái hiện mất cập nhật bằng hai phiên psql.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="58" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Serializable</a><span class="why">Serializable xây trên snapshot isolation, và cái giá phải trả.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const COLS = [{ x: 150, t: "Request A" }, { x: 450, t: "PostgreSQL" }, { x: 750, t: "Request B" }];
+const A = (s, st = "") => [s, 0, 1, st], B = (s, st = "") => [s, 2, 1, st], toA = (s, st = "") => [s, 1, 0, st], toB = (s, st = "") => [s, 1, 2, st];
+const W = (v, sub, state = "") => [["ví 7: " + v, sub, state]];
+const D = (an, binh, state = "") => [["An: " + an, "ca 123", state], ["Bình: " + binh, "ca 123", state]];
+TC.stepper({
+  el: "#demo", vb: [900, 456], aria: "Hai giao dịch chạy xen nhau: mất cập nhật, ba cách sửa, write skew và serializable",
+  legend: [["hl", "lệnh"], ["ok", "đúng"], ["fail", "sai / lỗi"], ["warn", "đang chờ khóa"]],
+  term: true,
+  modes: [
+    { name: "Lost update", sub: "đọc rồi ghi", steps: [
+      { msgs: [A("SELECT balance"), toA("1.000.000"), B("SELECT balance"), toB("1.000.000", "bad")], db: W("1.000.000", "đã commit"),
+        term: [T("cả hai đọc 1.000.000, cả hai thấy đủ 800.000", "warn")],
+        n: "Hai request đọc số dư trước khi bên nào kịp ghi. Cả hai câu trả lời đều đúng tại lúc đọc. Vấn đề là mỗi bên sẽ quyết định và tính toán dựa trên con số này." },
+      { msgs: [null, null, null, null, A("UPDATE …=200.000"), B("UPDATE …=200.000", "bad")], bars: [[2, 5.4, 6.6, "warn"]], db: W("1.000.000", "A giữ khóa dòng, B chờ", "warn"),
+        term: [T("B đứng chờ khóa dòng của A", "warn")],
+        n: "Mỗi bên tự trừ trong ứng dụng rồi gửi xuống con số đã tính sẵn. Lệnh ghi của B phải chờ A, nhưng nó chờ để ghi đúng con số cũ của mình." },
+      { msgs: [A("UPDATE …=200.000"), A("COMMIT", "ok"), B("(hết chờ) ghi đè", "bad"), toB("UPDATE 1", "bad"), B("COMMIT", "bad")], db: W("200.000", "đã chi 1.600.000", "bad"),
+        v: "Hai lần rút đều thành công, số dư chỉ trừ một lần",
+        term: [T("balance 200000 · sổ rút: 2 | 1600000", "err")],
+        n: "A commit, B được ghi và đè lên bằng cùng con số 200.000. Database làm đúng những gì được yêu cầu nên không có lỗi nào. Chỉ đối soát sổ rút với số dư mới phát hiện được." },
+    ] },
+    { name: "UPDATE nguyên tử", sub: "balance - 800k", steps: [
+      { msgs: [A("balance - 800.000"), toA("UPDATE 1", "ok"), B("balance - 800.000")], bars: [[2, 2.4, 5, "warn"]], db: W("1.000.000", "A giữ khóa dòng, B chờ", "warn"),
+        term: [T("SET balance = balance - 800000 WHERE … AND balance >= 800000", "p")],
+        n: "Không đọc trước nữa. Phép trừ và điều kiện đủ tiền nằm trong cùng một lệnh. B đụng vào dòng A đang sửa nên đứng chờ." },
+      { msgs: [A("balance - 800.000"), toA("UPDATE 1", "ok"), B("balance - 800.000"), A("COMMIT", "ok"), toB("UPDATE 0", "ok")], bars: [[2, 2.4, 4, "warn"]], db: W("200.000", "sổ và số dư khớp", "ok"), good: 1,
+        v: "B kiểm lại WHERE trên bản mới: 200.000 < 800.000",
+        term: [T("B: UPDATE 0 → trả lời “không đủ tiền”", "ok")],
+        n: "Khi A commit, PostgreSQL không dùng bản cũ của B mà kiểm lại điều kiện trên dòng mới. Điều kiện sai nên không dòng nào bị sửa. Ứng dụng phải nhìn con số 0 này." },
+    ] },
+    { name: "FOR UPDATE", sub: "khóa lúc đọc", steps: [
+      { msgs: [A("SELECT … FOR UPDATE"), toA("1.000.000"), B("SELECT … FOR UPDATE")], bars: [[2, 2.4, 5, "warn"]], db: W("1.000.000", "A giữ khóa, B chờ ngay lúc đọc", "warn"),
+        term: [T("A khóa dòng khi đọc · B chưa đọc được gì", "p")],
+        n: "Khác với đoạn code lỗi ở chỗ B bị chặn từ lúc đọc, không phải lúc ghi. B không thể quyết định dựa trên con số sắp bị đổi." },
+      { msgs: [A("SELECT … FOR UPDATE"), toA("1.000.000"), B("SELECT … FOR UPDATE"), A("UPDATE …=200.000"), A("COMMIT", "ok"), toB("200.000", "ok")], bars: [[2, 2.4, 5, "warn"]], db: W("200.000", "B đọc số mới, từ chối", "ok"), good: 1,
+        v: "Đọc, kiểm, ghi của A xong hẳn rồi B mới được đọc",
+        term: [T("B nhận 200.000 → không đủ tiền", "ok")],
+        n: "A commit thì khóa được nhả và B nhận bản mới nhất. Đổi lại, mọi request trên cùng một ví phải xếp hàng suốt thời gian A giữ giao dịch." },
+    ] },
+    { name: "Cột version", sub: "khóa lạc quan", steps: [
+      { msgs: [A("SELECT"), toA("1.000.000, v3"), B("SELECT"), toB("1.000.000, v3")], db: W("1.000.000, v3", "không ai giữ khóa"),
+        term: [T("đọc kèm version, không khóa", "p")],
+        n: "Cả hai đọc số dư kèm số phiên bản và không giữ khóa nào. Có thể để người dùng nhìn màn hình vài phút cũng không chặn ai." },
+      { msgs: [A("UPDATE … WHERE v=3"), toA("UPDATE 1", "ok"), A("COMMIT", "ok"), B("UPDATE … WHERE v=3"), toB("UPDATE 0", "ok"), B("đọc lại: 200.000, v4")], db: W("200.000, v4", "B làm lại, từ chối", "ok"), good: 1,
+        v: "Version đã là 4 nên lệnh của B không khớp dòng nào",
+        term: [T("UPDATE 0 → đọc lại và quyết định lại", "warn")],
+        n: "Lệnh ghi chỉ thành công nếu dòng vẫn đúng phiên bản đã đọc. B thua thì không được gửi lại câu cũ, phải đọc lại rồi tính lại từ đầu." },
+    ] },
+    { name: "Write skew", sub: "REPEATABLE READ", steps: [
+      { msgs: [A("đếm người trực"), toA("2"), B("đếm người trực"), toB("2")], db: D("đang trực", "đang trực"),
+        term: [T("luật: ca 123 còn ít nhất 1 người", "p")],
+        n: "An (request A) và Bình (request B) cùng xin nghỉ. Mỗi bên đọc ảnh chụp của mình, thấy 2 người trực, nên nghỉ một người là hợp lệ." },
+      { msgs: [A("đếm người trực"), toA("2"), B("đếm người trực"), toB("2"), A("An: nghỉ", "ok"), B("Bình: nghỉ", "ok")], db: D("đang trực", "đang trực"),
+        term: [T("hai UPDATE trên hai dòng khác nhau", "warn")],
+        n: "Mỗi bên chỉ sửa dòng của mình. Không có dòng nào bị hai bên cùng ghi, nên không ai phải chờ và không có lỗi 40001 như trường hợp lost update." },
+      { msgs: [A("đếm người trực"), toA("2"), B("đếm người trực"), toB("2"), A("An: nghỉ, COMMIT", "bad"), B("Bình: nghỉ, COMMIT", "bad")], db: D("nghỉ", "nghỉ", "bad"),
+        v: "Cả hai commit thành công, ca 123 không còn ai",
+        term: [T("count(*) → 0", "err")],
+        n: "Từng giao dịch đều đúng nếu chạy một mình. Chạy lần lượt thì người thứ hai sẽ thấy còn 1 và bị từ chối. Kết quả này không tương ứng với thứ tự lần lượt nào." },
+    ] },
+    { name: "SERIALIZABLE", sub: "hủy và thử lại", steps: [
+      { msgs: [A("đếm người trực"), toA("2"), B("đếm người trực"), toB("2"), A("An: nghỉ"), B("Bình: nghỉ")], db: D("đang trực", "đang trực"),
+        term: [T("database ghi nhớ: A và B đều đã đọc ca 123", "p")],
+        n: "Diễn biến giống hệt trước, vẫn không ai chờ ai. Khác ở chỗ PostgreSQL nhớ mỗi giao dịch đã đọc gì, và thấy bên này sửa đúng thứ bên kia đã đọc." },
+      { msgs: [A("COMMIT", "ok"), B("COMMIT"), toB("ERROR 40001", "bad")], db: D("nghỉ", "đang trực"),
+        v: "B bị hủy, thay đổi của B không được ghi",
+        term: [T("could not serialize access due to read/write dependencies", "err")],
+        n: "Một trong hai phải bị hủy để kết quả còn tương đương với một thứ tự lần lượt. Ở đây người commit sau nhận lỗi, ngay tại lệnh COMMIT." },
+      { msgs: [A("COMMIT", "ok"), B("COMMIT"), toB("ERROR 40001", "bad"), B("chạy lại từ đầu"), toB("còn 1 người trực", "ok"), B("từ chối, COMMIT", "ok")], db: D("nghỉ", "đang trực", "ok"), good: 1,
+        v: "Lần chạy lại thấy sự thật mới và quyết định khác",
+        term: [T("retry: đọc lại → 1 → không cho nghỉ", "ok")],
+        n: "Thử lại nghĩa là chạy lại cả hàm, gồm cả câu đếm và câu if. Nếu chỉ gửi lại lệnh UPDATE thì Bình vẫn nghỉ và ca trống." },
+    ] },
+  ],
+  draw(g, S) {
+    seq(g, S, COLS, { h: 390, dy: 40, w: 200 });
+    const n = S.db.length, w = (860 - (n - 1) * 20) / n;
+    S.db.forEach(([t, sub, state], i) => g.box(20 + i * (w + 20), 390, w, 60, { title: t, sub, state, center: true, key: "db" + i + t }));
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `async function runTx(db, level, work) {
+  const tx = db.begin(level);
+  const result = await work(tx);          // chưa rollback, chưa thử lại
+  await tx.commit();
+  return result;
+}
+
+async function withdraw(db, walletId, amount) {
+  return runTx(db, "rc", async tx => {    // đọc rồi ghi: mất cập nhật
+    const w = await tx.get("wallets", walletId);
+    if (w.balance < amount) return false;
+    await tx.update("wallets", walletId, { balance: w.balance - amount });
+    return true;
+  });
+}
+
+async function goOffCall(db, shiftId, doctor) {
+  return runTx(db, "rc", async tx => {    // đếm rồi sửa dòng của mình: write skew
+    const on = await tx.find("oncall", r => r.shift === shiftId && r.on);
+    const me = on.find(r => r.doctor === doctor);
+    if (!me || on.length < 2) return false;
+    await tx.update("oncall", me.id, { on: false });
+    return true;
+  });
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+async function runTx(db, level, work) {
+  for (let attempt = 1; ; attempt++) {
+    const tx = db.begin(level);                       // giao dịch mới mỗi lần
+    try {
+      const result = await work(tx);
+      await tx.commit();                              // nằm trong try
+      return result;
+    } catch (e) {
+      await tx.rollback();                            // nhả khóa
+      const retry = e.code === "40001" || e.code === "40P01";
+      if (!retry || attempt >= 5) throw e;
+    }
+    await sleep(2 ** attempt);                        // chờ lâu dần
+  }
+}
+
+async function withdraw(db, walletId, amount) {
+  return runTx(db, "rc", async tx => {
+    const changed = await tx.update("wallets", walletId,
+      row => ({ balance: row.balance - amount }),
+      row => row.balance >= amount);                  // kiểm trên bản mới nhất
+    return changed === 1;
+  });
+}
+
+async function goOffCall(db, shiftId, doctor) {
+  return runTx(db, "ser", async tx => {
+    const on = await tx.find("oncall", r => r.shift === shiftId && r.on);
+    const me = on.find(r => r.doctor === doctor);
+    if (!me || on.length < 2) return false;
+    await tx.update("oncall", me.id, { on: false });
+    return true;
+  });
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-6-5", file: "transactions.js", ntests: 15, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    function makeDb(init) {
+      let seq = 0, open = 0;
+      const rows = new Map(), locks = new Map();
+      for (const t in init) for (const r of init[t]) rows.set(t + "/" + r.id, { t, id: r.id, vers: [{ s: 0, data: { ...r } }] });
+      const err = (code, msg) => Object.assign(new Error(msg), { code });
+      const at = (rec, s) => { for (let i = rec.vers.length - 1; i >= 0; i--) if (rec.vers[i].s <= s) return rec.vers[i].data; return null; };
+      const ofTable = t => [...rows.values()].filter(r => r.t === t).sort((a, b) => a.id - b.id);
+
+      function begin(level) {
+        if (!["rc", "rr", "ser"].includes(level)) throw new Error('db.begin cần "rc", "rr" hoặc "ser".');
+        const tx = { snap: null, writes: new Map(), held: new Set(), reads: new Set(), preds: [], waiting: null, done: false, failed: false };
+        open++;
+        const end = () => {
+          if (tx.done) return;
+          tx.done = true; open--;
+          for (const k of tx.held) { const l = locks.get(k); locks.delete(k); l.queue.forEach(wake => wake()); }
+        };
+        const see = (key, rec, s) => tx.writes.get(key) || at(rec, s);
+        async function run(fn) {
+          if (tx.done) throw new Error("Giao dịch đã kết thúc, không dùng lại được.");
+          await sleep(1);
+          if (tx.failed) throw err("25P02", "giao dịch đã lỗi, chỉ còn rollback");
+          if (level !== "rc" && tx.snap === null) tx.snap = seq;       // ảnh chụp lấy trước khi chờ khóa
+          try { return await fn(level === "rc" ? seq : tx.snap); }
+          catch (e) { tx.failed = true; throw e; }
+        }
+        async function lockRow(key) {
+          while (locks.has(key) && locks.get(key).owner !== tx) {
+            for (let o = locks.get(key).owner; o; o = o.waiting && locks.get(o.waiting) ? locks.get(o.waiting).owner : null)
+              if (o === tx) throw err("40P01", "deadlock detected");
+            tx.waiting = key;
+            await new Promise(wake => locks.get(key).queue.push(wake));
+            tx.waiting = null;
+          }
+          if (tx.done) throw new Error("Giao dịch đã kết thúc trong lúc chờ khóa.");
+          if (!locks.has(key)) locks.set(key, { owner: tx, queue: [] });
+          tx.held.add(key);
+          const rec = rows.get(key);
+          if (level !== "rc" && rec.vers[rec.vers.length - 1].s > tx.snap) throw err("40001", "could not serialize access due to concurrent update");
+          return tx.writes.get(key) || rec.vers[rec.vers.length - 1].data;
+        }
+        return {
+          get: (t, id) => run(async s => { const key = t + "/" + id, rec = rows.get(key); tx.reads.add(key); const d = rec && see(key, rec, s); return d ? { ...d } : null; }),
+          find: (t, pred) => run(async s => { tx.preds.push({ t, pred }); return ofTable(t).map(r => see(t + "/" + r.id, r, s)).filter(d => d && pred({ ...d })).map(d => ({ ...d })); }),
+          getForUpdate: (t, id) => run(async s => { const key = t + "/" + id, rec = rows.get(key); tx.reads.add(key); if (!rec || !see(key, rec, s)) return null; return { ...await lockRow(key) }; }),
+          findForUpdate: (t, pred) => run(async s => {
+            tx.preds.push({ t, pred });
+            const out = [];
+            for (const r of ofTable(t)) {
+              const key = t + "/" + r.id, d = see(key, r, s);
+              if (!d || !pred({ ...d })) continue;
+              const cur = await lockRow(key);
+              if (pred({ ...cur })) out.push({ ...cur });
+            }
+            return out;
+          }),
+          update: (t, id, patch, where) => run(async s => {
+            const key = t + "/" + id, rec = rows.get(key);
+            if (where) tx.reads.add(key);
+            const d = rec && see(key, rec, s);
+            if (!d || (where && !where({ ...d }))) return 0;
+            const cur = await lockRow(key);
+            if (where && !where({ ...cur })) return 0;
+            tx.writes.set(key, { ...cur, ...(typeof patch === "function" ? patch({ ...cur }) : patch) });
+            return 1;
+          }),
+          async commit() {
+            if (tx.done) throw new Error("Giao dịch đã kết thúc, không commit lại được.");
+            await sleep(1);
+            if (tx.failed) { end(); return; }                          // như Postgres: COMMIT giao dịch hỏng chỉ là rollback
+            if (level === "ser" && tx.snap !== null) {
+              for (const [key, rec] of rows) for (let i = 1; i < rec.vers.length; i++) {
+                const v = rec.vers[i];
+                if (v.s > tx.snap && (tx.reads.has(key) || tx.preds.some(p => p.t === rec.t && (p.pred({ ...v.data }) || p.pred({ ...rec.vers[i - 1].data }))))) {
+                  end();
+                  throw err("40001", "could not serialize access due to read/write dependencies");
+                }
+              }
+            }
+            seq++;
+            for (const [key, data] of tx.writes) rows.get(key).vers.push({ s: seq, data });
+            end();
+          },
+          async rollback() { end(); },
+        };
+      }
+      return { begin, open: () => open, row: (t, id) => at(rows.get(t + "/" + id), seq), all: t => ofTable(t).map(r => at(r, seq)) };
+    }
+
+    let last = null;
+    function makeEnv(code) {
+      const F = load(code, ["runTx", "withdraw", "goOffCall"], { sleep, Math: Object.assign(Object.create(Math), { random: () => 0.5 }) });   // jitter cố định để chấm ổn định
+      return F;
+    }
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const fault = code => Object.assign(new Error("lỗi " + code), { code });
+    // database giả: commitErr[i] là mã lỗi mà COMMIT của giao dịch thứ i ném ra
+    function fake(commitErr = []) {
+      const txs = [];
+      return { txs, begin(level) {
+        const i = txs.length, t = { level, at: now(), rolled: 0, committed: 0,
+          async commit() { if (commitErr[i]) throw fault(commitErr[i]); t.committed++; },
+          async rollback() { t.rolled++; } };
+        txs.push(t); return t;
+      } };
+    }
+    const caught = async p => { try { await p; } catch (e) { return e; } return null; };
+    const together = async ps => {
+      const r = await Promise.allSettled(ps);
+      const bad = r.find(x => x.status === "rejected");
+      ok(!bad, "Một request bị lỗi: " + (bad && (bad.reason.code || bad.reason.message)));
+      return r.map(x => x.value);
+    };
+    const closed = db => eq(db.open(), 0, "số giao dịch còn mở");
+    const wallets = (...b) => makeDb({ wallets: b.map((balance, i) => ({ id: i + 1, balance, version: 0 })) });
+    const shifts = (...lists) => {
+      let id = 0; const oncall = [];
+      lists.forEach((l, i) => l.forEach(doctor => oncall.push({ id: ++id, shift: i + 1, doctor, on: true })));
+      return makeDb({ shifts: lists.map((_, i) => ({ id: i + 1 })), oncall });
+    };
+    const onDuty = (db, shift) => db.all("oncall").filter(r => r.shift === shift && r.on).length;
+    const yes = list => list.filter(x => x === true).length;
+
+    const TESTS = [
+      { name: "runTx: chạy một lần, commit, trả kết quả", desc: "Không có lỗi: đúng một giao dịch, đúng mức cô lập, đã commit, kết quả của work được trả ra.",
+        async run(F) { const db = fake(); const r = await F.runTx(db, "ser", async () => 42); eq([r, db.txs.length, db.txs[0].level, db.txs[0].committed], [42, 1, "ser", 1], "[kết quả, số giao dịch, mức, số commit]"); } },
+      { name: "runTx: 40001 ngay ở COMMIT", desc: "Hai COMMIT đầu báo 40001, lần thứ ba thành công. Kết quả trả ra là của lần thứ ba.",
+        async run(F) { const db = fake(["40001", "40001"]); let n = 0; const r = await F.runTx(db, "ser", async () => ++n); eq([r, n, db.txs.length], [3, 3, 3], "[kết quả, số lần chạy work, số giao dịch]"); } },
+      { name: "runTx: lỗi giữa chừng thì rollback rồi chạy lại", desc: "work ném 40001 rồi 40P01. Mỗi giao dịch hỏng phải được rollback, lần sau dùng giao dịch mới.",
+        async run(F) { const db = fake(); const seen = []; const r = await F.runTx(db, "rr", async tx => { seen.push(tx); if (seen.length === 1) throw fault("40001"); if (seen.length === 2) throw fault("40P01"); return "xong"; });
+          eq(r, "xong", "kết quả"); eq(new Set(seen).size, 3, "số giao dịch khác nhau"); ok(db.txs[0].rolled >= 1 && db.txs[1].rolled >= 1, "Giao dịch hỏng chưa được rollback."); eq([db.txs[0].committed, db.txs[1].committed, db.txs[2].committed], [0, 0, 1], "số commit từng giao dịch"); } },
+      { name: "runTx: lỗi khác thì không thử lại", desc: "Lỗi nghiệp vụ và lỗi trùng khóa 23505: chạy đúng một lần, rollback, ném lại đúng lỗi đó.",
+        async run(F) { for (const boom of [new Error("tài khoản bị khóa"), fault("23505")]) { const db = fake(); const e = await caught(F.runTx(db, "rc", async () => { throw boom; }));
+          ok(e === boom, "Phải ném lại đúng lỗi gốc của work."); eq([db.txs.length, db.txs[0].rolled >= 1, db.txs[0].committed], [1, true, 0], "[số giao dịch, đã rollback, số commit]"); } } },
+      { name: "runTx: tối đa 5 lần, chờ lâu dần", desc: "Lỗi 40001 mãi: chạy đúng 5 lần rồi ném 40001. Giữa các lần phải có khoảng chờ, lần sau không ngắn hơn lần trước.",
+        async run(F) { const db = fake(); const boom = fault("40001"); const e = await caught(F.runTx(db, "ser", async () => { if (db.txs.length > 20) return; throw boom; }));
+          ok(e && e.code === "40001", "Hết số lần thử phải ném lỗi 40001 ra ngoài."); eq(db.txs.length, 5, "số lần chạy");
+          const gaps = db.txs.slice(1).map((t, i) => t.at - db.txs[i].at); ok(gaps.every((g, i) => g > 0 && (!i || g >= gaps[i - 1])) && gaps[3] > gaps[0], "Khoảng chờ giữa các lần là " + JSON.stringify(gaps) + " ms, phải lớn hơn 0 và dài dần."); } },
+      { name: "runTx: lần chạy lại phải đọc lại", desc: "Bốn giao dịch \"rr\" cùng đọc rồi cộng 1 vào một ví. Cả bốn phải được tính.",
+        async run(F) { const db = wallets(100); await together([1, 2, 3, 4].map(() => F.runTx(db, "rr", async tx => { const w = await tx.get("wallets", 1); await tx.update("wallets", 1, { balance: w.balance + 1 }); })));
+          eq(db.row("wallets", 1).balance, 104, "số dư"); closed(db); } },
+      { name: "runTx: lỗi xong không để lại khóa", desc: "work khóa một dòng rồi ném lỗi nghiệp vụ. Giao dịch sau phải khóa được dòng đó.",
+        async run(F) { const db = wallets(100); await caught(F.runTx(db, "rc", async tx => { await tx.getForUpdate("wallets", 1); throw new Error("dừng"); }));
+          const tx = db.begin("rc"); const w = await tx.getForUpdate("wallets", 1); await tx.commit(); eq(w.balance, 100, "số dư"); closed(db); } },
+      { name: "Rút: hai lần 800.000 từ ví 1.000.000", desc: "Chỉ một request được true, ví còn 200.000.",
+        async run(F) { const db = wallets(1000000); const r = await together([F.withdraw(db, 1, 800000), F.withdraw(db, 1, 800000)]);
+          eq(yes(r), 1, "số lần rút được"); eq(db.row("wallets", 1).balance, 200000, "số dư"); closed(db); } },
+      { name: "Rút: hai lần cùng đủ tiền", desc: "300.000 và 400.000 cùng lúc: cả hai true, ví còn 300.000.",
+        async run(F) { const db = wallets(1000000); const r = await together([F.withdraw(db, 1, 300000), F.withdraw(db, 1, 400000)]);
+          eq(r, [true, true], "kết quả"); eq(db.row("wallets", 1).balance, 300000, "số dư"); closed(db); } },
+      { name: "Rút: vừa hết ví, rồi rút thêm", desc: "Rút đúng bằng số dư được true, rút thêm 1 đồng được false.",
+        async run(F) { const db = wallets(500); eq(await F.withdraw(db, 1, 500), true, "rút vừa hết"); eq(await F.withdraw(db, 1, 1), false, "rút thêm"); eq(db.row("wallets", 1).balance, 0, "số dư"); closed(db); } },
+      { name: "Rút: bốn request, hai ví", desc: "Bốn lần 300.000 từ ví 1 (chỉ ba lần được) cùng một lần rút ở ví 2.",
+        async run(F) { const db = wallets(1000000, 50000); const r = await together([...[1, 2, 3, 4].map(() => F.withdraw(db, 1, 300000)), F.withdraw(db, 2, 50000)]);
+          eq([yes(r.slice(0, 4)), r[4]], [3, true], "[số lần rút được ở ví 1, ví 2]"); eq([db.row("wallets", 1).balance, db.row("wallets", 2).balance], [100000, 0], "số dư hai ví"); closed(db); } },
+      { name: "Trực: hai người cùng xin nghỉ", desc: "Đúng một người được nghỉ, ca còn một người.",
+        async run(F) { const db = shifts(["an", "binh"]); const r = await together([F.goOffCall(db, 1, "an"), F.goOffCall(db, 1, "binh")]);
+          eq(yes(r), 1, "số người được nghỉ"); eq(onDuty(db, 1), 1, "số người còn trực"); closed(db); } },
+      { name: "Trực: ba người cùng xin nghỉ", desc: "Hai người được nghỉ, một người ở lại.",
+        async run(F) { const db = shifts(["an", "binh", "chi"]); const r = await together(["chi", "binh", "an"].map(d => F.goOffCall(db, 1, d)));
+          eq(yes(r), 2, "số người được nghỉ"); eq(onDuty(db, 1), 1, "số người còn trực"); closed(db); } },
+      { name: "Trực: hai ca độc lập", desc: "Hai ca, mỗi ca hai người, xin nghỉ cùng lúc ở hai ca: cả hai được nghỉ. Ca còn một người thì từ chối dù ca khác còn đông.",
+        async run(F) { const db = shifts(["an", "binh"], ["chi", "dung"]); const r = await together([F.goOffCall(db, 1, "an"), F.goOffCall(db, 2, "chi")]);
+          eq(r, [true, true], "kết quả"); eq(await F.goOffCall(db, 1, "binh"), false, "người cuối của ca 1"); eq([onDuty(db, 1), onDuty(db, 2)], [1, 1], "số người trực hai ca"); closed(db); } },
+      { name: "Trực: người không trực thì từ chối", desc: "Xin nghỉ hai lần, hoặc tên không có trong ca: lần sau và người lạ nhận false.",
+        async run(F) { const db = shifts(["an", "binh", "chi"]); eq(await F.goOffCall(db, 1, "an"), true, "lần đầu"); eq(await F.goOffCall(db, 1, "an"), false, "xin nghỉ lại"); eq(await F.goOffCall(db, 1, "em"), false, "người lạ"); eq(onDuty(db, 1), 2, "số người trực"); closed(db); } },
+    ];
+    function metaOf() { const m = last ? JSON.stringify(last).slice(0, 220) : ""; last = null; return m; }
+  },
+});
+</script>
+</body>
+</html>
