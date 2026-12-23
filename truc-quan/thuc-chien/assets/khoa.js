@@ -485,8 +485,8 @@ window.KHOA = [
     "id": "8.5",
     "title": "TTL jitter và XFetch, đi sâu: vì sao phân phối mũ là tối ưu, chọn β theo số đo thật, refresh-ahead, mô phỏng hàng triệu key hết hạn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-5-ttl-jitter-xfetch.html",
+    "lab": true
    },
    {
     "id": "8.6",
