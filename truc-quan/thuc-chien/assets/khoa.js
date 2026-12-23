@@ -597,8 +597,8 @@ window.KHOA = [
     "id": "10.5",
     "title": "Định luật Little và lý thuyết hàng đợi: vì sao dùng CPU 80% là bắt đầu nguy",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-5-little-hang-doi.html",
+    "lab": true
    },
    {
     "id": "10.6",
