@@ -457,15 +457,15 @@ window.KHOA = [
     "id": "8.1",
     "title": "Các mẫu cache: cache-aside, read-through, write-through, write-behind",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-1-cac-mau-cache.html",
+    "lab": true
    },
    {
     "id": "8.2",
     "title": "Vô hiệu hóa cache: \"một trong hai việc khó nhất của khoa học máy tính\"",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-2-vo-hieu-hoa-cache.html",
+    "lab": true
    },
    {
     "id": "8.3",
@@ -478,8 +478,8 @@ window.KHOA = [
     "id": "8.4",
     "title": "Hot key: một key chiếm 50% lưu lượng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-4-hot-key.html",
+    "lab": true
    },
    {
     "id": "8.5",
