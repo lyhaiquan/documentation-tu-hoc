@@ -583,8 +583,8 @@ window.KHOA = [
     "id": "10.3",
     "title": "Tail latency khuếch đại: gọi 10 dịch vụ thì p99 thành p90",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-3-tail-latency.html",
+    "lab": true
    },
    {
     "id": "10.4",
@@ -604,15 +604,15 @@ window.KHOA = [
     "id": "10.6",
     "title": "Phương pháp USE và RED: tìm nút cổ chai có hệ thống",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-6-use-red.html",
+    "lab": true
    },
    {
     "id": "10.7",
     "title": "Benchmark sai cách: warm-up, cache nóng, máy ồn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-7-benchmark-sai-cach.html",
+    "lab": true
    },
    {
     "id": "10.8",
