@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11.1 Timeout · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="11.1">
+<main>
+<div class="crumb">Phần 11 · Độ tin cậy khi chạy thật · Bài 1</div>
+<h1>Timeout: mọi lệnh gọi mạng đều cần timeout, đặt bao nhiêu</h1>
+<p class="lede"><code>payment-api</code> ngừng trả lời. Một giây rưỡi sau, trang danh sách đơn của bạn cũng chết theo, dù nó không hề gọi thanh toán. Một dòng timeout chặn được chuyện đó, nhưng con số trong dòng ấy phải tính ra, không chọn cho tròn.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Dịch vụ <code>checkout</code> có một pool <b>80 connection</b> tới database (số trong bài là số minh họa). Nó phục vụ hai loại request:</p>
+<ul>
+<li><code>POST /checkout</code>, <b>50 request/giây</b>: mở transaction (giữ 1 connection), ghi đơn mất 20 ms, rồi gọi <code>payment-api</code> <b>trong khi vẫn giữ connection đó</b>.</li>
+<li><code>GET /orders</code>, <b>150 request/giây</b>: chỉ đọc database, mất 20 ms. Không liên quan gì tới thanh toán.</li>
+</ul>
+<p>Code gọi thanh toán trông bình thường:</p>
+<pre>resp, <span class="kw">err</span> := http.<span class="f">Post</span>(paymentURL, <span class="s">"application/json"</span>, body)   <span class="c">// không có timeout nào cho việc chờ trả lời</span></pre>
+<p>Một ngày <code>payment-api</code> treo: vẫn nhận kết nối, không trả lời. Sau 60 giây, đây là thứ bạn nhìn thấy:</p>
+<pre>db.Stats()   MaxOpenConnections=80  InUse=<b>80</b>  Idle=0  WaitCount=<b>11700</b>
+goroutine profile (rút gọn):
+  11700 @ database/sql.(*DB).conn                  ← đang chờ xin connection
+     80 @ net/http.(*persistConn).roundTrip        ← đang chờ payment-api, tay giữ connection
+log lỗi      (trống)
+GET /orders  không request nào xong kể từ giây thứ 2</pre>
+<ul>
+<li><code>InUse=80, Idle=0</code>: hết sạch connection. 80 cái đó nằm trong tay các request đang chờ thanh toán.</li>
+<li><code>11700</code>: trong 60 giây có 200 × 60 = 12.000 request tới. Khoảng 220 cái <code>GET /orders</code> kịp xong lúc pool còn chỗ, 80 cái giữ connection, còn lại xếp hàng.</li>
+<li>Log trống: không có gì lỗi cả. Mọi người chỉ đang <b>chờ</b>.</li>
+</ul>
+<p>Vì sao mất chưa tới 2 giây? Lúc bình thường <code>GET /orders</code> chiếm 150 × 0,02 = 3 connection, còn lại 77. Mỗi giây có 50 request checkout lấy connection và không trả. 77 ÷ 50 ≈ <b>1,5 giây</b>.</p>
+<p>Thêm timeout <b>1 giây</b> cho lời gọi thanh toán, phía sau vẫn treo y như cũ:</p>
+<pre>db.Stats()   MaxOpenConnections=80  InUse=<b>54</b>  Idle=26  WaitCount=0
+log          checkout: payment timeout sau 1.000 ms, đơn để "chờ xác nhận"   (50 dòng/giây)
+GET /orders  200 OK, p99 25 ms</pre>
+<p>Mỗi request checkout giờ giữ connection tối đa 1,02 giây, nên nhiều nhất 50 × 1,02 = 51 cái cùng lúc, cộng 3 của <code>GET /orders</code> là 54. Checkout vẫn hỏng, vì thanh toán đang hỏng. Nhưng phần còn lại của dịch vụ sống.</p>
+<div id="demo"></div>
+<div class="callout">Ví dụ này giới hạn bởi pool 80 connection. Dịch vụ của bạn có thể cạn thứ khác trước: luồng (Tomcat, Gunicorn), số connection tối đa tới một host, file descriptor. Go không giới hạn goroutine, nên nếu không có pool thì thứ phình ra là RAM và fd. Cơ chế giống nhau: <b>việc vào liên tục mà không ra</b> (bài 10.5). Giữ transaction trong lúc gọi mạng cũng là một lỗi riêng (bài 6.7).</div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: đặt 30 giây cho chắc</h2>
+<p>Phản xạ đầu tiên là <code>client := &amp;http.Client{Timeout: 30 * time.Second}</code>. Có còn hơn không, vì request treo cuối cùng cũng được thả. Nhưng tính lại: với timeout 30 giây, checkout muốn giữ tới 50 × 30 = <b>1.500 connection</b>. Pool có 80. Nó vẫn đầy sau 1,5 giây và cả dịch vụ vẫn đứng.</p>
+<p>Nhiều thư viện còn tệ hơn: <code>http.Client</code> của Go với <code>Timeout</code> bằng 0 là chờ vô hạn, <code>requests</code> của Python không có timeout mặc định. TCP cũng không cứu bạn. Khi request đã gửi xong và được ACK, kernel không có lý do gì để bỏ cuộc: bên kia vẫn sống, chỉ là ứng dụng không trả lời. Keepalive chỉ phát hiện máy bên kia <b>biến mất</b>, không phát hiện ứng dụng treo.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: tính con số từ số đo</h2>
+<h3>a. Sàn: phân phối độ trễ của bên được gọi</h3>
+<p>Timeout là một lưỡi dao cắt ngang phân phối độ trễ. Mọi lời gọi <b>chậm hơn</b> mốc cắt bị bỏ, kể cả những lời gọi lẽ ra thành công. Vậy câu hỏi đầu tiên không phải “bao nhiêu giây” mà là “chịu cắt nhầm bao nhiêu phần trăm”. Đo ở <b>phía gọi</b>, lúc hệ thống bình thường, trên nhiều ngày (bài 10.2):</p>
+<table>
+<tr><th>Timeout</th><th>Cắt nhầm</th><th>Cắt nhầm mỗi giờ</th><th>Connection giữ khi treo</th></tr>
+<tr><td>400 ms (p99)</td><td>1%</td><td>1.800</td><td>21</td></tr>
+<tr><td>800 ms (p99,9)</td><td>0,1%</td><td>180</td><td>41</td></tr>
+<tr><td><b>1 s</b></td><td><b>0,06%</b></td><td><b>108</b></td><td><b>51</b></td></tr>
+<tr><td>2,5 s (p99,99)</td><td>0,01%</td><td>18</td><td>126, tràn pool</td></tr>
+<tr><td>30 s</td><td>≈ 0</td><td>≈ 0</td><td>1.501, tràn pool</td></tr>
+</table>
+<p>Cột ba: 50 lời gọi/giây là 180.000 lời gọi/giờ. Cột bốn: 50 × (timeout + 0,02 giây). Mỗi lần cắt nhầm ở thanh toán là một đơn không biết kết quả (mục d), nên 1.800 đơn mỗi giờ là quá nhiều.</p>
+<h3>b. Trần: tài nguyên và ngân sách người gọi</h3>
+<ul>
+<li><b>Trần tài nguyên:</b> tốc độ gọi × timeout &lt; số chỗ trống. Ở đây 77 ÷ 50 ≈ 1,5 giây.</li>
+<li><b>Trần ngân sách:</b> timeout phải ngắn hơn thời gian người gọi bạn còn chịu chờ.</li>
+</ul>
+<p>Chọn một số <b>trên sàn, dưới trần</b>: 1 giây. Nếu sàn cao hơn trần thì không có con số nào đúng. Lúc đó phải đổi thiết kế: nhả connection trước khi gọi, cho thanh toán một hạn mức riêng (bulkhead, bài 11.4), hoặc chuyển sang bất đồng bộ.</p>
+<div class="callout">Không có công thức “p99 × 2” đúng cho mọi nơi. Bảng trên phụ thuộc vào: phân phối đo được, 50 lời gọi/giây, 77 chỗ trống. Đổi một trong ba là đổi đáp số. Muốn đọc p99,9 cho đáng tin cần hàng chục nghìn mẫu trở lên. Và nếu hệ thống đang có sẵn timeout, mẫu chậm hơn mốc đó đã bị cắt mất, phần đuôi trông đẹp hơn thật.</div>
+<h3>c. Ngân sách qua nhiều tầng</h3>
+<p><code>gateway</code> cho <code>checkout</code> 2,5 giây. Tầng trong phải ngắn hơn tầng ngoài, nếu không tầng ngoài bỏ đi còn tầng trong vẫn làm. Thử lại cũng nằm trong ngân sách đó: 20 ms database + 1 s + 100 ms chờ + 1 s = <b>2,12 giây</b>, vừa dưới 2,5.</p>
+<p>Nhưng nhìn lại trần tài nguyên: thử lại trong lúc vẫn giữ connection thì một request giữ 2,12 giây, cần 50 × 2,12 = 106 connection. Pool lại tràn. Công thức phải dùng <b>tổng thời gian giữ</b>, không phải timeout một lần. Ở ví dụ này: hoặc không thử lại trong request, hoặc nhả connection trước khi gọi. Cách truyền deadline xuống các tầng đã nói ở bài 5.8, cách thử lại không gây bão ở bài 11.2, ngừng gọi hẳn khi bên kia chết ở bài 11.3.</p>
+<h3>d. Hết giờ không có nghĩa là chưa làm</h3>
+<p>Timeout chỉ nói “tôi ngừng chờ”. <code>payment-api</code> có thể chưa nhận, đang trừ tiền, hoặc đã trừ xong mà câu trả lời chưa về kịp. Đừng ghi đơn là <code>thất bại</code>. Trạng thái đúng là <b>chưa rõ</b>:</p>
+<ol>
+<li>Gửi mỗi lần trừ tiền kèm một idempotency key sinh từ đơn hàng (bài 5.5).</li>
+<li>Hết giờ thì lưu đơn <code>chờ xác nhận</code>, trả lời người dùng như vậy.</li>
+<li>Một job hỏi lại <code>payment-api</code> theo key đó. Chỉ gửi lại lệnh trừ tiền khi bên kia cam kết key trùng thì không trừ lần hai.</li>
+</ol>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Năm loại timeout, mỗi loại hở một chỗ</h3>
+<table>
+<tr><th>Loại</th><th>Đếm khoảng nào</th><th>Không bắt được</th></tr>
+<tr><td>Connect</td><td>Bắt tay TCP (bài 4.1)</td><td>Mọi thứ sau khi đã nối được</td></tr>
+<tr><td>TLS handshake</td><td>Bắt tay TLS (bài 4.5)</td><td>Server bắt tay xong rồi im</td></tr>
+<tr><td>Chờ byte đầu</td><td>Gửi xong request tới khi có header</td><td>Header về nhanh, thân treo</td></tr>
+<tr><td>Idle (đọc)</td><td>Khoảng lặng giữa hai lần đọc</td><td>Server nhỏ giọt từng byte</td></tr>
+<tr><td>Tổng</td><td>Từ lúc bắt đầu tới byte cuối</td><td>Bản thân nó đủ chặn, nhưng phát hiện chậm</td></tr>
+</table>
+<p>“Read timeout” của nhiều thư viện (<code>requests</code>, socket <code>SO_RCVTIMEO</code>, <code>proxy_read_timeout</code> của Nginx) là loại <b>idle</b>: mỗi lần có dữ liệu là đồng hồ quay về 0. Server gửi 1 byte mỗi giây sẽ qua được read timeout 2 giây mãi mãi. Chỉ timeout tổng mới cắt được.</p>
+<p>Ngược lại, chỉ có timeout tổng thì máy bên kia tắt nguồn cũng phải chờ trọn 1 giây mới biết, dù connect trong cùng data center bình thường mất vài ms. Vì vậy dùng cả hai: connect ngắn để hỏng sớm (lúc này chắc chắn request chưa đi), tổng để chặn trên.</p>
+<div class="callout">Gói SYN bị mất được Linux gửi lại sau khoảng 1 giây. Connect timeout 300 ms nghĩa là không chờ lần gửi lại đó: hỏng nhanh, đổi lấy việc một gói mất là một lời gọi hỏng. Muốn chịu được mất một gói thì đặt trên 1 giây. Đường truyền xa và mạng di động cần rộng tay hơn.</div>
+<h3>Trong Go, cái nào đếm gì</h3>
+<table class=api>
+<tr><th>Cấu hình</th><th>Đếm</th></tr>
+<tr><td><code>net.Dialer.Timeout</code></td><td>Connect</td></tr>
+<tr><td><code>TLSHandshakeTimeout</code></td><td>Bắt tay TLS</td></tr>
+<tr><td><code>ResponseHeaderTimeout</code></td><td>Từ lúc gửi xong request tới khi có header, <b>không</b> gồm thân</td></tr>
+<tr><td><code>http.Client.Timeout</code></td><td>Tổng, gồm cả chuyển hướng và đọc thân</td></tr>
+<tr><td><code>context.WithTimeout</code></td><td>Tổng cho một lời gọi, kế thừa deadline của tầng trên</td></tr>
+<tr><td><code>IdleConnTimeout</code></td><td>Không liên quan tới request: đóng connection rảnh trong pool (bài 4.3)</td></tr>
+</table>
+<p>Go không có sẵn idle timeout khi đọc thân ở phía client. Muốn có thì tự đặt một timer, đặt lại sau mỗi lần đọc (mục ⑥).</p>
+<h3>Hủy việc phía sau</h3>
+<p>Hết giờ mà chỉ thôi đợi thì connection, goroutine và việc ở bên kia vẫn còn đó. Phải <b>hủy</b>: trong Go, context hết hạn làm transport đóng connection (HTTP/1.1) hoặc hủy stream (HTTP/2). Bên nhận chỉ dừng nếu code của nó nghe <code>r.Context()</code>. Khi người dùng của bạn bỏ đi, truyền <code>r.Context()</code> xuống để hủy lan tiếp. Hủy không hoàn tác được gì: tiền đã trừ vẫn là đã trừ, nên việc <b>ghi lại</b> kết quả phải dùng context không bị hủy theo (bài 5.8).</p>
+
+<h2><span class="no">⑤</span>Lab: chọn con số và thi hành nó</h2>
+<p><b>Phần 1:</b> <code>pickTimeout(samples, maxCut, rate, freeSlots, budgetMs)</code> trả về <code>{ floor, ceiling, timeout }</code>.</p>
+<ul>
+<li><code>floor</code>: mẫu nhỏ nhất sao cho tỉ lệ mẫu <b>lớn hơn</b> nó không vượt <code>maxCut</code>. <code>samples</code> là ms, chưa sắp, không được sửa. Rỗng thì <code>null</code>.</li>
+<li><code>ceiling</code>: số nhỏ hơn giữa <code>budgetMs</code> và thời gian để <code>rate</code> lời gọi/giây chiếm hết <code>freeSlots</code>.</li>
+<li><code>timeout</code>: bằng <code>floor</code> nếu <code>floor</code> không vượt <code>ceiling</code>, ngược lại <code>null</code>.</li>
+</ul>
+<p><b>Phần 2:</b> <code>callWithTimeouts(clock, open, opt)</code> trả về Promise ra thân response.</p>
+<table class=api>
+<tr><th>Thứ được đưa vào</th><th>Ý nghĩa</th></tr>
+<tr><td><code>clock</code></td><td><code>now()</code>, <code>setTimeout(fn, ms)</code>, <code>clearTimeout(id)</code>. Chỉ dùng đồng hồ này</td></tr>
+<tr><td><code>open(h)</code></td><td>Bắt đầu request, trả về <code>{ abort() }</code>. Sau đó gọi <code>h.onConnect()</code>, <code>h.onHeaders()</code>, <code>h.onData(chuỗi)</code>, <code>h.onEnd()</code>, <code>h.onError(err)</code></td></tr>
+<tr><td><code>opt.connect</code></td><td>Trần từ lúc bắt đầu tới <code>onConnect</code></td></tr>
+<tr><td><code>opt.firstByte</code></td><td>Trần từ <code>onConnect</code> tới <code>onHeaders</code></td></tr>
+<tr><td><code>opt.idle</code></td><td>Khoảng lặng tối đa sau header, giữa các khúc dữ liệu</td></tr>
+<tr><td><code>opt.total</code></td><td>Trần cho cả lời gọi</td></tr>
+<tr><td><code>opt.deadline</code></td><td>Mốc giờ của người gọi (so với <code>clock.now()</code>)</td></tr>
+<tr><td><code>opt.signal</code></td><td>Người gọi bỏ đi: <code>aborted</code>, <code>addEventListener("abort", fn)</code>, <code>removeEventListener</code></td></tr>
+</table>
+<p>Trần nào không khai báo thì không áp dụng. <b>Quy tắc:</b></p>
+<ol>
+<li>Hết giờ: reject lỗi có <code>code: "TIMEOUT"</code>, <code>phase</code> là <code>connect</code>, <code>first_byte</code>, <code>idle</code>, <code>total</code> hoặc <code>deadline</code> (mốc nào chặt hơn giữa <code>total</code> và <code>deadline</code>), rồi gọi <code>abort()</code>.</li>
+<li><code>signal</code> bỏ: <code>code: "CANCELLED"</code>, gọi <code>abort()</code>. Đã bỏ hoặc đã quá deadline từ trước thì reject ngay, <b>không gọi</b> <code>open</code>.</li>
+<li>Mọi lỗi (kể cả lỗi từ <code>onError</code>, giữ nguyên object) có <code>sent</code>: <code>true</code> nếu <code>onConnect</code> đã chạy. Đó là lúc kết quả bên kia là “chưa rõ”.</li>
+<li>Xong theo cách nào cũng phải hủy hết timer và gỡ listener. Callback tới muộn thì lờ đi.</li>
+</ol>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: cần mấy timer?</summary>
+<p>Hai. Một timer “giai đoạn”, cứ sang giai đoạn mới thì hủy rồi đặt lại (connect → first_byte → idle → idle…). Một timer “tổng” đặt đúng một lần, không bao giờ đặt lại.</p></details>
+<details class="hint"><summary>Gợi ý: một lối ra duy nhất</summary>
+<p>Viết <code>finish(err, value)</code> làm mọi việc dọn dẹp và đặt cờ <code>done</code>. Mọi đường (xong, lỗi, hết giờ, bị bỏ) đều đi qua nó. Callback nào cũng kiểm <code>done</code> trước.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 15 phút)</h3>
+<div class="lab">
+<p>Cần Python 3 và curl, chạy trong shell kiểu bash. Lưu <code>slow.py</code> ở mục ⑥.</p>
+<ol>
+<li>Chạy server chậm và chờ nó mở cổng: <code>python3 slow.py &amp; sleep 1</code></li>
+<li>Bên kia im: <code>curl -s --max-time 5 http://127.0.0.1:8081/hang; echo "mã thoát $?"</code> ra 28 sau 5 giây.</li>
+<li>Read timeout 2 giây với server nhỏ giọt: <code>python3 -c "import urllib.request as u, time; t=time.time(); print(u.urlopen('http://127.0.0.1:8081/drip', timeout=2).read(), round(time.time()-t))"</code>. Nó chờ khoảng 20 giây và <b>không</b> báo lỗi.</li>
+<li>Timeout tổng: <code>curl -s --max-time 5 http://127.0.0.1:8081/drip; echo " mã thoát $?"</code> cắt ở giây thứ 5.</li>
+<li>Ngưỡng tốc độ tối thiểu: <code>curl -s --speed-limit 10 --speed-time 3 http://127.0.0.1:8081/drip; echo " mã thoát $?"</code> cắt vì chậm hơn 10 byte/giây quá lâu.</li>
+<li>Dọn: <code>kill %1</code></li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">payment.go · connect, TLS, tổng, idle; hủy được, phân biệt "chưa gửi" với "chưa rõ"</div>
+<pre><span class="kw">var</span> ErrNotSent = errors.<span class="f">New</span>(<span class="s">"chưa gửi được: an toàn để thử lại"</span>)
+<span class="kw">var</span> ErrUnknown = errors.<span class="f">New</span>(<span class="s">"không rõ kết quả: phải đối soát theo key"</span>)
+
+<span class="kw">var</span> payHTTP = &amp;http.Client{Transport: &amp;http.Transport{
+    DialContext:           (&amp;net.Dialer{Timeout: <span class="s">300</span> * time.Millisecond}).DialContext,
+    TLSHandshakeTimeout:   <span class="s">500</span> * time.Millisecond,
+    <span class="c">// không đặt ResponseHeaderTimeout: tổng 1 s ở dưới đã cắt. Chỉ cần khi thân dài và trần tổng rộng</span>
+    MaxIdleConnsPerHost:   <span class="s">100</span>,                    <span class="c">// mặc định 2: phải bắt tay lại liên tục</span>
+}}
+
+<span class="kw">func</span> <span class="f">charge</span>(parent context.Context, url, key <span class="kw">string</span>, body []<span class="kw">byte</span>) ([]<span class="kw">byte</span>, <span class="kw">error</span>) {
+    ctx, cancel := context.<span class="f">WithTimeout</span>(parent, time.Second)        <span class="c">// tổng; không vượt deadline của parent</span>
+    <span class="kw">defer</span> <span class="f">cancel</span>()                                                 <span class="c">// luôn dọn timer</span>
+    req, <span class="kw">err</span> := http.<span class="f">NewRequestWithContext</span>(ctx, <span class="s">"POST"</span>, url, bytes.<span class="f">NewReader</span>(body))
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+        <span class="kw">return</span> <span class="kw">nil</span>, fmt.<span class="f">Errorf</span>(<span class="s">"%w: %w"</span>, ErrNotSent, <span class="kw">err</span>)
+    }
+    req.Header.<span class="f">Set</span>(<span class="s">"Idempotency-Key"</span>, key)
+
+    resp, <span class="kw">err</span> := payHTTP.<span class="f">Do</span>(req)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+        <span class="kw">var</span> op *net.OpError
+        <span class="kw">if</span> errors.<span class="f">As</span>(<span class="kw">err</span>, &amp;op) &amp;&amp; op.Op == <span class="s">"dial"</span> {
+            <span class="kw">return</span> <span class="kw">nil</span>, fmt.<span class="f">Errorf</span>(<span class="s">"%w: %w"</span>, ErrNotSent, <span class="kw">err</span>)
+        }
+        <span class="kw">return</span> <span class="kw">nil</span>, fmt.<span class="f">Errorf</span>(<span class="s">"%w: %w"</span>, ErrUnknown, <span class="kw">err</span>)
+    }
+    <span class="kw">defer</span> resp.Body.<span class="f">Close</span>()
+
+    idle := time.<span class="f">AfterFunc</span>(<span class="s">500</span>*time.Millisecond, cancel)           <span class="c">// thân đứng im 500 ms thì hủy</span>
+    <span class="kw">defer</span> idle.<span class="f">Stop</span>()
+    out, <span class="kw">err</span> := io.<span class="f">ReadAll</span>(&amp;idleReader{resp.Body, idle, <span class="s">500</span> * time.Millisecond})
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> || resp.StatusCode &gt;= <span class="s">500</span> {
+        <span class="kw">return</span> <span class="kw">nil</span>, fmt.<span class="f">Errorf</span>(<span class="s">"%w: status %d, %v"</span>, ErrUnknown, resp.StatusCode, <span class="kw">err</span>)
+    }
+    <span class="kw">if</span> resp.StatusCode &gt;= <span class="s">300</span> {
+        <span class="kw">return</span> <span class="kw">nil</span>, fmt.<span class="f">Errorf</span>(<span class="s">"payment từ chối: status %d"</span>, resp.StatusCode)
+    }
+    <span class="kw">return</span> out, <span class="kw">nil</span>
+}
+
+<span class="kw">type</span> idleReader <span class="kw">struct</span> {
+    r io.Reader
+    t *time.Timer
+    d time.Duration
+}
+
+<span class="kw">func</span> (i *idleReader) <span class="f">Read</span>(p []<span class="kw">byte</span>) (<span class="kw">int</span>, <span class="kw">error</span>) {
+    n, <span class="kw">err</span> := i.r.<span class="f">Read</span>(p)
+    <span class="kw">if</span> n &gt; <span class="s">0</span> {
+        i.t.<span class="f">Reset</span>(i.d)
+    }
+    <span class="kw">return</span> n, <span class="kw">err</span>
+}</pre>
+<div class="file">slow.py · server để thử: /hang im lặng, /drip nhỏ giọt 1 byte mỗi giây</div>
+<pre><span class="kw">from</span> http.server <span class="kw">import</span> BaseHTTPRequestHandler, ThreadingHTTPServer
+<span class="kw">import</span> time
+
+<span class="kw">class</span> <span class="f">H</span>(BaseHTTPRequestHandler):
+    <span class="kw">def</span> <span class="f">do_GET</span>(self):
+        <span class="kw">if</span> self.path == <span class="s">"/hang"</span>:
+            time.<span class="f">sleep</span>(<span class="s">60</span>)
+            <span class="kw">return</span>
+        self.<span class="f">send_response</span>(<span class="s">200</span>)
+        self.<span class="f">send_header</span>(<span class="s">"Content-Length"</span>, <span class="s">"20"</span>)
+        self.<span class="f">end_headers</span>()
+        <span class="kw">try</span>:
+            <span class="kw">for</span> _ <span class="kw">in</span> <span class="f">range</span>(<span class="s">20</span>):
+                self.wfile.<span class="f">write</span>(b<span class="s">"."</span>)
+                self.wfile.<span class="f">flush</span>()
+                time.<span class="f">sleep</span>(<span class="s">1</span>)
+        <span class="kw">except</span> OSError:
+            <span class="f">print</span>(<span class="s">"client đã bỏ đi"</span>)          <span class="c"># server chỉ biết khi nó thử ghi</span>
+
+<span class="f">ThreadingHTTPServer</span>((<span class="s">"127.0.0.1"</span>, <span class="s">8081</span>), H).<span class="f">serve_forever</span>()</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="303" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Timeouts and Unbounded Delays</a><span class="why">Vì sao không biết được bên kia chết hay chậm, và vì sao không có con số timeout đúng sẵn.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="530" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">The Linux Programming Interface · 23.3 Timeouts on Blocking Operations</a><span class="why">Đặt timeout cho một lời gọi đang chặn ở mức hệ điều hành.</span></li>
+<li><a class="book" data-file="UNIX Network Programming Vol 1 3rd Ed (Stevens, Fenner, Rudoff).pdf" data-page="460">UNIX Network Programming · 14.2 Socket Timeouts</a><span class="why">Các cách đặt timeout trên socket, trong đó có SO_RCVTIMEO.</span></li>
+<li><a class="book" data-file="Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.pdf" data-page="360" data-vi="Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.vi.mono.pdf">TCP/IP Illustrated · Timeout of Connection Establishment</a><span class="why">TCP làm gì khi SYN không được trả lời.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const big = (g, x, y, w, title, sub, state, key) => g.box(x, y, w, 60, { title, sub, state, center: true, key: key + title + sub });
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Timeout: cạn connection, chọn con số, các loại timeout, và kết quả chưa rõ",
+  legend: [["hl", "đang chạy"], ["ok", "bình thường"], ["warn", "đang giữ chỗ hoặc bị cắt"], ["fail", "hỏng"]],
+  term: true,
+  modes: [
+    { name: "Phụ thuộc treo", sub: "pool 80 connection", steps: [
+      { t: "bình thường", co: 1, or: 1, use: "8 / 80", w: "0", ord: "20 ms", good: 1,
+        n: "Mỗi ô là 5 connection. Checkout giữ connection khoảng 100 ms, GET /orders 20 ms, nên lúc nào cũng chỉ khoảng 8 cái đang dùng. Không ai phải chờ.",
+        term: [T("payment-api: trả lời bình thường", "p")] },
+      { t: "treo 0,5 giây", hung: 1, co: 5, or: 1, use: "28 / 80", w: "0", ord: "20 ms", good: 1,
+        n: "Payment ngừng trả lời. Mỗi giây thêm 50 connection bị giữ mà không cái nào được trả. Chưa ai thấy gì vì pool còn chỗ.",
+        term: [T("+0,5 s: InUse=28", "warn")] },
+      { t: "treo 1,5 giây", hung: 1, co: 15, or: 1, use: "80 / 80", w: "bắt đầu xếp hàng", ord: "phải chờ",
+        n: "Pool đầy. GET /orders không gọi payment, nhưng nó cần đúng loại connection mà checkout đang ôm. Lỗi của một phụ thuộc lan sang cả dịch vụ.",
+        term: [T("+1,5 s: InUse=80 Idle=0", "err")] },
+      { t: "treo 60 giây", hung: 1, co: 16, or: 0, use: "80 / 80", w: "11.700", ord: "không xong",
+        n: "Không có timeout thì không có gì đẩy 80 request kia ra. Hàng chờ cứ dài thêm 200 request mỗi giây cho tới khi hết RAM hoặc hết file descriptor.",
+        term: [T("+60 s: WaitCount=11700, log trống", "err")] },
+      { t: "timeout 30 giây", hung: 1, co: 16, or: 0, use: "80 / 80", w: "vẫn xếp hàng", ord: "không xong",
+        n: "30 giây nghe an toàn nhưng cần 50 × 30 = 1.500 chỗ. Pool vẫn đầy sau 1,5 giây. Cứ 30 giây mới có một đợt thả ra, rồi đợt mới chiếm ngay.",
+        term: [T("Timeout: 30s → cần 1500 connection", "err")] },
+      { t: "timeout 1 giây", hung: 1, co: 10, or: 1, use: "54 / 80", w: "0", ord: "20 ms", good: 1,
+        n: "Request nào giữ quá 1 giây thì bị cắt và trả connection. Số bị giữ ổn định quanh 51, còn chỗ cho GET /orders. Checkout vẫn lỗi, phần còn lại sống.",
+        term: [T("Timeout: 1s → InUse=54 WaitCount=0", "ok")] },
+    ] },
+    { name: "Đặt bao nhiêu", sub: "cắt ở đâu", steps: [
+      { k: 2, to: "400 ms", cut: "1%", hr: "1.800 đơn", slot: "21 / 77", st: "warn",
+        n: "Cắt ở p99 thì giải phóng chỗ rất nhanh, nhưng 1 trong 100 lời gọi lẽ ra thành công bị bỏ. Với thanh toán, mỗi lần như vậy là một đơn phải đối soát.",
+        term: [T("timeout = p99 = 400 ms", "warn")] },
+      { k: 5, to: "2,5 s", cut: "0,01%", hr: "18 đơn", slot: "126 / 77", st: "bad",
+        n: "Nới ra p99,99 thì gần như không cắt nhầm. Nhưng khi payment treo, 126 request cùng đòi 77 chỗ trống. Trần tài nguyên bị vượt.",
+        term: [T("timeout = 2,5 s → tràn pool", "err")] },
+      { k: 6, to: "30 s", cut: "≈ 0", hr: "≈ 0 đơn", slot: "1.501 / 77", st: "bad",
+        n: "Số tròn hay gặp. Nó không cắt nhầm ai vì nó gần như không cắt ai cả, kể cả khi bên kia đã chết.",
+        term: [T("timeout = 30 s → như không có", "err")] },
+      { k: 3, to: "800 ms", cut: "0,1%", hr: "180 đơn", slot: "41 / 77", st: "ok",
+        n: "p99,9 nằm dưới trần 1,5 giây. Nếu chịu được 180 đơn phải đối soát mỗi giờ thì đây là một lựa chọn hợp lý.",
+        term: [T("timeout = p99,9 = 800 ms", "ok")] },
+      { k: 4, to: "1 s", cut: "0,06%", hr: "108 đơn", slot: "51 / 77", st: "ok",
+        n: "Thêm khoảng dư trên p99,9 để chịu được ngày chậm hơn thường lệ, mà vẫn còn 26 chỗ trống. Sàn là tỉ lệ cắt nhầm, trần là tài nguyên và ngân sách.",
+        term: [T("chọn 1 s: trên sàn, dưới trần", "ok")] },
+    ] },
+    { name: "Nhỏ giọt", sub: "idle và tổng", steps: [
+      { s: 0, ph: 0, v: "Chưa nối được: chỉ connect timeout và tổng đang đếm",
+        n: "Lời gọi đi qua các chặng. Mỗi chặng có thể treo riêng, và mỗi loại timeout chỉ canh khoảng của nó.",
+        term: [T("connect...", "p")] },
+      { s: 0, ph: 2, v: "Đã gửi request, chờ header",
+        n: "Nối xong và gửi xong. Từ đây bên kia có thể đã bắt đầu làm việc. Nếu nó im luôn, timeout chờ byte đầu hoặc timeout tổng sẽ cắt.",
+        term: [T("> GET /drip", "p")] },
+      { s: 1, ph: 3, v: "Header về ngay, byte đầu tiên của thân cũng vậy", good: 1,
+        n: "Server trả header lập tức nên timeout chờ byte đầu đã qua. Nó báo thân dài 20 byte, rồi gửi mỗi giây một byte.",
+        term: [T("< 200 OK · Content-Length: 20", "ok")] },
+      { s: 4, ph: 3, v: "Read timeout 2 s: đặt lại sau mỗi byte, không bao giờ kêu", good: 1,
+        n: "Khoảng lặng giữa hai byte chỉ 1 giây, dưới ngưỡng 2 giây. Đồng hồ idle quay về 0 liên tục. Nhìn từ nó thì mọi thứ đều ổn.",
+        term: [T("4 byte sau 4 giây", "warn")] },
+      { s: 5, ph: 3, cut: 1, v: "Timeout tổng 5 s cắt: đồng hồ này không đặt lại",
+        n: "Chỉ đồng hồ đếm từ đầu mới bắt được kiểu chậm này. Cắt xong phải đóng connection, nếu không nó vẫn nằm đó nhận từng byte.",
+        term: [T("tổng 5 s → hủy", "err")] },
+      { s: 20, ph: 3, noTotal: 1, v: "Chỉ có read timeout: chờ đủ 20 giây, không báo lỗi",
+        n: "Không có timeout tổng thì lời gọi kéo dài đúng bằng ý muốn của bên kia. Đổi Content-Length thành một số lớn là nó treo cả ngày.",
+        term: [T("urllib timeout=2 → xong sau 20 giây", "err")] },
+    ] },
+    { name: "Đã trừ tiền?", sub: "hết giờ ≠ chưa làm", steps: [
+      { r: 2, n: "Checkout gửi lệnh trừ tiền kèm một key sinh từ mã đơn. Payment nhận và gọi sang ngân hàng.",
+        term: [T("POST /charge · Idempotency-Key: order-881", "p")] },
+      { r: 3, v: "Checkout hết giờ. Đơn đã trừ tiền chưa? Không biết",
+        n: "Đồng hồ 1 giây kêu. Checkout đóng connection và trả lại connection database. Ngân hàng vẫn đang xử lý: đóng connection không kéo lệnh đã gửi đi về được.",
+        term: [T("timeout 1000 ms → đơn 881: chờ xác nhận", "warn")] },
+      { r: 5, v: "Tiền đã trừ, câu trả lời không còn ai nghe",
+        n: "Ngân hàng xong ở mốc 1,8 giây. Nếu checkout đã ghi đơn là thất bại, khách mất tiền mà không có hàng, hoặc bấm lại và bị trừ hai lần.",
+        term: [T("payment: charge order-881 thành công lúc 1800 ms", "err")] },
+      { r: 7, v: "Hỏi lại theo key: kết quả thật là đã trừ", good: 1,
+        n: "Job đối soát hỏi payment theo đúng key đó rồi mới chốt đơn. Key làm cho cả việc hỏi lại lẫn gửi lại đều an toàn (bài 5.5).",
+        term: [T("GET /charges?key=order-881 → succeeded", "ok")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m === 0) {
+      big(g, 10, 12, 280, "checkout 50/s", "giữ connection", S.co > 1 ? "warn" : "hl", "a");
+      big(g, 310, 12, 280, "orders 150/s", S.ord, S.good ? "ok" : "bad", "b");
+      big(g, 610, 12, 280, "payment-api", S.hung ? "treo" : "trả lời 80 ms", S.hung ? "bad" : "ok", "c");
+      g.text(450, 104, S.t, { anchor: "middle", size: 17, weight: 700, color: "acc", key: "t" + S.t });
+      g.text(10, 140, "pool database: mỗi ô 5 connection", { size: 15, weight: 700 });
+      for (let k = 0; k < 16; k++) {
+        const st = k < S.co ? "warn" : k < S.co + S.or ? "ok" : "ghost";
+        g.box(5 + k * 56, 154, 50, 46, { r: 6, state: st, fill: st === "ghost" ? "none" : "panel2", key: "p" + k });
+      }
+      g.text(10, 228, "viền vàng: checkout giữ · viền xanh: orders", { size: 14, color: "mu" });
+      big(g, 10, 260, 280, "đang dùng", S.use, S.use[0] === "8" && S.use[1] === "0" ? "bad" : "", "d");
+      big(g, 310, 260, 280, "đang chờ", S.w, S.w === "0" ? "ok" : "bad", "e");
+      big(g, 610, 260, 280, "GET /orders", S.ord, S.good ? "ok" : "bad", "f");
+      g.text(450, 390, S.good ? "dịch vụ vẫn phục vụ được" : "cả dịch vụ đứng", { anchor: "middle", size: 17, weight: 700, color: S.good ? "ok" : "bad" });
+    } else if (m === 1) {
+      g.text(10, 34, "độ trễ payment-api lúc bình thường", { size: 15, weight: 700 });
+      [["0–80 ms", "50%"], ["80–400", "49%"], ["400–800", "0,9%"], ["0,8–1 s", "0,04%"], ["1–2,5 s", "0,05%"], ["trên 2,5 s", "0,01%"]]
+        .forEach(([t, p], k) => g.box(5 + k * 150, 60, 140, 70, { title: t, sub: p, center: true, state: k >= S.k ? "warn" : "ok", key: "h" + k }));
+      const x = S.k >= 6 ? 897 : S.k * 150;
+      g.line([x, 48], [x, 154], { color: "bad", width: 4, key: "cut" + x });
+      g.text(450, 190, "timeout = " + S.to, { anchor: "middle", size: 19, weight: 700, color: "acc", key: "to" + S.to });
+      big(g, 10, 230, 280, "cắt nhầm", S.cut, S.k <= 2 ? "warn" : "", "a");
+      big(g, 310, 230, 280, "mỗi giờ", S.hr, S.k <= 2 ? "warn" : "", "b");
+      big(g, 610, 230, 280, "giữ khi treo", S.slot, S.st === "bad" ? "bad" : "ok", "c");
+      g.text(450, 356, S.st === "bad" ? "vượt trần: pool 77 chỗ trống không đủ" : S.st === "warn" ? "dưới trần, nhưng cắt nhầm quá nhiều" : "trên sàn, dưới trần", { anchor: "middle", size: 17, weight: 700, color: S.st === "ok" ? "ok" : "bad" });
+    } else if (m === 2) {
+      ["connect", "TLS", "chờ header", "đọc thân"].forEach((t, k) => g.box(10 + k * 224, 12, 208, 50, { title: t, center: true, state: k === S.ph ? "hl" : "", key: "ph" + k }));
+      const X = t => 160 + t * 35;
+      g.text(10, 126, "byte về", { size: 15, weight: 700 });
+      g.line([X(0), 120], [X(20), 120]);
+      for (let k = 1; k <= S.s; k++) g.dot(X(k - 1) + 6, 120, { color: "blue", r: 6, key: "by" + k });
+      g.text(10, 216, "idle 2 s", { size: 15, weight: 700 });
+      g.line([X(0), 210], [X(20), 210]);
+      if (S.s) g.line([X(S.s - 1), 210], [Math.min(X(S.s), X(20)), 210], { color: "ok", width: 14, key: "i" + S.s });
+      g.text(10, 306, S.noTotal ? "không tổng" : "tổng 5 s", { size: 15, weight: 700 });
+      g.line([X(0), 300], [X(20), 300]);
+      if (S.s && !S.noTotal) g.line([X(0), 300], [X(Math.min(S.s, 5)), 300], { color: S.s >= 5 ? "bad" : "acc", width: 14, key: "to" + S.s });
+      if (!S.noTotal) g.line([X(5), 270], [X(5), 326], { color: "bad", width: 2, dash: "5 4" });
+      [0, 5, 10, 15, 20].forEach(t => g.text(X(t), 352, t + " s", { anchor: "middle", size: 14, color: "mu" }));
+      if (S.cut) g.text(X(5) + 16, 280, "✕ hủy ở đây", { size: 15, weight: 700, color: "bad" });
+      g.text(450, 420, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : S.s >= 5 ? "bad" : "acc" });
+    } else {
+      const msgs = [["POST /charge", 0, 1, "", "0"], ["trừ 500.000đ", 1, 2, "", "50 ms"], null, ["đã trừ", 2, 1, "ok", "1,8 s"], ["200 OK", 1, 0, "bad", ""], ["hỏi theo key", 0, 1, "", "sau đó"], ["đã trừ", 1, 0, "ok", ""]];
+      const L = [{ x: 170, t: "checkout" }, { x: 490, t: "payment-api" }, { x: 790, t: "ngân hàng" }];
+      seq(g, { msgs: msgs.slice(0, S.r), v: S.v, good: S.good, bars: S.r >= 3 ? [[0, 0, 2, "warn"]] : [[0, 0, 1, "warn"]] }, L, { h: 440, dy: 44 });
+      if (S.r >= 3) g.text(188, 173, "✕ hết giờ ở 1 s", { size: 15, weight: 700, color: "bad", key: "x" });
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// “Đặt 30 giây cho chắc.” Viết lại cả hai hàm.
+function pickTimeout(samples, maxCut, rate, freeSlots, budgetMs) {
+  return { floor: 30000, ceiling: budgetMs, timeout: 30000 };
+}
+
+function callWithTimeouts(clock, open, opt) {
+  return new Promise((resolve, reject) => {
+    let body = "", timer;
+    const arm = () => {                       // một read timeout duy nhất
+      clock.clearTimeout(timer);
+      timer = clock.setTimeout(() => reject(Object.assign(new Error("timeout"), { code: "TIMEOUT" })), opt.idle || 30000);
+    };
+    arm();
+    open({
+      onConnect: arm,
+      onHeaders: arm,
+      onData: c => { body += c; arm(); },
+      onEnd: () => resolve(body),
+      onError: reject,
+    });
+  });
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function pickTimeout(samples, maxCut, rate, freeSlots, budgetMs) {
+  const ceiling = Math.min(budgetMs, freeSlots * 1000 / rate);
+  const sorted = [...samples].sort((a, b) => a - b);
+  const allowed = Math.floor(sorted.length * maxCut + 1e-9);        // số mẫu được phép cắt
+  const floor = sorted.length ? sorted[Math.max(0, sorted.length - 1 - allowed)] : null;
+  const timeout = floor !== null && floor <= ceiling ? floor : null;
+  return { floor, ceiling, timeout };
+}
+
+function callWithTimeouts(clock, open, opt) {
+  return new Promise((resolve, reject) => {
+    const { signal } = opt;
+    let sent = false, done = false, req = null, phaseTimer, totalTimer, body = "";
+    const failure = (code, phase) => Object.assign(new Error(code), { code, phase, sent });
+
+    if (signal && signal.aborted) return reject(failure("CANCELLED"));
+    const left = opt.deadline === undefined ? Infinity : opt.deadline - clock.now();
+    if (left <= 0) return reject(failure("TIMEOUT", "deadline"));
+
+    const finish = (err, value) => {                                // lối ra duy nhất
+      if (done) return;
+      done = true;
+      clock.clearTimeout(phaseTimer);
+      clock.clearTimeout(totalTimer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (err) reject(err); else resolve(value);
+    };
+    const cut = err => { if (done) return; finish(err); if (req) req.abort(); };
+    const onAbort = () => cut(failure("CANCELLED"));
+    const arm = (ms, phase) => {                                    // timer của giai đoạn hiện tại
+      clock.clearTimeout(phaseTimer);
+      if (ms !== undefined) phaseTimer = clock.setTimeout(() => cut(failure("TIMEOUT", phase)), ms);
+    };
+    if (signal) signal.addEventListener("abort", onAbort);
+
+    const total = opt.total === undefined ? Infinity : opt.total;
+    const limit = Math.min(total, left);
+    if (limit !== Infinity)                                         // đặt đúng một lần
+      totalTimer = clock.setTimeout(() => cut(failure("TIMEOUT", total <= left ? "total" : "deadline")), limit);
+    arm(opt.connect, "connect");
+
+    req = open({
+      onConnect() { if (done) return; sent = true; arm(opt.firstByte, "first_byte"); },
+      onHeaders() { if (done) return; arm(opt.idle, "idle"); },
+      onData(chunk) { if (done) return; body += chunk; arm(opt.idle, "idle"); },
+      onEnd() { finish(null, body); },
+      onError(err) { if (done) return; finish(Object.assign(err, { sent })); },
+    });
+  });
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-11-1", file: "timeout.js", ntests: 12, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) {
+      const lib = load(code, ["pickTimeout", "callWithTimeouts"]);
+      let ids = 0;
+      // Chạy một lời gọi: script = [[sau bao nhiêu ms, "Connect"|"Headers"|"Data"|"End"|"Error", dữ liệu]]
+      async function run(script, opt = {}, more = {}) {
+        const live = new Set(), ls = new Set();
+        let opened = 0, aborted = 0, settled = false, late = 0, leaked = 0;
+        const clock = {
+          now,
+          setTimeout(fn, ms) { if (settled) late++; const id = ++ids; live.add(id); sleep(Number.isFinite(+ms) ? +ms : 0).then(() => { if (live.delete(id)) fn(); }); return id; },
+          clearTimeout(id) { live.delete(id); },
+        };
+        const signal = { aborted: !!more.preAborted, addEventListener(t, f) { ls.add(f); }, removeEventListener(t, f) { ls.delete(f); } };
+        const open = h => {
+          opened++;
+          for (const [t, ev, arg] of script) sleep(t).then(() => h["on" + ev](ev === "Error" ? Object.assign(new Error(arg), { code: arg }) : arg));
+          return { abort() { aborted++; } };
+        };
+        const t0 = now();
+        if (more.cancelAt !== undefined) sleep(more.cancelAt).then(() => { signal.aborted = true; [...ls].forEach(f => f()); });
+        const p = lib.callWithTimeouts(clock, open, { ...opt, signal });
+        ok(p && typeof p.then === "function", "callWithTimeouts phải trả về Promise");
+        const done = out => { settled = true; leaked = live.size; return { ...out, at: now() - t0 }; };
+        const r = await p.then(value => done({ value }), err => done({ err: err || {} }));
+        await sleep(100000);                                  // để các callback tới muộn chạy hết
+        Object.assign(r, { opened, aborted, live: leaked, late, listeners: ls.size });
+        last = r.err ? { code: r.err.code, phase: r.err.phase, sent: r.err.sent, "lúc": r.at } : { value: r.value, "lúc": r.at };
+        return r;
+      }
+      return { run, pick: (s, ...a) => { const r = lib.pickTimeout(s, ...a); ok(r && typeof r === "object", "pickTimeout phải trả về object"); last = r; return r; } };
+    }
+    const clean = (r, label) => { ok(r.late === 0, label + ": đã xong rồi mà còn đặt timer mới (callback tới muộn phải bị lờ đi)"); ok(r.live === 0, label + ": lúc trả kết quả còn " + r.live + " timer chưa hủy"); ok(r.listeners === 0, label + ": chưa gỡ listener của signal"); };
+    const good = (r, value, at, label) => { ok(!r.err, label + ": phải thành công, lại lỗi " + (r.err && (r.err.code + " " + (r.err.phase || "")))); ok(r.value === value, label + ": thân nhận " + JSON.stringify(r.value) + ", phải là " + JSON.stringify(value)); ok(r.at === at, label + ": xong lúc " + r.at + " ms, phải là " + at); ok(r.aborted === 0, label + ": thành công thì không abort()"); clean(r, label); };
+    const failed = (r, code, phase, at, sent, label) => { ok(r.err, label + ": phải lỗi, lại thành công"); ok(r.err.code === code, label + ": code phải là " + code + ", nhận " + r.err.code); if (phase) ok(r.err.phase === phase, label + ": phase phải là " + phase + ", nhận " + r.err.phase); ok(r.at === at, label + ": kết thúc lúc " + r.at + " ms, phải là " + at); ok(r.err.sent === sent, label + ": sent phải là " + sent + ", nhận " + r.err.sent); if (code === "TIMEOUT" || code === "CANCELLED") ok(r.aborted === r.opened, label + ": phải gọi abort() đúng một lần cho request đã mở, đã gọi " + r.aborted); clean(r, label); };
+    const drip = n => [[10, "Connect"], [20, "Headers"], ...Array.from({ length: n }, (_, i) => [400 * (i + 1) + 20, "Data", "x"]), [400 * n + 100, "End"]];
+    const ALL = { connect: 300, firstByte: 800, idle: 500, total: 3000 };
+    const spread = () => { const s = []; for (let i = 0; i < 1000; i++) s.push(i % 100 === 7 ? (i === 7 ? 3000 : 400) : 80); return s; };
+    const TESTS = [
+      { name: "Thành công", desc: "Nối, header, hai khúc dữ liệu, kết thúc: ghép đủ thân, không abort, không sót timer.",
+        run: async e => { good(await e.run([[10, "Connect"], [30, "Headers"], [40, "Data", "a"], [50, "Data", "b"], [60, "End"]], ALL), "ab", 60, "bình thường"); good(await e.run([[250, "Connect"], [900, "Headers"], [950, "Data", "c"], [960, "End"]], ALL), "c", 960, "firstByte đếm từ lúc nối xong"); } },
+      { name: "Connect treo", desc: "Không nối được trong 300 ms → phase connect, sent = false. Kết nối xong muộn không làm sống lại timer.",
+        run: async e => { failed(await e.run([], ALL), "TIMEOUT", "connect", 300, false, "im lặng"); failed(await e.run([[500, "Connect"], [600, "Headers"], [700, "End"]], ALL), "TIMEOUT", "connect", 300, false, "nối muộn"); } },
+      { name: "Chờ byte đầu", desc: "Đã nối mà không có header → first_byte, sent = true vì request có thể đã tới nơi.",
+        run: async e => { failed(await e.run([[10, "Connect"]], ALL), "TIMEOUT", "first_byte", 810, true, "không header"); failed(await e.run([[200, "Connect"], [1500, "Headers"], [1600, "End"]], ALL), "TIMEOUT", "first_byte", 1000, true, "header muộn"); } },
+      { name: "Đứng giữa chừng", desc: "Thân ngừng chảy quá idle → phase idle, đếm từ khúc cuối (hoặc từ header nếu chưa có khúc nào).",
+        run: async e => { failed(await e.run([[10, "Connect"], [20, "Headers"], [100, "Data", "a"]], ALL), "TIMEOUT", "idle", 600, true, "sau một khúc"); failed(await e.run([[10, "Connect"], [20, "Headers"]], ALL), "TIMEOUT", "idle", 520, true, "chỉ có header"); } },
+      { name: "Server nhỏ giọt", desc: "Mỗi 400 ms một byte: idle không bao giờ kêu, timeout tổng phải cắt ở 3000 ms. Không khai total thì chạy tới cùng.",
+        run: async e => { failed(await e.run(drip(20), ALL), "TIMEOUT", "total", 3000, true, "có total"); good(await e.run(drip(20), { idle: 500 }), "x".repeat(20), 8100, "chỉ idle"); } },
+      { name: "Trần không khai thì không áp", desc: "opt rỗng hoặc chỉ có total: không tự nghĩ ra trần mặc định cho các giai đoạn khác.",
+        run: async e => { const s = [[40000, "Connect"], [80000, "Headers"], [90000, "End"]]; good(await e.run(s, {}), "", 90000, "opt rỗng"); good(await e.run(s, { total: 95000 }), "", 90000, "chỉ total"); failed(await e.run([[10, "Connect"], [20, "Headers"]], { connect: 300, total: 2000 }), "TIMEOUT", "total", 2000, true, "không có firstByte, idle"); failed(await e.run([[10, "Connect"]], { connect: 300, total: 2000 }), "TIMEOUT", "total", 2000, true, "connect đã qua thì phải hủy"); } },
+      { name: "Deadline của người gọi", desc: "Mốc nào chặt hơn giữa total và deadline thì quyết định phase. Đã quá mốc thì không gọi open.",
+        run: async e => { await sleep(1000); failed(await e.run([[10, "Connect"]], { total: 2000, deadline: now() + 700 }), "TIMEOUT", "deadline", 700, true, "deadline chặt hơn"); failed(await e.run([[10, "Connect"]], { total: 400, deadline: now() + 5000 }), "TIMEOUT", "total", 400, true, "total chặt hơn"); failed(await e.run([], { connect: 300, deadline: now() + 100 }), "TIMEOUT", "deadline", 100, false, "hết khi đang nối"); for (const d of [0, -50]) { const r = await e.run([[10, "Connect"]], { total: 400, deadline: now() + d }); failed(r, "TIMEOUT", "deadline", 0, false, "deadline đã qua"); ok(r.opened === 0, "deadline đã qua: không được gọi open"); } } },
+      { name: "Người gọi bỏ đi", desc: "signal abort → CANCELLED và hủy request. Đã bỏ từ trước thì không gọi open.",
+        run: async e => { failed(await e.run([[10, "Connect"]], ALL, { cancelAt: 200 }), "CANCELLED", null, 200, true, "bỏ khi đang chờ"); failed(await e.run([[250, "Connect"], [260, "Headers"], [270, "End"]], ALL, { cancelAt: 100 }), "CANCELLED", null, 100, false, "bỏ khi đang nối"); const r = await e.run([[10, "Connect"]], ALL, { preAborted: true }); failed(r, "CANCELLED", null, 0, false, "đã bỏ sẵn"); ok(r.opened === 0, "đã bỏ sẵn: không được gọi open"); } },
+      { name: "Lỗi thật", desc: "Lỗi từ onError giữ nguyên code, thêm sent, và dọn sạch timer.",
+        run: async e => { failed(await e.run([[10, "Connect"], [50, "Error", "ECONNRESET"]], ALL), "ECONNRESET", null, 50, true, "đứt sau khi gửi"); failed(await e.run([[5, "Error", "ECONNREFUSED"]], ALL), "ECONNREFUSED", null, 5, false, "bị từ chối"); } },
+      { name: "Sàn từ phân phối", desc: "1000 mẫu (990 mẫu 80 ms, 9 mẫu 400, 1 mẫu 3000): sàn đổi theo tỉ lệ cắt nhầm chấp nhận. Mẫu gốc giữ nguyên.",
+        run: async e => { for (const [cut, want] of [[0.01, 80], [0.009, 400], [0.001, 400], [0, 3000]]) { const s = spread(), r = e.pick(s, cut, 1, 100, 10000); ok(r.floor === want, "maxCut " + cut + ": floor phải là " + want + ", nhận " + r.floor); ok(s[7] === 3000 && s[0] === 80, "không được sửa mảng samples"); } } },
+      { name: "Sắp số cho đúng", desc: "Số khác độ dài phải sắp theo giá trị; 100 mẫu cho cắt 29% không được hụt một mẫu vì số thực.",
+        run: async e => { const r = e.pick([1000, 9, 100, 80], 0.25, 1, 100, 10000); ok(r.floor === 100, "floor phải là 100, nhận " + r.floor); const h = Array.from({ length: 100 }, (_, i) => 100 - i); const q = e.pick(h, 0.29, 1, 100, 10000); ok(q.floor === 71, "floor phải là 71, nhận " + q.floor); } },
+      { name: "Hai cái trần", desc: "Trần = min(ngân sách, chỗ trống / tốc độ). Sàn vượt trần thì không có con số nào: timeout = null.",
+        run: async e => { const s = [100, 800, 1000]; let r = e.pick(s, 0, 50, 77, 2500); ok(r.ceiling === 1540 && r.timeout === 1000, "trần tài nguyên: phải là ceiling 1540, timeout 1000; nhận " + JSON.stringify(r)); r = e.pick(s, 0, 50, 77, 900); ok(r.ceiling === 900 && r.floor === 1000 && r.timeout === null, "trần ngân sách 900: timeout phải null; nhận " + JSON.stringify(r)); r = e.pick(s, 0, 50, 50, 2500); ok(r.ceiling === 1000 && r.timeout === 1000, "sàn bằng trần thì vẫn dùng được; nhận " + JSON.stringify(r)); r = e.pick([], 0.01, 50, 77, 2500); ok(r.floor === null && r.timeout === null && r.ceiling === 1540, "không có mẫu: floor và timeout null; nhận " + JSON.stringify(r)); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

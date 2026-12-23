@@ -632,8 +632,8 @@ window.KHOA = [
     "id": "11.1",
     "title": "Timeout: mọi lệnh gọi mạng đều cần timeout, đặt bao nhiêu",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "11-1-timeout.html",
+    "lab": true
    },
    {
     "id": "11.2",
