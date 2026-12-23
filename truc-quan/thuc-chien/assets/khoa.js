@@ -639,29 +639,29 @@ window.KHOA = [
     "id": "11.2",
     "title": "Retry storm: exponential backoff, jitter, retry budget",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "11-2-retry-storm.html",
+    "lab": true
    },
    {
     "id": "11.3",
     "title": "Circuit breaker: ngừng gọi dịch vụ đang chết",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "11-3-circuit-breaker.html",
+    "lab": true
    },
    {
     "id": "11.4",
     "title": "Bulkhead: cô lập tài nguyên để một lỗi không lan ra cả hệ thống",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "11-4-bulkhead.html",
+    "lab": true
    },
    {
     "id": "11.5",
     "title": "Load shedding: từ chối bớt để sống sót",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "11-5-load-shedding.html",
+    "lab": true
    },
    {
     "id": "11.6",
