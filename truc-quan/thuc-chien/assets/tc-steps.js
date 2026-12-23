@@ -39,7 +39,7 @@
         <button class="cbtn restart">↺ Từ đầu</button>
         <label>Tốc độ <input type="range" class="speed" min="0.5" max="2" step="0.25" value="1"><span class="spv">1×</span></label>
       </div>`;
-    if (opt.table && !opt.term) host.querySelector(".below").style.gridTemplateColumns = "1fr";
+    if (!opt.table !== !opt.term) host.querySelector(".below").style.gridTemplateColumns = "1fr";
     const svg = host.querySelector("svg"), KIT = TC.svgKit(svg, W), el = KIT.el, css = TC.css;
     const $ = s => host.querySelector(s);
     let mode = 0, step = 0, playing = false, timer = null, speed = 1, prevKeys = new Set(), curKeys = new Set();

@@ -37,9 +37,14 @@ window.qaBuoc = async function (svgSel = "#stage", wait = 650) {
       });
       for (let a = 0; a < tb.length; a++) for (let b = a + 1; b < tb.length; b++)
         if (ov(tb[a], tb[b])) found.push("chữ đè chữ: " + texts[a].textContent + " / " + texts[b].textContent);
+      const k = sr.width / vb;
+      if (rects.some(r => r.width > 2 && r.width < sr.width * 0.98 && (r.left < sr.left + 3 * k || r.right > sr.right - 3 * k))) found.push("ô dính mép khung");
       if (found.length) issues.push({ mode: m, step: s + 1, found: [...new Set(found)] });
     }
   }
+  const below = document.querySelector(".below");
+  if (below && below.children.length === 1 && below.children[0].getBoundingClientRect().width < below.getBoundingClientRect().width - 4)
+    issues.push("ô terminal/bảng đứng một mình mà không kín hàng");
   const tran = document.documentElement.scrollWidth - document.documentElement.clientWidth;
   if (tran > 1) issues.push("TRANG rộng hơn khung " + tran + "px (R4)");
   return { w: innerWidth, minpx: +minpx.toFixed(1), issues };
