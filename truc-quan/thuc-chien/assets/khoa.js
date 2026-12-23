@@ -618,8 +618,8 @@ window.KHOA = [
     "id": "10.8",
     "title": "Ước lượng dung lượng: CPU ms/request ra số core, rồi ra tiền",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-8-uoc-luong-dung-luong.html",
+    "lab": true
    }
   ]
  },
