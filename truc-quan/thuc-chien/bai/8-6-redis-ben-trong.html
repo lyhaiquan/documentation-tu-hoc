@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>8.6 Redis bên trong · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="8.6">
+<main>
+<div class="crumb">Phần 8 · Cache · Bài 6</div>
+<h1>Redis bên trong: một luồng mà vẫn nhanh, persistence, eviction</h1>
+<p class="lede">Redis chạy một lệnh <code>GET</code> trong khoảng 10 micro giây, rồi mỗi phút một lần mọi <code>GET</code> đứng gần một giây. Cùng một thiết kế sinh ra cả hai: một luồng chạy lần lượt từng lệnh, trên dữ liệu nằm trong RAM.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một Redis làm cache cho sàn bán hàng: 5 triệu key, giá trị trung bình 2 KB, <code>used_memory</code> khoảng 10 GB, 20.000 lệnh mỗi giây. Một lệnh <code>GET</code> tốn chừng 10 µs CPU, nên luồng chạy lệnh mới bận 20%. Vậy mà đồ thị phía ứng dụng cứ mỗi phút lại có một cái gai. Số liệu minh họa:</p>
+<pre>log ứng dụng, 60 giây   GET p50 0,4 ms   p99 <b>220 ms</b>   max <b>703 ms</b>
+
+127.0.0.1:6379&gt; SLOWLOG GET 1
+1) 1) (integer) 8812                  ← số thứ tự
+   2) (integer) 1798016461            ← giờ chạy (unix)
+   3) (integer) <b>702114</b>               ← thời gian chạy, micro giây
+   4) 1) "KEYS"
+      2) "cart:tmp:*"
+   5) "10.0.3.7:40122"
+   6) "cron-cleanup"</pre>
+<p>Một cron chạy mỗi phút <code>KEYS cart:tmp:*</code> để tìm giỏ hàng tạm rồi xóa. <code>KEYS</code> duyệt <b>cả 5 triệu key</b> trong một lệnh, mất 0,7 giây. Trong 0,7 giây đó không lệnh nào khác được chạy: 20.000 × 0,7 = 14.000 lệnh xếp hàng.</p>
+<p>Con số p99 ra từ đâu. Hết <code>KEYS</code>, 14.000 lệnh tồn vẫn phải chạy lần lượt, mỗi lệnh 10 µs, trong khi lệnh mới tiếp tục đến. Request đến lúc <code>t</code> giây sau khi <code>KEYS</code> bắt đầu phải chờ phần còn lại của <code>KEYS</code> (0,7 − t) cộng 20.000 × t lệnh đứng trước (0,2 × t giây), tức <b>0,7 − 0,8t</b> giây. Công thức này đúng tới khi hàng cạn ở t ≈ 0,875. p99 là mức mà 1% request của một phút (0,6 giây đầu lượng đến) chờ lâu hơn: 0,7 − 0,8 × 0,6 = <b>0,22 giây</b>.</p>
+<p><code>SLOWLOG</code> chỉ ghi thời gian <b>chạy</b>, không tính lúc xếp hàng. Vì vậy 14.000 lệnh <code>GET</code> bị kẹt không hiện trong đó, chỉ có thủ phạm. Sau khi bỏ cron này (thay bằng TTL, mục ③):</p>
+<pre>log ứng dụng, 60 giây   GET p50 0,4 ms   p99 <b>1,1 ms</b>   max <b>4 ms</b>
+127.0.0.1:6379&gt; SLOWLOG GET 1
+(empty array)                          ← không lệnh nào quá 10 ms (ngưỡng mặc định)</pre>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: thêm CPU, bật thêm luồng</h2>
+<p>Phản xạ đầu tiên là đổi sang máy nhiều core hơn, hoặc đặt <code>io-threads 8</code>. Cả hai không làm <code>KEYS</code> ngắn lại. Redis chạy <b>mọi lệnh trên một luồng</b>, lần lượt từng lệnh:</p>
+<ul>
+<li>Luồng đó chờ nhiều socket bằng <code>epoll</code> (bài 3.5), đọc lệnh, chạy, viết câu trả lời, rồi sang lệnh kế.</li>
+<li>Nhanh vì dữ liệu ở RAM, phần lớn lệnh chỉ chạm vài ô nhớ, không có khóa giữa các lệnh và không đổi luồng. Tốn nhất thường là đọc ghi mạng.</li>
+<li>Vì không có ai chạy xen vào, một lệnh đơn là nguyên tử. Cũng vì thế một lệnh dài làm <b>mọi</b> client đứng.</li>
+</ul>
+<p><b>I/O threads</b> (từ Redis 6.0, mặc định tắt) chỉ chia việc mạng: đọc, phân tích và ghi socket. Lệnh vẫn do một luồng chạy. Redis 6 và 7 mặc định chỉ dùng chúng để ghi (đọc thì bật thêm <code>io-threads-do-reads</code>). Redis 8 và Valkey 8 viết lại phần này và dùng cho cả đọc lẫn ghi. Chúng đáng bật khi CPU cạn vì lưu lượng mạng, không phải khi có lệnh chậm.</p>
+<p>Tăng timeout hay cho client thử lại còn tệ hơn: request thử lại xếp thêm vào đúng cái hàng đang kẹt.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: không để lệnh nào chạy lâu</h2>
+<p>Quy tắc: thời gian một lệnh tỉ lệ với số phần tử nó phải đụng. Đọc cột “Time complexity” của lệnh trước khi dùng trên dữ liệu lớn.</p>
+<table>
+<tr><th>Lệnh chặn lâu</th><th>Vì sao</th><th>Thay bằng</th></tr>
+<tr><td><code>KEYS mẫu</code></td><td>Duyệt toàn bộ keyspace</td><td><code>SCAN</code> từng đợt, tốt hơn là không cần duyệt</td></tr>
+<tr><td><code>DEL</code> một key to</td><td>Phải trả lại bộ nhớ cho từng phần tử</td><td><code>UNLINK</code></td></tr>
+<tr><td><code>HGETALL</code>, <code>SMEMBERS</code>, <code>LRANGE 0 -1</code> trên key to</td><td>Gửi hết mọi phần tử</td><td><code>HSCAN</code>, <code>SSCAN</code>, đọc từng khoảng</td></tr>
+<tr><td>Script Lua, <code>MULTI</code> dài</td><td>Cả khối chạy liền, không ai xen vào</td><td>Chia nhỏ</td></tr>
+<tr><td><code>FLUSHALL</code></td><td>Xóa mọi key</td><td><code>FLUSHALL ASYNC</code></td></tr>
+</table>
+<h3>a. Cron ở đầu bài: để TTL làm việc</h3>
+<p>Giỏ tạm chỉ cần <code>SET cart:tmp:881 … EX 1800</code>. Redis tự bỏ nó khi hết hạn, không cần ai đi tìm. Nếu vẫn phải duyệt (dọn key cũ lỡ tạo không có TTL), dùng <code>SCAN</code>:</p>
+<pre>SCAN 0 MATCH cart:tmp:* COUNT 100      → trả về con trỏ tiếp theo + vài key
+SCAN &lt;con trỏ&gt; MATCH … COUNT 100       → lặp tới khi con trỏ về 0</pre>
+<p>5 triệu key với <code>COUNT 100</code> là khoảng 50.000 lượt. Tổng CPU không ít hơn <code>KEYS</code>, nhưng mỗi lượt chỉ vài chục micro giây, <code>GET</code> chen vào giữa được. Đổi lại: <code>SCAN</code> có thể trả <b>trùng</b> một key, key thêm hay xóa giữa chừng có thể thấy hoặc không, và <code>MATCH</code> lọc sau khi lấy nên có lượt trả rỗng mà chưa xong.</p>
+<h3>b. DEL và UNLINK</h3>
+<p><code>DEL</code> một set 2 triệu phần tử có thể chặn vài trăm ms (tùy máy). <code>UNLINK</code> (Redis 4.0) chỉ gỡ tên key rồi giao việc trả bộ nhớ cho một luồng nền. Mặc định của <code>DEL</code> tùy bản: Redis (kiểm tới 8.2) để <code>lazyfree-lazy-user-del no</code>, tức <code>DEL</code> trả bộ nhớ ngay trên luồng chính. Valkey 8 để <code>yes</code>, <code>DEL</code> cư xử như <code>UNLINK</code>. Gọi thẳng <code>UNLINK</code> thì đúng ở cả hai. Một key quá <b>nóng</b> là chuyện khác (bài 8.4).</p>
+<h3>c. Pipelining</h3>
+<p>Gửi 1.000 lệnh <code>GET</code> từng cái một, RTT 0,5 ms: 1.000 × 0,51 ms ≈ 510 ms, gần hết là chờ mạng. Gửi một lượt rồi đọc một lượt: 0,5 + 1.000 × 0,01 ≈ 10 ms. Đó là <b>pipelining</b>.</p>
+<ul>
+<li>Nó bớt số vòng đi về và số lời gọi hệ thống, không làm lệnh chạy nhanh hơn.</li>
+<li>Nó <b>không</b> nguyên tử: lệnh của client khác có thể chen giữa. Cần nguyên tử thì <code>MULTI</code> hoặc script.</li>
+<li>Server phải giữ câu trả lời trong RAM tới khi gửi được. Chia lô vài trăm tới vài nghìn lệnh.</li>
+</ul>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Kiểu lưu bên trong, và vì sao nó đổi bộ nhớ</h3>
+<p>Cùng một kiểu dữ liệu, Redis chọn cách lưu theo kích thước. Xem bằng <code>OBJECT ENCODING key</code>, đo bằng <code>MEMORY USAGE key</code>.</p>
+<table>
+<tr><th>Kiểu</th><th>Khi còn nhỏ</th><th>Khi lớn</th></tr>
+<tr><td>Hash</td><td><code>listpack</code> (≤ 512 field, mỗi cái ≤ 64 byte)</td><td><code>hashtable</code></td></tr>
+<tr><td>Sorted set</td><td><code>listpack</code> (≤ 128 phần tử, ≤ 64 byte)</td><td><code>skiplist</code> kèm <code>hashtable</code></td></tr>
+<tr><td>Set</td><td><code>intset</code> (toàn số nguyên, ≤ 512), hoặc <code>listpack</code> (≤ 128, từ Redis 7.2)</td><td><code>hashtable</code></td></tr>
+</table>
+<p>Các ngưỡng là mặc định của Redis 7.2, sửa được trong cấu hình. <b><code>listpack</code></b> là một mảng byte liền nhau: không có con trỏ cho từng phần tử nên rất gọn, nhưng tìm phải duyệt, chấp nhận được vì nó ngắn (Redis 7.0 dùng nó thay <code>ziplist</code>). <b><code>hashtable</code></b> tra nhanh nhưng mỗi phần tử tốn thêm con trỏ và cấp phát riêng. <b><code>skiplist</code></b> giữ thứ tự theo điểm để lấy một khoảng. Một key vượt ngưỡng thì bị chuyển sang dạng lớn, và bộ nhớ có thể tăng vài lần chỉ vì thêm một field dài.</p>
+<h3>Rehash dần</h3>
+<p>Toàn bộ keyspace cũng là một bảng băm. Đầy thì phải cấp bảng lớn gấp đôi và chuyển key sang. Chuyển 5 triệu key một lượt thì chặn đúng kiểu <code>KEYS</code>, nên Redis giữ <b>hai bảng</b> và chuyển dần: mỗi lệnh đụng vào bảng chuyển thêm một ô, lúc rảnh chuyển thêm. Trong lúc đó tra cứu phải ngó cả hai bảng, và bộ nhớ tốn cho cả hai. Lúc gần đầy, một lần mở bảng mới có thể đẩy <code>used_memory</code> chạm trần và gây một đợt đuổi key. (Đây là bảng băm của Redis 7. Valkey 8.1 đã thay bằng cấu trúc khác.)</p>
+<h3>Hết hạn: lười và quét định kỳ</h3>
+<p>Redis không đặt hẹn giờ cho từng key. Nó dùng hai cách cùng lúc:</p>
+<ul>
+<li><b>Lười:</b> lệnh nào chạm tới key thì kiểm hạn trước. Hết hạn thì xóa và coi như không có.</li>
+<li><b>Quét định kỳ:</b> khoảng 10 lần mỗi giây (<code>hz 10</code>), duyệt tiếp danh sách key <b>có TTL</b> từ chỗ lần trước dừng, mỗi vòng khoảng 20 key, xóa cái đã hết hạn. Nếu hơn 10% trong số đó đã hết hạn thì làm thêm vòng, trong giới hạn khoảng 25% CPU (Redis 7.2).</li>
+</ul>
+<p>Vì vậy key hết hạn mà không ai đọc vẫn chiếm RAM thêm một lúc. Và hàng triệu key cùng hết hạn một giây sẽ làm vòng quét chạy kịch giới hạn (rải TTL: bài 8.5).</p>
+<h3>RDB: chụp ảnh bằng fork</h3>
+<p><b>RDB</b> là ảnh toàn bộ dữ liệu tại một thời điểm. <code>BGSAVE</code> gọi <code>fork()</code>: tiến trình con ghi ảnh ra đĩa, tiến trình cha tiếp tục phục vụ. Hai bên chung trang nhớ theo kiểu <b>copy-on-write</b>: cha ghi vào trang nào thì kernel mới sao trang đó.</p>
+<ul>
+<li><b>Bản thân <code>fork</code> chặn luồng chính</b> vì phải sao bảng trang: 10 GiB ÷ 4 KiB = 2,6 triệu mục × 8 byte ≈ 20 MiB. Xem <code>latest_fork_usec</code> trong <code>INFO stats</code>. Cỡ này thường là hàng chục tới hàng trăm ms.</li>
+<li><b>RAM tăng theo lượng ghi trong lúc chụp.</b> Giả sử chụp mất 60 giây, mỗi giây 5.000 lệnh ghi rải đều, mỗi lệnh đụng đúng một trang: 300.000 lệnh đụng khoảng 283.000 trang khác nhau, tức thêm <b>1,1 GiB</b>. Thực tế một lệnh ghi có thể đụng vài trang, nên nhiều hơn.</li>
+<li><b>Nếu dính huge page 2 MiB thì xấu hơn nhiều:</b> 10 GiB chỉ còn 5.120 trang, 300.000 lệnh ghi đụng gần hết, phải sao gần <b>10 GiB</b>. Mặc định <code>disable-thp yes</code> để Redis tự tắt Transparent Huge Pages cho tiến trình của nó, đừng tắt tùy chọn này. Bản cũ không có nó thì tắt THP ở máy chủ.</li>
+</ul>
+<p><code>rdb_last_cow_size</code> trong <code>INFO persistence</code> là số đo thật. Nếu <code>fork</code> hoặc ghi ảnh lỗi, mặc định <code>stop-writes-on-bgsave-error yes</code> làm Redis <b>từ chối ghi</b> (<code>MISCONF</code>). Trên Linux nên đặt <code>vm.overcommit_memory = 1</code> để <code>fork</code> không bị từ chối oan.</p>
+<h3>AOF: ghi lại từng lệnh</h3>
+<p><b>AOF</b> nối mỗi lệnh ghi vào cuối một file, khởi động lại thì chạy lại. Lệnh được <code>write()</code> xuống kernel trước khi client nhận câu trả lời. Khi nào <code>fsync</code> xuống đĩa thật (bài 3.4) do <code>appendfsync</code> quyết định. File phình thì Redis viết lại cho gọn, cũng bằng <code>fork</code>. Từ Redis 7.0, AOF gồm một file gốc và các file nối thêm.</p>
+<p>Mặc định: <code>appendonly no</code>, RDB theo <code>save 3600 1 300 100 60 10000</code> (đủ số lần ghi trong số giây thì chụp). Với 5.000 lệnh ghi mỗi giây:</p>
+<table>
+<tr><th>Cấu hình</th><th>Redis chết (máy còn sống)</th><th>Máy mất điện</th></tr>
+<tr><td>Không lưu gì</td><td>Mất hết</td><td>Mất hết</td></tr>
+<tr><td>Chỉ RDB</td><td>Mất từ ảnh cuối: tới khoảng 3 phút, ~900.000 lệnh ghi</td><td>Như bên trái</td></tr>
+<tr><td>AOF <code>no</code></td><td>Gần như không mất</td><td>Tới khi kernel tự xả, khoảng 30 giây</td></tr>
+<tr><td>AOF <code>everysec</code></td><td>Gần như không mất</td><td>Khoảng 1 giây (~5.000), đĩa chậm thì tới khoảng 2 giây</td></tr>
+<tr><td>AOF <code>always</code></td><td>Không mất lệnh đã trả lời</td><td>Không mất lệnh đã trả lời, nếu đĩa giữ lời</td></tr>
+</table>
+<p>Ba phút của RDB: chờ 60 giây kể từ ảnh trước, cộng hai lần ghi ảnh 60 giây, vì ảnh đang ghi dở không dùng được. “Gần như”: đĩa nghẽn thì <code>everysec</code> có thể hoãn cả <code>write()</code>. <code>always</code> trả giá bằng một lần <code>fsync</code> trước khi trả lời (gộp chung cho các lệnh cùng một vòng lặp). Bật AOF cũng không che được failover sang replica: nhân bản là bất đồng bộ (khóa Hệ phân tán).</p>
+<p>Cache thuần thì tắt cả hai cũng được, miễn database chịu nổi một cache rỗng (bài 8.1).</p>
+<h3>maxmemory và đuổi key</h3>
+<p><code>maxmemory</code> mặc định không giới hạn trên máy 64-bit: Redis lớn tới khi kernel giết nó (bài 3.7). Đặt trần <b>thấp hơn RAM</b> đủ xa: còn phần copy-on-write, bộ đệm client, bộ đệm nhân bản và phân mảnh. Chạm trần, trước khi chạy lệnh kế, Redis đuổi key theo <code>maxmemory-policy</code>:</p>
+<table>
+<tr><th>Chính sách</th><th>Đuổi ai</th></tr>
+<tr><td><code>noeviction</code> (mặc định)</td><td>Không ai. Lệnh làm tăng bộ nhớ trả lỗi <code>OOM command not allowed…</code>, đọc và <code>DEL</code> vẫn chạy</td></tr>
+<tr><td><code>allkeys-lru</code></td><td>Key lâu không dùng nhất</td></tr>
+<tr><td><code>allkeys-lfu</code></td><td>Key ít được dùng nhất</td></tr>
+<tr><td><code>allkeys-random</code></td><td>Bất kỳ</td></tr>
+<tr><td><code>volatile-lru</code>, <code>-lfu</code>, <code>-random</code></td><td>Như trên, chỉ trong các key có TTL</td></tr>
+<tr><td><code>volatile-ttl</code></td><td>Key sắp hết hạn nhất</td></tr>
+</table>
+<p>Bản mới hơn còn thêm chính sách, xem <code>redis.conf</code> của bản bạn chạy. Cache thuần thường dùng <code>allkeys-lru</code> hoặc <code>allkeys-lfu</code>. Để <code>noeviction</code> cho cache thì tới ngày đầy là mọi lệnh ghi lỗi. <code>volatile-*</code> mà không key nào có TTL thì cũng y như <code>noeviction</code>.</p>
+<p><b>LRU gần đúng.</b> LRU chính xác cần một danh sách liên kết xếp mọi key theo lần dùng, tốn thêm con trỏ cho mỗi key. Redis chỉ lưu trong mỗi key một mốc thời gian ngắn. Khi cần đuổi, nó lấy ngẫu nhiên vài key (<code>maxmemory-samples</code>, mặc định 5) và đuổi cái cũ nhất trong số đó, có giữ thêm một danh sách nhỏ các ứng viên tốt từ lần trước. <b>LFU</b> dùng cùng cách lấy mẫu, nhưng mỗi key giữ một bộ đếm 8 bit tăng theo xác suất (càng cao càng khó tăng) và giảm dần theo thời gian, để key nóng hôm qua không nằm mãi.</p>
+
+<h2><span class="no">⑤</span>Lab: viết cache có maxmemory, LRU lấy mẫu và hết hạn</h2>
+<p>Viết <code>makeCache({ maxmemory, policy, samples, now, makeDict })</code>, trả về <code>{ set(key, value, ttlMs), get(key), del(key), activeExpire(), info() }</code>.</p>
+<p><code>makeDict()</code> cho một bảng băm có <code>get, set, has, delete, size</code> và <code>randomKey()</code>. Nó <b>không duyệt được</b>. Tạo hai cái như Redis: một cho dữ liệu, một chỉ cho key có TTL.</p>
+<ol>
+<li><b>Bộ nhớ:</b> <code>used</code> là tổng <code>value.length</code>. Ghi đè thì tính lại, không cộng dồn.</li>
+<li><b>TTL:</b> <code>now()</code> trả mili giây. Key hết hạn khi <code>now() &gt;= lúc ghi + ttlMs</code>. <code>set</code> không kèm <code>ttlMs</code> thì bỏ TTL cũ.</li>
+<li><b>Lười:</b> <code>get</code> và <code>del</code> gặp key hết hạn thì xóa, coi như không có, tăng <code>expired</code>.</li>
+<li><b>Đuổi:</b> đầu mỗi <code>set</code>, <b>chừng nào</b> <code>used &gt; maxmemory</code> thì đuổi một key, rồi mới ghi (nên có thể vượt trần một lần ghi). Gọi <code>randomKey()</code> đúng <code>samples</code> lần (được trùng), đuổi key có lần <code>get</code> trúng hoặc <code>set</code> gần nhất <b>lâu nhất</b>, tăng <code>evicted</code>.</li>
+<li><b>Chính sách:</b> <code>allkeys-lru</code> lấy mẫu từ mọi key, <code>volatile-lru</code> chỉ từ key có TTL, <code>noeviction</code> không đuổi. Không đuổi được thì <code>set</code> ném lỗi có chữ <code>OOM</code> và không ghi key mới.</li>
+<li><b><code>activeExpire()</code>:</b> mỗi vòng gọi <code>randomKey()</code> 20 lần trên bảng TTL, xóa cái hết hạn (hết key có TTL thì thôi). Hơn 10% mẫu trong vòng đó hết hạn thì thêm vòng, tối đa 16 vòng. Trả về số key đã xóa.</li>
+<li><b><code>info()</code>:</b> <code>{ keys, used, evicted, expired }</code>, trong đó <code>keys</code> gồm cả key hết hạn chưa bị xóa.</li>
+</ol>
+<p>So với Redis thật, lab bỏ danh sách ứng viên, thay giới hạn CPU của vòng quét bằng số vòng, và quét TTL bằng <code>randomKey()</code> thay vì duyệt tiếp theo con trỏ. Bài kiểm cuối chạy cache của bạn cạnh một LRU chính xác. Bản mẫu cho: chính xác trúng 52,7%, 10 mẫu 52,3%, 5 mẫu 51,9%, 1 mẫu (đuổi ngẫu nhiên) 47,0%. Số này phụ thuộc kịch bản đọc giả lập, không phải số của Redis.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: làm sao biết key nào lâu không dùng</summary>
+<p>Giữ một bộ đếm tăng dần, mỗi lần <code>get</code> trúng hoặc <code>set</code> thì gán cho key số mới. Đừng dùng <code>now()</code>: rất nhiều lệnh rơi vào cùng một mili giây.</p></details>
+<details class="hint"><summary>Gợi ý: xóa key ở một chỗ duy nhất</summary>
+<p>Viết một hàm <code>remove(key)</code> trừ <code>used</code> và xóa khỏi <b>cả hai</b> bảng. <code>del</code>, hết hạn, đuổi và ghi đè đều đi qua nó, nên bảng TTL không còn key ma.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<p>Cần Docker. Chạy trong bash (Windows thì dùng Git Bash).</p>
+<ol>
+<li><code>docker run -d --name c86-redis redis:7</code></li>
+<li>Chờ: <code>until docker exec c86-redis redis-cli ping | grep -q PONG; do sleep 1; done</code></li>
+<li>Tạo 1 triệu key: <code>docker exec c86-redis redis-cli eval "for i=1,1000000 do redis.call('set','k:'..i,string.rep('x',100)) end" 0</code></li>
+<li>Ở terminal thứ hai: <code>docker exec -it c86-redis redis-cli --latency</code>. Ở terminal đầu: <code>docker exec c86-redis redis-cli slowlog reset</code>, chạy vài lần <code>docker exec c86-redis redis-cli keys 'zzz*'</code>, rồi <code>docker exec c86-redis redis-cli --no-raw slowlog get 1</code>. Xem <code>max</code> ở terminal thứ hai. (Git Bash báo lỗi TTY thì thêm <code>winpty</code> phía trước lệnh <code>-it</code>.)</li>
+<li><code>docker exec c86-redis redis-cli slowlog reset</code>, rồi <code>docker exec c86-redis redis-cli --scan --pattern 'zzz*' --count 100</code>. <code>slowlog get</code> lần này rỗng.</li>
+<li>Key to: <code>docker exec c86-redis redis-cli eval "for i=1,1000000 do redis.call('sadd','big',i) end" 0</code>, rồi <code>docker exec c86-redis redis-cli slowlog reset</code>, <code>docker exec c86-redis redis-cli del big</code>, <code>docker exec c86-redis redis-cli --no-raw slowlog get</code>. Chạy lại lệnh <code>eval</code> để tạo key, thử <code>unlink big</code> thay cho <code>del big</code>.</li>
+<li>Fork: <code>docker exec c86-redis redis-cli bgsave; docker exec c86-redis redis-benchmark -t set -r 1000000 -n 200000 -d 100 -q</code>, rồi <code>docker exec c86-redis redis-cli info persistence | grep cow</code> và <code>docker exec c86-redis redis-cli info stats | grep latest_fork</code>.</li>
+<li>Đuổi: <code>docker exec c86-redis redis-cli config set maxmemory-policy allkeys-lru</code>, <code>docker exec c86-redis redis-cli config set maxmemory 100mb</code>, rồi <code>docker exec c86-redis redis-benchmark -t set -r 1000000 -n 200000 -d 100 -q</code> và <code>docker exec c86-redis redis-cli info stats | grep evicted_keys</code>.</li>
+<li>Lỗi ghi: <code>docker exec c86-redis redis-cli config set maxmemory-policy noeviction</code>, <code>docker exec c86-redis redis-cli config set maxmemory 1mb</code>, rồi <code>docker exec c86-redis redis-cli set x 1</code> (lỗi OOM) và <code>docker exec c86-redis redis-cli get k:1</code> (vẫn đọc được, trừ khi key này đã bị đuổi ở bước 8).</li>
+<li>Dọn: <code>docker rm -f c86-redis</code></li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">cleanup.py · dọn key mà không chặn Redis</div>
+<pre><span class="kw">import</span> redis
+
+r = redis.<span class="f">Redis</span>()
+
+<span class="kw">def</span> <span class="f">unlink_matching</span>(pattern, batch=<span class="s">500</span>):
+    pipe, n = r.<span class="f">pipeline</span>(transaction=<span class="kw">False</span>), <span class="s">0</span>
+    <span class="kw">for</span> key <span class="kw">in</span> r.<span class="f">scan_iter</span>(match=pattern, count=batch):   <span class="c"># nhiều lượt SCAN ngắn</span>
+        pipe.<span class="f">unlink</span>(key)
+        n += <span class="s">1</span>
+        <span class="kw">if</span> n % batch == <span class="s">0</span>:
+            pipe.<span class="f">execute</span>()                                <span class="c"># một vòng mạng cho cả lô</span>
+    pipe.<span class="f">execute</span>()
+    <span class="kw">return</span> n                                              <span class="c"># SCAN trả trùng thì đếm dư</span>
+
+<span class="kw">def</span> <span class="f">add_temp_cart</span>(cart_id, body):
+    r.<span class="f">set</span>(f<span class="s">"cart:tmp:{cart_id}"</span>, body, ex=<span class="s">1800</span>)           <span class="c"># có TTL: không cần cron dọn</span></pre>
+<div class="file">redis.conf · điểm xuất phát cho một cache thuần</div>
+<pre><span class="c"># phải chừa RAM cho bộ đệm, phân mảnh và fork (nếu có)</span>
+maxmemory 10gb
+maxmemory-policy allkeys-lru
+
+<span class="c"># không chụp RDB, không AOF: mất cache thì nạp lại từ database</span>
+save <span class="s">""</span>
+appendonly no
+
+<span class="c"># DEL, đuổi và hết hạn trả bộ nhớ ở luồng nền</span>
+lazyfree-lazy-user-del yes
+lazyfree-lazy-eviction yes
+lazyfree-lazy-expire yes</pre>
+<div class="callout"><code>save ""</code> kéo theo một hệ quả: nếu Redis này có replica, một master khởi động lại <b>rỗng</b> sẽ làm replica đồng bộ theo và xóa sạch. Có replica thì bật lưu đĩa trên master, hoặc không cho master tự khởi động lại.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="564" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">The Linux Programming Interface · Memory Semantics of fork()</a><span class="why">Copy-on-write sau fork hoạt động thế nào, nền của RDB.</span></li>
+<li><a class="book" data-file="Linux Kernel Development 3rd Ed (Robert Love).pdf" data-page="58" data-vi="Linux Kernel Development 3rd Ed (Robert Love).vi.mono.pdf">Linux Kernel Development · Copy-on-Write</a><span class="why">Vì sao fork rẻ, và phần nào vẫn phải sao.</span></li>
+<li><a class="book" data-file="Operating Systems - Three Easy Pieces.pdf" data-page="250" data-vi="Operating Systems - Three Easy Pieces.vi.mono.pdf">OSTEP · Beyond Physical Memory: Policies</a><span class="why">LRU, xấp xỉ LRU và vì sao đuổi ngẫu nhiên không tệ như tưởng.</span></li>
+<li><a class="book" data-file="UNIX Network Programming Vol 1 3rd Ed (Stevens, Fenner, Rudoff).pdf" data-page="204">UNIX Network Programming · I/O Models</a><span class="why">Một luồng phục vụ nhiều kết nối bằng cách nào.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="94" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Hash Indexes</a><span class="why">Bảng băm cộng file chỉ nối thêm, họ hàng gần của AOF và việc viết lại nó.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const QX = i => 20 + i * 146;
+const LOOP = [
+  { q: [["GET p:1", "10 µs"], ["GET p:2", "10 µs"], ["SET c:9", "10 µs"], ["GET p:3", "10 µs"]], run: "GET p:7", sub: "10 µs rồi lệnh kế", wait: "hàng gần như trống", p: "luồng chính bận 20%", st: "ok",
+    term: [T("20.000 lệnh/s × 10 µs = 20% một core", "ok")],
+    n: "Một luồng lấy lệnh từ các kết nối, chạy xong lệnh này mới sang lệnh kia. Mỗi lệnh cỡ 10 µs nên hàng chờ gần như không tồn tại, dù chỉ có một luồng." },
+  { q: [["GET p:1", "chờ"], ["GET p:2", "chờ"], ["SET c:9", "chờ"], ["GET p:3", "chờ"]], run: "KEYS cart:tmp:*", sub: "duyệt 5 triệu key", wait: "bắt đầu dồn", p: "0 ms / 700 ms", st: "bad",
+    term: [T("cron-cleanup: KEYS cart:tmp:*", "warn")],
+    n: "Cron gửi KEYS. Lệnh này phải xem từng key trong 5 triệu key rồi mới trả lời. Không có cơ chế nào tạm dừng nó để chạy GET trước." },
+  { q: [["GET p:1", "chờ"], ["GET p:2", "chờ"], ["SET c:9", "chờ"], ["GET p:3", "chờ"], ["GET p:4", "chờ"], ["…", "thêm"]], run: "KEYS cart:tmp:*", sub: "vẫn đang duyệt", wait: "7.000 lệnh đang chờ", p: "350 ms / 700 ms", st: "bad",
+    term: [T("hàng chờ: 7.000 lệnh", "err")],
+    n: "Request vẫn đến 20.000 mỗi giây, còn số lệnh được chạy là không. Nửa chặng đã có 7.000 lệnh nằm trong bộ đệm của các kết nối." },
+  { q: [["GET p:1", "700 ms"], ["GET p:2", "700 ms"], ["SET c:9", "699 ms"], ["GET p:3", "699 ms"], ["GET p:4", "698 ms"], ["…", "14.000"]], run: "trả kết quả KEYS", sub: "xong sau 0,7 s", wait: "14.000 lệnh đã chờ", p: "max 703 ms, p99 220 ms", st: "warn",
+    term: [T("SLOWLOG: KEYS 702114 µs (không có GET nào)", "err")],
+    n: "KEYS xong thì hàng chờ được xả. SLOWLOG chỉ thấy KEYS, vì thời gian xếp hàng của GET không tính vào thời gian chạy của GET." },
+  { q: [["SCAN 0", "100 key"], ["GET p:1", "chờ ít"], ["GET p:2", "chờ ít"], ["SCAN 312", "100 key"], ["GET p:3", "chờ ít"], ["SET c:9", "chờ ít"]], run: "SCAN 0 COUNT 100", sub: "vài chục µs", wait: "GET chen giữa được", p: "p99 về cỡ 1 ms", st: "ok", good: 1,
+    term: [T("SCAN 0 MATCH cart:tmp:* COUNT 100", "p"), T("50.000 lượt ngắn, không lượt nào vào slowlog", "ok")],
+    n: "SCAN chia cùng công việc thành khoảng 50.000 lượt nhỏ. Tổng CPU không giảm, nhưng giữa hai lượt luồng chính phục vụ được các lệnh khác." },
+];
+const RH = (a, b, n, o = {}) => ({ a, b, n, ...o });
+const REHASH = [
+  RH(["a", "b", "c", "d"], null, "Bảng 4 ô đang giữ 4 key. Thêm nữa thì các ô bắt đầu nối chuỗi, tra một key phải duyệt chuỗi trong ô. Redis mở bảng lớn hơn.", { v: "4 key trên 4 ô: tới lúc mở rộng", term: [T("load factor = 1", "warn")] }),
+  RH(["a", "b", "c", "d"], ["", "", "", "", "", "", "", ""], "Redis cấp bảng 8 ô nhưng chưa chuyển gì. Từ giờ tới khi xong, cả hai bảng cùng nằm trong RAM.", { at: 0, v: "Hai bảng cùng tồn tại", term: [T("cấp bảng mới, rehashidx = 0", "p")] }),
+  RH(["đã chuyển", "b", "c", "d"], ["a", "", "", "", "", "", "", ""], "Lệnh kế tiếp đụng vào bảng làm thêm một việc nhỏ: chuyển ô 0 sang. Công việc lớn được trả góp qua hàng triệu lệnh.", { at: 1, hl: [0], v: "Mỗi lệnh chuyển một ô", term: [T("GET x → chuyển thêm ô 0", "ok")] }),
+  RH(["đã chuyển", "đã chuyển", "c", "d"], ["a", "b", "", "", "e", "", "", ""], "Lệnh SET e thêm key mới thẳng vào bảng mới và chuyển tiếp ô 1. Tra cứu lúc này phải ngó bảng cũ rồi bảng mới. Bảng cũ chỉ vơi đi.", { at: 2, hl: [1, 4], v: "Key mới vào bảng mới", term: [T("SET e → bảng mới, chuyển thêm ô 1", "p")] }),
+  RH(null, ["a", "b", "", "d", "e", "", "c", ""], "Ô cuối chuyển xong thì bỏ bảng cũ. Không lệnh nào phải dừng lâu để chờ việc mở rộng.", { hl: [0, 1, 3, 4, 6], v: "Xong, giải phóng bảng cũ", good: 1, term: [T("rehash xong", "ok")] }),
+];
+const FK = (c, k, ram, table, v, n, term, o = {}) => ({ c, k, ram, table, v, n, term, ...o });
+const S4 = ["chung", "chung", "chung", "chung", "chung", "chung"];
+const FORK = [
+  FK(S4, null, "thêm 0", "20 MiB phải sao", "Trước BGSAVE: một tiến trình, 10 GiB", "Dữ liệu 10 GiB nằm trong khoảng 2,6 triệu trang 4 KiB. Ở đây vẽ sáu trang cho dễ nhìn.", [T("used_memory_human:10.00G", "p")]),
+  FK(S4, S4, "thêm ≈ 0", "đã sao 20 MiB", "fork: chặn luồng chính một lúc ngắn", "fork không sao dữ liệu, chỉ sao bảng trang để tiến trình con nhìn thấy cùng các trang. Việc sao bảng vẫn chặn luồng chính, lâu hơn khi dữ liệu lớn hơn.", [T("BGSAVE → fork()", "p"), T("latest_fork_usec:150000 (minh họa)", "warn")]),
+  FK(["chung", "bản mới", "chung", "chung", "chung", "chung"], ["chung", "bản cũ", "chung", "chung", "chung", "chung"], "thêm 1 trang", "con vẫn đọc ảnh cũ", "Cha ghi vào trang 2: kernel sao trang đó", "Một lệnh SET rơi vào trang 2. Kernel sao trang trước khi cho cha ghi, nên con vẫn thấy dữ liệu đúng như lúc fork.", [T("SET p:2 … → page fault, sao 4 KiB", "p")]),
+  FK(["chung", "bản mới", "chung", "bản mới", "bản mới", "chung"], ["chung", "bản cũ", "chung", "bản cũ", "bản cũ", "chung"], "thêm 1,1 GiB", "300.000 lệnh ghi", "Sau 60 giây: khoảng 283.000 trang bị sao", "Ghi rải đều 5.000 lệnh mỗi giây trong 60 giây đụng khoảng 283.000 trang khác nhau. Máy phải còn chừng đó RAM trống, tính với mỗi lệnh đụng một trang.", [T("rdb_last_cow_size ≈ 1,1 GiB", "ok")], { good: 1 }),
+  FK(["bản mới", "bản mới", "bản mới", "bản mới", "bản mới", "bản mới"], ["bản cũ", "bản cũ", "bản cũ", "bản cũ", "bản cũ", "bản cũ"], "thêm gần 10 GiB", "huge page 2 MiB", "Nếu dùng huge page: sao gần hết", "Giả sử THP vẫn tác dụng (tắt disable-thp, hoặc bản cũ). Với trang 2 MiB, 10 GiB chỉ có 5.120 trang và một byte đổi là sao cả 2 MiB. 300.000 lệnh ghi đụng gần như mọi trang, RAM cần gần gấp đôi.", [T("THP còn tác dụng → RAM ~20 GiB → nguy cơ OOM", "err")]),
+];
+const LS = (m, k, d, st, lost, n, term, o = {}) => ({ m, k, d, st, lost, n, term, ...o });
+const LOSS = [
+  LS("có lệnh 101", "có lệnh 101", "đến lệnh 90", ["ok", "warn", ""], "chưa mất gì", "AOF everysec: lệnh được write() xuống bộ đệm của kernel rồi client mới nhận OK. Đĩa thật chỉ được fsync mỗi giây một lần, nên nó đang đi sau.", [T("SET k v → +OK (write xong, chưa fsync)", "p")]),
+  LS("✕ tiến trình chết", "có lệnh 101", "đến lệnh 90", ["bad", "ok", ""], "không mất", "Redis bị giết nhưng kernel còn sống. Dữ liệu trong bộ đệm của kernel vẫn sẽ xuống đĩa, khởi động lại đọc được đủ.", [T("kill -9 redis → khởi động lại: đủ lệnh 101", "ok")], { good: 1 }),
+  LS("✕ mất điện", "✕ mất", "đến lệnh 90", ["bad", "bad", "warn"], "mất ~1 giây ghi", "Máy tắt thì bộ đệm kernel mất theo. Còn lại phần đã fsync. Với 5.000 lệnh ghi mỗi giây, đó là khoảng 5.000 lệnh đã trả OK.", [T("mất điện → mất lệnh sau lần fsync cuối", "err")]),
+  LS("chờ fsync", "có lệnh 101", "có lệnh 101", ["hl", "ok", "ok"], "không mất lệnh đã OK", "Với always, Redis fsync xong mới gửi câu trả lời. Đổi lại mọi lệnh ghi chờ tốc độ đĩa, và một lần fsync chậm làm cả luồng chính chậm.", [T("appendfsync always: fsync rồi mới +OK", "ok")], { good: 1 }),
+  LS("có lệnh 101", "không dùng", "ảnh cũ 3 phút", ["ok", "ghost", "bad"], "mất tới ~3 phút", "Chỉ có RDB thì đĩa chỉ có ảnh hoàn chỉnh gần nhất. Ảnh đang chụp dở không dùng được, nên khoảng mất có thể bằng một lần chờ cộng hai lần chụp.", [T("chỉ RDB, chết ngay trước khi ảnh mới xong", "err")]),
+];
+const EV = (keys, v, n, term, o = {}) => ({ keys, v, n, term, ...o });
+const IDLE = { a: "40 s", b: "3 s", c: "95 s", d: "1 s", e: "60 s", f: "12 s", g: "200 s", h: "7 s" };
+const KS = (st = {}, sub = {}, drop = []) => Object.keys(IDLE).map(k => drop.includes(k) ? null : [k, sub[k] || IDLE[k], st[k] || ""]);
+const EVICT = [
+  EV(KS({ c: "warn" }, { c: "hết TTL" }), "c đã hết hạn nhưng vẫn chiếm RAM", "Số dưới mỗi key là thời gian kể từ lần dùng cuối. c đã quá TTL, nhưng chưa ai chạm tới nên nó vẫn nằm đó.", [T("c: TTL 0, chưa xóa", "warn")]),
+  EV(KS({ c: "bad" }, { c: "bị xóa" }), "GET c → (nil): hết hạn lười", "Có lệnh đọc c. Redis kiểm hạn trước khi trả, thấy đã quá thì xóa và trả rỗng. Key không ai đọc thì chờ vòng quét định kỳ nhặt.", [T("GET c → (nil) · expired_keys +1", "ok")], { good: 1 }),
+  EV(KS({ a: "hl", b: "hl", e: "hl", f: "hl", h: "hl" }, {}, ["c"]), "Chạm trần: lấy ngẫu nhiên 5 key", "Lần ghi kế tiếp thấy bộ nhớ vượt maxmemory. Redis không xếp hạng mọi key, chỉ bốc 5 key ngẫu nhiên. Key g cũ nhất lần này không được bốc.", [T("maxmemory-samples 5: a, b, e, f, h", "p")]),
+  EV(KS({ a: "hl", b: "hl", e: "bad", f: "hl", h: "hl" }, {}, ["c"]), "Đuổi e: cũ nhất TRONG MẪU", "e nằm yên 60 giây, lâu nhất trong năm key được bốc. LRU chính xác sẽ đuổi g. Sai một chút, đổi lại không phải duy trì thứ tự của mọi key.", [T("evicted_keys +1 (e)", "warn")]),
+  EV(KS({ g: "bad", a: "hl", d: "hl", f: "hl", h: "hl" }, {}, ["c", "e"]), "Lần sau bốc trúng g và đuổi", "Key càng lâu không dùng càng khó thoát qua nhiều lần bốc mẫu. Redis còn nhớ các ứng viên tốt của lần trước nên kết quả sát LRU hơn mô hình này.", [T("mẫu a, d, f, g, h → đuổi g", "ok")], { good: 1 }),
+];
+TC.stepper({
+  el: "#demo", vb: [900, 400], aria: "Một luồng chạy lệnh, rehash dần, fork copy-on-write, AOF và đuổi key",
+  term: true,
+  legend: [["hl", "đang xử lý"], ["ok", "xong, an toàn"], ["warn", "tốn thêm hoặc sắp mất"], ["fail", "chặn, mất hoặc bị đuổi"]],
+  modes: [
+    { name: "Một luồng", sub: "KEYS và SCAN", steps: LOOP },
+    { name: "Rehash dần", sub: "hai bảng băm", steps: REHASH },
+    { name: "fork và RDB", sub: "copy-on-write", steps: FORK },
+    { name: "Mất gì", sub: "AOF, RDB", steps: LOSS },
+    { name: "Hết hạn, đuổi", sub: "lấy mẫu", steps: EVICT },
+  ],
+  draw(g, S, M, i, m) {
+    const head = (y, t) => g.text(20, y, t, { size: 15, weight: 700 });
+    const verdict = (t, good) => g.text(450, 384, t, { anchor: "middle", size: 15, weight: 700, color: good ? "ok" : "bad" });
+    if (m === 0) {
+      head(34, "lệnh đã đến, theo thứ tự");
+      S.q.forEach(([t, s], k) => g.box(QX(k), 48, 140, 60, { title: t, sub: s, center: true, ts: 13, state: t.startsWith("SCAN") ? "hl" : s === "chờ ít" || s === "10 µs" ? "" : "warn", key: "q" + k + t }));
+      g.arrow([450, 114], [450, 170], "");
+      g.box(230, 176, 440, 70, { title: S.run, sub: S.sub, center: true, mono: true, state: S.st === "bad" ? "bad" : "hl", key: "r" + S.run });
+      g.text(20, 216, "luồng chính", { size: 14, weight: 700, color: "mu" });
+      g.box(20, 280, 420, 64, { title: S.wait, sub: "hàng chờ", center: true, state: S.st, key: "w" + S.wait });
+      g.box(460, 280, 420, 64, { title: S.p, sub: "tác động", center: true, state: S.st, key: "p" + S.p });
+    } else if (m === 1) {
+      head(34, "bảng cũ, 4 ô");
+      if (S.a) S.a.forEach((t, k) => g.box(20 + k * 217, 48, 208, 60, { title: t, sub: "ô " + k, center: true, state: t === "đã chuyển" ? "ghost" : S.at === k ? "hl" : "", key: "a" + k + t }));
+      else g.box(20, 48, 859, 60, { title: "đã giải phóng", center: true, state: "ghost", key: "gone" });
+      head(184, "bảng mới, 8 ô");
+      if (S.b) S.b.forEach((t, k) => g.box(20 + k * 108, 198, 102, 60, { title: t || "–", sub: "ô " + k, center: true, state: (S.hl || []).includes(k) ? "ok" : t ? "" : "ghost", key: "b" + k + t }));
+      else g.box(20, 198, 859, 60, { title: "chưa cấp", center: true, state: "ghost", key: "nob" });
+      verdict(S.v, S.good || S.at !== undefined);
+    } else if (m === 2) {
+      const row = (y, a, key) => a.forEach((t, k) => g.box(20 + k * 146, y, 140, 60, { title: "trang " + (k + 1), sub: t, center: true, state: t === "bản mới" ? "warn" : t === "bản cũ" ? "ok" : "", key: key + k + t }));
+      head(30, "Redis (cha) thấy");
+      row(42, S.c, "c");
+      head(140, "tiến trình con đang ghi RDB thấy");
+      if (S.k) row(152, S.k, "k"); else g.box(20, 152, 870, 60, { title: "chưa có tiến trình con", center: true, state: "ghost", key: "nokid" });
+      g.box(20, 262, 420, 64, { title: S.ram, sub: "RAM", center: true, state: i === 4 ? "bad" : i === 3 ? "warn" : "ok", key: "ram" + S.ram });
+      g.box(460, 262, 420, 64, { title: S.table, sub: i < 2 ? "bảng trang" : "trong lúc chụp", center: true, key: "tb" + S.table });
+      verdict(S.v, i !== 4);
+    } else if (m === 3) {
+      const at = [["RAM của Redis", S.m], ["đệm của kernel", S.k], ["đĩa", S.d]];
+      at.forEach(([t, s], k) => g.box(20 + k * 310, 80, 240, 70, { title: t, sub: s, center: true, state: S.st[k], key: "l" + k + s }));
+      head(46, "đường đi của một lệnh ghi");
+      g.arrow([264, 115], [326, 115], "");
+      g.arrow([574, 115], [636, 115], "");
+      g.text(295, 180, "write()", { anchor: "middle", size: 14, mono: true, color: "mu" });
+      g.text(605, 180, "fsync()", { anchor: "middle", size: 14, mono: true, color: "mu" });
+      g.box(200, 240, 500, 70, { title: S.lost, sub: i === 4 ? "chỉ RDB" : i === 3 ? "appendfsync always" : "appendfsync everysec", center: true, state: S.good ? "ok" : i === 0 ? "hl" : "bad", key: "x" + S.lost });
+    } else {
+      head(34, "key trong RAM, số = lâu chưa dùng");
+      S.keys.forEach((c, k) => {
+        if (!c) return g.box(20 + k * 109, 80, 102, 66, { title: "trống", center: true, state: "ghost", key: "e" + k });
+        g.box(20 + k * 109, 80, 102, 66, { title: c[0], sub: c[1], center: true, state: c[2], key: "s" + k + c[1] });
+      });
+      g.text(450, 220, S.v, { anchor: "middle", size: 16, weight: 700, color: S.good ? "ok" : "acc" });
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Chạy được nhưng trượt: không hết hạn, đuổi một key bất kỳ, chỉ một lần.
+function makeCache({ maxmemory, policy, samples, now, makeDict }) {
+  const data = makeDict();
+  let used = 0;
+  return {
+    set(key, value, ttlMs) {
+      data.set(key, value);
+      used += value.length;
+      if (used > maxmemory) {
+        const k = data.randomKey();
+        used -= data.get(k).length;
+        data.delete(k);
+      }
+    },
+    get(key) { return data.get(key); },
+    del(key) { return data.delete(key); },
+    activeExpire() { return 0; },
+    info() { return { keys: data.size, used, evicted: 0, expired: 0 }; },
+  };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function makeCache({ maxmemory, policy, samples, now, makeDict }) {
+  const data = makeDict();       // key -> { value, seen }
+  const expires = makeDict();    // chỉ các key có TTL: key -> thời điểm hết hạn
+  let used = 0, clock = 0, evicted = 0, expired = 0;
+
+  function remove(key) {
+    const e = data.get(key);
+    if (!e) return false;
+    used -= e.value.length;
+    data.delete(key);
+    expires.delete(key);
+    return true;
+  }
+  const isExpired = key => expires.has(key) && now() >= expires.get(key);
+
+  // Hết hạn lười: ai chạm tới key thì kiểm lúc đó
+  function expireIfDue(key) {
+    if (!isExpired(key)) return false;
+    remove(key);
+    expired++;
+    return true;
+  }
+
+  // LRU gần đúng: lấy vài key ngẫu nhiên, đuổi key lâu không dùng nhất trong số đó
+  function evictOne() {
+    const from = policy === "volatile-lru" ? expires : policy === "allkeys-lru" ? data : null;
+    if (!from || from.size === 0) return false;
+    let victim, oldest = Infinity;
+    for (let i = 0; i < samples; i++) {
+      const key = from.randomKey();
+      const seen = data.get(key).seen;
+      if (seen < oldest) { oldest = seen; victim = key; }
+    }
+    remove(victim);
+    evicted++;
+    return true;
+  }
+
+  return {
+    set(key, value, ttlMs) {
+      while (used > maxmemory)            // dọn chỗ TRƯỚC khi ghi
+        if (!evictOne()) throw new Error("OOM command not allowed when used memory > 'maxmemory'.");
+      remove(key);
+      data.set(key, { value, seen: ++clock });
+      used += value.length;
+      if (ttlMs !== undefined) expires.set(key, now() + ttlMs);
+    },
+    get(key) {
+      if (expireIfDue(key)) return undefined;
+      const e = data.get(key);
+      if (!e) return undefined;
+      e.seen = ++clock;
+      return e.value;
+    },
+    del(key) {
+      if (expireIfDue(key)) return false;
+      return remove(key);
+    },
+    activeExpire() {
+      let total = 0;
+      for (let round = 0; round < 16; round++) {
+        let sampled = 0, hit = 0;
+        while (sampled < 20 && expires.size > 0) {
+          const key = expires.randomKey();
+          sampled++;
+          if (expireIfDue(key)) hit++;
+        }
+        total += hit;
+        if (hit * 10 <= sampled) break;   // còn không quá 10% trong mẫu: dừng
+      }
+      return total;
+    },
+    info() { return { keys: data.size, used, evicted, expired }; },
+  };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-8-6", file: "lru.js", ntests: 13, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let meta = "";
+    function rng(seed) { return () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+    function makeEnv(code) {
+      meta = "";
+      const { makeCache } = load(code, ["makeCache"]);
+      const E = { t: 1000, calls: 0, script: [] };
+      E.cache = (o = {}, seed = 7) => {
+        const rand = rng(seed);
+        const makeDict = () => {
+          const at = new Map(), keys = [], vals = [];
+          return {
+            get size() { return keys.length; },
+            has(k) { return at.has(k); },
+            get(k) { return at.has(k) ? vals[at.get(k)] : undefined; },
+            set(k, v) { if (at.has(k)) vals[at.get(k)] = v; else { at.set(k, keys.length); keys.push(k); vals.push(v); } return this; },
+            delete(k) { if (!at.has(k)) return false; const i = at.get(k), lk = keys.pop(), lv = vals.pop(); at.delete(k); if (i < keys.length) { keys[i] = lk; vals[i] = lv; at.set(lk, i); } return true; },
+            randomKey() { ok(++E.calls < 200000, "randomKey() bị gọi quá nhiều: có vòng lặp không dừng?"); if (E.script.length && at.has(E.script[0])) return E.script.shift(); return keys.length ? keys[Math.floor(rand() * keys.length)] : undefined; },
+          };
+        };
+        return makeCache({ maxmemory: 100, policy: "allkeys-lru", samples: 5, now: () => E.t, makeDict, ...o });
+      };
+      return E;
+    }
+    const oom = (f, what) => { let msg = null; try { f(); } catch (x) { msg = String(x && x.message); } ok(msg !== null, what + ": phải ném lỗi OOM"); ok(msg.includes("OOM"), what + ": thông báo lỗi phải chứa 'OOM', nhận: " + msg); };
+    const eq = (got, want, what) => ok(got === want, what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want));
+    const stat = (c, want, what) => { const i = c.info(); for (const k in want) eq(i[k], want[k], what + " · info()." + k); };
+    const fill = (c, names, size = 1, ttl) => names.forEach(n => c.set(n, "x".repeat(size), ttl));
+    const nums = (p, n) => Array.from({ length: n }, (_, i) => p + i);
+
+    function zipfRun(e, samples, seed) {
+      const c = e.cache({ maxmemory: 100, samples }, seed), exact = new Map(), rand = rng(seed + 100);
+      let hit = 0, best = 0; const N = 6000;
+      for (let i = 0; i < N; i++) {
+        // key "nóng" chiếm phần lớn lượt đọc, và tập nóng đổi dần theo thời gian
+        const rank = Math.floor(Math.pow(1000, rand())) - 1;
+        const key = "k" + ((rank + Math.floor(i / 1000) * 150) % 1000);
+        const v = c.get(key);
+        if (v === undefined) c.set(key, "v"); else { eq(v, "v", "giá trị của " + key); hit++; }
+        if (exact.has(key)) { best++; exact.delete(key); }
+        else if (exact.size > 100) exact.delete(exact.keys().next().value);
+        exact.set(key, 1);
+      }
+      ok(c.info().keys <= 101, "cache phải giữ tối đa 101 key, đang giữ " + c.info().keys);
+      return { got: hit / N, best: best / N };
+    }
+    const pc = x => (x * 100).toFixed(1) + "%";
+
+    const TESTS = [
+      { name: "Đọc, ghi, xóa", desc: "get trả đúng giá trị (cả chuỗi rỗng), không có thì undefined. del trả true/false.",
+        run(e) { const c = e.cache(); eq(c.get("a"), undefined, "get key chưa có"); c.set("a", "1"); c.set("b", ""); eq(c.get("a"), "1", "get a"); eq(c.get("b"), "", "get b (chuỗi rỗng)"); eq(c.del("a"), true, "del a"); eq(c.del("a"), false, "del a lần hai"); eq(c.get("a"), undefined, "get sau del"); stat(c, { keys: 1, used: 0 }, "cuối"); } },
+      { name: "Hết hạn lười", desc: "Key sống tới trước mốc, từ đúng mốc thì coi như không có. Chưa ai chạm thì nó vẫn chiếm bộ nhớ.",
+        run(e) { const c = e.cache(); c.set("a", "xxx", 50); c.set("b", "yy", 50); c.set("c", "z"); e.t += 49; eq(c.get("a"), "xxx", "trước mốc 1 ms"); e.t += 1; stat(c, { keys: 3, used: 6, expired: 0 }, "tới mốc, chưa ai đọc"); eq(c.get("a"), undefined, "đúng mốc hết hạn"); stat(c, { keys: 2, used: 3, expired: 1 }, "sau khi đọc a"); eq(c.del("b"), false, "del key đã hết hạn"); stat(c, { keys: 1, used: 1, expired: 2, evicted: 0 }, "sau del b"); e.t += 1e9; eq(c.get("c"), "z", "key không có TTL"); } },
+      { name: "SET thay cả TTL", desc: "Ghi đè không kèm TTL thì key sống mãi. Ghi đè kèm TTL mới thì tính lại từ lúc ghi.",
+        run(e) { const c = e.cache(); c.set("a", "1", 100); c.set("b", "1", 100); e.t += 80; c.set("a", "2"); c.set("b", "2", 100); e.t += 80; eq(c.get("a"), "2", "a đã bỏ TTL"); eq(c.get("b"), "2", "b có TTL mới, mới qua 80 ms"); e.t += 20; eq(c.get("b"), undefined, "b hết TTL mới"); eq(c.get("a"), "2", "a vẫn còn"); c.set("a", "3", 10); e.t += 10; eq(c.get("a"), undefined, "a được đặt TTL trở lại"); } },
+      { name: "Đếm bộ nhớ đúng", desc: "used là tổng độ dài các giá trị đang giữ. Ghi đè phải trừ bản cũ.",
+        run(e) { const c = e.cache(); c.set("a", "x".repeat(30)); c.set("b", "x".repeat(20)); c.set("a", "x".repeat(5)); stat(c, { keys: 2, used: 25 }, "sau ghi đè nhỏ hơn"); c.set("a", "x".repeat(40), 10); stat(c, { keys: 2, used: 60 }, "sau ghi đè lớn hơn"); c.del("b"); stat(c, { keys: 1, used: 40 }, "sau del"); for (let i = 0; i < 20; i++) c.set("a", "x".repeat(40)); stat(c, { keys: 1, used: 40, evicted: 0 }, "ghi đè 20 lần"); } },
+      { name: "Dọn chỗ trước khi ghi", desc: "Như Redis: còn used > maxmemory thì đuổi, rồi mới ghi. Bằng đúng maxmemory thì chưa đuổi. Một lần ghi có thể phải đuổi nhiều key.",
+        run(e) { const c = e.cache({ maxmemory: 100 }); fill(c, nums("k", 10), 10); stat(c, { keys: 10, used: 100, evicted: 0 }, "vừa đầy"); c.set("big", "x".repeat(80)); stat(c, { keys: 11, used: 180, evicted: 0 }, "lần ghi này được vượt trần"); c.set("s", "x"); ok(c.info().used <= 101, "trước khi ghi 's' phải đuổi cho tới khi used ≤ 100, rồi cộng thêm 1: used đang là " + c.info().used); eq(c.get("s"), "x", "key vừa ghi phải còn"); ok(c.info().evicted >= 1, "phải có key bị đuổi"); const d = e.cache({ maxmemory: 10, samples: 40 }); fill(d, nums("k", 10), 1); d.set("big", "x".repeat(30)); fill(d, ["s"]); ok(d.info().used <= 11, "đuổi một key chưa đủ: used = " + d.info().used + ", phải ≤ 11"); } },
+      { name: "Đuổi key cũ nhất trong mẫu", desc: "Nạn nhân là key lâu không dùng nhất trong số các key randomKey() trả về, không phải cũ nhất toàn cache.",
+        run(e) { const c = e.cache({ maxmemory: 5, samples: 3 }); fill(c, ["a", "b", "c", "d", "e", "f"]); e.script = ["e", "c", "d"]; c.set("g", "x"); eq(c.get("c"), undefined, "mẫu là e, c, d nên c bị đuổi"); for (const k of ["a", "b", "d", "e", "f", "g"]) eq(c.get(k), "x", k + " phải còn"); stat(c, { keys: 6, evicted: 1 }, "cuối"); } },
+      { name: "Đọc và ghi đè làm key trẻ lại", desc: "Thứ tự dùng tính theo lần get trúng và set gần nhất, kể cả khi nhiều lệnh rơi vào cùng một mili giây.",
+        run(e) { const c = e.cache({ maxmemory: 4, samples: 3 }); fill(c, ["a", "b", "c", "d"]); eq(c.get("a"), "x", "get a"); c.set("b", "x"); c.set("e", "x"); e.script = ["a", "b", "c"]; c.set("n", "x"); eq(c.get("c"), undefined, "a vừa đọc, b vừa ghi đè: c là cũ nhất trong mẫu"); eq(c.get("a"), "x", "a"); eq(c.get("b"), "x", "b"); } },
+      { name: "Đúng samples lần lấy mẫu", desc: "Mỗi lần đuổi gọi randomKey() đúng samples lần, dù cache có 50 hay 2.000 key. Không đuổi thì không gọi.",
+        run(e) { for (const [n, s] of [[50, 5], [2000, 5], [200, 12], [30, 1]]) { const c = e.cache({ maxmemory: n - 1, samples: s }); e.calls = 0; fill(c, nums("k", n)); eq(e.calls, 0, n + " key, chưa vượt trần: số lần gọi randomKey"); c.set("one", "x"); eq(e.calls, s, "một lần đuổi với samples = " + s + ": số lần gọi randomKey"); stat(c, { evicted: 1, keys: n }, "samples = " + s); } } },
+      { name: "noeviction: ghi lỗi, đọc vẫn chạy", desc: "Vượt trần thì set ném lỗi OOM và không ghi gì. get, del vẫn chạy. Xóa bớt thì ghi lại được.",
+        run(e) { const c = e.cache({ maxmemory: 10, policy: "noeviction" }); fill(c, ["a", "b"], 5); c.set("c", "xxx", 1000); oom(() => c.set("d", "x"), "ghi key mới"); oom(() => c.set("a", "y"), "ghi đè"); eq(c.get("a"), "xxxxx", "a không đổi"); eq(c.get("d"), undefined, "d không được ghi"); stat(c, { keys: 3, used: 13, evicted: 0 }, "sau lỗi"); eq(c.del("b"), true, "del vẫn chạy"); c.set("d", "x"); eq(c.get("d"), "x", "ghi lại được sau khi xóa"); } },
+      { name: "volatile-lru chỉ đuổi key có TTL", desc: "Một key có TTL lẫn giữa 200 key không TTL vẫn bị chọn. Hết ứng viên thì ghi lỗi như noeviction.",
+        run(e) { const c = e.cache({ maxmemory: 200, policy: "volatile-lru" }); fill(c, nums("p", 200)); c.set("t", "x", 100000); c.set("u", "x"); eq(c.get("t"), undefined, "t là key duy nhất có TTL"); eq(c.get("p0"), "x", "p0 không có TTL, phải còn"); stat(c, { evicted: 1, keys: 201 }, "sau một lần đuổi"); oom(() => c.set("v", "x"), "không còn key có TTL"); stat(c, { keys: 201, used: 201 }, "sau lỗi"); } },
+      { name: "TTL không để lại rác", desc: "del, đuổi và ghi đè bỏ TTL phải gỡ key khỏi danh sách TTL, nếu không lần lấy mẫu sau trúng key ma.",
+        run(e) { const c = e.cache({ maxmemory: 3, policy: "volatile-lru", samples: 4 }); fill(c, nums("g", 4), 1, 100000); c.del("g0"); c.del("g1"); c.set("g2", "x"); c.del("g3"); fill(c, ["a", "b", "c"]); oom(() => c.set("z", "x"), "không key nào còn TTL"); eq(c.get("g2"), "x", "g2 đã bỏ TTL nên không bị đuổi"); c.del("a"); c.set("t", "x", 100000); c.set("w", "x"); eq(c.get("t"), undefined, "t bị đuổi"); e.calls = 0; eq(c.activeExpire(), 0, "activeExpire"); eq(e.calls, 0, "không còn key có TTL thì không lấy mẫu"); } },
+      { name: "Quét định kỳ dừng đúng lúc", desc: "Mỗi vòng lấy 20 key có TTL. Quá 10% đã hết hạn thì thêm vòng nữa, tối đa 16 vòng. Key không TTL không bị đụng.",
+        run(e) { let c = e.cache({ maxmemory: 10000 }); eq(c.activeExpire(), 0, "cache rỗng"); fill(c, nums("p", 500)); fill(c, nums("t", 100), 1, 5000); e.calls = 0; eq(c.activeExpire(), 0, "chưa key nào hết hạn"); eq(e.calls, 20, "chưa key nào hết hạn: một vòng 20 mẫu"); for (const [dead, rounds] of [[2, 1], [3, 2]]) { c = e.cache({ maxmemory: 10000 }); fill(c, nums("d", dead), 1, 10); fill(c, nums("l", 100), 1, 5000); e.t += 10; const live = nums("l", 100); e.script = [...nums("d", dead), ...live.slice(0, 20 - dead), ...live.slice(20, 40)]; e.calls = 0; eq(c.activeExpire(), dead, dead + " key hết hạn trong mẫu"); eq(e.calls, rounds * 20, dead + "/20 hết hạn: số mẫu đã lấy"); e.script = []; } c = e.cache({ maxmemory: 10000 }); fill(c, nums("d", 1000), 1, 10); fill(c, nums("p", 50)); e.t += 10; eq(c.activeExpire(), 320, "1.000 key hết hạn, tối đa 16 vòng × 20"); stat(c, { keys: 730, used: 730, expired: 320 }, "sau một lượt quét"); fill(c, ["late"], 1, 10); c = e.cache(); fill(c, nums("d", 7), 1, 10); e.t += 10; eq(c.activeExpire(), 7, "chỉ còn 7 key"); stat(c, { keys: 0, used: 0, expired: 7 }, "dọn sạch"); } },
+      { name: "Gần bằng LRU chính xác", desc: "6.000 lượt đọc, 1.000 key, cache giữ 101 key, tập nóng đổi dần. samples = 5 kém LRU chính xác không quá 2,5 điểm; samples = 1 kém rõ.",
+        run(e) { const five = zipfRun(e, 5, 1), ten = zipfRun(e, 10, 1), one = zipfRun(e, 1, 1); meta = "trúng: chính xác " + pc(five.best) + " · 10 mẫu " + pc(ten.got) + " · 5 mẫu " + pc(five.got) + " · 1 mẫu " + pc(one.got); ok(five.got >= five.best - 0.025, "samples = 5 trúng " + pc(five.got) + ", LRU chính xác " + pc(five.best)); ok(ten.got >= ten.best - 0.02, "samples = 10 trúng " + pc(ten.got) + ", LRU chính xác " + pc(ten.best)); ok(one.got <= one.best - 0.04, "samples = 1 trúng " + pc(one.got) + ": lấy một mẫu mà gần bằng LRU chính xác " + pc(one.best) + " thì samples chưa được dùng"); } },
+    ];
+    function metaOf() { return meta; }
+  },
+});
+</script>
+</body>
+</html>

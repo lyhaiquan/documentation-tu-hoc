@@ -492,15 +492,15 @@ window.KHOA = [
     "id": "8.6",
     "title": "Redis bên trong: một luồng mà vẫn nhanh, persistence, eviction",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-6-redis-ben-trong.html",
+    "lab": true
    },
    {
     "id": "8.7",
     "title": "CDN: cache ở biên, purge toàn cầu trong vài giây",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-7-cdn.html",
+    "lab": true
    }
   ]
  },
@@ -513,15 +513,15 @@ window.KHOA = [
     "id": "9.1",
     "title": "At-least-once và consumer idempotent",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "9-1-at-least-once.html",
+    "lab": true
    },
    {
     "id": "9.2",
     "title": "Outbox: ghi database và gửi tin mà không mất tin",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "9-2-outbox.html",
+    "lab": true
    },
    {
     "id": "9.3",
@@ -534,8 +534,8 @@ window.KHOA = [
     "id": "9.4",
     "title": "Dead letter queue: tin hỏng đi đâu",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "9-4-dead-letter-queue.html",
+    "lab": true
    },
    {
     "id": "9.5",
