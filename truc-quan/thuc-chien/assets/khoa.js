@@ -702,29 +702,29 @@ window.KHOA = [
     "id": "12.1",
     "title": "Rolling update, blue-green, canary: V1 và V2 chạy song song",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "12-1-rolling-canary.html",
+    "lab": true
    },
    {
     "id": "12.2",
     "title": "Feature flag: tách deploy khỏi release",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "12-2-feature-flag.html",
+    "lab": true
    },
    {
     "id": "12.3",
     "title": "Cấu hình và secret: không để trong image, không để trong git",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "12-3-cau-hinh-secret.html",
+    "lab": true
    },
    {
     "id": "12.4",
     "title": "Resource request và limit trong K8s: CPU throttling âm thầm làm tăng p99",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "12-4-cpu-throttling.html",
+    "lab": true
    },
    {
     "id": "12.5",

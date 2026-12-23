@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12.4 Request, limit và CPU throttling · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="12.4">
+<main>
+<div class="crumb">Phần 12 · Triển khai và vận hành · Bài 4</div>
+<h1>Resource request và limit trong K8s: CPU throttling âm thầm làm tăng p99</h1>
+<p class="lede">Dashboard báo pod dùng trung bình 17% CPU limit. p99 vẫn là 205 ms cho một việc chỉ cần 30 ms CPU. Cả hai con số đều đúng, vì limit không được tính theo trung bình: nó được tính lại sau mỗi 100 ms.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>API báo giá vận chuyển chạy với <code>requests.cpu: 500m</code>, <code>limits.cpu: 1</code>, có 8 worker, trên node 16 nhân đang khá rảnh. Mỗi request cần 30 ms CPU. Phần lớn request đến lẻ, 5 cái mỗi giây. Cứ 10 giây, trang quản trị gọi một lượt 8 báo giá song song.</p>
+<pre>Dashboard 10 phút (minh họa):
+  CPU trung bình     0,17 nhân   / limit 1
+  p50                30 ms
+  p99                <b>205 ms</b>
+
+$ kubectl exec quote-7d9f -- cat /sys/fs/cgroup/cpu.stat     (chênh lệch sau 10 phút)
+usage_usec      104400000
+nr_periods      5400
+<b>nr_throttled    120</b>
+<b>throttled_usec  84000000</b></pre>
+<p>Đọc từng con số:</p>
+<ul>
+<li><code>usage_usec</code>: 104,4 giây CPU trong 600 giây, tức 0,17 nhân. Đây là con số dashboard vẽ.</li>
+<li><code>nr_periods</code>: số chu kỳ 100 ms mà cgroup có hoạt động và bị tính hạn mức.</li>
+<li><code>nr_throttled</code>: trong đó 120 chu kỳ pod <b>xài hết hạn mức và bị dừng</b>. 60 đợt 8 request, mỗi đợt 2 chu kỳ.</li>
+<li><code>throttled_usec</code>: tổng thời gian bị dừng, trên nhiều kernel được cộng <b>theo từng CPU</b>. 8 luồng trên 8 CPU cùng dừng 175 ms thì cộng 1,4 giây. Đừng đọc nó là "request chậm thêm 84 giây".</li>
+</ul>
+<p>Sau khi nâng <code>limits.cpu</code> lên 3, cùng lượng tải:</p>
+<pre>  CPU trung bình     0,17 nhân   / limit 3
+  p99                <b>~30 ms</b>
+
+usage_usec      104400000       ← không dùng thêm CPU nào
+nr_periods      5400
+nr_throttled    0
+throttled_usec  0</pre>
+<p>Pod không cần thêm CPU. Nó cần được dùng số CPU đó <b>dồn trong một lúc</b>. Phần còn lại của bài giải thích vì sao 30 ms thành 205 ms, và chọn request, limit thế nào.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: tăng limit, nhưng tăng đủ</h2>
+<p><code>limits.cpu: 1</code> nghĩa là: trong mỗi chu kỳ 100 ms, mọi luồng của container cộng lại được chạy 100 ms CPU. Đó là <b>quota</b>. Đợt 8 request cần 8 × 30 = 240 ms CPU và có 8 nhân rảnh để chạy cùng lúc:</p>
+<table>
+<tr><th>limits.cpu</th><th>Quota mỗi 100 ms</th><th>Diễn biến</th><th>Đợt 8 request xong sau</th></tr>
+<tr><td>1</td><td>100 ms</td><td>Chạy 12,5 ms, dừng 87,5 ms, hai lần</td><td>205 ms</td></tr>
+<tr><td>2</td><td>200 ms</td><td>Chạy 25 ms, dừng 75 ms, một lần</td><td>105 ms</td></tr>
+<tr><td>3</td><td>300 ms</td><td>240 &lt; 300, không bị dừng</td><td>30 ms</td></tr>
+</table>
+<p>Gấp đôi limit vẫn chưa đủ. Con số cần nhìn là <b>CPU phải dùng trong một đợt</b>, ở đây 240 ms, nên limit phải từ 2,4 nhân; đặt tròn 3. Trung bình 0,17 nhân không cho bạn biết gì về con số 240.</p>
+<pre><span class="kw">resources</span>:
+  <span class="kw">requests</span>: { cpu: 500m, memory: 512Mi }
+  <span class="kw">limits</span>:   { cpu: <span class="s">"3"</span>,  memory: 512Mi }</pre>
+<div class="callout">Bảng trên giả định node còn ít nhất 8 nhân rảnh, 8 request tới đúng lúc đầu chu kỳ và không có việc gì khác. Ngoài thật, thời điểm đến lệch so với chu kỳ và kernel phát quota cho từng CPU theo từng lát, nên số đo sẽ xê dịch quanh các mốc này.</div>
+<p>Nâng limit là cách chữa nhanh và đúng khi đợt tải có trần rõ. Nó không trả lời được hai câu: đợt sau to hơn thì sao, và trên node đông pod thì CPU đó lấy ở đâu.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Đặt request theo số đo, limit theo đợt</h3>
+<p><code>requests</code> và <code>limits</code> làm hai việc khác nhau, nên lấy từ hai số đo khác nhau:</p>
+<table>
+<tr><th></th><th>requests.cpu</th><th>limits.cpu</th></tr>
+<tr><td>Ai dùng</td><td>Scheduler chọn node. Kernel chia CPU khi tranh chấp</td><td>Kernel chặn, mỗi chu kỳ</td></tr>
+<tr><td>Vượt thì</td><td>Được phép, nếu node còn rảnh</td><td>Bị dừng tới chu kỳ sau</td></tr>
+<tr><td>Đo bằng</td><td>Mức dùng trung bình theo cửa sổ vài phút, lấy phân vị cao (p90–p95) qua nhiều ngày</td><td>CPU cần trong một chu kỳ 100 ms lúc đông nhất</td></tr>
+</table>
+<p>Số đo phải gồm cả giờ cao điểm. Với pod chạy nhiều bản sao và co giãn theo CPU, request còn là mẫu số của HPA (bài 12.5), nên đổi request là đổi luôn ngưỡng scale.</p>
+<h3>b. Bỏ hoặc nới CPU limit</h3>
+<p>Nhiều đội đặt CPU request mà <b>không</b> đặt CPU limit cho dịch vụ nhạy độ trễ. Không có quota thì không có throttle: pod dùng nhân rảnh tùy thích, còn khi node đông thì mỗi pod vẫn được phần theo tỉ lệ request. Đổi lại:</p>
+<ul>
+<li>Hiệu năng phụ thuộc hàng xóm. Hôm node rảnh thì nhanh, hôm node đông pod chỉ còn phần request. Request đặt thấp sẽ lộ ra đúng lúc xấu nhất.</li>
+<li>Pod mất lớp QoS <code>Guaranteed</code> (mục ④).</li>
+<li>Runtime không còn limit để đọc, nên tự lấy số nhân của cả node làm số luồng. Đặt tường minh (bài 3.8).</li>
+<li>Namespace có <code>ResourceQuota</code> cho <code>limits.cpu</code> sẽ từ chối pod thiếu limit, còn <code>LimitRange</code> có thể tự điền limit mặc định vào. Kiểm trước.</li>
+</ul>
+<p>Giữ limit khi: chạy code của người khác, tính tiền theo CPU, hoặc cần hiệu năng giống nhau giữa môi trường test tải và production. Còn lại, một đường giữa là giữ limit nhưng đặt cao hơn request nhiều lần.</p>
+<h3>c. Số luồng khớp quota</h3>
+<p>8 luồng với quota 1 nhân tạo ra kiểu "chạy vội rồi đứng hình". Đặt số luồng (hay <code>GOMAXPROCS</code>, bài 3.8) bằng limit thì pod hết bị dừng cả cục, request nhỏ không phải chờ 87,5 ms vì người khác. Nhưng nó <b>không tạo thêm CPU</b>: với limit 1 và một luồng, 240 ms việc vẫn mất 240 ms, request cuối đợt còn chậm hơn cả lúc bị throttle. Khi việc trong một đợt nhiều hơn quota, chỉ có thêm quota (hoặc thêm pod, hoặc bớt việc) mới nhanh được.</p>
+<h3>d. CPU nguyên và static policy</h3>
+<p>Dịch vụ cần độ trễ ổn định: đặt CPU là số nguyên, <code>requests = limits</code> cho cả CPU lẫn bộ nhớ, và bật <code>cpuManagerPolicy: static</code> trên kubelet. Pod được ghim vào những nhân riêng. Quota bằng đúng số nhân đó nên luồng không thể đốt hết quota sớm, và không chia nhân với hàng xóm. Giá phải trả: nhân ghim rảnh cũng không ai dùng được.</p>
+<h3>e. Bộ nhớ thì khác: limit = request</h3>
+<p>CPU là tài nguyên <b>nén được</b>: thiếu thì chạy chậm lại. Bộ nhớ không nén được: tiến trình đã cầm thì kernel không lấy lại bằng cách bắt chờ, vượt limit là bị OOM kill (bài 3.7). Đặt memory limit bằng request để scheduler đã chừa đủ chỗ cho mức tối đa pod được phép dùng.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Từ YAML xuống cgroup</h3>
+<table>
+<tr><th>Trong pod spec</th><th>File cgroup v2</th><th>Nghĩa</th></tr>
+<tr><td><code>limits.cpu: 1</code></td><td><code>cpu.max</code> = <code>100000 100000</code></td><td>100 ms quota mỗi 100 ms</td></tr>
+<tr><td><code>limits.cpu: 2500m</code></td><td><code>cpu.max</code> = <code>250000 100000</code></td><td>250 ms mỗi 100 ms, tức có lúc hơn 2 nhân</td></tr>
+<tr><td><code>requests.cpu</code></td><td><code>cpu.weight</code></td><td>Tỉ trọng khi tranh chấp, không phải trần</td></tr>
+<tr><td><code>limits.memory</code></td><td><code>memory.max</code></td><td>Trần cứng, vượt thì OOM kill</td></tr>
+</table>
+<p>Đầu mỗi chu kỳ, cgroup được nạp lại quota. Mọi luồng trên mọi nhân trừ vào quota chung. Về 0 thì mọi luồng của cgroup bị gỡ khỏi hàng chạy tới ranh giới chu kỳ, dù node còn nhân rảnh. Quota không dùng hết thì <b>mất</b>, không để dành cho đợt sau (<code>cpu.max.burst</code> cho tích lũy một phần, nhưng pod spec chưa có trường chuẩn cho nó).</p>
+<h3>Vì sao đồ thị không thấy</h3>
+<p>Đồ thị CPU lấy số giây CPU chia cho một cửa sổ 30 giây hay 5 phút. Một đợt 240 ms CPU trong cửa sổ 10 giây chỉ là 0,024 nhân. Muốn thấy phải nhìn bộ đếm throttle, qua <code>cpu.stat</code> hoặc metric của cAdvisor:</p>
+<pre>cpu.stat (v2)     metric Prometheus
+nr_periods        container_cpu_cfs_periods_total
+nr_throttled      container_cpu_cfs_throttled_periods_total
+throttled_usec    container_cpu_cfs_throttled_seconds_total</pre>
+<p>Tỉ lệ <code>nr_throttled / nr_periods</code> trong bài là 120 / 5400 = <b>2,2%</b>, thấp hơn ngưỡng cảnh báo 5% hay 25% mà nhiều nơi dùng, trong khi 14% request (8 trên mỗi 58) mất 205 ms. Ngưỡng tỉ lệ phụ thuộc hình dạng tải. Đặt cảnh báo để biết pod nào đang bị, rồi đối chiếu với p99 của chính nó.</p>
+<h3>Request quyết định xếp pod, không phải mức dùng thật</h3>
+<p>Scheduler cộng <b>request</b> của các pod trên node và so với phần node cấp được. Nó không nhìn mức dùng thật. Node 16 nhân nhận 8 pod request 2 là đầy, pod thứ chín nằm <code>Pending</code> với <code>Insufficient cpu</code>, dù 8 pod kia mới dùng 2,4 nhân. Request quá cao thì trả tiền cho nhân ngồi chơi. Request quá thấp thì node bị nhồi, tới lúc tất cả cùng bận mỗi pod chỉ còn phần nhỏ theo request. (Node thật còn chừa một phần cho hệ thống nên số cấp được ít hơn 16.)</p>
+<h3>Hàng xóm ồn</h3>
+<p>Hai pod trên node 4 nhân, A request 1, B request 3, không limit. B rảnh thì A dùng cả 4. Cả hai cùng đòi 4 thì chia 1 : 3. Vậy request là <b>phần sàn khi đông</b>. Pod request <code>100m</code> nằm cạnh một job nén video sẽ chỉ được phần rất nhỏ đúng lúc node bận. CPU request không cứu được tranh chấp cache CPU, đĩa và mạng.</p>
+<h3>QoS class</h3>
+<table>
+<tr><th>Lớp</th><th>Điều kiện</th><th>Khi node thiếu tài nguyên</th></tr>
+<tr><td><code>Guaranteed</code></td><td>Mọi container có CPU và memory limit bằng request</td><td>Bị đụng tới sau cùng</td></tr>
+<tr><td><code>Burstable</code></td><td>Có request hoặc limit, nhưng chưa đạt Guaranteed</td><td>Ở giữa, pod dùng vượt request bị nhắm trước</td></tr>
+<tr><td><code>BestEffort</code></td><td>Không khai gì</td><td>Bị đuổi và bị OOM kill đầu tiên</td></tr>
+</table>
+<p>Chỉ khai limit mà bỏ request thì request được lấy bằng limit. QoS ảnh hưởng lựa chọn của OOM killer và thứ tự đuổi pod khi node <b>thiếu bộ nhớ</b>, không làm CPU nhanh hơn.</p>
+<h3>Probe hết giờ vì throttle</h3>
+<p>Đợt to hơn: 40 request × 30 ms = 1.200 ms việc, limit 1. Mỗi chu kỳ chỉ làm được 100 ms, nên đợt xong sau khoảng 1,1 giây. Nếu <code>/healthz</code> xếp hàng sau đợt đó trong cùng pool worker, nó vượt <code>timeoutSeconds</code> mặc định 1 giây. Quá tải kéo dài thì liveness trượt liên tiếp, pod bị khởi động lại, tải dồn sang pod khác (bài 11.7, 11.9).</p>
+
+<h2><span class="no">⑤</span>Lab: tính hạn mức theo chu kỳ, rồi chọn số</h2>
+<p>Tải cho dưới dạng mảng <code>demand</code>: phần tử <code>i</code> là số ms CPU <b>mới</b> đổ tới trong chu kỳ 100 ms thứ <code>i</code>. Đợt 8 request ở trên là <code>[240]</code>. Giả sử đủ luồng và đủ nhân, chỉ quota chặn lại. <code>limit</code> tính bằng millicpu, nên quota mỗi chu kỳ là <code>limit / 10</code> ms.</p>
+<p><code>replay(limit, demand)</code> trả về <code>{ periods, throttled, worstDelay }</code>:</p>
+<ul>
+<li>Việc chưa làm xong được chuyển sang chu kỳ sau, <b>việc tới trước làm trước</b>. Quota thừa không để dành.</li>
+<li><code>periods</code>: số chu kỳ có chạy việc. <code>throttled</code>: số chu kỳ mà hết quota vẫn còn việc.</li>
+<li><code>worstDelay</code>: lớn nhất của (chu kỳ việc làm xong − chu kỳ việc đến).</li>
+<li><code>limit === null</code>: không giới hạn. Mảng hết nhưng việc còn tồn thì vẫn phải chạy tiếp.</li>
+</ul>
+<p><code>minLimit(demand, maxDelay)</code>: limit nhỏ nhất, theo bước 100m, để <code>worstDelay ≤ maxDelay</code>.</p>
+<p><code>pickRequest(demand, window, pct)</code>: chia <code>demand</code> thành các cửa sổ <code>window</code> chu kỳ, tính mức dùng trung bình mỗi cửa sổ ra millicpu (cửa sổ cuối thiếu thì chia cho độ dài thật), lấy phân vị <code>pct</code> kiểu nearest-rank (phần tử thứ <code>ceil(pct × n / 100)</code> sau khi sắp tăng), làm tròn <b>lên</b> bội số 50. Mảng rỗng → 0.</p>
+<details class="hint"><summary>replay giữ việc tồn thế nào</summary>
+<p>Một hàng đợi các phần tử <code>{ at, ms }</code>. Đầu mỗi chu kỳ đẩy việc mới vào cuối hàng, đặt <code>budget = quota</code>, rồi làm từ đầu hàng cho tới khi hết budget hoặc hết hàng. Phần tử nào về 0 thì tính <code>i - at</code>.</p></details>
+<details class="hint"><summary>minLimit</summary>
+<p>Thử 100, 200, 300, … và gọi lại <code>replay</code>. Limit đủ lớn thì không còn việc tồn, nên vòng lặp luôn dừng.</p></details>
+<div id="ide"></div>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<p>Cần Docker chạy Linux với cgroup v2 và được cấp ít nhất 8 CPU. Lưu file sau thành <code>burst.py</code>:</p>
+<div class="file">burst.py</div>
+<pre><span class="kw">import</span> multiprocessing <span class="kw">as</span> mp, time
+
+<span class="kw">def</span> <span class="f">work</span>(_):
+    end = time.<span class="f">process_time</span>() + <span class="s">0.03</span>        <span class="c"># 30 ms CPU</span>
+    <span class="kw">while</span> time.<span class="f">process_time</span>() &lt; end:
+        pass
+
+<span class="kw">def</span> <span class="f">stat</span>():
+    <span class="kw">return</span> <span class="f">dict</span>(line.<span class="f">split</span>() <span class="kw">for</span> line <span class="kw">in</span> <span class="f">open</span>(<span class="s">"/sys/fs/cgroup/cpu.stat"</span>))
+
+<span class="kw">if</span> __name__ == <span class="s">"__main__"</span>:
+    <span class="kw">with</span> mp.<span class="f">Pool</span>(<span class="s">8</span>) <span class="kw">as</span> pool:
+        pool.<span class="f">map</span>(work, <span class="f">range</span>(<span class="s">8</span>), chunksize=<span class="s">1</span>)   <span class="c"># làm nóng</span>
+        time.<span class="f">sleep</span>(<span class="s">1</span>)
+        a = <span class="f">stat</span>()
+        <span class="kw">for</span> _ <span class="kw">in</span> <span class="f">range</span>(<span class="s">20</span>):
+            t = time.<span class="f">perf_counter</span>()
+            pool.<span class="f">map</span>(work, <span class="f">range</span>(<span class="s">8</span>), chunksize=<span class="s">1</span>)
+            <span class="f">print</span>(<span class="f">round</span>((time.<span class="f">perf_counter</span>() - t) * <span class="s">1000</span>), <span class="s">"ms"</span>)
+            time.<span class="f">sleep</span>(<span class="s">1</span>)
+        b = <span class="f">stat</span>()
+    <span class="kw">for</span> k <span class="kw">in</span> (<span class="s">"nr_periods"</span>, <span class="s">"nr_throttled"</span>, <span class="s">"throttled_usec"</span>):
+        <span class="f">print</span>(k, <span class="f">int</span>(b[k]) - <span class="f">int</span>(a[k]))</pre>
+<pre>docker run --rm --cpus=<span class="s">1</span> -v <span class="s">"${PWD}:/w"</span> -w /w python:<span class="s">3.12</span>-slim python burst.py
+docker run --rm --cpus=<span class="s">2</span> -v <span class="s">"${PWD}:/w"</span> -w /w python:<span class="s">3.12</span>-slim python burst.py
+docker run --rm --cpus=<span class="s">3</span> -v <span class="s">"${PWD}:/w"</span> -w /w python:<span class="s">3.12</span>-slim python burst.py</pre>
+<p>Container tự xóa sau khi chạy (<code>--rm</code>). Trên Git Bash của Windows, thêm <code>MSYS_NO_PATHCONV=1</code> trước lệnh. So thời gian mỗi đợt và <code>nr_throttled</code> giữa ba lần. Số đo dao động theo việc đợt rơi vào đâu trong chu kỳ, nên nhìn cả 20 dòng.</p>
+<p>Trên cụm thật, thay <code>quote-7d9f</code> bằng tên pod của bạn:</p>
+<pre>kubectl exec quote-7d9f -- cat /sys/fs/cgroup/cpu.stat
+kubectl get pod quote-7d9f -o jsonpath=<span class="s">'{.status.qosClass}'</span>
+kubectl describe nodes | grep -A8 <span class="s">"Allocated resources"</span></pre>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">deployment.yaml · dịch vụ nhạy độ trễ, chấp nhận phụ thuộc hàng xóm</div>
+<pre><span class="kw">containers</span>:
+  - <span class="kw">name</span>: quote
+    <span class="kw">image</span>: registry.example.com/quote:<span class="s">1.8.0</span>
+    <span class="kw">env</span>:
+      - { name: WORKERS, value: <span class="s">"3"</span> }        <span class="c"># tên biến tùy ứng dụng: đặt tường minh số worker</span>
+    <span class="kw">resources</span>:
+      <span class="kw">requests</span>: { cpu: 500m, memory: 512Mi }
+      <span class="kw">limits</span>:   { memory: 512Mi }            <span class="c"># không đặt CPU limit</span></pre>
+<div class="file">deployment.yaml · cần Guaranteed và nhân riêng</div>
+<pre>    <span class="kw">resources</span>:
+      <span class="kw">requests</span>: { cpu: <span class="s">"3"</span>, memory: 512Mi }
+      <span class="kw">limits</span>:   { cpu: <span class="s">"3"</span>, memory: 512Mi }  <span class="c"># CPU nguyên + kubelet cpuManagerPolicy: static</span></pre>
+<div class="file">alert.rules.yaml · báo pod bị throttle</div>
+<pre><span class="kw">groups</span>:
+  - <span class="kw">name</span>: cpu
+    <span class="kw">rules</span>:
+      - <span class="kw">alert</span>: CPUThrottling
+        <span class="kw">expr</span>: |
+          sum by (namespace, pod) (rate(container_cpu_cfs_throttled_periods_total[5m]))
+            / sum by (namespace, pod) (rate(container_cpu_cfs_periods_total[5m])) &gt; <span class="s">0.01</span>
+        <span class="kw">for</span>: 15m
+        <span class="c"># 1% là điểm khởi đầu cho dịch vụ có SLO p99; job chạy nền chịu được cao hơn nhiều</span></pre>
+<div class="file">PromQL · số liệu gợi ý request: p95 của mức dùng 5 phút trong 7 ngày</div>
+<pre>quantile_over_time(0.95,
+  rate(container_cpu_usage_seconds_total{container="quote"}[5m])[7d:5m])</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf" data-page="97" data-vi="Cloud Native DevOps with Kubernetes (Arundel, Domingus).vi.mono.pdf">Cloud Native DevOps · Chương 5: Resource Requests, Resource Limits</a><span class="why">Request và limit nghĩa là gì, CPU và bộ nhớ khác nhau khi vượt trần.</span></li>
+<li><a class="book" data-file="Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf" data-page="110" data-vi="Cloud Native DevOps with Kubernetes (Arundel, Domingus).vi.mono.pdf">Cloud Native DevOps · Optimizing Pods</a><span class="why">Chỉnh request, limit theo mức dùng đo được.</span></li>
+<li><a class="book" data-file="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf" data-page="86" data-vi="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.mono.pdf">Kubernetes: Up and Running · Resource Management</a><span class="why">Request để xếp pod, limit để chặn, và chúng xuống kernel ra sao.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="652" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · 11.3.3 Resource Controls</a><span class="why">Shares và bandwidth: tỉ trọng khi tranh chấp so với trần cứng.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="665" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · Quan sát throttling trong container</a><span class="why">Đọc cpu.stat, và lần ra container chậm vì bị trần CPU hay vì hàng xóm.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const TX0 = 180, PX = 2.3, tx = ms => TX0 + ms * PX;                    // 0..300 ms → 180..870
+const INPUT = "8 request cùng tới lúc t = 0, mỗi cái 30 ms CPU, node đủ nhân rảnh";
+function timeline(g, S) {
+  g.text(16, 26, S.title, { size: 15, weight: 700 });
+  g.text(16, 58, INPUT, { size: 14 });
+  g.text(16, 114, "8 luồng", { size: 14, weight: 700 });
+  g.text(16, 196, "quota còn", { size: 14, weight: 700 });
+  for (const ms of [0, 100, 200, 300]) {
+    g.line([tx(ms), 74], [tx(ms), 226], { dash: "4 4" });
+    g.text(tx(ms), 254, ms ? ms + " ms" : "0", { anchor: ms === 300 ? "end" : "middle", size: 13 });
+  }
+  for (const [a, b, lab, st] of S.run) g.box(tx(a), 80, (b - a) * PX, 56, { title: lab, state: st, center: true, ts: 14, r: 4, key: "r" + a + b + lab });
+  for (const [a, lab, st] of S.q) g.box(tx(a) + 4, 162, 100 * PX - 8, 56, { title: lab, state: st, center: true, ts: 14, key: "q" + a + lab });
+  if (S.stat) g.text(450, 296, S.stat, { anchor: "middle", size: 14, mono: true });
+  if (S.v) g.text(450, 340, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const share = (g, y, title, parts) => {
+  g.text(16, y + 34, title, { size: 14, weight: 700 });
+  let x = 180;
+  for (const [cores, lab, st] of parts) { g.box(x, y, cores * 172 - 6, 56, { title: lab, state: st, center: true, ts: 14, key: title + x + lab }); x += cores * 172; }
+};
+function contend(g, S) {
+  g.text(16, 26, S.title, { size: 15, weight: 700 });
+  g.text(16, 68, "pod A request 1 · pod B request 3 · node 4 nhân, không CPU limit", { size: 14 });
+  share(g, 96, "CPU node", S.cpu);
+  if (S.mem) share(g, 196, "bộ nhớ", S.mem);
+  if (S.v) g.text(450, 320, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+function schedule(g, S) {
+  g.text(16, 26, S.title, { size: 15, weight: 700 });
+  g.text(16, 68, "Đã đặt chỗ (request)", { size: 14, weight: 700 });
+  const n = S.n8, w = 704 / n;
+  for (let i = 0; i < n; i++) g.box(16 + i * w, 82, w - 6, 56, { title: S.lab, state: "hl", center: true, ts: 14, key: "p" + n + i });
+  if (S.pend) g.box(752, 82, 132, 56, { title: "pod 9", sub: "Pending", state: "bad", center: true, key: "pend" });
+  g.text(16, 176, "Đang dùng thật", { size: 14, weight: 700 });
+  g.box(16, 190, 698, 56, { state: "ghost", key: "nodeu" });
+  g.box(16, 190, S.used * 698 / 16, 56, { state: "ok", fill: "panel2", key: "used" + S.used });
+  g.text(24 + S.used * 698 / 16, 224, S.usedLab, { size: 14, weight: 700 });
+  if (S.v) g.text(450, 296, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const DRAW = [timeline, timeline, contend, schedule];
+TC.stepper({
+  el: "#demo", vb: [900, 360], aria: "Quota CPU theo chu kỳ 100 ms, chia CPU theo request và xếp pod theo request",
+  legend: [["hl", "đang chạy / đã đặt"], ["fail", "bị dừng"], ["ok", "xong / còn dư"]],
+  term: true,
+  modes: [
+    { name: "limit 1", sub: "bị dừng hai lần", steps: [
+      { title: "limits.cpu: 1 → mỗi chu kỳ 100 ms được 100 ms CPU", run: [], q: [[0, "100 ms", "ok"]],
+        term: [T("$ cat cpu.max"), T("100000 100000")],
+        n: "Đợt này cần 8 × 30 = 240 ms CPU, còn mỗi chu kỳ chỉ được phát 100 ms. Quota tính chung cho cả container, không chia sẵn cho từng luồng." },
+      { title: "t = 0 → 12,5 ms: 8 luồng cùng đốt quota", run: [[0, 12.5, "", "hl"]], q: [[0, "0 ms", "bad"]],
+        n: "8 luồng chạy trên 8 nhân nên quota vơi nhanh gấp 8. Sau 12,5 ms thời gian thực, 100 ms CPU đã hết. Mỗi request mới làm được 12,5 trong 30 ms." },
+      { title: "t = 12,5 → 100 ms: cả cgroup bị dừng", run: [[0, 12.5, "", "hl"], [12.5, 100, "dừng 87,5 ms", "bad"]], q: [[0, "0 ms", "bad"]],
+        stat: "nr_throttled 1",
+        n: "Kernel gỡ mọi luồng khỏi hàng chạy tới ranh giới chu kỳ, dù node còn nhân rảnh. Request lẻ nào tới lúc này cũng phải đứng chờ, kể cả khi chỉ cần 1 ms." },
+      { title: "Chu kỳ 2: nạp 100 ms, lại hết sau 12,5 ms", run: [[0, 12.5, "", "hl"], [12.5, 100, "dừng 87,5 ms", "bad"], [100, 112.5, "", "hl"], [112.5, 200, "dừng 87,5 ms", "bad"]],
+        q: [[0, "0 ms", "bad"], [100, "0 ms", "bad"]], stat: "nr_throttled 2",
+        n: "Quota được nạp lại nhưng chỉ đủ thêm 12,5 ms cho mỗi request: tổng 25 trên 30. Vẫn thiếu 5 ms nên lại bị dừng tới t = 200." },
+      { title: "Chu kỳ 3: làm nốt 5 ms", run: [[0, 12.5, "", "hl"], [12.5, 100, "dừng 87,5 ms", "bad"], [100, 112.5, "", "hl"], [112.5, 200, "dừng 87,5 ms", "bad"], [200, 205, "", "ok"]],
+        q: [[0, "0 ms", "bad"], [100, "0 ms", "bad"], [200, "còn 60 ms", "ok"]], stat: "nr_periods 3 · nr_throttled 2",
+        v: "Xong sau 205 ms = 30 ms làm việc + 175 ms đứng chờ",
+        term: [T("8 request: 205 ms", "err")],
+        n: "Cả 8 request cùng xong ở t = 205. Riêng đợt này pod đứng 175 ms trong khi chỉ cần 30 ms để làm. Tính trên 10 giây, nó mới dùng 240 ms CPU, tức 0,024 nhân." },
+    ] },
+    { name: "Nâng limit", sub: "2 rồi 3", steps: [
+      { title: "limits.cpu: 2 → quota 200 ms, vẫn thiếu 40 ms", run: [[0, 25, "", "hl"], [25, 100, "dừng 75 ms", "bad"], [100, 105, "", "ok"]],
+        q: [[0, "0 ms", "bad"], [100, "còn 160 ms", "ok"]], stat: "nr_periods 2 · nr_throttled 1",
+        v: "Xong sau 105 ms: gấp đôi limit vẫn bị dừng một lần",
+        term: [T("limit 2: 105 ms", "err")],
+        n: "Mỗi luồng chạy được 25 ms thì cạn 200 ms quota. 5 ms cuối phải đợi chu kỳ sau. Chỉ cần thiếu một chút quota là trả giá gần cả chu kỳ." },
+      { title: "limits.cpu: 3 → quota 300 ms ≥ 240 ms", run: [[0, 30, "", "ok"]], q: [[0, "còn 60 ms", "ok"]], stat: "nr_periods 1 · nr_throttled 0",
+        v: "Xong sau 30 ms, dùng đúng số CPU như trước", good: 1,
+        term: [T("limit 3: 30 ms", "ok")],
+        n: "Quota đủ cho cả đợt nên không ai bị dừng. Pod vẫn chỉ tiêu 240 ms CPU: limit cao hơn không làm tốn thêm, nó chỉ cho phép tiêu dồn." },
+    ] },
+    { name: "Tranh chấp", sub: "request là phần sàn", steps: [
+      { title: "B rảnh: A dùng cả node", cpu: [[4, "A: 4 nhân", "hl"]], v: "Vượt request là được phép khi node rảnh", good: 1,
+        n: "A chỉ request 1 nhân nhưng không có limit, B không chạy gì. A lấy cả 4 nhân. Request không phải là trần." },
+      { title: "Cả hai đều đòi 4 nhân: chia theo cpu.weight", cpu: [[1, "A: 1 nhân", "hl"], [3, "B: 3 nhân", "hl"]], v: "Chia 1 : 3 đúng theo request",
+        term: [T("cpu.weight của B lớn gấp khoảng 3 lần A")],
+        n: "Request được đổi thành cpu.weight. Khi tranh chấp, kernel chia thời gian theo tỉ trọng đó. A tụt từ 4 xuống 1 nhân: chậm đi, nhưng vẫn chạy." },
+      { title: "CPU nén được, bộ nhớ thì không", cpu: [[1, "A: 1 nhân", "hl"], [3, "B: 3 nhân", "hl"]], mem: [[2.5, "A vượt memory.max", "bad"], [1.5, "B", "hl"]],
+        v: "Thiếu CPU thì chậm; vượt limit bộ nhớ thì bị kill",
+        term: [T("Last State: Terminated · Reason: OOMKilled · Exit Code: 137", "err")],
+        n: "Kernel có thể bắt một luồng chờ CPU, nhưng không thể bắt nó chờ trả lại bộ nhớ đang giữ. Vượt memory limit là OOM killer ra tay (bài 3.7)." },
+    ] },
+    { name: "Xếp pod", sub: "theo request", steps: [
+      { title: "Node 16 nhân, mỗi pod request 2", n8: 8, lab: "2 CPU", used: 2.4, usedLab: "2,4 nhân = 15%",
+        v: "Đã hết chỗ đặt: 8 × 2 = 16", term: [T("8 pod × request 2 = 16 nhân")],
+        n: "Scheduler cộng request, không nhìn mức dùng. 8 pod đặt hết 16 nhân, trong khi thực tế mỗi pod dùng khoảng 0,3 nhân." },
+      { title: "Pod thứ 9 không có chỗ", n8: 8, lab: "2 CPU", used: 2.4, usedLab: "2,4 nhân = 15%", pend: 1,
+        v: "Cụm \"đầy\" trong khi 85% CPU ngồi chơi",
+        term: [T("0/1 nodes are available: 1 Insufficient cpu.", "err")],
+        n: "Pod mới nằm Pending. Muốn chạy thì phải thêm node, tức trả tiền cho máy mới trong khi máy cũ gần như rảnh." },
+      { title: "Request theo số đo: 500m mỗi pod", n8: 16, lab: "0,5", used: 4.8, usedLab: "16 pod × 0,3 = 4,8 nhân",
+        v: "Cùng node chứa 16 pod, mới đặt 8 nhân", good: 1,
+        term: [T("16 pod × request 0,5 = 8 nhân", "ok")],
+        n: "Hạ request về gần mức dùng thật thì node chứa được nhiều hơn. Đừng hạ quá tay: khi mọi pod cùng bận, mỗi pod chỉ chắc được đúng phần request của mình." },
+    ] },
+  ],
+  draw(g, S, M, i, mode) { DRAW[mode](g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// demand[i] = số ms CPU mới đổ tới trong chu kỳ 100 ms thứ i. limit tính bằng millicpu.
+function replay(limit, demand) {
+  // "Trung bình thấp hơn limit thì không sao": hãy bỏ cách nghĩ này
+  const avg = demand.reduce((s, x) => s + x, 0) / (demand.length || 1);
+  const throttled = limit !== null && avg > limit / 10 ? demand.length : 0;
+  return { periods: demand.filter(x => x > 0).length, throttled, worstDelay: 0 };
+}
+function minLimit(demand, maxDelay) {
+  return 100;
+}
+function pickRequest(demand, window, pct) {
+  return 0;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function replay(limit, demand) {
+  const quota = limit === null ? Infinity : limit / 10;
+  const queue = [];
+  let periods = 0, throttled = 0, worstDelay = 0;
+  for (let i = 0; i < demand.length || queue.length; i++) {
+    if (demand[i] > 0) queue.push({ at: i, ms: demand[i] });
+    let budget = quota;                                  // nạp lại, không cộng dồn
+    if (queue.length) periods++;
+    while (queue.length && budget > 0) {
+      const job = queue[0], run = Math.min(job.ms, budget);
+      job.ms -= run; budget -= run;
+      if (job.ms === 0) { worstDelay = Math.max(worstDelay, i - job.at); queue.shift(); }
+    }
+    if (queue.length) throttled++;                       // hết quota mà còn việc
+  }
+  return { periods, throttled, worstDelay };
+}
+function minLimit(demand, maxDelay) {
+  let limit = 100;
+  while (replay(limit, demand).worstDelay > maxDelay) limit += 100;
+  return limit;
+}
+function pickRequest(demand, window, pct) {
+  const use = [];
+  for (let i = 0; i < demand.length; i += window) {
+    const w = demand.slice(i, i + window);
+    use.push(w.reduce((s, x) => s + x, 0) * 10 / w.length);   // ms mỗi chu kỳ × 10 = millicpu
+  }
+  if (!use.length) return 0;
+  use.sort((a, b) => a - b);
+  const p = use[Math.max(1, Math.ceil(pct * use.length / 100)) - 1];
+  return Math.ceil(p / 50) * 50;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-12-4", file: "quota.js", ntests: 10, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) {
+      const f = load(code, ["replay", "minLimit", "pickRequest"]);
+      return {
+        replay(l, d) { const r = f.replay(l, [...d]); ok(r && typeof r === "object", "replay() phải trả về một object"); return r; },
+        min: (d, m) => f.minLimit([...d], m),
+        req: (d, w, p) => f.pickRequest([...d], w, p),
+      };
+    }
+    function run(e, limit, demand, periods, throttled, worstDelay) {
+      const r = e.replay(limit, demand), got = { periods: r.periods, throttled: r.throttled, worstDelay: r.worstDelay }, want = { periods, throttled, worstDelay };
+      last = got;
+      ok(JSON.stringify(got) === JSON.stringify(want), "replay(" + limit + ", " + JSON.stringify(demand) + "): nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want));
+    }
+    const eq = (got, want, what) => { last = got; ok(got === want, what + ": nhận " + got + ", phải là " + want); };
+    const min = (e, d, m, want) => eq(e.min(d, m), want, "minLimit(" + JSON.stringify(d) + ", " + m + ")");
+    const req = (e, d, w, p, want) => eq(e.req(d, w, p), want, "pickRequest(" + JSON.stringify(d) + ", " + w + ", " + p + ")");
+    const TESTS = [
+      { name: "Đợt 8 request", desc: "[240] với limit 1000, 2000, 3000 và không giới hạn: đúng ba dòng trong bảng ở mục ②.",
+        run(e) { run(e, 1000, [240], 3, 2, 2); run(e, 2000, [240], 2, 1, 1); run(e, 3000, [240], 1, 0, 0); run(e, null, [240], 1, 0, 0); run(e, 2500, [240], 1, 0, 0); } },
+      { name: "Vừa đúng quota", desc: "Dùng hết đúng 100 ms mỗi chu kỳ không phải là bị throttle.",
+        run(e) { run(e, 1000, [100, 100, 100], 3, 0, 0); run(e, 1000, [101], 2, 1, 1); run(e, 500, [50, 0, 50], 2, 0, 0); } },
+      { name: "Việc tồn chuyển sang sau", desc: "Phần chưa làm cộng vào chu kỳ sau, mảng hết vẫn chạy nốt.",
+        run(e) { run(e, 1000, [150, 150, 0], 3, 2, 1); run(e, 1000, [1000], 10, 9, 9); run(e, 2000, [500, 0], 3, 2, 2); } },
+      { name: "Quota không để dành", desc: "Ba chu kỳ rảnh không giúp đợt đến sau. Trung bình thấp vẫn bị throttle.",
+        run(e) { run(e, 1000, [0, 0, 0, 240], 3, 2, 2); run(e, 1000, [150, 0, 0, 150], 4, 2, 1); run(e, 1000, [20, 20, 20], 3, 0, 0); } },
+      { name: "Tới trước làm trước", desc: "Đợt lớn đến trước không bị việc nhỏ đến sau chen ngang.",
+        run(e) { run(e, 1000, [300, 10], 4, 3, 2); run(e, 1000, [200, 10, 10], 3, 2, 1); run(e, 1000, [150, 30, 120], 4, 2, 1); } },
+      { name: "Rỗng", desc: "Không có việc thì mọi số bằng 0.",
+        run(e) { run(e, 1000, [], 0, 0, 0); run(e, 1000, [0, 0], 0, 0, 0); run(e, null, [], 0, 0, 0); } },
+      { name: "Limit nhỏ nhất", desc: "Đợt 240 ms: không trễ thì cần 2400m, cho trễ 1 chu kỳ thì 1200m, trễ 2 thì 800m.",
+        run(e) { min(e, [240], 0, 2400); min(e, [240], 1, 1200); min(e, [240], 2, 800); min(e, [205], 0, 2100); min(e, [60, 60, 60], 0, 600); min(e, [], 0, 100); } },
+      { name: "Limit khi đợt nối đợt", desc: "Hai chu kỳ liền nhau đều đông: phải tính cả việc tồn.",
+        run(e) { min(e, [150, 150], 0, 1500); min(e, [150, 150], 1, 1000); min(e, [50, 400, 0, 0], 1, 2000); } },
+      { name: "Request từ trung bình cửa sổ", desc: "Đợt 240 ms trong cửa sổ 10 chu kỳ chỉ là 240m, làm tròn lên 250m.",
+        run(e) { req(e, [240, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10, 95, 250); req(e, [17], 1, 50, 200); req(e, [20, 20], 2, 95, 200); req(e, [], 5, 95, 0); } },
+      { name: "Phân vị", desc: "Sắp theo số, nearest-rank, cửa sổ cuối thiếu chia cho độ dài thật.",
+        run(e) { const d = [90, 90, 20, 20, 10, 10, 50, 50]; req(e, d, 2, 50, 200); req(e, d, 2, 75, 500); req(e, d, 2, 95, 900); req(e, [120, 90], 1, 100, 1200); req(e, [120, 90], 1, 50, 900); req(e, [40, 40, 40, 60], 3, 100, 600); } },
+    ];
+    function metaOf() { return last === null ? "" : JSON.stringify(last); }
+  },
+});
+</script>
+</body>
+</html>
