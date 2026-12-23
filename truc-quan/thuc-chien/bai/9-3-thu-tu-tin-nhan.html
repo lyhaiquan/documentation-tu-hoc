@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>9.3 Thứ tự tin nhắn · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="9.3">
+<main>
+<div class="crumb">Phần 9 · Hàng đợi và xử lý bất đồng bộ · Bài 3</div>
+<h1>Thứ tự tin nhắn: khi nào cần giữ thứ tự, và giữ bằng cách nào</h1>
+<p class="lede">Đơn 8812 được trả tiền rồi bị hủy 3,6 giây sau. Broker giữ đúng thứ tự đó. Consumer xử lý xong tin hủy trước, tin trả tiền sau, và kho vẫn soạn hàng cho một đơn đã hủy.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Dịch vụ đơn hàng gửi sự kiện vào topic <code>orders</code> qua outbox (bài 9.2), khóa là <code>order_id</code>. Giờ cao điểm có 50 đơn mỗi giây, mỗi đơn khoảng 4 sự kiện, tức 200 tin/s chia cho 4 partition. Dịch vụ kho đọc topic này và cập nhật bảng <code>shipments</code>. Mỗi tin xử lý trung bình 40 ms (số minh họa).</p>
+<p>Ban đầu mỗi partition được xử lý lần lượt: đọc một tin, làm xong, mới tới tin sau. Một partition làm được 1 ÷ 0,04 = 25 tin/s, bốn partition là 100 tin/s. Tin vào 200/s nên tồn đọng tăng 100 tin mỗi giây, sau 10 phút là 60.000.</p>
+<p>Đội sửa bằng một dòng: lấy cả lượt 500 tin rồi chạy song song.</p>
+<pre><span class="kw">await</span> Promise.<span class="f">all</span>(batch.<span class="f">map</span>(handle));      <span class="c">// nhanh hơn hẳn, và hỏng thứ tự</span></pre>
+<p>Tồn đọng hết sạch. Hôm sau kho báo có đơn đã hủy vẫn được đóng gói. Log của một đơn (minh họa):</p>
+<pre>14:12:07.310  p0 offset=88120  order=8812 order.paid       bắt đầu
+14:12:07.310  p0 offset=88301  order=8812 order.cancelled  bắt đầu
+14:12:07.325  p0 offset=88301  shipments.status = cancelled
+14:12:07.490  p0 offset=88120  shipments.status = paid     <b>← tin cũ ghi đè tin mới</b>
+
+SELECT count(*) FROM orders o JOIN shipments s ON s.order_id = o.id
+WHERE o.status = 'cancelled' AND s.status = 'paid';
+ count = 37                                                 <b>← 37 đơn đã hủy vẫn nằm trong hàng chờ giao</b></pre>
+<p>Đọc các con số:</p>
+<ul>
+<li><code>offset</code> là số thứ tự của tin trong partition. 88120 đứng trước 88301, vậy broker <b>không</b> đảo gì cả.</li>
+<li>Hai offset cách nhau 181 tin. Mỗi partition nhận 50 tin/s, nên khách hủy khoảng 3,6 giây sau khi trả tiền.</li>
+<li>Lúc không tồn đọng, mỗi lượt đọc chỉ có vài tin, hai sự kiện cách nhau 3,6 giây không bao giờ chạy cùng lúc. Đang tồn đọng thì một lượt 500 tin chứa 10 giây sự kiện, đủ để gói cả hai.</li>
+<li>Tin <code>paid</code> phải gọi hãng vận chuyển, mất 180 ms. Tin <code>cancelled</code> chỉ sửa một dòng, mất 15 ms. Chạy cùng lúc thì tin sau về đích trước.</li>
+</ul>
+<p>Cùng tải đó, sau khi sửa theo bài này (song song giữa các đơn, lần lượt trong một đơn):</p>
+<pre>15:02:07.310  p0 offset=88120  order=8812 order.paid       bắt đầu
+15:02:07.490  p0 offset=88120  shipments.status = paid
+15:02:07.490  p0 offset=88301  order=8812 order.cancelled  bắt đầu   <b>← chờ tin trước cùng đơn</b>
+15:02:07.505  p0 offset=88301  shipments.status = cancelled
+
+đối soát:  count = 0</pre>
+<p>Mỗi partition cho tối đa 4 tin chạy cùng lúc, cả bốn partition làm được 16 × 25 = 400 tin/s. Đang tồn 60.000 tin thì xả được 400 − 200 = 200 tin/s, hết trong 5 phút. Con số này đúng khi database chịu nổi 16 việc cùng lúc và mỗi partition luôn có ít nhất 4 đơn khác nhau đang chờ.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: một hàng, một consumer</h2>
+<p>Cách giữ thứ tự chắc chắn nhất là không làm gì song song: một partition, một consumer, xong tin này mới lấy tin sau. Đó là <b>thứ tự toàn cục</b>. Nó đúng, và với tải nhỏ thì nên làm đúng như vậy. Cái giá là trần thông lượng: ở đây 25 tin/s cho cả hệ thống, thêm máy không tăng được.</p>
+<p>Nhưng nhìn lại lỗi ở trên: chỉ hai sự kiện của <b>cùng đơn 8812</b> cần đứng đúng thứ tự. Đơn 8812 và đơn 8813 xử lý cái nào trước cũng được. Cái cần giữ là <b>thứ tự theo khóa</b>, và khóa là thứ có trạng thái bị tin làm thay đổi: đơn hàng, ví, giỏ hàng.</p>
+<table>
+<tr><th></th><th>Thứ tự toàn cục</th><th>Thứ tự theo khóa</th></tr>
+<tr><td>Bảo đảm</td><td>Mọi tin theo đúng một hàng</td><td>Tin cùng khóa theo đúng hàng, khác khóa thì tùy</td></tr>
+<tr><td>Song song</td><td>Không</td><td>Tới đâu tùy số khóa đang có việc</td></tr>
+<tr><td>Một tin chậm</td><td>Cả hệ thống chờ</td><td>Khóa đó chờ</td></tr>
+<tr><td>Cần khi</td><td>Một sổ duy nhất mà mọi dòng phụ thuộc nhau</td><td>Hầu hết nghiệp vụ</td></tr>
+</table>
+<h3>Thứ tự bị phá ở đâu</h3>
+<p>Giữ thứ tự ở một chặng là chưa đủ. Tin đi qua cả chuỗi, chỗ nào đảo thì kết quả đảo.</p>
+<table>
+<tr><th>Chỗ</th><th>Chuyện xảy ra</th><th>Cách chặn</th></tr>
+<tr><td>Nhiều producer</td><td>Hai tiến trình cùng sửa một đơn rồi tự gửi tin. Tiến trình commit trước có thể gửi sau</td><td>Ghi sự kiện trong cùng transaction (outbox, bài 9.2), hoặc gắn số phiên bản</td></tr>
+<tr><td>Producer gửi lại</td><td>Lô 1 lỗi, lô 2 đang bay thì tới nơi, rồi lô 1 mới được gửi lại</td><td>Kafka: bật <code>enable.idempotence</code></td></tr>
+<tr><td>Relay song song</td><td>Hai relay lấy hai lô của cùng một đơn</td><td>Bài 9.2</td></tr>
+<tr><td>Nhiều partition</td><td>Broker không xếp thứ tự giữa các partition</td><td>Cùng khóa thì cùng partition</td></tr>
+<tr><td>Đổi số partition</td><td>Khóa nhảy sang partition khác trong khi tin cũ còn nằm chỗ cũ</td><td>Xem hạn trước, hoặc xả hết rồi mới đổi</td></tr>
+<tr><td>Nhiều consumer, nhiều luồng</td><td>Tin sau xong trước tin trước</td><td>Một khóa chỉ một tin đang chạy</td></tr>
+<tr><td>Lỗi rồi giao lại</td><td>Tin lỗi quay lại sau khi tin sau nó đã xử lý</td><td>Thử lại tại chỗ, khóa đó đứng chờ</td></tr>
+</table>
+<p>Partition chỉ giữ thứ tự <b>ghi vào log</b>. Hai producer gửi ngược với thứ tự xảy ra thì log ngược từ đầu, và không consumer nào sửa được bằng cách xử lý lần lượt.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: chia theo khóa, hoặc khỏi cần thứ tự</h2>
+<h3>a. Partition theo khóa</h3>
+<p>Producer đặt khóa <code>order_id</code>, client băm khóa để chọn partition. Cùng đơn thì cùng partition, và trong một consumer group mỗi partition chỉ giao cho một consumer. Hai giới hạn đi kèm:</p>
+<ul>
+<li><b>Số consumer làm việc không vượt quá số partition.</b> 4 partition thì consumer thứ 5 ngồi không.</li>
+<li><b>Đổi số partition làm khóa đổi chỗ.</b> Lấy mô hình đơn giản <code>order_id % n</code> (Kafka thật băm khóa trước, ý vẫn vậy): tăng từ 4 lên 6 thì đơn 8812 đi từ partition 0 sang 4, và 2/3 số khóa đổi chỗ. Tin cũ vẫn nằm ở partition 0, tin mới vào partition 4, hai consumer khác nhau đọc.</li>
+</ul>
+<p>Vì vậy chọn số partition dư ra từ đầu. Nếu buộc phải tăng: dừng producer, chờ consumer xử lý hết, tăng, rồi mở lại. Không dừng được thì tạo topic mới, và consumer chỉ đọc topic mới sau khi <b>mọi</b> producer đã chuyển sang đó và topic cũ đã được đọc cạn.</p>
+<h3>b. Song song trong một consumer, vẫn giữ thứ tự theo khóa</h3>
+<p>Một partition chứa hàng nghìn đơn, không có lý do gì bắt đơn 8813 chờ đơn 8812. Consumer đọc lần lượt theo offset, rồi chia tin vào <b>hàng con theo khóa</b>:</p>
+<ol>
+<li>Mỗi khóa có một hàng chờ riêng, và chỉ tin đầu hàng được chạy.</li>
+<li>Tổng số tin đang chạy không quá một trần (<code>limit</code>). Tin đang chờ trong hàng con không chiếm chỗ.</li>
+<li>Offset chỉ được commit tới <b>chỗ liền mạch</b>: mọi tin đứng trước mốc đó đã xong.</li>
+</ol>
+<p>Luật 3 cần giải thích. Commit offset trong Kafka nghĩa là “lần sau đọc từ đây”, không phải “tin này xong rồi”. Tin 101 xong mà tin 100 còn chạy, commit 102 là nói dối về tin 100: consumer chết lúc đó thì tin 100 không bao giờ được đọc lại.</p>
+<h3>c. Khi không cần giữ thứ tự</h3>
+<p>Giữ thứ tự tốn song song và tốn code. Nhiều trường hợp làm cho thứ tự hết quan trọng thì rẻ hơn.</p>
+<p><b>Số phiên bản, bỏ tin cũ.</b> Dịch vụ đơn hàng tăng <code>version</code> trong cùng transaction sửa đơn, và gửi nó kèm tin. Consumer chỉ ghi khi tin mới hơn:</p>
+<pre><span class="kw">INSERT</span> <span class="kw">INTO</span> shipments (order_id, status, version) <span class="kw">VALUES</span> (<span class="s">8812</span>, <span class="s">'paid'</span>, <span class="s">2</span>)
+<span class="kw">ON</span> <span class="kw">CONFLICT</span> (order_id) <span class="kw">DO</span> <span class="kw">UPDATE</span>
+  <span class="kw">SET</span> status = excluded.status, version = excluded.version
+  <span class="kw">WHERE</span> shipments.version &lt; excluded.version;      <span class="c">-- dòng đang là version 3: không đổi gì</span></pre>
+<p>Điều kiện để nó đúng:</p>
+<ul>
+<li>Tin mang <b>trạng thái đầy đủ</b> (<code>status</code>, địa chỉ, danh sách hàng), không phải phần thay đổi. Bỏ một tin “thêm 1 sản phẩm” vì nó cũ là mất sản phẩm đó.</li>
+<li><code>version</code> lấy từ database, không lấy đồng hồ máy. Đồng hồ hai máy lệch nhau.</li>
+<li>Xóa cũng là một trạng thái có version. Xóa hẳn dòng thì một tin cũ đến muộn sẽ chèn nó sống lại.</li>
+<li>Chỉ bảo vệ được dòng trong database. Lệnh gọi ra ngoài (đặt xe của hãng vận chuyển, gửi email) đã đi thì <code>WHERE</code> không kéo lại được.</li>
+</ul>
+<p><b>Thao tác giao hoán.</b> “Trừ 2 cái”, “trừ 1 cái” làm theo thứ tự nào tồn kho cũng như nhau. Giao hoán không phải idempotent: tin đến hai lần vẫn trừ hai lần, nên vẫn cần khử trùng (bài 9.1). Và nó hết giao hoán ngay khi có điều kiện kiểu “không đủ hàng thì từ chối”.</p>
+<p><b>Chờ tin thiếu.</b> Mỗi đơn đánh số sự kiện liên tiếp 1, 2, 3. Đang ở số 2 mà nhận số 4 thì giữ lại chờ số 3. Phải có hạn chờ: hết hạn thì hỏi dịch vụ nguồn trạng thái hiện tại, hoặc đẩy ra ngoài cho người xem. Đây là cách tốn code nhất, chỉ dùng khi cần đủ từng bước và không bỏ được tin nào.</p>
+<table>
+<tr><th>Consumer làm gì</th><th>Cách rẻ nhất</th></tr>
+<tr><td>Chép trạng thái mới nhất (tìm kiếm, cache, bảng kho)</td><td>Trạng thái đầy đủ + version</td></tr>
+<tr><td>Cộng trừ không điều kiện</td><td>Giao hoán + khử trùng</td></tr>
+<tr><td>Máy trạng thái, gọi ra ngoài theo từng bước</td><td>Giữ thứ tự theo khóa</td></tr>
+<tr><td>Thống kê đếm số sự kiện</td><td>Không cần thứ tự</td></tr>
+</table>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Phía producer: gửi lại mà không đảo</h3>
+<p>Producer gom tin thành lô và có thể gửi lô sau khi lô trước chưa được xác nhận (<code>max.in.flight.requests.per.connection</code>). Lô trước lỗi rồi gửi lại thì nằm sau lô sau. Với <code>enable.idempotence=true</code>, mỗi lô mang số thứ tự, broker từ chối lô đến nhảy cóc, nên thứ tự được giữ khi số lô đang bay không quá 5. Đừng dựa vào giá trị mặc định: mỗi thư viện client và mỗi phiên bản một khác, hãy ghi rõ trong cấu hình.</p>
+<p>Cơ chế này chỉ lo việc gửi lại <b>bên trong</b> client. Code của bạn bắt lỗi rồi tự gọi <code>send</code> lần nữa thì broker coi là tin mới, xếp sau mọi tin đã gửi trong lúc đó.</p>
+<h3>Phía consumer: hàng con và mốc liền mạch</h3>
+<p>Consumer cần ba cấu trúc:</p>
+<pre>open   = các tin đã đọc mà mốc chưa vượt qua, theo thứ tự offset
+lanes  = khóa → hàng chờ            (khóa có mặt trong lanes = đang bận)
+ready  = các khóa có việc mà chưa có tin nào đang chạy
+
+tin mới   → thêm vào open và lanes[khóa]; khóa vừa xuất hiện thì vào ready
+còn chỗ   → lấy một khóa khỏi ready, chạy tin đầu hàng của nó
+tin xong  → đánh dấu; gỡ dần đầu open chừng nào đã xong; commit offset cuối đã gỡ + 1
+            khóa còn tin thì về lại ready, hết thì xóa khỏi lanes</pre>
+<p>Tìm mốc bằng cách gỡ từ đầu <code>open</code> chứ không bằng <code>next = next + 1</code>: offset trong một partition có thể nhảy cóc (topic bị compact, bản ghi đánh dấu của transaction).</p>
+<p>Một cách khác là <code>M</code> luồng cố định, tin vào luồng <code>hash(khóa) % M</code>. Đơn giản hơn, nhưng một khóa chậm làm mọi khóa cùng luồng phải chờ, dù luồng khác đang rảnh.</p>
+<h3>Chết giữa chừng</h3>
+<p>Sau khi khởi động lại, consumer đọc từ mốc đã commit. Tin đã xong nhưng nằm sau mốc sẽ chạy lại. Vì vậy <code>handle</code> phải idempotent (bài 9.1). Chạy lại còn làm trạng thái lùi trong chốc lát: khóa A có tin ở offset 3 và 5 đã xong, mốc kẹt ở 2, thì sau khi chết A chạy lại tin 3 (cũ) rồi mới tới tin 5. Với bảng có cột <code>version</code>, tin cũ bị bỏ qua luôn.</p>
+<p>Khi partition bị chuyển cho consumer khác (rebalance), consumer cũ phải ngừng phát việc mới, chờ việc đang chạy xong, commit mốc liền mạch rồi mới nhả. Không thì hai consumer cùng chạy một đơn.</p>
+<h3>Một khóa chỉ chạy nhanh bằng một luồng</h3>
+<p>Trần của một khóa là 25 tin/s, dù <code>limit</code> là 4 hay 400. Một shop lớn chiếm nửa lượng tin, mà khóa lại là <code>shop_id</code>, thì thêm consumer không giúp gì. Chọn khóa <b>hẹp nhất</b> mà vẫn đủ đúng nghiệp vụ: <code>order_id</code> thay vì <code>shop_id</code> (khóa nóng: bài 8.4).</p>
+<h3>Một tin lỗi chặn cả khóa</h3>
+<p>Giữ thứ tự nghĩa là tin lỗi thì thử lại <b>tại chỗ</b>, tin sau cùng khóa phải chờ. Đẩy nó sang một topic thử lại rồi đi tiếp là cho tin sau vượt lên. Tin lỗi mãi còn kéo theo một việc nữa: mốc commit của cả partition đứng yên. Các đơn khác vẫn chạy, nhưng tồn đọng trên biểu đồ cứ tăng, và lúc khởi động lại phải làm lại rất nhiều. Vì vậy:</p>
+<ul>
+<li>Để ý chỗ trong <code>limit</code>. Trong lab và code ở mục ⑥, tin đang chờ thử lại vẫn giữ một chỗ, nên đủ <code>limit</code> khóa cùng lỗi (hãng vận chuyển sập) là đứng cả partition. Muốn tránh thì nhả chỗ trong lúc chờ, nhưng khóa đó vẫn phải đánh dấu bận.</li>
+<li>Đặt trần cho số tin trong <code>open</code>. Đầy thì ngừng đọc (backpressure, bài 9.5).</li>
+<li>Báo động theo tuổi của tin đầu <code>open</code>, không chỉ theo số tin tồn đọng.</li>
+<li>Sau vài lần thử thì phải quyết định: chờ người sửa, hay chuyển cả khóa đó sang dead letter, <b>kể cả các tin đến sau</b> (bài 9.4).</li>
+</ul>
+<p>Chọn Kafka hay RabbitMQ cũng ảnh hưởng tới cách làm các việc này (bài 9.6).</p>
+
+<h2><span class="no">⑤</span>Lab: consumer song song giữ thứ tự theo khóa</h2>
+<p>Viết <code>makeConsumer({ handle, commit, limit })</code>, trả về hàm <code>push(msg)</code>. Môi trường gọi <code>push</code> lần lượt cho từng tin <code>{ offset, key, value }</code>.</p>
+<ol>
+<li>Tin cùng <code>key</code> chạy lần lượt theo offset: tin trước <code>handle</code> <b>thành công</b> rồi mới gọi <code>handle</code> cho tin sau.</li>
+<li>Tin khác khóa chạy song song, không quá <code>limit</code> lời gọi <code>handle</code> cùng lúc. Còn chỗ và có khóa đang rảnh có việc thì chạy ngay.</li>
+<li><code>handle(msg)</code> là hàm async, có thể ném lỗi. Lỗi thì <code>await sleep(50)</code> rồi thử lại chính tin đó cho tới khi được. Khóa đó chờ, khóa khác vẫn chạy trong số chỗ còn lại (tin đang thử lại được phép giữ chỗ của nó).</li>
+<li><code>commit(n)</code> (đồng bộ) nghĩa là “mọi tin có offset nhỏ hơn <code>n</code> đã xong”. Không được commit vượt tin chưa xong, không được lùi, và mốc tiến được thì tiến ngay.</li>
+<li>Offset tăng dần nhưng có thể nhảy cóc, và tin đầu tiên không nhất thiết là 0.</li>
+</ol>
+<p>Bài kiểm chạy trên đồng hồ ảo, thời gian xử lý ngẫu nhiên, và giết consumer giữa chừng rồi dựng lại từ mốc đã commit. <code>sleep(ms)</code> có sẵn. Mọi tin <code>push</code> vào đều thuộc <b>một</b> partition. Lab bỏ bớt trần cho <code>open</code> và phần rebalance.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: đừng để tin đang chờ giữ chỗ</summary>
+<p>Nếu bạn xin chỗ (trong <code>limit</code>) trước rồi mới chờ tin trước cùng khóa, một khóa có 10 tin sẽ chiếm hết chỗ để ngồi chờ. Chỉ khóa <b>đang rảnh</b> mới được vào danh sách xin chỗ.</p></details>
+<details class="hint"><summary>Gợi ý: mốc commit</summary>
+<p>Giữ một mảng các tin theo thứ tự <code>push</code>, mỗi phần tử có cờ <code>done</code>. Mỗi khi một tin xong: chừng nào phần tử đầu mảng đã <code>done</code> thì gỡ ra và nhớ <code>offset + 1</code>. Gỡ được gì thì commit.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<p>Cần Docker. Thử nghiệm này cho thấy cùng khóa vào cùng partition, và chỗ đó đổi khi tăng partition.</p>
+<div class="lab">
+<ol>
+<li><code>docker run -d --name kafka apache/kafka:3.9.0</code></li>
+<li>Chờ broker sẵn sàng: chạy lại lệnh này tới khi không còn lỗi: <code>docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list</code></li>
+<li>Tạo topic 4 partition: <code>docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic orders --partitions 4</code></li>
+<li>Gửi 8 tin có khóa (lệnh A ở mục ⑥), rồi đọc ra kèm partition (lệnh B). Ghi lại khóa nào ở partition nào. Hai tin của một khóa luôn nằm chung.</li>
+<li>Tăng lên 6: <code>docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --alter --topic orders --partitions 6</code></li>
+<li>Chạy lại lệnh A rồi lệnh B với <code>--max-messages 16</code>. So với bước 4: khóa nào giờ có tin ở hai partition? Tính theo hàm băm của Kafka (murmur2) thì <code>8814</code> phải đi từ partition 0 sang 2, <code>8815</code> từ 0 sang 4, còn <code>8812</code> và <code>8813</code> ở yên.</li>
+<li>Dọn: <code>docker rm -f kafka</code></li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">Lệnh A: gửi 8 tin, khóa đứng trước dấu hai chấm</div>
+<pre>docker exec kafka sh -c <span class="s">"printf '%s\n' 8812:paid 8813:paid 8814:paid 8815:paid 8812:cancelled 8813:cancelled 8814:cancelled 8815:cancelled | /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic orders --property parse.key=true --property key.separator=:"</span></pre>
+<div class="file">Lệnh B: đọc từ đầu, in partition và khóa</div>
+<pre>docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:<span class="s">9092</span> --topic orders --from-beginning --property print.partition=true --property print.key=true --max-messages <span class="s">8</span></pre>
+<div class="file">producer.properties · gửi lại không đảo thứ tự</div>
+<pre>enable.idempotence=true
+acks=all
+max.in.flight.requests.per.connection=<span class="s">5</span></pre>
+<p><code>keyed.go</code> là bản rút gọn. Mỗi partition dùng <b>một</b> <code>Consumer</code>, vì mốc liền mạch chỉ có nghĩa trong một partition. Khi <code>open</code> đầy, <code>Submit</code> đứng chờ: nếu vòng đọc bị đứng theo lâu hơn <code>max.poll.interval.ms</code>, Kafka loại consumer khỏi group, nên bản thật phải pause partition mà vẫn gọi poll. Phần ngừng phát việc khi tắt hoặc rebalance (mục ④) chưa có trong code.</p>
+<div class="file">keyed.go · hàng con theo khóa, trần số tin đang giữ, mốc liền mạch</div>
+<pre><span class="kw">type</span> Msg <span class="kw">struct</span> {
+	Offset int64
+	Key    <span class="kw">string</span>
+	Value  []<span class="kw">byte</span>
+}
+
+<span class="kw">type</span> entry <span class="kw">struct</span> {
+	msg  Msg
+	done <span class="kw">bool</span>
+}
+
+<span class="kw">type</span> Consumer <span class="kw">struct</span> {
+	mu     sync.Mutex
+	open   []*entry            <span class="c">// theo thứ tự offset</span>
+	lanes  <span class="kw">map</span>[<span class="kw">string</span>][]*entry <span class="c">// có khóa trong map = đang có goroutine lo khóa đó</span>
+	slots  <span class="kw">chan</span> <span class="kw">struct</span>{}       <span class="c">// trần số tin đang chạy</span>
+	room   <span class="kw">chan</span> <span class="kw">struct</span>{}       <span class="c">// trần số tin đang giữ trong open</span>
+	handle <span class="kw">func</span>(context.Context, Msg) <span class="kw">error</span>
+	commit <span class="kw">func</span>(next int64) <span class="c">// chỉ ghi nhận mốc, không được chặn lâu</span>
+}
+
+<span class="kw">func</span> <span class="f">New</span>(limit, maxOpen <span class="kw">int</span>, handle <span class="kw">func</span>(context.Context, Msg) <span class="kw">error</span>, commit <span class="kw">func</span>(int64)) *Consumer {
+	<span class="kw">return</span> &amp;Consumer{lanes: <span class="kw">map</span>[<span class="kw">string</span>][]*entry{}, slots: <span class="f">make</span>(<span class="kw">chan</span> <span class="kw">struct</span>{}, limit),
+		room: <span class="f">make</span>(<span class="kw">chan</span> <span class="kw">struct</span>{}, maxOpen), handle: handle, commit: commit}
+}
+
+<span class="c">// Submit được gọi từ MỘT vòng đọc, đúng thứ tự offset. open đầy thì nó đứng chờ.</span>
+<span class="kw">func</span> (c *Consumer) <span class="f">Submit</span>(ctx context.Context, m Msg) <span class="kw">error</span> {
+	<span class="kw">select</span> {
+	<span class="kw">case</span> c.room &lt;- <span class="kw">struct</span>{}{}:
+	<span class="kw">case</span> &lt;-ctx.<span class="f">Done</span>():
+		<span class="kw">return</span> ctx.<span class="f">Err</span>()
+	}
+	e := &amp;entry{msg: m}
+	c.mu.<span class="f">Lock</span>()
+	<span class="kw">defer</span> c.mu.<span class="f">Unlock</span>()
+	c.open = <span class="f">append</span>(c.open, e)
+	q, busy := c.lanes[m.Key]
+	c.lanes[m.Key] = <span class="f">append</span>(q, e)
+	<span class="kw">if</span> !busy {
+		<span class="kw">go</span> c.<span class="f">drain</span>(ctx, m.Key)
+	}
+	<span class="kw">return</span> <span class="kw">nil</span>
+}
+
+<span class="kw">func</span> (c *Consumer) <span class="f">drain</span>(ctx context.Context, key <span class="kw">string</span>) {
+	<span class="kw">for</span> {
+		c.mu.<span class="f">Lock</span>()
+		q := c.lanes[key]
+		<span class="kw">if</span> <span class="f">len</span>(q) == <span class="s">0</span> {
+			<span class="f">delete</span>(c.lanes, key)
+			c.mu.<span class="f">Unlock</span>()
+			<span class="kw">return</span>
+		}
+		e := q[<span class="s">0</span>]
+		c.lanes[key] = q[<span class="s">1</span>:]
+		c.mu.<span class="f">Unlock</span>()
+
+		c.slots &lt;- <span class="kw">struct</span>{}{} <span class="c">// chỉ tin đầu hàng mới xin chỗ</span>
+		<span class="kw">for</span> c.<span class="f">handle</span>(ctx, e.msg) != <span class="kw">nil</span> {
+			<span class="kw">select</span> {
+			<span class="kw">case</span> &lt;-ctx.<span class="f">Done</span>(): <span class="c">// đang tắt: tin này chưa xong, mốc không vượt qua nó</span>
+				&lt;-c.slots
+				<span class="kw">return</span>
+			<span class="kw">case</span> &lt;-time.<span class="f">After</span>(time.Second):
+			}
+		}
+		&lt;-c.slots
+		c.<span class="f">finish</span>(e)
+	}
+}
+
+<span class="kw">func</span> (c *Consumer) <span class="f">finish</span>(e *entry) {
+	c.mu.<span class="f">Lock</span>()
+	<span class="kw">defer</span> c.mu.<span class="f">Unlock</span>()
+	e.done = <span class="kw">true</span>
+	next := <span class="f">int64</span>(-<span class="s">1</span>)
+	<span class="kw">for</span> <span class="f">len</span>(c.open) &gt; <span class="s">0</span> &amp;&amp; c.open[<span class="s">0</span>].done {
+		next = c.open[<span class="s">0</span>].msg.Offset + <span class="s">1</span>
+		c.open = c.open[<span class="s">1</span>:]
+		&lt;-c.room
+	}
+	<span class="kw">if</span> next &gt;= <span class="s">0</span> {
+		c.<span class="f">commit</span>(next) <span class="c">// trong khóa mu, nên mốc không bao giờ lùi</span>
+	}
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="468" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Acknowledgments and redelivery</a><span class="why">Chia tải cộng với giao lại làm đảo thứ tự, kể cả khi broker cố giữ.</span></li>
+<li><a class="book" data-file="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).pdf" data-page="111" data-vi="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.mono.pdf">Kafka: The Definitive Guide · Ordering Guarantees</a><span class="why">Gửi lại và số request đang bay ảnh hưởng thứ tự thế nào.</span></li>
+<li><a class="book" data-file="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).pdf" data-page="490" data-vi="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.mono.pdf">Kafka: The Definitive Guide · Adjusting keyed topics</a><span class="why">Vì sao không nên đổi số partition của topic có khóa.</span></li>
+<li><a class="book" data-file="Designing Event-Driven Systems (Ben Stopford).pdf" data-page="36">Designing Event-Driven Systems · Maintaining Strong Ordering Guarantees</a><span class="why">Thứ tự theo khóa, thứ tự toàn cục và cái giá.</span></li>
+<li><a class="book" data-file="Enterprise Integration Patterns (Hohpe, Woolf).pdf" data-page="256" data-vi="Enterprise Integration Patterns (Hohpe, Woolf).vi.mono.pdf">Enterprise Integration Patterns · Resequencer</a><span class="why">Gom tin đến lộn xộn và nhả ra đúng thứ tự.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const col = t => [{ x: 170, t: t[0] }, { x: 450, t: t[1] }, { x: 730, t: t[2] }];
+const Q = col(["partition", "consumer", "database"]);
+const paid = ["88120: paid", 0, 1, "", ""], cancel = ["88301: cancelled", 0, 1, "", ""];
+// lịch của chế độ "Hàng con": 6 tin, limit = 2, thời gian xử lý 60, 20, 20, 20, 30, 10 ms
+const KEYS = ["A", "B", "A", "C", "B", "A"];
+const lane = (t, run, done, c, n, extra) => ({ run, done, commit: c, n, term: [T(t, extra || "p")] });
+TC.stepper({
+  el: "#demo", vb: [900, 420], aria: "Thứ tự tin nhắn bị phá ở đâu và giữ bằng cách nào",
+  legend: [["hl", "đang chạy"], ["ok", "xong / đúng"], ["warn", "chờ / lặp lại"], ["fail", "sai thứ tự / lỗi"]],
+  term: true,
+  modes: [
+    { name: "Vỡ ở đâu", sub: "bốn chỗ", steps: [
+      { L: Q, msgs: [paid, ["gọi hãng, 180 ms", 1, 2, "", ""], ["ghi paid", 1, 2, "ok", "+180"], cancel, ["ghi cancelled", 1, 2, "ok", "+195"]], v: "Lần lượt: đúng, nhưng chậm", good: 1,
+        term: [T("một partition, xử lý lần lượt: 25 tin/s", "ok")],
+        n: "Consumer làm xong tin trả tiền rồi mới đụng tới tin hủy. Kết quả đúng vì không có hai việc nào của đơn này chạy chồng lên nhau. Cái giá là một partition chỉ đi được 25 tin mỗi giây." },
+      { L: Q, msgs: [paid, cancel, ["ghi cancelled", 1, 2, "ok", "+15"], null, ["ghi paid", 1, 2, "bad", "+180"]], v: "Kết quả: paid. Đơn đã hủy được giao", bars: [[1, 0.3, 4.3, "warn"]],
+        term: [T("Promise.all: tin ngắn về đích trước tin dài", "err")],
+        n: "Hai tin được phát ra gần như cùng lúc. Tin hủy làm ít việc nên ghi trước, tin trả tiền còn chờ hãng vận chuyển rồi ghi đè lên. Broker không làm gì sai: thứ tự mất ở bên trong consumer." },
+      { L: col(["producer", "broker", "log"]), msgs: [["lô 1: paid", 0, 1, "", ""], ["lỗi tạm thời", 1, 0, "bad", ""], ["lô 2: cancelled", 0, 1, "", ""], ["ghi cancelled", 1, 2, "", ""], ["gửi lại lô 1", 0, 1, "", ""], ["ghi paid", 1, 2, "bad", ""]], v: "Log: cancelled, rồi paid",
+        term: [T("enable.idempotence=false, nhiều lô đang bay", "err")],
+        n: "Lô 2 đã đang trên đường khi lô 1 lỗi, nên lô 1 gửi lại nằm sau. Log sai từ đầu, consumer xử lý lần lượt cũng ra kết quả sai. Idempotent producer chặn được vì broker từ chối lô 2 đến trước lô 1." },
+      { L: col(["tiến trình X", "broker", "tiến trình Y"]), msgs: [["(commit paid trước)", 0, 0, "", ""], ["(rồi commit hủy)", 2, 2, "", ""], ["cancelled", 2, 1, "", "nhanh"], ["paid", 0, 1, "bad", "chậm"]], v: "Database: hủy sau. Broker: hủy trước",
+        term: [T("hai producer tự gửi sau COMMIT: không ai xếp thứ tự", "err")],
+        n: "X commit trước nhưng bị khựng (GC, mạng) nên gửi sau Y. Cùng khóa, cùng partition cũng không cứu được vì partition chỉ giữ thứ tự tin tới nơi. Cần outbox hoặc số phiên bản sinh ở database." },
+      { L: Q, msgs: [paid, ["lỗi: hãng bận", 1, 0, "bad", ""], cancel, ["ghi cancelled", 1, 2, "ok", ""], ["giao lại 88120", 0, 1, "", "30 s"], ["ghi paid", 1, 2, "bad", ""]], v: "Tin giao lại vượt qua tin mới hơn",
+        term: [T("lỗi → để lại sau, làm tin kế tiếp", "err")],
+        n: "Tin trả tiền lỗi và được để sang một bên để giao lại sau. Consumer đi tiếp, xử lý tin hủy. Ba mươi giây sau tin cũ quay lại và ghi đè. Muốn giữ thứ tự thì phải thử lại ngay tại chỗ." },
+    ] },
+    { name: "Partition", sub: "theo khóa", steps: [
+      { np: 4, p: { 0: [["8812 new", ""]], 1: [["8813 new", ""]], 2: [["8814 new", ""]], 3: [["8815 new", ""]] }, v: "Partition = order_id % 4 (mô hình)",
+        term: [T("8812 % 4 = 0 → P0", "p")],
+        n: "Khóa quyết định partition. Bốn đơn rơi vào bốn partition và bốn consumer đọc song song. Giữa các partition không có thứ tự nào, và cũng không cần." },
+      { np: 4, p: { 0: [["8812 new", ""], ["8812 paid", "hl"]], 1: [["8813 new", ""]], 2: [["8814 new", ""]], 3: [["8815 new", ""]] }, idle: 1, v: "Cùng đơn thì cùng partition", good: 1,
+        term: [T("consumer thứ 5: không còn partition để nhận", "warn")],
+        n: "Sự kiện tiếp theo của đơn 8812 vào đúng P0, đứng sau sự kiện trước, và chỉ một consumer đọc P0. Đổi lại, số consumer làm việc bị chặn ở số partition." },
+      { np: 6, p: { 0: [["8812 new", "warn"], ["8812 paid", "warn"]], 4: [["8812 hủy", "bad"]] }, v: "Tăng lên 6: đơn 8812 đổi từ P0 sang P4",
+        term: [T("8812 % 6 = 4. Tin cũ vẫn nằm ở P0, chưa xử lý", "err")],
+        n: "Tin cũ không được chuyển theo. P0 đang tồn đọng còn P4 trống, nên consumer của P4 xử lý tin hủy trước khi tin trả tiền ở P0 được đụng tới." },
+      { np: 6, p: {}, moved: 1, v: "4 → 6 partition: 8 trong 12 khóa đổi chỗ",
+        term: [T("id % 4 == id % 6 chỉ khi id % 12 < 4", "warn")],
+        n: "Đây không phải chuyện riêng của một đơn. Trong mỗi 12 mã liên tiếp chỉ 4 mã giữ nguyên chỗ, tức hai phần ba số khóa đổi partition. Kafka băm khóa trước khi chia lấy dư: khóa nào bị đổi thì khác, còn tỉ lệ vẫn khoảng hai phần ba." },
+      { np: 6, p: { 4: [["8812 hủy", "ok"]] }, v: "Xả hết tin cũ rồi mới tăng", good: 1,
+        term: [T("dừng producer → lag = 0 → --alter → mở lại", "ok")],
+        n: "Dừng gửi, chờ tồn đọng về 0, rồi mới tăng partition. Không còn tin cũ nào để bị vượt qua. Tốt hơn nữa là chọn số partition dư ra từ đầu." },
+    ] },
+    { name: "Hàng con", sub: "limit = 2", steps: [
+      lane("t=0: đọc 100..105, chạy 100 và 101", [100, 101], [], 100, "Sáu tin được chia theo khóa. Chỉ đầu mỗi hàng được chạy, và chỉ hai tin một lúc. 102 và 105 chờ sau 100 vì cùng khóa A, chúng không chiếm chỗ nào."),
+      lane("t=20: 101 xong, chạy 103", [100, 103], [101], 100, "Tin 101 xong nhưng mốc vẫn là 100, vì tin 100 chưa xong. Chỗ trống giao cho khóa C. Commit 102 lúc này nghĩa là bỏ luôn tin 100 nếu consumer chết."),
+      lane("t=40: 103 xong, chạy 104", [100, 104], [101, 103], 100, "Khóa C xong, tới lượt tin thứ hai của khóa B. Đã có hai tin xong mà mốc chưa nhích. Một tin chậm giữ chân mốc commit của cả partition."),
+      { ...lane("t=50: tiến trình chết. commit = 100", [], [101, 103], 100, "Consumer chết lúc này thì lần sau đọc lại từ 100. Tin 101 và 103 đã xong vẫn chạy lần nữa, nên handle phải idempotent. Không tin nào bị mất.", "err"), dead: 1 },
+      lane("(không chết) t=60: 100 xong, commit 102", [102, 104], [100, 101, 103], 102, "Giả sử không chết. Tin 100 xong, hai tin đầu đã liền mạch nên mốc nhảy lên 102. Tin 102 của khóa A được chạy ngay.", "ok"),
+      lane("t=70: 104 xong · t=80: 102 xong, commit 105", [105], [100, 101, 102, 103, 104], 105, "Tin 102 lấp chỗ trống cuối cùng phía trước, mốc nhảy một lèo qua 103 và 104 đã xong từ trước, lên 105. Tin 105 bắt đầu.", "ok"),
+      lane("t=90: xong hết, commit 106", [], [100, 101, 102, 103, 104, 105], 106, "Tổng cộng 90 ms. Chạy lần lượt sáu tin này mất 160 ms. Khóa A vẫn đi đúng 100, 102, 105.", "ok"),
+      { ...lane("nếu 100 lỗi mãi: commit kẹt ở 100", [100], [101, 103, 104], 100, "Tin 100 thử lại hoài. Khóa B và C vẫn xong, nhưng 102 và 105 không được chạy và mốc đứng ở 100. Tồn đọng tăng dù consumer vẫn làm việc.", "err"), fail: 100 },
+    ] },
+    { name: "Phiên bản", sub: "bỏ tin cũ", steps: [
+      { ev: [["v1 created", "tới trước", "ok"], ["v3 cancelled", "tới thứ hai", "ok"]], row: "cancelled · version 3", v: "version 3 > 1: ghi", good: 1,
+        term: [T("INSERT … ON CONFLICT DO UPDATE … WHERE version < 3", "ok")],
+        n: "Tin mang trạng thái đầy đủ và số phiên bản lấy từ dòng đơn hàng. Tin hủy tới sớm hơn tin trả tiền, consumer cứ ghi vì nó mới hơn dòng đang có." },
+      { ev: [["v1 created", "tới trước", "ok"], ["v3 cancelled", "tới thứ hai", "ok"], ["v2 paid", "tới muộn", "warn"]], row: "cancelled · version 3", v: "version 2 < 3: 0 dòng bị sửa, bỏ tin", good: 1,
+        term: [T("UPDATE 0 dòng → ack", "warn")],
+        n: "Tin trả tiền tới muộn mang version 2, nhỏ hơn dòng hiện tại. Điều kiện WHERE loại nó. Đến hai lần cũng không sao, nên cách này chống luôn tin trùng." },
+      { ev: [["v3 +1 áo", "tới trước", "ok"], ["v2 +1 quần", "tới muộn", "bad"]], row: "chỉ có áo · version 3", v: "Tin phần thay đổi: bỏ tin cũ là mất dữ liệu",
+        term: [T("gửi 'thêm món' thay vì cả giỏ: mất cái quần", "err")],
+        n: "Cùng điều kiện version nhưng tin chỉ nói phần thay đổi. Cái quần nằm trong tin bị bỏ nên biến mất. Muốn bỏ tin cũ thì mỗi tin phải chứa đủ trạng thái." },
+      { ev: [["kho −1", "tới trước", "ok"], ["kho −2", "tới sau", "ok"]], row: "tồn: 10 → 7", v: "Cộng trừ giao hoán: thứ tự nào cũng ra 7", good: 1,
+        term: [T("10 − 1 − 2 = 10 − 2 − 1", "ok")],
+        n: "Phép trừ không điều kiện cho cùng kết quả theo cả hai thứ tự. Nhưng một tin đến hai lần sẽ trừ hai lần, nên vẫn phải ghi mã tin đã xử lý." },
+      { ev: [["#1 created", "áp dụng", "ok"], ["#3 shipped", "giữ lại chờ", "warn"], ["#2 paid", "tới muộn", "ok"]], row: "đơn: #1 → #2 → #3", v: "Đủ #2 thì nhả #3", good: 1,
+        term: [T("thiếu #2: giữ #3, đặt hạn chờ", "warn")],
+        n: "Khi không được bỏ bước nào, consumer nhớ số tiếp theo nó đang chờ và giữ tin đến sớm. Phải có hạn chờ, vì có thể tin thiếu không bao giờ tới." },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    const verdict = y => S.v && g.text(450, y, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+    if (m === 0) {
+      const self = x => x && x[1] === x[2];
+      seq(g, { ...S, msgs: S.msgs.map(x => self(x) ? null : x) }, S.L, { h: 420, dy: 40, w: 220 });
+      S.msgs.forEach((x, k) => self(x) && g.text(S.L[x[1]].x, 80 + k * 40 + 10, x[0], { anchor: "middle", size: 13.5, weight: 700, color: "acc", halo: 1, key: "s" + k + x[0] }));
+    } else if (m === 1) {
+      g.text(20, 34, "topic orders, " + S.np + " partition", { size: 15, weight: 700 });
+      const X = k => 20 + k * 146;
+      for (let k = 0; k < S.np; k++) {
+        g.box(X(k), 52, 130, 44, { title: "P" + k, center: true, key: "p" + k });
+        (S.p[k] || []).forEach(([t, st], j) => g.box(X(k), 110 + j * 58, 130, 48, { title: t, state: st, mono: true, center: true, ts: 14, key: "m" + k + t }));
+        g.box(X(k), 250, 130, 48, { title: "máy " + (k + 1), center: true, key: "c" + k });
+      }
+      if (S.idle) g.box(X(4), 250, 130, 48, { title: "máy 5", state: "ghost", center: true, key: "idle" });
+      if (S.moved) {
+        g.text(20, 134, "12 mã đơn liên tiếp, từ 8808", { size: 15, weight: 700 });
+        for (let k = 0; k < 12; k++) g.box(20 + k * 72, 148, 66, 56, { title: String(8808 + k), sub: k < 4 ? "ở lại" : "đổi", center: true, state: k < 4 ? "ok" : "bad", key: "r" + k });
+      }
+      verdict(356);
+    } else if (m === 2) {
+      const X = k => 20 + k * 146, run = S.run, done = S.done;
+      KEYS.forEach((k, j) => {
+        const o = 100 + j, bad = S.fail === o;
+        const st = bad ? "bad" : done.includes(o) ? "ok" : run.includes(o) ? "hl" : "";
+        g.box(X(j), 34, 130, 60, { title: o + " · " + k, sub: bad ? "lỗi" : done.includes(o) ? "xong" : run.includes(o) ? "đang chạy" : "chờ", state: st, center: true, key: "o" + o });
+      });
+      const c = S.commit - 100;
+      g.text(c > 4 ? 880 : X(c), 122, (c > 4 ? "" : "▲ ") + "commit = " + S.commit, { anchor: c > 4 ? "end" : "start", size: 15, weight: 700, color: "acc", key: "cm" + S.commit });
+      ["A", "B", "C"].forEach((k, r) => {
+        const y = 150 + r * 66, items = KEYS.map((x, j) => x === k ? 100 + j : 0).filter(o => o && !done.includes(o));
+        g.text(20, y + 32, "hàng " + k, { size: 15, weight: 700 });
+        if (!items.length) g.text(140, y + 32, "rảnh", { size: 14, color: "mu" });
+        items.forEach((o, n) => g.box(140 + n * 150, y, 130, 52, { title: String(o), center: true, mono: true, state: S.fail === o ? "bad" : run.includes(o) ? "hl" : "warn", key: "q" + o }));
+      });
+      g.text(880, 182, "đang chạy " + run.length + "/2", { anchor: "end", size: 14, color: "mu" });
+      if (S.dead) g.text(450, 390, "✕ chết: đọc lại từ 100", { anchor: "middle", size: 16, weight: 700, color: "bad" });
+    } else {
+      g.text(20, 34, "tin tới consumer theo thứ tự này", { size: 15, weight: 700 });
+      S.ev.forEach(([t, s, st], k) => g.box(20 + k * 220, 52, 200, 60, { title: t, sub: s, state: st, center: true, key: "e" + k + t }));
+      g.text(20, 190, "dòng trong database", { size: 15, weight: 700 });
+      g.box(200, 210, 500, 60, { title: S.row, state: S.good ? "ok" : "bad", center: true, key: "row" + S.row });
+      verdict(330);
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Chạy song song tối đa \`limit\` tin. Nhanh, nhưng sai thứ tự và commit ẩu. Hãy viết lại.
+function makeConsumer({ handle, commit, limit }) {
+  const queue = [];
+  let running = 0;
+  function pump() {
+    while (running < limit && queue.length) {
+      const msg = queue.shift();
+      running++;
+      handle(msg).then(() => {
+        running--;
+        commit(msg.offset + 1);
+        pump();
+      });
+    }
+  }
+  return function push(msg) {
+    queue.push(msg);
+    pump();
+  };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function makeConsumer({ handle, commit, limit }) {
+  const open = [];          // tin mà mốc chưa vượt qua, theo thứ tự offset
+  const lanes = new Map();  // key → các tin đang chờ; có mặt = khóa đang bận
+  const ready = [];         // khóa có việc mà chưa có tin nào đang chạy
+  let running = 0;
+
+  function pump() {
+    while (running < limit && ready.length) runHead(ready.shift());
+  }
+
+  async function runHead(key) {
+    const lane = lanes.get(key), item = lane.shift();
+    running++;
+    for (;;) {
+      try { await handle(item.msg); break; }
+      catch (err) { await sleep(50); }          // thử lại tại chỗ, khóa này đứng chờ
+    }
+    running--;
+    item.done = true;
+    advance();
+    if (lane.length) ready.push(key);           // xếp lại cuối hàng cho công bằng
+    else lanes.delete(key);
+    pump();
+  }
+
+  function advance() {
+    let next = null;
+    while (open.length && open[0].done) next = open.shift().msg.offset + 1;
+    if (next !== null) commit(next);
+  }
+
+  return function push(msg) {
+    const item = { msg, done: false };
+    open.push(item);
+    let lane = lanes.get(msg.key);
+    if (!lane) {
+      lanes.set(msg.key, lane = []);
+      ready.push(msg.key);
+    }
+    lane.push(item);
+    pump();
+  };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-9-3", file: "keyed-consumer.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = "";
+    function makeEnv(code) { load(code, ["makeConsumer"], { sleep }); return { code }; }
+    const rng = seed => () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    const list = (keys, start = 0) => keys.map((key, i) => ({ offset: start + i, key, value: i }));
+    // Một "đời" consumer. Vi phạm được ghi lại rồi kiểm sau, để try/catch trong code người học không nuốt mất.
+    function life(env, o) {
+      const { makeConsumer } = load(env.code, ["makeConsumer"], { sleep });
+      const L = { alive: true, pushed: [], done: new Set(), tries: new Map(), active: new Set(), bad: [], committed: null, running: 0, peak: 0 };
+      const flag = s => { if (L.bad.length < 5) L.bad.push(s); };
+      const dead = () => new Promise(() => {});
+      async function handle(msg) {
+        if (!L.alive) return dead();
+        const n = (L.tries.get(msg.offset) || 0) + 1;
+        L.tries.set(msg.offset, n);
+        if (L.active.has(msg.key)) flag("hai tin khóa " + msg.key + " chạy cùng lúc (offset " + msg.offset + ")");
+        const early = L.pushed.find(x => x.key === msg.key && x.offset < msg.offset && !L.done.has(x.offset));
+        if (early) flag("tin " + msg.offset + " chạy khi tin " + early.offset + " cùng khóa " + msg.key + " chưa xong");
+        if (L.done.has(msg.offset)) flag("tin " + msg.offset + " đã xong lại bị chạy nữa");
+        L.active.add(msg.key); L.running++; L.peak = Math.max(L.peak, L.running);
+        await sleep(o.dur ? o.dur(msg) : 10);
+        if (!L.alive) return dead();
+        L.active.delete(msg.key); L.running--;
+        if (o.fail && o.fail(msg, n)) throw new Error("lỗi giả ở offset " + msg.offset);
+        L.done.add(msg.offset);
+      }
+      function commit(c) {
+        if (!L.alive) return;
+        if (!Number.isFinite(c)) return flag("commit nhận giá trị không phải số: " + c);
+        if (L.committed !== null && c < L.committed) flag("commit lùi từ " + L.committed + " về " + c);
+        const head = L.pushed[0];
+        if (head && c < head.offset) flag("commit " + c + " thấp hơn cả tin đầu tiên đã đọc (" + head.offset + "): group sẽ đọc lại từ xa");
+        const miss = L.pushed.find(x => x.offset < c && !L.done.has(x.offset));
+        if (miss) flag("commit " + c + " trong khi tin " + miss.offset + " chưa xong");
+        const tail = L.pushed[L.pushed.length - 1];
+        if (tail && c > tail.offset + 1) flag("commit " + c + " vượt quá tin cuối đã đọc (" + tail.offset + ")");
+        L.committed = c;
+      }
+      const push = makeConsumer({ handle, commit, limit: o.limit });
+      ok(typeof push === "function", "makeConsumer() phải trả về hàm push");
+      L.push = msgs => { for (const m of msgs) { L.pushed.push(m); push({ ...m }); } };
+      L.check = () => {
+        last = "nhiều nhất " + L.peak + " tin chạy cùng lúc · xong " + L.done.size + "/" + L.pushed.length + " · commit = " + L.committed;
+        ok(!L.bad.length, L.bad[0]);
+        ok(L.peak <= o.limit, "có lúc " + L.peak + " tin chạy cùng lúc, trần là " + o.limit);
+      };
+      // Mốc phải vượt qua tin cuối cùng của đoạn đã xong liền mạch
+      L.fresh = () => {
+        L.check();
+        let edge = null;
+        for (const m of L.pushed) { if (!L.done.has(m.offset)) break; edge = m.offset; }
+        ok(edge === null || (L.committed !== null && L.committed > edge), "mốc commit chậm: các tin tới offset " + edge + " đã xong, commit = " + L.committed);
+      };
+      return L;
+    }
+    const at = async t => { await sleep(t - now()); };
+    const need = (L, offsets, when) => { const miss = offsets.filter(x => !L.done.has(x)); ok(!miss.length, "tại " + when + " ms tin " + miss.slice(0, 4).join(", ") + " lẽ ra đã xong"); };
+    const range = (a, b) => Array.from({ length: b - a }, (_, i) => a + i);
+    const TESTS = [
+      { name: "Cùng khóa thì lần lượt", desc: "Bốn tin khóa A mất 30, 5, 20, 1 ms, còn thừa chỗ → vẫn chạy đúng thứ tự, không chồng nhau.",
+        async run(e) { const d = [30, 5, 20, 1]; const L = life(e, { limit: 4, dur: m => d[m.offset] }); L.push(list(["A", "A", "A", "A"])); await at(100.5); L.fresh(); need(L, range(0, 4), 100); } },
+      { name: "Khác khóa thì song song", desc: "Tám khóa, mỗi tin 100 ms, limit 4 → đúng 4 tin chạy cùng lúc, xong sau 200 ms.",
+        async run(e) { const L = life(e, { limit: 4, dur: () => 100 }); L.push(list("ABCDEFGH".split(""))); await at(100.5); L.fresh(); need(L, range(0, 4), 100); await at(200.5); L.fresh(); need(L, range(0, 8), 200); ok(L.peak === 4, "phải có lúc 4 tin chạy cùng lúc, nhiều nhất chỉ thấy " + L.peak); } },
+      { name: "Khóa bận không chiếm chỗ", desc: "Năm tin khóa A đứng trước B, C, D. limit 4 → B, C, D không phải chờ A.",
+        async run(e) { const L = life(e, { limit: 4, dur: () => 100 }); L.push(list(["A", "A", "A", "A", "A", "B", "C", "D"])); await at(100.5); L.fresh(); need(L, [0, 5, 6, 7], 100); await at(500.5); L.fresh(); need(L, range(0, 8), 500); } },
+      { name: "Một khóa chậm không làm kẹt làn", desc: "limit 2, một tin chạy 1 giây, 20 khóa khác mỗi tin 10 ms → chỗ còn lại lo hết 20 tin trong 200 ms.",
+        async run(e) { const L = life(e, { limit: 2, dur: m => m.key === "slow" ? 1000 : 10 }); L.push(list(["slow", ...range(0, 20).map(i => "k" + i)])); await at(200.5); L.check(); need(L, range(1, 21), 200); ok(L.committed === null || L.committed <= 0, "commit " + L.committed + " khi tin 0 còn đang chạy"); await at(1000.5); L.fresh(); need(L, range(0, 21), 1000); } },
+      { name: "Mốc chỉ đi tới chỗ liền mạch", desc: "Offset 100 chậm, 101–104 xong trước → chưa được commit gì vượt 100. Khi 100 xong, mốc nhảy thẳng qua cả năm.",
+        async run(e) { const L = life(e, { limit: 5, dur: m => m.offset === 100 ? 100 : 10 }); L.push(list(["A", "B", "C", "D", "E"], 100)); await at(50.5); L.fresh(); need(L, [101, 102, 103, 104], 50); await at(100.5); L.fresh(); ok(L.committed === 105, "xong hết thì commit phải là 105, đang là " + L.committed); } },
+      { name: "Mốc tiến ngay", desc: "Ba tin đầu đã xong, tin thứ tư chạy rất lâu → mốc phải đã tới đó, không đợi cả lượt xong.",
+        async run(e) { const L = life(e, { limit: 2, dur: m => m.offset === 3 ? 5000 : 10 }); L.push(list(["A", "B", "C", "D", "E", "F"])); await at(10.5); L.fresh(); await at(200.5); L.fresh(); need(L, [0, 1, 2, 4, 5], 200); ok(L.committed === 3, "commit phải là 3, đang là " + L.committed); } },
+      { name: "Offset nhảy cóc", desc: "Offset 40, 41, 45, 46, 90 và xong lộn thứ tự → mốc vẫn đi tới hết.",
+        async run(e) { const d = { 40: 30, 41: 5, 45: 50, 46: 5, 90: 5 }; const L = life(e, { limit: 3, dur: m => d[m.offset] }); L.push([40, 41, 45, 46, 90].map((offset, i) => ({ offset, key: "k" + i, value: i }))); for (const t of [10.5, 35.5, 100.5]) { await at(t); L.fresh(); } need(L, [40, 41, 45, 46, 90], 100); ok(L.committed === 91, "commit phải là 91, đang là " + L.committed); } },
+      { name: "Tin đến lai rai", desc: "Hàng của một khóa cạn rồi lại có tin, hết tin rồi lại đến → vẫn chạy và commit đúng.",
+        async run(e) { const L = life(e, { limit: 2 }); const all = list(["A", "B", "A", "A", "B"]); L.push(all.slice(0, 2)); await at(50.5); L.fresh(); L.push(all.slice(2, 3)); await at(55.5); L.push(all.slice(3)); await at(200.5); L.fresh(); need(L, range(0, 5), 200); ok(L.committed === 5, "commit phải là 5, đang là " + L.committed); } },
+      { name: "Lỗi thì thử lại đúng tin đó", desc: "Tin 0 khóa A lỗi hai lần → tin 2 khóa A phải chờ, khóa B vẫn chạy, mốc đứng tại 0 cho tới khi tin 0 xong.",
+        async run(e) { const L = life(e, { limit: 3, fail: (m, n) => m.offset === 0 && n <= 2 }); L.push(list(["A", "B", "A", "B", "C"])); await at(30.5); L.check(); need(L, [1, 3, 4], 30); ok(!L.done.has(0) && !L.done.has(2), "tin 0 chưa thể xong lúc này"); await at(600.5); L.fresh(); need(L, range(0, 5), 600); ok(L.tries.get(0) === 3, "tin 0 phải được gọi 3 lần, đã gọi " + L.tries.get(0)); } },
+      { name: "Lỗi mãi: chặn đúng một khóa", desc: "Tin 1 khóa A lỗi mãi → A đứng, các khóa khác chạy tiếp, mốc kẹt ở 1, tin vẫn được thử lại.",
+        async run(e) { const L = life(e, { limit: 2, fail: m => m.offset === 1 }); L.push(list(["B", "A", "A", "B", "C", "D", "C"])); await at(400.5); L.fresh(); need(L, [0, 3, 4, 5, 6], 400); ok(!L.done.has(2), "tin 2 cùng khóa với tin lỗi, không được chạy"); ok(L.committed === 1, "commit phải là 1, đang là " + L.committed); ok((L.tries.get(1) || 0) >= 4, "tin lỗi phải được thử lại đều, mới gọi " + L.tries.get(1) + " lần"); } },
+      { name: "Chết giữa chừng rồi chạy lại", desc: "60 tin, 6 khóa, thời gian ngẫu nhiên. Giết ở 7 thời điểm, dựng lại từ mốc đã commit → không mất tin, đời nào cũng đúng thứ tự.",
+        async run(e) {
+          for (const [seed, kill] of [[1, 3], [2, 17], [3, 40], [4, 66], [5, 101], [6, 150], [7, 260]]) {
+            const r = rng(seed * 7919);
+            const msgs = list(range(0, 60).map(() => "K" + Math.floor(r() * 6)), 500);
+            const d = msgs.map(() => 1 + Math.floor(r() * 40));
+            const o = { limit: 4, dur: m => d[m.offset - 500], fail: (m, n) => m.offset % 17 === 3 && n === 1 };
+            const t0 = now(), a = life(e, o);
+            a.push(msgs.slice(0, 30)); await at(t0 + Math.min(kill, 20) + 0.5);
+            a.push(msgs.slice(30)); await at(t0 + kill + 1.5);
+            a.fresh(); a.alive = false;
+            const from = a.committed === null ? 500 : a.committed;
+            const b = life(e, o);
+            b.push(msgs.filter(m => m.offset >= from)); await at(now() + 2000);
+            b.fresh();
+            const lost = msgs.filter(m => !a.done.has(m.offset) && !b.done.has(m.offset));
+            ok(!lost.length, "chết ở " + kill + " ms: mất tin " + lost.slice(0, 3).map(m => m.offset).join(", "));
+            ok(b.committed === 560, "chết ở " + kill + " ms: cuối cùng commit phải là 560, đang là " + b.committed);
+          }
+        } },
+    ];
+    function metaOf() { return last; }
+  },
+});
+</script>
+</body>
+</html>

@@ -541,15 +541,15 @@ window.KHOA = [
     "id": "9.5",
     "title": "Backpressure: producer nhanh hơn consumer thì chuyện gì xảy ra",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "9-5-backpressure.html",
+    "lab": true
    },
    {
     "id": "9.6",
     "title": "Kafka và RabbitMQ: log so với hàng đợi",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "9-6-kafka-rabbitmq.html",
+    "lab": true
    },
    {
     "id": "9.7",
