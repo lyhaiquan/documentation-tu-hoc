@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>9.4 Dead letter queue · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="9.4">
+<main>
+<div class="crumb">Phần 9 · Hàng đợi và xử lý bất đồng bộ · Bài 4</div>
+<h1>Dead letter queue: tin hỏng đi đâu</h1>
+<p class="lede">Lúc 02:10 một tin có số tiền viết sai kiểu chui vào hàng. Consumer lỗi, không ack, nhận lại đúng tin đó, lỗi tiếp. Sáu giờ sau, 216.000 đơn đứng xếp hàng sau nó.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Service <code>xuat-hoa-don</code> đọc topic <code>order.paid</code> (3 partition, mỗi partition khoảng 10 tin mỗi giây) rồi gọi API của nhà cung cấp hóa đơn điện tử. Code xử lý lỗi theo lời dặn quen thuộc ở bài 9.1: lỗi thì đừng ack. Sáng ra, đội vận hành thấy (đầu ra rút gọn, số minh họa):</p>
+<pre>$ kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group xuat-hoa-don     # lúc 08:10
+TOPIC       PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG
+order.paid  0          412880          412884          4
+order.paid  1          409112          409119          7
+order.paid  2          <b>88214</b>           304214          <b>216000</b>
+
+02:10:00.004 ERROR p=2 offset=88214 parse: total "1.250.000" không phải số, thử lại
+02:10:00.009 ERROR p=2 offset=88214 parse: total "1.250.000" không phải số, thử lại
+…  (cùng một dòng, tới tận 08:10)</pre>
+<ul>
+<li><code>CURRENT-OFFSET</code> của partition 2 đứng ở 88214: đó là tin kế tiếp cần xử lý, và nó không bao giờ xong.</li>
+<li><code>LAG 216000</code> = 6 giờ × 3.600 giây × 10 tin. Toàn là đơn bình thường, chỉ vì đứng sau một tin hỏng.</li>
+<li>Mỗi lần thử mất 5 ms và không nghỉ, nên 6 giờ sinh khoảng 4,3 triệu dòng log giống nhau.</li>
+</ul>
+<p>Tin như vậy gọi là <b>tin độc</b> (poison message): xử lý bao nhiêu lần cũng hỏng. Với hàng đợi ack từng tin như RabbitMQ hay SQS, tin khác thường vẫn chen qua được, nhưng nếu không đặt giới hạn thì tin độc quay vòng mãi và ăn CPU. Cùng đoạn đó sau khi sửa theo bài này:</p>
+<pre>TOPIC       PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG
+order.paid  2          304209          304214          <b>5</b>
+
+02:10:00.004 WARN  p=2 offset=88214 PARSE, lần 1 → ghi DLQ, commit 88215
+02:10:00.010 ALERT dlq order.paid: 1 tin (PARSE)</pre>
+<p>Một tin nằm riêng ra chờ người xem, 216.000 tin kia đi qua bình thường, và có người biết ngay lúc 02:10.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: thử vài lần rồi bỏ qua</h2>
+<p>Cách chữa nhanh nhất là bọc <code>try/catch</code>, thử lại 3 lần tại chỗ, không được thì ghi log và ack. Hàng hết kẹt, nhưng sinh ra ba vấn đề:</p>
+<ol>
+<li><b>Mất dữ liệu.</b> Tin đã ack là broker không giao lại. Thứ còn lại là một dòng log, thường không đủ để dựng lại đơn hàng.</li>
+<li><b>Ngủ tại chỗ là giữ chỗ của tin khác.</b> Chờ 30 giây giữa hai lần thử thì cả partition đứng 30 giây. Với Kafka, không gọi <code>poll()</code> quá <code>max.poll.interval.ms</code> (mặc định 5 phút) còn khiến consumer bị loại khỏi group.</li>
+<li><b>API sập thì tin nào cũng “hỏng”.</b> Ba lần thử trôi qua trong vài giây, rồi mọi tin trong lúc đó bị bỏ.</li>
+</ol>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: phân loại lỗi, hàng trễ, DLQ</h2>
+<p><b>Dead letter queue</b> (DLQ) là nơi để những tin consumer không xử lý được, giữ nguyên để điều tra và chạy lại. Đẩy tin vào đó đúng lúc cần trả lời ba câu: lỗi này có tự khỏi không, đã thử mấy lần, và lỗi của tin hay của hệ thống.</p>
+<h3>a. Phân loại lỗi trước khi quyết định</h3>
+<table>
+<tr><th>Lỗi</th><th>Ví dụ</th><th>Làm gì</th></tr>
+<tr><td>Vĩnh viễn: do nội dung tin</td><td>không parse được, thiếu trường, số âm, HTTP 400 hoặc 422</td><td>Vào DLQ ngay. Thử lại chỉ tốn công</td></tr>
+<tr><td>Tạm thời: đợi là có thể khỏi</td><td>timeout, 429, 503, deadlock trong database</td><td>Thử lại có backoff, có giới hạn</td></tr>
+<tr><td>Hệ thống: mọi tin đều sẽ hỏng</td><td>API chết hẳn, mật khẩu hết hạn (401, 403), mất mạng</td><td>Dừng tiêu thụ, không đổ vào DLQ</td></tr>
+<tr><td>Không rõ</td><td>exception chưa ai nghĩ tới</td><td>Coi như tạm thời. Hết số lần thì vào DLQ</td></tr>
+</table>
+<p>Ranh giới phụ thuộc API bạn gọi. 404 có thể là vĩnh viễn (mã khách không tồn tại) hoặc tạm thời (bản ghi chưa kịp đồng bộ). Đọc tài liệu của bên nhận rồi mới xếp.</p>
+<h3>b. Thử lại mà không giữ chỗ: hàng trễ</h3>
+<p>Không ngủ trong consumer. Ghi tin sang một <b>hàng chờ trễ</b> kèm giờ được chạy lại, rồi ack bản gốc và làm tin kế tiếp. Thời gian chờ tăng theo cấp số (backoff) và cộng ngẫu nhiên (jitter), để một loạt tin hỏng cùng lúc không quay lại cùng lúc. Bài và lab dùng một công thức:</p>
+<pre>chờ = 5 s × 4^(lần−1) × (ngẫu nhiên trong [0,5 ; 1])
+
+hỏng lần 1 → chờ 2,5 … 5 s
+hỏng lần 2 → chờ 10 … 20 s
+hỏng lần 3 → chờ 40 … 80 s
+hỏng lần 4 → chờ 160 … 320 s
+hỏng lần 5 → <b>DLQ</b>                       tổng thời gian chờ: khoảng 3,5 … 7 phút</pre>
+<p>Năm lần và 5 giây là giả định cho API thường hồi trong vài phút. Phụ thuộc của bạn hay chậm cả tiếng thì cần lịch khác.</p>
+<h3>c. Phụ thuộc sập: dừng, đừng đổ</h3>
+<p>Giả sử API hóa đơn chết 2 giờ, tin vẫn vào 30 tin mỗi giây. Nếu cứ theo lịch trên, mọi tin tới trong 2 giờ đó, trừ khoảng 7 phút cuối, đều hết 5 lượt (giả sử lệnh gọi lỗi ngay, như bị từ chối kết nối, nên consumer theo kịp): khoảng <b>200.000 tin</b> vào DLQ, không tin nào thật sự hỏng. Ở 300 tin mỗi giây thì một giờ sập là cả triệu tin.</p>
+<p>Cách đúng: khi một lần xử lý lỗi, hỏi nhanh xem phụ thuộc còn sống không (<code>ping()</code>: một lệnh nhẹ, có đăng nhập). Nếu không, <b>không tính lượt</b>, dừng tiêu thụ 30 giây, rồi thử lại. Trong 2 giờ mỗi consumer chỉ thử khoảng 240 lần, DLQ trống, 216.000 tin nằm chờ trong broker. Nếu consumer làm được 100 tin mỗi giây thì sau khi API sống lại, phần dồn cạn trong khoảng 51 phút (216.000 ÷ 70). Điều kiện đi kèm: thời hạn giữ tin của broker phải dài hơn lần sập dài nhất bạn chịu.</p>
+<p>Đây là bản đơn giản của <b>circuit breaker</b> (bài 11.3). Retry và retry budget ở phía gọi dịch vụ học ở bài 11.2.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>a. Đếm số lần thử ở đâu</h3>
+<table>
+<tr><th>Chỗ đếm</th><th>Consumer bị giết giữa chừng</th><th>Ghi chú</th></tr>
+<tr><td>Biến trong RAM</td><td>Mất sạch, đếm lại từ 0</td><td>Tin làm chết tiến trình sẽ lặp mãi</td></tr>
+<tr><td>Header của bản sao gửi đi thử lại</td><td>Không tăng, vì code <code>catch</code> chưa kịp chạy</td><td>Chỉ đếm được lỗi bắt được</td></tr>
+<tr><td>Bộ đếm giao của broker</td><td>Có tăng</td><td>Gửi lại một bản mới là bộ đếm về 0</td></tr>
+<tr><td>Bảng riêng theo mã tin, ghi <b>trước</b> khi xử lý</td><td>Có tăng</td><td>Tốn một lần ghi cho mỗi tin</td></tr>
+</table>
+<p>Tin độc nguy hiểm nhất không ném exception. Nó làm tiến trình hết RAM hoặc crash trong thư viện C, và không dòng <code>catch</code> nào chạy. Vì vậy phải ghi “đang thử lần n” trước khi làm, rồi lúc nhận tin thì kiểm số đó trước.</p>
+<p>Đếm trước cũng tính oan lần bị giết lúc deploy, nên đặt trần đủ rộng. Nếu consumer lấy trước nhiều tin (prefetch), một lần chết làm cả lô bị giao lại.</p>
+<p>Bộ đếm có sẵn: SQS có <code>maxReceiveCount</code> để tự chuyển sang DLQ. Quorum queue của RabbitMQ có <code>delivery-limit</code>, mặc định 20 từ bản 4.0; quá giới hạn mà <b>không cấu hình dead letter exchange thì tin bị xóa</b>. Từ bản 4.3, <code>basic.nack</code> kèm requeue không còn làm tăng bộ đếm, còn <code>basic.reject</code> và client chết thì vẫn tăng. Kafka không đếm hộ consumer.</p>
+<h3>b. Ghi DLQ xong rồi mới ack</h3>
+<p>Hai lệnh đi tới hai nơi, tiến trình có thể chết ở giữa:</p>
+<table>
+<tr><th>Thứ tự</th><th>Chết ở giữa thì</th></tr>
+<tr><td>ack rồi ghi DLQ</td><td>Tin biến mất. Không ai biết</td></tr>
+<tr><td>ghi DLQ rồi ack</td><td>Tin được giao lại, DLQ có thể nhận hai lần. Khử trùng theo mã tin</td></tr>
+</table>
+<p>Hàng trễ cũng vậy: đặt lịch xong mới ack. Bản trùng sinh ra được xử lý bởi consumer idempotent (bài 9.1). “Ghi xong” phải là broker đã xác nhận đã giữ tin. Với RabbitMQ, publisher confirm <b>vẫn được gửi cho tin không định tuyến được vào hàng nào</b>, nên phải publish với cờ <code>mandatory</code> và xử lý tin bị trả về. Cơ chế dead letter của quorum queue mặc định là at-most-once; muốn at-least-once thì đặt <code>dead-letter-strategy: at-least-once</code> cùng <code>overflow: reject-publish</code>. Với Kafka, ghi DLQ bằng producer <code>acks=all</code>, đợi kết quả rồi mới commit offset.</p>
+<p>Kafka không ack từng tin. Commit offset 88216 nghĩa là mọi tin trước đó đã xong, nên tin 88214 hỏng chỉ đi qua được khi nó đã nằm an toàn ở DLQ hoặc topic retry.</p>
+<h3>c. Topic retry và hàng trễ</h3>
+<ul>
+<li><b>Kafka:</b> broker không hẹn giờ. Thường tạo mỗi mức chờ một topic (<code>order.paid.retry.5s</code>, <code>.retry.20s</code>…). Consumer của topic đó đọc tin đầu, chưa tới giờ thì <code>pause()</code> partition và vẫn gọi <code>poll()</code>.</li>
+<li><b>RabbitMQ:</b> hàng chờ có TTL, hết hạn thì dead-letter về hàng chính. Tin chỉ hết hạn khi <b>tới đầu hàng</b>, nên trộn nhiều độ trễ trong một hàng là tin chờ 5 giây bị tin chờ 5 phút chặn. Mỗi mức một hàng.</li>
+<li><b>Jitter</b> cần giờ chạy riêng cho từng tin. Topic và hàng TTL theo mức không làm được điều đó một cách tử tế. Muốn có jitter thì giữ lịch trong database hay sorted set của Redis, hoặc dùng broker hẹn được từng tin (SQS cho trễ tối đa 15 phút).</li>
+</ul>
+<h3>d. Một bản ghi DLQ cần gì</h3>
+<table>
+<tr><th>Trường</th><th>Để làm gì</th></tr>
+<tr><td>Mã tin, key</td><td>Khử trùng, tìm đơn liên quan</td></tr>
+<tr><td>Body nguyên văn, header gốc</td><td>Chạy lại đúng tin đó. Đừng parse rồi ghi lại: tin hỏng thường không parse được</td></tr>
+<tr><td>Nguồn: topic, partition, offset hoặc tên hàng</td><td>Biết đưa về đâu</td></tr>
+<tr><td>Loại lỗi, thông báo, stack trace</td><td>Lọc và gom nhóm: 5.000 tin cùng một lỗi là một bug</td></tr>
+<tr><td>Số lần thử, lúc hỏng đầu và cuối</td><td>Phân biệt lỗi ngay với lỗi sau nhiều phút</td></tr>
+<tr><td>Phiên bản consumer, trace id</td><td>Biết bản deploy nào gây ra, mở được log (bài 13.3)</td></tr>
+<tr><td>Số lần đã phát lại</td><td>Chặn việc phát đi phát lại mãi</td></tr>
+</table>
+<h3>e. Giám sát</h3>
+<p>DLQ không ai nhìn chỉ là thùng rác chậm. Với luồng hóa đơn: cảnh báo ngay khi DLQ có tin, khi tốc độ tin vào tăng vọt (deploy lỗi, producer đổi định dạng), khi lag tăng đều (bài 9.5), và khi consumer tạm dừng quá 15 phút.</p>
+<p>Bản deploy lỗi có thể làm mọi tin ném exception lạ trong khi <code>ping()</code> vẫn xanh, và tin vẫn đổ vào DLQ. Ngược lại <code>ping()</code> xanh mà API thật trả 503 cũng là chuyện thường. Vì vậy breaker thật hay dựa vào tỉ lệ lỗi của chính các lệnh gọi (bài 11.3).</p>
+<h3>f. Phát lại (redrive)</h3>
+<ol>
+<li>Sửa nguyên nhân trước: code, dữ liệu gốc hoặc cấu hình.</li>
+<li>Lọc theo loại lỗi. Đừng đổ cả DLQ về.</li>
+<li>Thử vài tin, thấy qua mới chạy phần còn lại.</li>
+<li>Giới hạn tốc độ theo phần dư của consumer. Làm được 100 tin mỗi giây, đang gánh 30, thì phát lại 20 là còn khoảng đệm.</li>
+<li>Giữ nguyên mã tin để consumer khử trùng được, đặt lại số lần thử. Đưa về hàng xong mới xóa khỏi DLQ.</li>
+<li>Tin cũ có thể mang trạng thái cũ. So phiên bản trước khi ghi đè (bài 9.3).</li>
+</ol>
+<p>Bảng khử trùng phải nhớ lâu hơn thời gian tin còn có thể quay lại. Theo ví dụ bài 9.1: hàng chính giữ 4 ngày, DLQ giữ 14 ngày, bảng khử trùng giữ 30 ngày. Với SQS standard, tuổi tin tính từ lúc vào hàng <b>gốc</b>, không tính lại khi sang DLQ, nên DLQ phải giữ lâu hơn hàng chính.</p>
+<h3>g. Thứ tự theo khóa và dữ liệu nhạy cảm</h3>
+<p>Tin “tạo hóa đơn đơn 17” vào DLQ, tin “hủy đơn 17” đi tiếp. Phát lại tin cũ sau đó là xuất hóa đơn cho đơn đã hủy. Nếu cùng khóa phải đúng thứ tự, đánh dấu khóa đang kẹt và cho mọi tin sau của nó vào chỗ chờ. Nếu không được hổng chút nào (sổ cái), dừng partition và gọi người (bài 9.3).</p>
+<p>DLQ chứa nguyên văn tin, gồm tên, địa chỉ, số điện thoại. Cho nó quyền truy cập và mã hóa như nguồn, đặt hạn xóa, không in body ra log hay cảnh báo, và quét cả DLQ khi khách yêu cầu xóa dữ liệu.</p>
+
+<h2><span class="no">⑤</span>Lab: viết vòng xử lý không kẹt, không mất</h2>
+<p>Viết <code>consume(msg, env)</code> và <code>redrive(env, { code, limit, perSecond })</code>. <code>msg = { id, key, body, source }</code>.</p>
+<table class=api>
+<tr><th>Lệnh</th><th>Tác dụng</th></tr>
+<tr><td><code>env.handle(msg)</code></td><td>Xử lý tin (đã idempotent). Lỗi thì ném, <code>e.code</code> là mã lỗi</td></tr>
+<tr><td><code>env.getTries(id)</code>, <code>env.setTries(id, n)</code></td><td>Số lần thử, lưu bền qua các lần khởi động lại</td></tr>
+<tr><td><code>env.ack(msg)</code></td><td>Bỏ tin đang cầm khỏi hàng. Không ack thì tin được giao lại</td></tr>
+<tr><td><code>env.retryLater(msg, ms)</code></td><td>Đặt một bản vào hàng trễ, trùng id thì ghi đè</td></tr>
+<tr><td><code>env.dlq(record)</code></td><td>Ghi vào DLQ, trùng id thì giữ bản đầu</td></tr>
+<tr><td><code>env.ping()</code></td><td><code>false</code> khi API chết hoặc từ chối đăng nhập</td></tr>
+<tr><td><code>env.pause(ms)</code></td><td>Ngừng giao tin trong <code>ms</code></td></tr>
+<tr><td><code>env.dlqList()</code>, <code>env.dlqRemove(id)</code></td><td>Đọc và xóa trong DLQ</td></tr>
+<tr><td><code>env.now()</code>, <code>env.random()</code></td><td>Giờ hiện tại (ms), số ngẫu nhiên trong [0, 1)</td></tr>
+</table>
+<p><b>Luật cho <code>consume</code>:</b></p>
+<ol>
+<li>Trần 5 lần. Ghi số lần <b>trước</b> khi gọi <code>handle</code>. Tin đã được thử đủ 5 lần mà vẫn được giao thì vào DLQ với <code>error: "MAX_TRIES"</code>, <code>tries: 5</code>.</li>
+<li><code>PARSE</code>, <code>INVALID</code>, <code>HTTP_400</code>, <code>HTTP_422</code> là vĩnh viễn: vào DLQ ngay.</li>
+<li>Lỗi khác: nếu <code>ping()</code> trả <code>false</code> thì trả lại lượt vừa tính, <code>pause(30000)</code>, giữ tin (không ack).</li>
+<li><code>ping()</code> trả <code>true</code>: chưa hết 5 lần thì <code>retryLater</code> với <code>5000 × 4^(lần−1) × (0,5 + 0,5 × random())</code>; hết thì vào DLQ.</li>
+<li>Bản ghi DLQ: <code>{ id, key, body, source, error, tries, failedAt }</code>, <code>error</code> là mã lỗi.</li>
+</ol>
+<p><b>Luật cho <code>redrive</code>:</b> lấy tối đa <code>limit</code> bản ghi có <code>error === code</code>, theo thứ tự trong <code>dlqList()</code>. Tin thứ i (từ 0) đưa về bằng <code>retryLater</code> sau <code>i × 1000 / perSecond</code> ms, số lần thử về 0.</p>
+<p>Bộ kiểm tra giết tiến trình trước từng lệnh <code>env</code>, rồi khởi động lại với biến trong code mất sạch.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: hình dạng của consume</summary>
+<p>Đọc số lần, quá trần thì DLQ. Ghi số lần. <code>try</code> chỉ bọc <code>handle</code>. Trong <code>catch</code>, xét theo thứ tự: vĩnh viễn, phụ thuộc sập, hết lượt, hẹn lại. Đường nào đã cất tin đi nơi khác thì kết thúc bằng <code>ack</code>.</p></details>
+<details class="hint"><summary>Gợi ý: vì sao trượt bài giết tiến trình</summary>
+<p>Với mỗi cặp lệnh, hỏi: chết ngay sau lệnh đầu thì tin đang nằm ở đâu? Nếu câu trả lời là không ở đâu cả thì đảo thứ tự.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 25 phút)</h3>
+<p>Dùng RabbitMQ 4 và <code>worker.py</code> ở mục ⑥. Lệnh cho bash (Git Bash trên Windows). <code>worker.py</code> cố ý rút gọn: <code>cham</code> chỉ được thử 3 lần, chờ cố định 5 giây, không jitter, không <code>ping()</code>.</p>
+<div class="lab">
+<ol>
+<li>Chạy broker và chờ nó sẵn sàng: <code>docker run -d --name rmq -p 5672:5672 rabbitmq:4</code>, <code>sleep 15</code>, <code>docker exec rmq rabbitmqctl await_startup</code>.</li>
+<li><code>pip install pika</code>, rồi <code>python worker.py send</code> để gửi năm tin <code>ok1</code>, <code>hong</code>, <code>cham</code>, <code>bom</code>, <code>ok2</code>.</li>
+<li><code>while true; do python worker.py; sleep 1; done</code>. Xem <code>bom</code> giết tiến trình vài lần rồi thôi quay lại. <b>Cứ để vòng lặp chạy</b>: <code>cham</code> còn cần nó.</li>
+<li>Đợi nửa phút, mở terminal thứ hai, chạy <code>docker exec rmq rabbitmqctl list_queues name messages</code>: <code>orders.dlq</code> phải có 3 tin, hai hàng kia là 0. Giờ mới Ctrl+C ở terminal đầu. <code>bom</code> do broker chuyển sang nên mang header <code>x-death</code>, không có <code>error</code> và <code>tries</code> như hai tin kia.</li>
+<li>Bỏ <code>x-delivery-limit</code> và nghĩ xem <code>bom</code> quay bao nhiêu lần trước khi giới hạn mặc định chặn lại. Muốn đổi tham số hàng thì xóa broker và chạy lại từ bước 1.</li>
+<li>Dọn: <code>docker rm -f rmq</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">worker.py · hàng chính, hàng trễ 5 giây, DLQ (cần pika)</div>
+<pre><span class="kw">import</span> os, sys, pika
+
+conn = pika.<span class="f">BlockingConnection</span>(pika.<span class="f">ConnectionParameters</span>(<span class="s">"localhost"</span>))
+ch = conn.<span class="f">channel</span>()
+ch.<span class="f">confirm_delivery</span>()                       <span class="c"># publish chỉ trả về khi broker đã nhận</span>
+SAFE = {<span class="s">"x-queue-type"</span>: <span class="s">"quorum"</span>, <span class="s">"x-overflow"</span>: <span class="s">"reject-publish"</span>,
+        <span class="s">"x-dead-letter-strategy"</span>: <span class="s">"at-least-once"</span>, <span class="s">"x-dead-letter-exchange"</span>: <span class="s">""</span>}
+ch.<span class="f">queue_declare</span>(<span class="s">"orders.dlq"</span>, durable=<span class="kw">True</span>, arguments={<span class="s">"x-queue-type"</span>: <span class="s">"quorum"</span>})
+ch.<span class="f">queue_declare</span>(<span class="s">"orders"</span>, durable=<span class="kw">True</span>, arguments={**SAFE,
+    <span class="s">"x-delivery-limit"</span>: <span class="s">5</span>, <span class="s">"x-dead-letter-routing-key"</span>: <span class="s">"orders.dlq"</span>})       <span class="c"># tin làm chết consumer</span>
+ch.<span class="f">queue_declare</span>(<span class="s">"orders.retry.5s"</span>, durable=<span class="kw">True</span>, arguments={**SAFE,
+    <span class="s">"x-message-ttl"</span>: <span class="s">5000</span>, <span class="s">"x-dead-letter-routing-key"</span>: <span class="s">"orders"</span>})           <span class="c"># hết 5 s thì về lại</span>
+
+<span class="kw">def</span> <span class="f">send</span>(queue, body, headers=<span class="kw">None</span>):
+    ch.<span class="f">basic_publish</span>(<span class="s">""</span>, queue, body, mandatory=<span class="kw">True</span>,                        <span class="c"># không vào được hàng nào thì lỗi</span>
+                     properties=pika.<span class="f">BasicProperties</span>(delivery_mode=<span class="s">2</span>, headers=headers))
+
+<span class="kw">def</span> <span class="f">on_message</span>(ch, method, props, body):
+    tries = (props.headers <span class="kw">or</span> {}).<span class="f">get</span>(<span class="s">"tries"</span>, <span class="s">0</span>) + <span class="s">1</span>
+    <span class="f">print</span>(<span class="s">"nhận"</span>, body.<span class="f">decode</span>(), <span class="s">"lần"</span>, tries, flush=<span class="kw">True</span>)
+    <span class="kw">if</span> body == b<span class="s">"bom"</span>:
+        os.<span class="f">_exit</span>(<span class="s">1</span>)                                  <span class="c"># chết hẳn, không catch nào chạy</span>
+    <span class="kw">if</span> body == b<span class="s">"hong"</span>:
+        <span class="f">send</span>(<span class="s">"orders.dlq"</span>, body, {<span class="s">"error"</span>: <span class="s">"PARSE"</span>, <span class="s">"tries"</span>: tries})
+    <span class="kw">elif</span> body == b<span class="s">"cham"</span>:
+        <span class="kw">if</span> tries &gt;= <span class="s">3</span>:
+            <span class="f">send</span>(<span class="s">"orders.dlq"</span>, body, {<span class="s">"error"</span>: <span class="s">"TIMEOUT"</span>, <span class="s">"tries"</span>: tries})
+        <span class="kw">else</span>:
+            <span class="f">send</span>(<span class="s">"orders.retry.5s"</span>, body, {<span class="s">"tries"</span>: tries})
+    ch.<span class="f">basic_ack</span>(method.delivery_tag)                <span class="c"># luôn SAU khi đã cất tin</span>
+
+<span class="kw">if</span> sys.argv[<span class="s">1</span>:] == [<span class="s">"send"</span>]:
+    <span class="kw">for</span> b <span class="kw">in</span> [b<span class="s">"ok1"</span>, b<span class="s">"hong"</span>, b<span class="s">"cham"</span>, b<span class="s">"bom"</span>, b<span class="s">"ok2"</span>]:
+        <span class="f">send</span>(<span class="s">"orders"</span>, b)
+<span class="kw">else</span>:
+    ch.<span class="f">basic_qos</span>(prefetch_count=<span class="s">1</span>)
+    ch.<span class="f">basic_consume</span>(<span class="s">"orders"</span>, on_message)
+    ch.<span class="f">start_consuming</span>()</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Enterprise Integration Patterns (Hohpe, Woolf).pdf" data-page="119" data-vi="Enterprise Integration Patterns (Hohpe, Woolf).vi.mono.pdf">Enterprise Integration Patterns · Invalid Message Channel</a><span class="why">Tin mà bên nhận không hiểu nổi thì đưa đi đâu.</span></li>
+<li><a class="book" data-file="Enterprise Integration Patterns (Hohpe, Woolf).pdf" data-page="122" data-vi="Enterprise Integration Patterns (Hohpe, Woolf).vi.mono.pdf">Enterprise Integration Patterns · Dead Letter Channel</a><span class="why">Sách tách riêng: tin mà hệ thống nhắn tin không giao được. Ngày nay hai thứ hay gọi chung là DLQ.</span></li>
+<li><a class="book" data-file="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).pdf" data-page="287" data-vi="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.mono.pdf">Kafka · Retry khi consumer không ack từng tin</a><span class="why">Hai cách: tạm dừng partition, hoặc chuyển sang topic retry.</span></li>
+<li><a class="book" data-file="Building Event-Driven Microservices 2nd Ed Early Release (Adam Bellemare).pdf" data-page="396">Building Event-Driven Microservices · Cẩn thận với DLQ</a><span class="why">Vì sao DLQ làm luồng thiếu mà trông như không lỗi, nhất là khi thứ tự quan trọng.</span></li>
+<li><a class="book" data-file="Designing Event-Driven Systems (Ben Stopford).pdf" data-page="142">Designing Event-Driven Systems · Handling Unreadable Messages</a><span class="why">Tin hỏng làm xử lý đứng lại, và hàng lỗi tự dựng trên Kafka.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const BOXY = 200;
+TC.stepper({
+  el: "#demo", vb: [900, 400], aria: "Đường đi của một tin hỏng qua hàng chính, hàng trễ và dead letter queue",
+  legend: [["hl", "đang xử lý"], ["ok", "xong / an toàn"], ["warn", "đang chờ"], ["fail", "hỏng"]],
+  term: true,
+  modes: [
+    { name: "Kẹt hàng", sub: "không DLQ", steps: [
+      { q: [["A hỏng", "hl"], ["B"], ["C"], ["D"]], c: ["đang đọc A"], d: ["sống"], a: [["in", ""]], m: ["lag: 4", "xong: 0", "DLQ: chưa có"],
+        term: [T("02:10:00 offset=88214", "p")], n: "Tin A có trường total viết là chuỗi \"1.250.000\". Consumer lấy nó ra như mọi tin khác." },
+      { q: [["A hỏng", "bad"], ["B", "warn"], ["C", "warn"], ["D", "warn"]], c: ["lỗi parse", "bad"], d: ["sống"], m: ["lag: 4", "xong: 0", "DLQ: chưa có"],
+        term: [T("parse lỗi, không ack", "err")], n: "Parse lỗi nên consumer không ack. Làm vậy là đúng với lỗi tạm thời, nhưng nội dung tin này sẽ không bao giờ tự đổi." },
+      { q: [["A hỏng", "bad"], ["B", "warn"], ["C", "warn"], ["D", "warn"]], c: ["lỗi parse", "bad"], d: ["sống"], a: [["in", ""]], m: ["lag: 216.000", "xong: 0", "4,3 triệu dòng log"], v: "08:10: vẫn đang đọc A",
+        term: [T("LAG 216000 sau 6 giờ", "err")], n: "A được giao lại ngay, lỗi y hệt, mãi mãi. Trên một partition, B không được đi trước A, nên mọi đơn phía sau đứng chờ." },
+    ] },
+    { name: "Hàng trễ", sub: "lỗi tạm thời", steps: [
+      { q: [["A", "hl"], ["B"], ["C"], ["D"]], c: ["gọi API"], d: ["đang quá tải", "warn"], a: [["in", ""], ["call", "503", "bad"]], k: ["A: lần 1", "hl"], m: ["lag: 4", "xong: 0", "DLQ: 0"],
+        term: [T("A: lần 1 → 503", "err")], n: "Lần này lỗi là 503: API bận, lát nữa có thể được. Số lần thử của A đã được ghi trước khi gọi." },
+      { q: [["B", "hl"], ["C"], ["D"], ["E"]], c: ["làm tiếp B"], d: ["sống"], w: ["A, chạy lại sau 4 s", "warn"], a: [["w", "hẹn"]], k: ["A: lần 1"], m: ["lag: 4", "xong: 0", "DLQ: 0"], good: 1, v: "Không ngủ: B đi ngay",
+        term: [T("A → hàng trễ, ack", "warn")], n: "Consumer không ngủ. Nó đặt A vào hàng trễ với giờ chạy lại, ack bản gốc, rồi sang B. Một tin chậm không giữ chỗ của ai." },
+      { q: [["A", "hl"], ["F"], ["G"], ["H"]], c: ["A, lần 2"], d: ["sống"], a: [["back", "tới giờ"], ["call", "503", "bad"]], k: ["A: lần 2", "hl"], m: ["lag: 4", "xong: 4", "DLQ: 0"],
+        term: [T("A: lần 2 → 503", "err")], n: "Tới giờ, A quay lại và hỏng lần nữa. Lần hẹn sau dài gấp bốn: 10 tới 20 giây, con số cụ thể do ngẫu nhiên chọn." },
+      { q: [["F", "hl"], ["G"], ["H"], ["I"]], c: ["làm tiếp F"], d: ["sống"], w: ["A, chạy lại sau 17 s", "warn"], a: [["w", "hẹn"]], k: ["A: lần 2"], m: ["lag: 4", "xong: 4", "DLQ: 0"],
+        term: [T("A → hàng trễ, chờ lâu hơn", "warn")], n: "Jitter làm những tin hỏng cùng một lúc quay lại ở những thời điểm khác nhau, API không bị dội một đợt nữa." },
+      { q: [["J"], ["K"], ["L"], ["M"]], c: ["A, lần 3: xong", "ok"], d: ["sống", "ok"], a: [["call", "200", "ok"]], k: ["A: lần 3", "ok"], w: ["trống"], m: ["lag: 4", "xong: 9", "DLQ: 0"], good: 1, v: "Lỗi tạm thời tự khỏi, không cần người",
+        term: [T("A: lần 3 → 200", "ok")], n: "Lần ba API đã khỏe. Nếu cứ hỏng, tới lần thứ năm A mới vào DLQ, sau khoảng 3,5 tới 7 phút chờ." },
+    ] },
+    { name: "Ghi DLQ rồi ack", sub: "chết ở giữa", steps: [
+      { q: [["A hỏng", "bad"], ["B"], ["C"], ["D"]], c: ["lỗi PARSE", "bad"], d: ["sống"], a: [["in", ""]], x: ["trống"], m: ["lag: 4", "xong: 0", "DLQ: 0"],
+        term: [T("A: PARSE → vĩnh viễn", "err")], n: "Lỗi nằm trong nội dung tin nên thử lại vô ích. A đi thẳng tới DLQ. Câu hỏi còn lại là thứ tự của hai lệnh ghi DLQ và ack." },
+      { q: [["A hỏng", "bad"], ["B"], ["C"], ["D"]], c: ["chết ở đây", "bad"], d: ["sống"], x: ["giữ A", "ok"], a: [["x", "ghi", "ok"]], m: ["lag: 4", "xong: 0", "DLQ: 1"],
+        term: [T("ghi DLQ xong → tiến trình bị giết", "warn")], n: "DLQ đã xác nhận giữ A, nhưng tiến trình chết trước khi ack. Hàng chính vẫn còn A." },
+      { q: [["A hỏng", "hl"], ["B"], ["C"], ["D"]], c: ["nhận lại A"], d: ["sống"], x: ["vẫn một bản A", "ok"], a: [["in", ""], ["x", "ghi"]], m: ["lag: 4", "xong: 0", "DLQ: 1"],
+        term: [T("giao lại A, DLQ khử trùng theo id", "p")], n: "Sau khi khởi động lại, A được giao lần nữa và ghi vào DLQ lần nữa. Vì DLQ khóa theo mã tin nên vẫn chỉ có một bản." },
+      { q: [["B", "hl"], ["C"], ["D"], ["E"]], c: ["làm tiếp B"], d: ["sống"], x: ["giữ A", "ok"], m: ["lag: 4", "xong: 0", "DLQ: 1"], good: 1, v: "Cùng lắm là trùng, không bao giờ mất",
+        term: [T("ack A, commit 88215", "ok")], n: "Lần này ack tới nơi. Nếu làm ngược lại, ack trước rồi chết, A không còn ở đâu cả." },
+    ] },
+    { name: "Consumer chết", sub: "đếm ở đâu", steps: [
+      { q: [["bom", "hl"], ["B"], ["C"], ["D"]], c: ["ghi lần 1"], d: ["sống"], k: ["bom: lần 1", "hl"], a: [["k", "ghi"]], m: ["lag: 4", "xong: 0", "DLQ: 0"],
+        term: [T("setTries(bom, 1)", "p")], n: "Tin này làm thư viện xử lý ảnh ngốn hết RAM. Trước khi đụng vào nó, consumer ghi xuống nơi lưu bền: đang thử lần 1." },
+      { q: [["bom", "bad"], ["B", "warn"], ["C", "warn"], ["D", "warn"]], c: ["tiến trình chết", "bad"], d: ["sống"], k: ["bom: lần 1"], m: ["lag: 4", "xong: 0", "DLQ: 0"],
+        term: [T("OOMKilled, catch không chạy", "err")], n: "Tiến trình bị kernel giết (bài 3.7). Không exception nào được ném. Nếu chỉ đếm trong catch hoặc trong RAM thì số lần vẫn là 0." },
+      { q: [["bom", "bad"], ["B", "warn"], ["C", "warn"], ["D", "warn"]], c: ["chết lần 5", "bad"], d: ["sống"], k: ["bom: lần 5", "warn"], a: [["in", ""]], m: ["lag: 4", "xong: 0", "DLQ: 0"],
+        term: [T("khởi động lại 5 lần", "warn")], n: "Mỗi lần khởi động lại, bộ đếm tăng thêm một vì nó được ghi trước khi làm. Vòng lặp có đáy." },
+      { q: [["B", "hl"], ["C"], ["D"], ["E"]], c: ["làm tiếp B", "ok"], d: ["sống"], x: ["bom: MAX_TRIES", "ok"], k: ["bom: 5 lần"], a: [["x", "ghi", "ok"]], m: ["lag: 4", "xong: 0", "DLQ: 1"], good: 1, v: "Kiểm bộ đếm trước, không đụng vào tin nữa",
+        term: [T("tries đã 5 → DLQ, không gọi handle", "ok")], n: "Nhận lại tin, consumer thấy đã đủ 5 lượt nên đưa thẳng vào DLQ mà không chạy đoạn code gây chết. Hàng đi tiếp." },
+    ] },
+    { name: "API sập", sub: "đổ hay dừng", steps: [
+      { q: [["A", "hl"], ["B"], ["C"], ["D"]], c: ["gọi API"], d: ["chết 2 giờ", "bad"], a: [["call", "503", "bad"]], m: ["lag: 4", "xong: 0", "DLQ: 0"],
+        term: [T("14:00 API hóa đơn chết", "err")], n: "Lần này không tin nào hỏng cả. Phụ thuộc bên ngoài chết, và mọi lần gọi đều lỗi." },
+      { q: [["X"], ["Y"], ["Z"], ["T"]], c: ["cứ thử tiếp"], d: ["chết 2 giờ", "bad"], w: ["hàng nghìn tin", "warn"], x: ["≈ 200.000 tin", "bad"], a: [["w", "hẹn"], ["x", "đổ", "bad"]], m: ["lag: thấp", "xong: 0", "DLQ: 200.000"], v: "Sai: DLQ đầy tin lành",
+        term: [T("không hỏi phụ thuộc: ≈ 200.000 tin vào DLQ", "err")], n: "Chỉ theo số lần thử thì sau vài phút mỗi tin hết 5 lượt. Lag trông đẹp, nhưng hai trăm nghìn đơn lành nằm trong DLQ chờ người phát lại." },
+      { q: [["A", "warn"], ["B", "warn"], ["C", "warn"], ["D", "warn"]], c: ["dừng 30 s", "warn"], d: ["ping: chết", "bad"], x: ["trống", "ok"], k: ["A: trả lại lượt"], a: [["call", "?", "bad"]], m: ["lag: tăng", "xong: 0", "DLQ: 0"], good: 1, v: "Đúng: tin nằm yên trong broker",
+        term: [T("ping lỗi → không tính lượt, pause 30 s", "warn")], n: "Lỗi xong, consumer hỏi thăm API. API không trả lời nên đây không phải lỗi của tin: trả lại lượt, giữ tin, nghỉ 30 giây." },
+      { q: [["A", "hl"], ["B"], ["C"], ["D"]], c: ["làm bù", "ok"], d: ["sống lại", "ok"], x: ["trống", "ok"], a: [["in", ""], ["call", "200", "ok"]], m: ["lag: 216.000 ↓", "xong: tăng dần", "DLQ: 0"], good: 1, v: "Dư 70 tin/s: cạn sau khoảng 51 phút",
+        term: [T("16:00 API sống lại", "ok")], n: "Lần thử kế tiếp thành công và consumer chạy hết tốc lực để trả phần dồn. Không ai phải phát lại gì." },
+      { q: [["P1", "hl"], ["N1"], ["N2"], ["N3"]], c: ["phát lại 20/s"], d: ["sống", "ok"], x: ["P1… đã sửa lỗi", "warn"], a: [["back2", "20/s", "ok"], ["call", "200", "ok"]], m: ["lag: thấp", "xong: tăng", "DLQ: giảm dần"], good: 1, v: "Phát lại: sau khi sửa, có lọc, có giới hạn",
+        term: [T("redrive code=PARSE limit=1000 perSecond=20", "p")], n: "Riêng tin hỏng thật, chẳng hạn do parser chưa đọc được dấu chấm phần nghìn, thì sửa code rồi đưa về từ từ. Mã tin giữ nguyên để khử trùng được." },
+    ] },
+  ],
+  draw(g, S) {
+    (S.q || []).forEach(([t, st], k) => g.box(20 + k * 110, 40, 100, 56, { title: t, state: st, center: true, ts: 14, key: "q" + k + t }));
+    g.text(20, 28, "hàng chính (trái là đầu hàng)", { size: 15, weight: 700 });
+    g.box(500, 40, 180, 56, { title: "consumer", sub: S.c[0], state: S.c[1], center: true });
+    g.box(730, 40, 150, 56, { title: "API hóa đơn", sub: S.d[0], state: S.d[1], center: true });
+    [["w", 20, "hàng trễ"], ["x", 315, "DLQ"], ["k", 610, "bộ đếm (lưu bền)"]].forEach(([f, x, t]) => {
+      const v = S[f];
+      g.box(x, BOXY, 270, 56, { title: t, sub: v ? v[0] : "—", state: v ? v[1] : "ghost", center: true });
+    });
+    const P = { in: [[452, 68], [498, 68]], call: [[682, 68], [728, 68]], w: [[540, 98], [200, BOXY - 2]], x: [[590, 98], [450, BOXY - 2]], k: [[640, 98], [745, BOXY - 2]], back: [[60, BOXY - 2], [60, 98]], back2: [[340, BOXY - 2], [120, 98]] };
+    (S.a || []).forEach(([to, lab, kind]) => g.arrow(P[to][0], P[to][1], lab, { ok: kind === "ok", bad: kind === "bad", key: "a" + to + lab, ...(to === "back" ? { lx: 100 } : {}) }));
+    if (S.v) g.text(450, 300, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+    S.m.forEach((t, k) => g.box(20 + k * 293, 328, 274, 52, { title: t, center: true, key: "m" + k + t }));
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Consumer đang chạy lúc 02:10. Tin hỏng làm nó đứng tại chỗ. Hãy viết lại.
+function consume(msg, env) {
+  try {
+    env.handle(msg);
+    env.ack(msg);
+  } catch (e) {
+    // không ack → tin được giao lại ngay, mãi mãi
+  }
+}
+
+function redrive(env, { code, limit, perSecond }) {
+  for (const r of env.dlqList()) {
+    env.dlqRemove(r.id);
+    env.retryLater(r, 0);
+  }
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const MAX = 5, BASE = 5000, PAUSE = 30000;
+const PERMANENT = ["PARSE", "INVALID", "HTTP_400", "HTTP_422"];
+
+function toDlq(env, msg, error, tries) {
+  env.dlq({ id: msg.id, key: msg.key, body: msg.body, source: msg.source,
+            error, tries, failedAt: env.now() });
+  env.ack(msg);                                   // chỉ ack SAU khi DLQ đã giữ tin
+}
+
+function consume(msg, env) {
+  const tries = env.getTries(msg.id) + 1;
+  if (tries > MAX) return toDlq(env, msg, "MAX_TRIES", tries - 1);
+  env.setTries(msg.id, tries);                    // ghi TRƯỚC khi làm: chết giữa chừng vẫn được tính
+
+  try {
+    env.handle(msg);
+  } catch (e) {
+    if (PERMANENT.includes(e.code)) return toDlq(env, msg, e.code, tries);
+    if (!env.ping()) {                            // phụ thuộc đang sập: không phải lỗi của tin
+      env.setTries(msg.id, tries - 1);
+      env.pause(PAUSE);
+      return;                                     // không ack
+    }
+    if (tries >= MAX) return toDlq(env, msg, e.code, tries);
+    const d = BASE * 4 ** (tries - 1);
+    env.retryLater(msg, d * (0.5 + 0.5 * env.random()));
+  }
+  env.ack(msg);
+}
+
+function redrive(env, { code, limit, perSecond }) {
+  const batch = env.dlqList().filter(r => r.error === code).slice(0, limit);
+  batch.forEach((r, i) => {
+    env.setTries(r.id, 0);
+    env.retryLater({ id: r.id, key: r.key, body: r.body, source: r.source }, i * 1000 / perSecond);
+    env.dlqRemove(r.id);                          // xóa SAU khi đã đưa về hàng
+  });
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-9-4", file: "consumer.js", ntests: 10, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const CRASH = { crash: true };
+    let last = "";
+    function makeEnv(code) {
+      load(code, ["consume", "redrive"]);
+      return function scenario(opt = {}) {
+        let t = 0, seq = 0, cur = null, q = [], pausedUntil = 0, dead = false, fuse = opt.crashAt || 0, thrown = "";
+        let fns = load(code, ["consume", "redrive"]);
+        const tries = new Map(), dlq = new Map(), done = new Set(), calls = {}, delays = [], sent = [];
+        const s = { tries, dlq, done, calls, delays, sent, crashed: false, pauses: 0, started: [] };
+        const copy = x => JSON.parse(JSON.stringify(x));
+        const op = () => {
+          if (dead) throw CRASH;
+          if (fuse && --fuse === 0) { dead = true; s.crashed = true; throw CRASH; }
+        };
+        const env = {
+          now: () => t,
+          random: () => opt.rnd === undefined ? 0.5 : opt.rnd,
+          getTries(id) { op(); return tries.get(id) || 0; },
+          setTries(id, n) { op(); tries.set(id, n); },
+          handle(msg) {
+            op();
+            const n = calls[msg.id] = (calls[msg.id] || 0) + 1;
+            s.started.push({ id: msg.id, t });
+            const why = opt.fail && opt.fail(msg.id, n, t);
+            if (why === "CRASH") { dead = true; throw CRASH; }
+            if (why) { const e = new Error(why); e.code = why; throw e; }
+            done.add(msg.id);
+          },
+          ping() { op(); return !(opt.downUntil && t < opt.downUntil); },
+          retryLater(msg, ms) {
+            op();
+            ok(msg && msg.id, "retryLater(msg, ms): thiếu msg.id");
+            ok(Number.isFinite(ms) && ms >= 0, "retryLater(msg, ms): ms phải là số không âm, nhận " + ms);
+            q = q.filter(x => x === cur || !(x.retry && x.msg.id === msg.id));
+            q.push({ msg: copy(msg), at: t + ms, seq: seq++, retry: true });
+            delays.push(ms); sent.push({ id: msg.id, ms, msg: copy(msg) });
+          },
+          dlq(r) { op(); ok(r && r.id, "dlq(record): record phải có id"); if (!dlq.has(r.id)) dlq.set(r.id, copy(r)); },
+          dlqList() { op(); return [...dlq.values()].map(copy); },
+          dlqRemove(id) { op(); dlq.delete(id); },
+          ack() { op(); if (cur) q = q.filter(x => x !== cur); },
+          pause(ms) { op(); s.pauses++; pausedUntil = t + ms; },
+        };
+        const restart = () => { dead = false; fns = load(code, ["consume", "redrive"]); };
+        const call = f => {
+          try { f(); } catch (e) { if (e && e.fail) throw e; if (e !== CRASH) { thrown = e && e.message || String(e); restart(); } }
+          if (dead) restart();
+        };
+        s.add = (id, at = 0, key = "don-" + id) => q.push({ msg: { id, key, body: '{"order":"' + id + '"}', source: "order.paid/2@" + id }, at, seq: seq++ });
+        s.run = () => {
+          for (let steps = 0; q.length; steps++) {
+            ok(steps < 600, "Hàng không bao giờ cạn: một tin bị giao đi giao lại mãi" + (thrown ? " (consume ném lỗi: " + thrown + ")" : "") + ". Đã gọi handle: " + JSON.stringify(calls).slice(0, 120));
+            q.sort((a, b) => a.at - b.at || a.seq - b.seq);
+            cur = q[0];
+            t = Math.max(t + 10, cur.at, pausedUntil);
+            call(() => fns.consume(copy(cur.msg), env));
+            cur = null;
+          }
+        };
+        s.redrive = o => { cur = null; call(() => fns.redrive(env, { ...o })); };
+        s.left = () => q.length;
+        s.seed = (id, error, n = 1) => { tries.set(id, n); dlq.set(id, { id, key: "don-" + id, body: '{"order":"' + id + '"}', source: "order.paid/2@" + id, error, tries: n, failedAt: 1 }); };
+        s.note = () => { last = "DLQ: " + (JSON.stringify([...dlq.values()].map(r => r.id + ":" + r.error)) || "") + " · xử lý xong: " + done.size; };
+        return s;
+      };
+    }
+    const inDlq = (s, id, error, tries) => {
+      const r = s.dlq.get(id);
+      ok(r, id + " phải nằm trong DLQ" + (s.done.has(id) ? "" : ", nhưng nó không ở đó (mất tin?)"));
+      ok(r.error === error, id + ": error phải là " + error + ", nhận " + r.error);
+      if (tries !== undefined) ok(r.tries === tries, id + ": tries phải là " + tries + ", nhận " + r.tries);
+      return r;
+    };
+    const allDone = (s, ids) => ids.forEach(id => ok(s.done.has(id), id + " phải được xử lý xong"));
+    const TESTS = [
+      { name: "Tin tốt đi thẳng", desc: "Ba tin tốt: mỗi tin gọi handle đúng một lần, ack, không có gì vào DLQ.",
+        run(make) { const s = make(); ["a", "b", "c"].forEach(x => s.add(x)); s.run(); s.note(); allDone(s, ["a", "b", "c"]); ok(["a", "b", "c"].every(x => s.calls[x] === 1), "Mỗi tin chỉ gọi handle một lần"); ok(!s.dlq.size && !s.sent.length, "Tin tốt không vào DLQ hay hàng trễ"); } },
+      { name: "Lỗi vĩnh viễn: vào DLQ ngay", desc: "PARSE, INVALID, HTTP_400, HTTP_422 không bao giờ tự khỏi: một lần gọi rồi vào DLQ, hàng phía sau chạy tiếp.",
+        run(make) { const codes = ["PARSE", "INVALID", "HTTP_400", "HTTP_422"]; const s = make({ fail: id => codes.includes(id) ? id : null }); [...codes, "sau"].forEach(x => s.add(x)); s.run(); s.note(); codes.forEach(c => { inDlq(s, c, c, 1); ok(s.calls[c] === 1, c + ": chỉ được gọi handle một lần, nhận " + s.calls[c]); }); allDone(s, ["sau"]); ok(s.started.find(x => x.id === "sau").t < 1000, "Tin phía sau phải chạy ngay, không chờ"); ok(!s.sent.length, "Lỗi vĩnh viễn không đưa vào hàng trễ"); } },
+      { name: "Bản ghi DLQ đủ để điều tra", desc: "id, key, body nguyên vẹn, source, error, tries, failedAt.",
+        run(make) { const s = make({ fail: () => "INVALID" }); s.add("x1", 7000, "don-17"); s.run(); s.note(); const r = inDlq(s, "x1", "INVALID", 1); ok(r.key === "don-17", "Thiếu key của tin gốc"); ok(r.body === '{"order":"x1"}', "body phải là đúng chuỗi gốc, nhận " + JSON.stringify(r.body)); ok(r.source === "order.paid/2@x1", "Thiếu source (tin đến từ đâu)"); ok(typeof r.failedAt === "number" && r.failedAt >= 7000, "failedAt phải là env.now() lúc hỏng, nhận " + r.failedAt); } },
+      { name: "Thử lại bằng hàng trễ, backoff và jitter", desc: "Chờ 5 s rồi 20 s, mỗi lần nhân ngẫu nhiên trong [0,5 ; 1]. Tin khác không phải đợi.",
+        run(make) { for (const rnd of [0, 0.999]) { const s = make({ rnd, fail: (id, n) => id === "a" && n <= 2 ? "HTTP_503" : null }); s.add("a"); s.add("b", 100); s.run(); s.note(); allDone(s, ["a", "b"]); ok(s.delays.length === 2, "Tin a lỗi hai lần thì retryLater hai lần, nhận " + s.delays.length); const want = [5000, 20000].map(d => d * (0.5 + 0.5 * rnd)); ok(s.delays.every((d, i) => Math.abs(d - want[i]) < 1), "Với env.random() = " + rnd + ", độ trễ phải là " + want.map(Math.round) + " ms, nhận " + s.delays.map(Math.round)); const a2 = s.started.filter(x => x.id === "a")[1].t; ok(s.started.find(x => x.id === "b").t < a2, "Tin b phải chạy trong lúc a đang chờ"); ok(!s.pauses, "API vẫn sống thì không được dừng cả hàng"); } } },
+      { name: "Hết số lần thì vào DLQ", desc: "Lỗi không nằm trong danh sách vĩnh viễn (TIMEOUT, 429, lỗi lạ) trong khi API vẫn sống: đúng 5 lần gọi rồi vào DLQ.",
+        run(make) { for (const code of ["TIMEOUT", "HTTP_429", "LOI_LA"]) { const s = make({ fail: () => code }); s.add("a"); s.run(); s.note(); ok(s.calls.a === 5, code + ": phải gọi handle đúng 5 lần, nhận " + s.calls.a); const r = inDlq(s, "a", code, 5); ok(r.key === "don-a" && r.body === '{"order":"a"}' && r.source, code + ": qua 5 lần hẹn lại, bản ghi DLQ mất key, body hoặc source. Bản đưa vào hàng trễ phải đủ cả tin"); } } },
+      { name: "Tin làm chết tiến trình", desc: "handle không ném lỗi mà tiến trình chết hẳn, catch không chạy. Sau 5 lần khởi động, tin vào DLQ với MAX_TRIES.",
+        run(make) { const s = make({ fail: id => id === "bom" ? "CRASH" : null }); ["bom", "b", "c"].forEach(x => s.add(x)); s.run(); s.note(); ok(s.calls.bom === 5, "bom phải được thử đúng 5 lần, nhận " + s.calls.bom); inDlq(s, "bom", "MAX_TRIES", 5); allDone(s, ["b", "c"]); } },
+      { name: "API sập 30 phút: không tin nào vào DLQ", desc: "ping() trả false khi API chết hoặc từ chối đăng nhập. Dừng 30 s rồi thử lại, không trừ số lần.",
+        run(make) { for (const code of ["HTTP_503", "ECONNREFUSED", "HTTP_401"]) { const down = 1800000; const s = make({ downUntil: down, fail: (id, n, t) => t < down ? code : null }); const ids = ["a", "b", "c", "d", "e", "f", "g", "h"]; ids.forEach(x => s.add(x)); s.tries.set("a", 4); s.run(); s.note(); ok(!s.dlq.size, code + ": " + s.dlq.size + " tin bị đổ vào DLQ dù lỗi không phải của tin"); allDone(s, ids); const total = Object.values(s.calls).reduce((x, y) => x + y, 0); ok(total <= 80, code + ": gọi handle " + total + " lần, API chết thì mỗi 30 s thử một lần là đủ"); ok(Math.max(...s.started.map(x => x.t)) < down + 60000, code + ": API sống lại rồi mà hàng không chạy tiếp trong 1 phút"); }
+        const down = 120000; const s = make({ downUntil: down, fail: (id, n, t) => id === "hong" ? "INVALID" : t < down ? "HTTP_503" : "TIMEOUT" }); s.add("hong"); s.add("a"); s.tries.set("a", 4); s.run(); s.note();
+        inDlq(s, "hong", "INVALID", 1); ok(s.calls.hong === 1, "Tin INVALID phải vào DLQ ngay cả khi API đang chết: nó hỏng vì nội dung");
+        inDlq(s, "a", "TIMEOUT", 5); const after = s.started.filter(x => x.id === "a" && x.t >= down).length; ok(after === 1, "a đã dùng 4 lượt trước khi API sập, sau đó chỉ còn 1 lượt, nhận " + after + ": trả lại đúng một lượt, đừng đưa về 0"); } },
+      { name: "Giết tiến trình ở mọi điểm", desc: "Tiến trình chết trước từng lệnh env. Không tin nào được mất: mỗi tin xong hoặc nằm trong DLQ.",
+        run(make) { for (let k = 1; k < 80; k++) { const s = make({ crashAt: k, fail: (id, n) => id === "hong" ? "INVALID" : id === "cham" && n === 1 ? "HTTP_503" : null }); ["a", "hong", "cham", "d"].forEach(x => s.add(x)); s.run(); s.note(); const at = "Chết ở lệnh env thứ " + k + ": "; for (const id of ["a", "cham", "d"]) ok(s.done.has(id), at + "tin " + id + (s.dlq.has(id) ? " vào DLQ oan" : " bị mất")); ok(s.dlq.has("hong"), at + "tin hỏng biến mất, không có trong DLQ"); ok(s.dlq.size === 1, at + "DLQ có " + s.dlq.size + " tin, chỉ tin hỏng được vào"); if (!s.crashed) return; } ok(false, "Quá nhiều lệnh env cho bốn tin"); } },
+      { name: "Phát lại có chọn lọc và giới hạn tốc độ", desc: "Lọc theo error, tối đa limit tin, cách nhau 1000/perSecond ms, số lần thử về 0, giữ nguyên id.",
+        run(make) { const s = make(); s.seed("i1", "INVALID"); s.seed("t1", "TIMEOUT", 5); s.seed("i2", "INVALID"); s.seed("i3", "INVALID"); s.redrive({ code: "INVALID", limit: 2, perSecond: 5 }); ok(s.sent.map(x => x.id).join() === "i1,i2", "Phải đưa lại đúng i1, i2, nhận " + s.sent.map(x => x.id)); ok(s.sent.map(x => Math.round(x.ms)).join() === "0,200", "perSecond = 5 thì độ trễ là 0 và 200 ms, nhận " + s.sent.map(x => x.ms)); ok(s.sent.every(x => x.msg.body === '{"order":"' + x.id + '"}' && x.msg.key === "don-" + x.id && x.msg.source), "Tin phát lại phải giữ nguyên id, key, body, source"); ok([...s.dlq.keys()].sort().join() === "i3,t1", "DLQ phải còn i3 và t1, nhận " + [...s.dlq.keys()]); s.redrive({ code: "TIMEOUT", limit: 10, perSecond: 1 }); s.run(); s.note(); allDone(s, ["i1", "i2", "t1"]); ok(!s.done.has("i3"), "i3 ngoài limit, chưa được đụng tới"); } },
+      { name: "Phát lại bị giết giữa chừng", desc: "Chết ở bất kỳ lệnh nào rồi chạy lại redrive: cả ba tin đều được xử lý, DLQ sạch.",
+        run(make) { for (let k = 1; k < 40; k++) { const s = make({ crashAt: k }); ["x", "y", "z"].forEach(id => s.seed(id, "INVALID", 5)); const o = { code: "INVALID", limit: 10, perSecond: 10 }; s.redrive(o); const crashed = s.crashed; if (crashed) s.redrive(o); s.run(); s.note(); for (const id of ["x", "y", "z"]) ok(s.done.has(id), "Chết ở lệnh thứ " + k + ": tin " + id + (s.dlq.has(id) ? " vẫn kẹt trong DLQ" : " bị mất")); ok(!s.dlq.size, "Chết ở lệnh thứ " + k + ": DLQ còn " + s.dlq.size + " tin"); if (!crashed) return; } ok(false, "redrive dùng quá nhiều lệnh env"); } },
+    ];
+    function metaOf() { return last; }
+  },
+});
+</script>
+</body>
+</html>

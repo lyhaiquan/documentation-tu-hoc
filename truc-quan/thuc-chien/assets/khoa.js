@@ -527,8 +527,8 @@ window.KHOA = [
     "id": "9.3",
     "title": "Thứ tự tin nhắn: khi nào cần giữ thứ tự, và giữ bằng cách nào",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "9-3-thu-tu-tin-nhan.html",
+    "lab": true
    },
    {
     "id": "9.4",
