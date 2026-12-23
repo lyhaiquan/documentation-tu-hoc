@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>9.1 At-least-once và consumer idempotent · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="9.1">
+<main>
+<div class="crumb">Phần 9 · Hàng đợi và xử lý bất đồng bộ · Bài 1</div>
+<h1>At-least-once và consumer idempotent: tin đến hai lần mà tiền chỉ cộng một lần</h1>
+<p class="lede">Khách nạp 200.000đ, ví tăng 400.000đ. Không ai bấm hai lần và code không có vòng lặp nào. Hàng đợi đã giao cùng một tin hai lần, và nó làm đúng như đã hứa.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Cổng thanh toán báo “khách đã trả tiền”. API không cộng ví ngay mà đẩy một tin vào hàng đợi, rồi một consumer lấy ra xử lý. Lý do dùng hàng đợi ở đây:</p>
+<ul>
+<li>API trả lời cổng ngay, kể cả khi database ví đang chậm.</li>
+<li>Lúc cao điểm, tin dồn lại trong hàng đợi thay vì đè lên database (bài 9.5).</li>
+<li>Consumer chết thì tin vẫn còn đó, lát nữa làm tiếp.</li>
+</ul>
+<p>Gạch đầu dòng cuối cùng cũng là nguồn gốc của sự cố. Một lần deploy lúc 10:00, 4 pod consumer không tắt kịp và bị <code>SIGKILL</code>. Mỗi pod lấy 10 tin một lượt, xử lý hết rồi mới ack cả lượt. Log của một tin (minh họa):</p>
+<pre>10:00:02.100  pod-2  nhận 10 tin, ẩn tới 10:00:32.100
+10:00:02.140  pod-2  msg=m-551 pay=pay_8812 user=42 +200000  → số dư 500000
+10:00:02.300  pod-2  <b>SIGKILL</b>                                  ← chưa ack
+10:00:32.141  pod-5  msg=m-551 pay=pay_8812 user=42 +200000  → <b>số dư 700000</b></pre>
+<p>Số dư trước đó là 300.000đ, đúng ra phải thành 500.000đ. Dòng cuối đến ngay sau mốc 30 giây kể từ lúc pod-2 <b>nhận</b> tin: đó là <em>visibility timeout</em>, khoảng thời gian hàng đợi giấu một tin đã giao đi. Hết 30 giây mà chưa nhận được ack thì nó coi là tin chưa ai làm xong và giao lại.</p>
+<p>Đối soát cả ngày hôm đó:</p>
+<pre>SELECT payment_id FROM wallet_ledger GROUP BY payment_id HAVING count(*) &gt; 1;
+→ <b>23 dòng</b>                 23 khoản nạp được cộng hai lần
+
+consumer_messages_redelivered_total   31</pre>
+<p>31 tin được giao lại, gồm mọi tin chưa ack lúc 4 pod chết (tối đa 4 × 10 = 40). Trong đó 23 tin đã cộng tiền xong nên giờ bị cộng lần nữa, còn 8 tin chưa làm nên giao lại là đúng. Hàng đợi không thể phân biệt hai nhóm này: với nó, cả 31 tin đều chỉ là “chưa thấy ack”.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: chọn chỗ đặt ack</h2>
+<p>Ack là câu consumer nói với hàng đợi: “xong rồi, xóa đi”. Chỉ có hai chỗ đặt nó quanh phần xử lý:</p>
+<table>
+<tr><th>Thứ tự</th><th>Chết ở giữa thì</th><th>Tên gọi</th><th>Hợp với</th></tr>
+<tr><td>Ack rồi mới xử lý</td><td>Tin mất</td><td>at-most-once: nhiều nhất một lần</td><td>Số đo, vị trí GPS: mất một mẫu không sao</td></tr>
+<tr><td>Xử lý rồi mới ack</td><td>Tin được giao lại</td><td>at-least-once: ít nhất một lần</td><td>Tiền, đơn hàng, gần như mọi thứ còn lại</td></tr>
+</table>
+<p>Đổi sang ack trước thì hết cộng đôi, nhưng trong sự cố trên, 8 khoản chưa làm sẽ biến mất: khách trả tiền mà ví không tăng, và không còn tin nào để làm lại. Vậy giữ “xử lý rồi mới ack” và chấp nhận rằng <b>tin sẽ đến trùng</b>. Phần việc còn lại nằm ở consumer.</p>
+<p>Cách chống trùng ai cũng nghĩ tới đầu tiên:</p>
+<pre><span class="kw">if</span> (<span class="kw">await</span> db.<span class="f">has</span>(paymentId)) <span class="kw">return</span> queue.<span class="f">ack</span>(msg);   <span class="c">// đã làm rồi?</span>
+<span class="kw">await</span> db.<span class="f">addBalance</span>(user, amount);                    <span class="c">// chết ngay sau dòng này: lần sau cộng lại</span>
+<span class="kw">await</span> db.<span class="f">insertOnce</span>(paymentId);                       <span class="c">// ghi nhớ</span></pre>
+<p>Đảo lại, ghi nhớ trước rồi mới cộng, thì chết ở giữa làm mất tiền: lần sau thấy “đã làm” và bỏ qua. Còn hai consumer chạy cùng lúc thì cả hai đều thấy “chưa làm”. Đổi thứ tự không cứu được, vì lỗi nằm ở chỗ đây là <b>hai lần ghi tách rời</b>.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: consumer idempotent</h2>
+<p><em>Idempotent</em>: chạy một lần hay năm lần thì trạng thái cuối vẫn như nhau. Có ba cách đạt được, tùy việc consumer làm.</p>
+<h3>a. Ghi “đã xử lý” trong cùng transaction với tác dụng</h3>
+<pre><span class="kw">BEGIN</span>;
+<span class="kw">INSERT</span> <span class="kw">INTO</span> processed_messages (consumer, event_id)
+<span class="kw">VALUES</span> (<span class="s">'wallet'</span>, <span class="s">'pay_8812'</span>)
+<span class="kw">ON</span> <span class="kw">CONFLICT</span> <span class="kw">DO</span> <span class="kw">NOTHING</span>;                 <span class="c">-- 1 dòng: việc mới · 0 dòng: đã làm</span>
+<span class="c">-- chỉ khi chèn được 1 dòng:</span>
+<span class="kw">UPDATE</span> wallets <span class="kw">SET</span> balance = balance + <span class="s">200000</span> <span class="kw">WHERE</span> user_id = <span class="s">42</span>;
+<span class="kw">INSERT</span> <span class="kw">INTO</span> wallet_ledger (payment_id, user_id, amount) <span class="kw">VALUES</span> (<span class="s">'pay_8812'</span>, <span class="s">42</span>, <span class="s">200000</span>);
+<span class="kw">COMMIT</span>;
+<span class="c">-- rồi mới ack</span></pre>
+<p>Dấu “đã làm” và tiền cùng commit hoặc cùng mất. Chết trước <code>COMMIT</code> thì không có gì xảy ra, lần sau làm từ đầu. Chết sau <code>COMMIT</code> thì lần sau chèn ra 0 dòng, bỏ qua phần cộng tiền và ack. Không còn thời điểm nào chỉ có một nửa.</p>
+<p><code>event_id</code> phải là mã của <b>sự việc</b>, do producer sinh một lần: ở đây là <code>pay_8812</code>. Đừng dùng mã mà hàng đợi gắn cho tin: producer gửi lại thì hàng đợi coi là tin mới với mã mới. Cũng đừng ghép <code>user + số tiền</code>: khách nạp hai lần 200.000đ là chuyện bình thường. Cột <code>consumer</code> để hai consumer khác nhau (ví, điểm thưởng) cùng nghe một sự kiện mà không chặn nhau.</p>
+<p>Nếu bảng nghiệp vụ đã có sẵn một dòng cho mỗi sự việc, như sổ cái <code>wallet_ledger</code> ở đây, thì <code>UNIQUE (payment_id)</code> trên chính nó cũng làm được việc này. Hệ thống trong bài chưa thêm ngay được: sổ cái đang có 23 khoản ghi hai lần, phải đối soát và bù xong đã.</p>
+<p>Cùng lần deploy đó, chạy với consumer đã chống trùng nhưng vẫn ack cả lượt 10 tin (minh họa):</p>
+<pre>10:00:02.100  pod-2  nhận 10 tin, ẩn tới 10:00:32.100
+10:00:02.140  pod-2  msg=m-551 pay=pay_8812  COMMIT → số dư 500000
+10:00:02.300  pod-2  SIGKILL                                   ← vẫn chưa ack
+10:00:32.141  pod-5  msg=m-551 pay=pay_8812  <b>đã xử lý, không cộng</b> → ack
+
+consumer_messages_redelivered_total   31
+consumer_duplicates_skipped_total     <b>23</b>
+đối soát: khoản cộng hai lần          0 dòng</pre>
+<p>Số tin giao lại vẫn là 31, vì bản sửa không đụng tới hàng đợi. Khác ở chỗ 23 tin đã làm bị bỏ qua, 8 tin chưa làm được cộng như thường. Nên đếm <code>duplicates_skipped</code>: nó tăng đột ngột nghĩa là consumer đang chết hoặc chậm ở đâu đó.</p>
+<p>Lab và <code>consumer.go</code> bên dưới ack <b>từng tin</b> một. Cách này thu hẹp số tin trùng khi crash xuống cỡ một tin đang dở ở mỗi pod, nhưng không bao giờ về 0, nên phần chống trùng vẫn phải có.</p>
+<h3>b. Viết thao tác sao cho tự idempotent</h3>
+<table>
+<tr><th>Thao tác</th><th>Chạy lại</th><th>Ghi chú</th></tr>
+<tr><td><code>SET status = 'paid'</code></td><td>Không đổi gì</td><td>Đặt thành một giá trị</td></tr>
+<tr><td>UPSERT kiểu “đặt thành”</td><td>Không đổi gì</td><td>Nhưng tin <b>cũ</b> đến muộn sẽ đè dữ liệu mới: phải so số phiên bản (bài 9.3)</td></tr>
+<tr><td>UPSERT kiểu “cộng thêm”</td><td><b>Cộng đôi</b></td><td>Có UPSERT không có nghĩa là idempotent</td></tr>
+<tr><td><code>balance = balance + 200000</code></td><td><b>Cộng đôi</b></td><td>Cần cách a</td></tr>
+<tr><td><code>DELETE FROM carts WHERE id = 7</code></td><td>Không đổi gì</td><td>Lần hai xóa 0 dòng</td></tr>
+</table>
+<p>Hai kiểu UPSERT khác nhau đúng một chỗ:</p>
+<pre><span class="kw">INSERT</span> <span class="kw">INTO</span> products <span class="kw">AS</span> p (id, name, version) <span class="kw">VALUES</span> (<span class="s">7</span>, <span class="s">'Ấm trà'</span>, <span class="s">3</span>)
+<span class="kw">ON</span> <span class="kw">CONFLICT</span> (id) <span class="kw">DO</span> <span class="kw">UPDATE</span> <span class="kw">SET</span> name = EXCLUDED.name, version = EXCLUDED.version
+<span class="kw">WHERE</span> p.version &lt; EXCLUDED.version;            <span class="c">-- đặt thành: chạy lại an toàn, tin cũ bị bỏ</span>
+
+<span class="kw">INSERT</span> <span class="kw">INTO</span> daily_totals <span class="kw">AS</span> t (day, total) <span class="kw">VALUES</span> (<span class="s">'2026-01-05'</span>, <span class="s">200000</span>)
+<span class="kw">ON</span> <span class="kw">CONFLICT</span> (day) <span class="kw">DO</span> <span class="kw">UPDATE</span> <span class="kw">SET</span> total = t.total + EXCLUDED.total;   <span class="c">-- cộng thêm: giao lại là cộng đôi</span></pre>
+<h3>c. Tác dụng ra ngoài database</h3>
+<p>Sau khi cộng ví, consumer còn gửi biên lai qua một dịch vụ email. Email không nằm trong transaction nào cả, và đây là chỗ consumer “đã chống trùng” vẫn làm mất việc:</p>
+<ol>
+<li><code>COMMIT</code> xong: tiền đã cộng, <code>pay_8812</code> đã ghi.</li>
+<li>Chết trước khi gửi email.</li>
+<li>Tin được giao lại, chèn ra 0 dòng, “trùng rồi”, ack. <b>Email không bao giờ được gửi.</b></li>
+</ol>
+<p>Trùng chỉ có nghĩa là phần <b>trong database</b> đã xong, nên “trùng” chỉ được bỏ qua phần đó. Phần bên ngoài vẫn phải gọi lại, kèm một khóa mà lần giao nào tính ra cũng giống nhau, để bên nhận tự bỏ lần thừa. <code>randomUUID()</code> hay mã tin của hàng đợi đều không đạt điều kiện này. Với cổng thanh toán, đây là idempotency key bạn truyền tiếp sang họ (bài 5.5 nói cách bên nhận xử lý khóa đó).</p>
+<p>Cách này chỉ an toàn khi bên nhận <b>còn nhớ</b> khóa. Họ giữ khóa 24 giờ mà người trực chạy lại dead letter queue vào ngày thứ 10, thì khoản đó bị làm lại. Trước khi chạy lại tin cũ, so hai thời hạn. Quá hạn thì tra giao dịch theo mã tham chiếu của bạn rồi mới gọi, hoặc tự ghi dấu “đã gửi” sau khi gọi thành công. Dấu này thu hẹp khe hở chứ không đóng được nó.</p>
+<p>Bên nhận không hỗ trợ khóa nào thì không có cách làm đúng một lần. Ghi “đã gửi” sau khi gọi: có thể gửi hai lần. Ghi trước khi gọi: có thể không gửi lần nào. Chọn cái ít hại hơn. Một email biên lai trùng thường chấp nhận được, một lệnh chuyển tiền trùng thì không.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Năm đường sinh ra tin trùng</h3>
+<table>
+<tr><th>Đường</th><th>Chuyện gì xảy ra</th></tr>
+<tr><td>Consumer chết sau khi làm, trước khi ack</td><td>Hàng đợi giao lại cho người khác</td></tr>
+<tr><td>Ack bị mất trên đường</td><td>Consumer làm xong và vẫn sống, hàng đợi không biết</td></tr>
+<tr><td>Visibility timeout hết giữa chừng</td><td>Xử lý lâu hơn 30 giây (GC, database chậm): tin được giao cho B trong khi A <b>vẫn đang làm</b></td></tr>
+<tr><td>Rebalance (Kafka)</td><td>Partition chuyển sang consumer khác, người mới đọc tiếp từ offset đã commit và làm lại phần chưa commit</td></tr>
+<tr><td>Producer gửi lại</td><td>Không nhận được xác nhận nên gửi lần nữa: hàng đợi giữ <b>hai</b> tin cho một sự việc</td></tr>
+</table>
+<p>Kafka không ack từng tin. Consumer commit một <em>offset</em>, nghĩa là “đã xong tới vị trí này”. Xử lý offset 40 đến 49 rồi chết trước khi commit 50 thì cả 10 tin được đọc lại. Consumer xử lý một lượt <code>poll()</code> lâu quá <code>max.poll.interval.ms</code> cũng bị coi là chết và mất partition.</p>
+<p>Kéo dài visibility timeout, hoặc gia hạn định kỳ khi đang xử lý, làm giảm số lần trùng. Nó không loại được: tiến trình bị đứng thì không gia hạn được.</p>
+<h3>Vì sao không có “giao đúng một lần”</h3>
+<p>Hàng đợi chỉ biết hai điều: đã gửi tin đi, và có nhận được ack hay chưa. Khi không có ack, “consumer chưa làm” và “làm rồi nhưng ack mất” trông giống hệt nhau. Nó chỉ có thể giao lại (có thể trùng) hoặc bỏ (có thể mất). Đây là bài toán của bài 5.5, ở phía hàng đợi.</p>
+<p>Cái làm được là <b>hiệu ứng đúng một lần</b>:</p>
+<pre><b>giao ít nhất một lần</b>  +  <b>consumer bỏ qua phần đã làm</b>  =  hiệu ứng đúng một lần</pre>
+<h3>Hai consumer chèn cùng một mã</h3>
+<p>Đây là trường hợp visibility timeout hết giữa chừng. Ở mức cô lập mặc định <code>READ COMMITTED</code> của PostgreSQL, A đã chèn <code>pay_8812</code> nhưng chưa commit, B chèn cùng khóa thì <b>phải chờ</b>. A commit: B nhận 0 dòng. A rollback hoặc chết: B chèn được và làm thay. Vì vậy phải chèn mã rồi mới làm việc dựa trên <b>kết quả của lệnh chèn</b>, không phải dựa trên một câu <code>SELECT</code> trước đó.</p>
+<p>Lệnh gọi ra ngoài nằm sau <code>COMMIT</code>, không nằm trong transaction. Gọi khi chưa commit thì có thể gửi biên lai cho khoản tiền rồi sẽ rollback, và giữ khóa dòng suốt thời gian chờ mạng.</p>
+<h3>Lỗi thì đừng ack</h3>
+<p>Database lỗi, dịch vụ email timeout: để lỗi ném ra, không ack, tin sẽ quay lại. <code>try { … } catch { } finally { ack }</code> biến at-least-once thành mất tin. Còn tin lỗi mãi thì không được phép quay vòng vô tận: chuyển nó sang dead letter queue (bài 9.4).</p>
+<p>Ở phía producer cũng có một lỗ tương tự: ghi database xong rồi chết trước khi gửi tin. Lời giải là outbox (bài 9.2). Cũng có thể dùng outbox ngay trong consumer: ghi “cần gửi biên lai” trong cùng transaction với tiền, rồi một tiến trình khác gửi. Tiến trình đó lại là at-least-once, nên khóa idempotency vẫn cần.</p>
+<h3>Giữ bảng khử trùng bao lâu</h3>
+<p>Phải lâu hơn khoảng thời gian dài nhất mà một bản trùng còn có thể tới. Cộng đủ các đường: tin nằm trong hàng đợi, tin nằm ở dead letter queue chờ người chạy lại, producer phát lại từ outbox, ai đó tua lại offset. Ví dụ (con số giả định): hàng đợi giữ tin 4 ngày, dead letter queue giữ tối đa 14 ngày rồi người trực đẩy về. Bản trùng muộn nhất là khoảng 18 ngày, vậy giữ 30 ngày. Với 120.000 tin mỗi ngày, bảng ổn định quanh 3,6 triệu dòng.</p>
+<p>Xóa dòng cũ theo lô nhỏ (bài 7.3). Partition theo thời điểm xử lý rồi <code>DROP</code> cho nhanh thì không ổn: trên PostgreSQL, khóa duy nhất của bảng partition phải chứa cột partition, nên <code>(consumer, event_id)</code> không còn là duy nhất trên toàn bảng. Sổ cái giữ vĩnh viễn với <code>UNIQUE (payment_id)</code> thì không phải lo chuyện này.</p>
+<h3>“Exactly-once” của Kafka tới đâu</h3>
+<table>
+<tr><th>Tính năng</th><th>Chặn được</th><th>Không chặn được</th></tr>
+<tr><td>Idempotent producer (<code>enable.idempotence</code>)</td><td>Bản trùng do cơ chế retry bên trong producer</td><td>Ứng dụng tự gọi <code>send()</code> hai lần</td></tr>
+<tr><td>Transaction (đọc, xử lý, ghi lại Kafka)</td><td>Output và offset commit cùng nhau, consumer đặt <code>isolation.level=read_committed</code></td><td>Ghi database ngoài, gọi REST, gửi email</td></tr>
+</table>
+<p>Consumer ghi vào PostgreSQL thì transaction của Kafka không bao được lần ghi đó. Bạn vẫn cần bảng khử trùng, hoặc lưu offset trong chính database cùng transaction với dữ liệu.</p>
+
+<h2><span class="no">⑤</span>Lab: viết consumer không cộng đôi</h2>
+<p>Viết <code>async function handle(msg, { db, mailer, queue })</code>. Mỗi khoản nạp phải cộng vào ví <b>đúng một lần</b> và có <b>đúng một biên lai</b>, dù consumer bị giết ở bất kỳ đâu.</p>
+<p><code>msg = { id, body: { paymentId, user, amount } }</code>. <code>id</code> là mã tin do hàng đợi gắn.</p>
+<table>
+<tr><th>Có sẵn</th><th>Ý nghĩa</th></tr>
+<tr><td><code>db.tx(async t =&gt; …)</code></td><td>Một transaction: hàm chạy xong thì commit, ném lỗi hoặc tiến trình chết thì rollback</td></tr>
+<tr><td><code>t.insertOnce(key)</code></td><td>Chèn mã vào bảng khử trùng, ra <code>true</code> nếu mới. Mã đang được transaction khác giữ thì chờ</td></tr>
+<tr><td><code>t.has(key)</code>, <code>t.addBalance(user, amount)</code></td><td>Đọc dấu đã commit; cộng ví (có hiệu lực khi commit)</td></tr>
+<tr><td><code>db.has</code>, <code>db.insertOnce</code>, <code>db.addBalance</code></td><td>Như trên nhưng mỗi lệnh tự commit ngay</td></tr>
+<tr><td><code>mailer.send(key, data)</code></td><td>Gửi biên lai. Cùng <code>key</code> thì dịch vụ chỉ gửi một thư</td></tr>
+<tr><td><code>queue.ack(msg)</code></td><td>Báo xong. Không ack thì tin được giao lại</td></tr>
+</table>
+<p>Bài kiểm giết tiến trình <b>trước và sau từng lệnh</b>, làm mất ack, gửi trùng từ producer, và chạy hai consumer cùng lúc. Mỗi lần tiến trình chết, code được nạp lại từ đầu: biến trong bộ nhớ không còn.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý 1: hỏi từng khe hở</summary>
+<p>Với mỗi cặp lệnh liền nhau, giả sử tiến trình chết ở giữa rồi tin quay lại. Lần sau nhìn vào đâu để biết việc nào đã xong? Hai việc nào bắt buộc phải cùng được hoặc cùng mất?</p></details>
+<details class="hint"><summary>Gợi ý 2: khi gặp tin trùng thì bỏ qua cái gì</summary>
+<p>Chỉ bỏ phần cộng ví. Biên lai có thể chưa kịp gửi ở lần trước, nên cứ gọi lại với cùng khóa.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<p>Dựng một hàng đợi có visibility timeout ngay trong PostgreSQL, rồi tự đóng vai consumer chết.</p>
+<ol>
+<li><code>docker run -d --name pg91 -e POSTGRES_PASSWORD=pg postgres:17</code>, đợi tới khi <code>docker exec pg91 pg_isready -U postgres -h 127.0.0.1</code> báo <code>accepting connections</code>, rồi <code>docker exec -it pg91 psql -U postgres</code>.</li>
+<li>Dán <code>demo.sql</code> ở mục ⑥, phần “dựng”.</li>
+<li>Chạy lệnh “nhận tin”, rồi lệnh “xử lý”. <b>Không</b> chạy lệnh ack: bạn vừa chết.</li>
+<li>Đợi 10 giây, nhận tin lại: vẫn là tin đó, cột <code>attempts</code> bằng 2. Chạy “xử lý” lần nữa: <code>UPDATE 0</code>, số dư vẫn 500000. Giờ mới ack.</li>
+<li>Mở cửa sổ thứ hai bằng <code>docker exec -it pg91 psql -U postgres</code>. Ở <b>cả hai</b> cửa sổ chạy <code>BEGIN;</code> rồi <code>INSERT INTO processed_messages VALUES ('wallet', 'pay_9000') ON CONFLICT DO NOTHING;</code>. Cửa sổ thứ hai đứng chờ. <code>COMMIT;</code> ở cửa sổ đầu: cửa sổ kia in <code>INSERT 0 0</code>, rồi <code>COMMIT;</code> nó. Làm lại với mã <code>pay_9001</code> và <code>ROLLBACK;</code> ở cửa sổ đầu: cửa sổ kia in <code>INSERT 0 1</code>.</li>
+<li>Dọn: <code>docker rm -f pg91</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">schema.sql</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> wallets (user_id bigint <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, balance bigint <span class="kw">NOT</span> <span class="kw">NULL</span>);
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> wallet_ledger (
+  id         bigint      GENERATED ALWAYS <span class="kw">AS</span> IDENTITY <span class="kw">PRIMARY</span> <span class="kw">KEY</span>,
+  payment_id text        <span class="kw">NOT</span> <span class="kw">NULL</span>,          <span class="c">-- thêm UNIQUE được sau khi dọn hết dòng trùng</span>
+  user_id    bigint      <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  amount     bigint      <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  created_at timestamptz <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> now()
+);
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> processed_messages (
+  consumer     text        <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  event_id     text        <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  processed_at timestamptz <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> now(),
+  <span class="kw">PRIMARY</span> <span class="kw">KEY</span> (consumer, event_id)
+);
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> <span class="kw">ON</span> processed_messages (processed_at);
+
+<span class="c">-- dọn theo lô, chạy định kỳ tới khi xóa 0 dòng</span>
+<span class="kw">DELETE</span> <span class="kw">FROM</span> processed_messages
+<span class="kw">WHERE</span> ctid <span class="kw">IN</span> (<span class="kw">SELECT</span> ctid <span class="kw">FROM</span> processed_messages
+               <span class="kw">WHERE</span> processed_at &lt; now() - interval <span class="s">'30 days'</span> <span class="kw">LIMIT</span> <span class="s">5000</span>);</pre>
+<div class="file">consumer.go</div>
+<pre><span class="kw">func</span> (c *Consumer) <span class="f">Handle</span>(ctx context.Context, m Message) <span class="kw">error</span> {
+    p := m.Payment
+    tx, <span class="kw">err</span> := c.db.<span class="f">Begin</span>(ctx)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }                       <span class="c">// chưa ack: tin sẽ quay lại</span>
+    <span class="kw">defer</span> tx.<span class="f">Rollback</span>(ctx)                             <span class="c">// vô hại nếu đã commit</span>
+
+    tag, <span class="kw">err</span> := tx.<span class="f">Exec</span>(ctx, <span class="s">`
+        INSERT INTO processed_messages (consumer, event_id)
+        VALUES ('wallet', $1) ON CONFLICT DO NOTHING`</span>, p.ID)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    <span class="kw">if</span> tag.<span class="f">RowsAffected</span>() == <span class="s">1</span> {                       <span class="c">// việc mới</span>
+        tag, <span class="kw">err</span> = tx.<span class="f">Exec</span>(ctx, <span class="s">`UPDATE wallets SET balance = balance + $1 WHERE user_id = $2`</span>, p.Amount, p.UserID)
+        <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+        <span class="kw">if</span> tag.<span class="f">RowsAffected</span>() != <span class="s">1</span> { <span class="kw">return</span> ErrNoWallet }   <span class="c">// đừng nhớ “đã làm” khi chưa cộng được</span>
+        _, <span class="kw">err</span> = tx.<span class="f">Exec</span>(ctx, <span class="s">`INSERT INTO wallet_ledger (payment_id, user_id, amount) VALUES ($1, $2, $3)`</span>,
+            p.ID, p.UserID, p.Amount)
+        <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    }
+    <span class="kw">if</span> <span class="kw">err</span> := tx.<span class="f">Commit</span>(ctx); <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+
+    <span class="c">// trùng hay không đều gọi: lần trước có thể chết ngay sau COMMIT</span>
+    <span class="kw">if</span> <span class="kw">err</span> := c.mailer.<span class="f">Send</span>(ctx, <span class="s">"receipt:"</span>+p.ID, p); <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    <span class="kw">return</span> c.queue.<span class="f">Ack</span>(ctx, m)
+}</pre>
+<div class="file">demo.sql · hàng đợi nhỏ để tự tay làm lại</div>
+<pre><span class="c">-- dựng</span>
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> wallets (user_id bigint <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, balance bigint <span class="kw">NOT</span> <span class="kw">NULL</span>);
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> processed_messages (consumer text, event_id text, <span class="kw">PRIMARY</span> <span class="kw">KEY</span> (consumer, event_id));
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> queue (id bigserial <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, event_id text, user_id bigint, amount bigint,
+                    visible_at timestamptz <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> now(), attempts int <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> <span class="s">0</span>);
+<span class="kw">INSERT</span> <span class="kw">INTO</span> wallets <span class="kw">VALUES</span> (<span class="s">42</span>, <span class="s">300000</span>);
+<span class="kw">INSERT</span> <span class="kw">INTO</span> queue (event_id, user_id, amount) <span class="kw">VALUES</span> (<span class="s">'pay_8812'</span>, <span class="s">42</span>, <span class="s">200000</span>);
+
+<span class="c">-- nhận tin: giấu nó 10 giây</span>
+<span class="kw">UPDATE</span> queue <span class="kw">SET</span> visible_at = now() + interval <span class="s">'10 seconds'</span>, attempts = attempts + <span class="s">1</span>
+<span class="kw">WHERE</span> id = (<span class="kw">SELECT</span> id <span class="kw">FROM</span> queue <span class="kw">WHERE</span> visible_at &lt;= now() <span class="kw">ORDER</span> <span class="kw">BY</span> id <span class="kw">LIMIT</span> <span class="s">1</span> <span class="kw">FOR</span> <span class="kw">UPDATE</span> SKIP LOCKED)
+<span class="kw">RETURNING</span> id, event_id, attempts;
+
+<span class="c">-- xử lý: một câu lệnh là một transaction</span>
+<span class="kw">WITH</span> new_event <span class="kw">AS</span> (
+  <span class="kw">INSERT</span> <span class="kw">INTO</span> processed_messages <span class="kw">VALUES</span> (<span class="s">'wallet'</span>, <span class="s">'pay_8812'</span>) <span class="kw">ON</span> <span class="kw">CONFLICT</span> <span class="kw">DO</span> <span class="kw">NOTHING</span> <span class="kw">RETURNING</span> <span class="s">1</span>
+)
+<span class="kw">UPDATE</span> wallets <span class="kw">SET</span> balance = balance + <span class="s">200000</span> <span class="kw">WHERE</span> user_id = <span class="s">42</span> <span class="kw">AND</span> EXISTS (<span class="kw">SELECT</span> <span class="s">1</span> <span class="kw">FROM</span> new_event);
+<span class="kw">SELECT</span> balance <span class="kw">FROM</span> wallets <span class="kw">WHERE</span> user_id = <span class="s">42</span>;
+
+<span class="c">-- ack</span>
+<span class="kw">DELETE</span> <span class="kw">FROM</span> queue <span class="kw">WHERE</span> event_id = <span class="s">'pay_8812'</span>;</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Enterprise Integration Patterns (Hohpe, Woolf).pdf" data-page="469" data-vi="Enterprise Integration Patterns (Hohpe, Woolf).vi.mono.pdf">Enterprise Integration Patterns · Idempotent Receiver</a><span class="why">Vì sao tin đến hai lần, và hai lối ra: khử trùng tường minh hoặc ngữ nghĩa tự idempotent.</span></li>
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="125" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · 3.3.6 Handling duplicate messages</a><span class="why">Consumer idempotent và bảng tin đã xử lý trong transaction.</span></li>
+<li><a class="book" data-file="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).pdf" data-page="300" data-vi="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.mono.pdf">Kafka · Limitations of the Idempotent Producer</a><span class="why">Idempotent producer chặn được bản trùng nào và không chặn được bản nào.</span></li>
+<li><a class="book" data-file="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).pdf" data-page="310" data-vi="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.mono.pdf">Kafka · What Problems Aren’t Solved by Transactions?</a><span class="why">Email, REST và database ngoài nằm ngoài exactly-once của Kafka.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="539" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Exactly-once và khử trùng</a><span class="why">Exactly-once là về hiệu ứng cuối cùng, không phải số lần chạy.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const Q = "hàng đợi", DB = "database", L4 = (a, b, c, d) => [a, b, c, d];
+const STD = L4(Q, "consumer A", "consumer B", DB), MAIL = L4(Q, "consumer", DB, "email");
+const M1 = ["giao pay_8812", 0, 1, "", "0 s"], ADD = ["cộng 200.000", 1, 3, "ok", ""], KILL = ["SIGKILL", 1, 1, "bad", ""];
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Vì sao một tin được giao hai lần, và consumer làm gì để tiền chỉ cộng một lần",
+  legend: [["hl", "giao tin / gọi"], ["ok", "ghi thành công"], ["fail", "chết / sai"], ["warn", "đang xử lý hoặc chờ"]],
+  term: true,
+  modes: [
+    { name: "Ack trước", sub: "nhiều nhất 1 lần", L: STD, steps: [
+      { bal: "300.000", msgs: [M1],
+        n: "Khách nạp 200.000đ, tin pay_8812 nằm trong hàng đợi. Consumer A nhận nó. Số dư ví đang là 300.000đ.",
+        term: [T("A ← m-551 pay_8812 +200000", "p")] },
+      { bal: "300.000", msgs: [M1, ["ack", 1, 0, "", "0,1 s"]],
+        n: "A ack ngay khi nhận, trước khi làm gì. Hàng đợi tin lời và xóa tin. Từ giây phút này bản duy nhất của công việc nằm trong bộ nhớ của A.",
+        term: [T("hàng đợi: xóa m-551", "warn")] },
+      { bal: "300.000", st: { 1: "bad" }, msgs: [M1, ["ack", 1, 0, "", "0,1 s"], KILL], v: "200.000đ biến mất: không còn tin nào để làm lại",
+        n: "A chết trước khi ghi database. Tiền của khách đã trừ ở ngân hàng mà ví không tăng, và không có gì tự sửa được.",
+        term: [T("số dư 300000 · tin đã mất", "err")] },
+    ] },
+    { name: "Ack sau", sub: "ít nhất 1 lần", L: STD, steps: [
+      { bal: "300.000", msgs: [M1],
+        n: "Lần này A giữ ack lại tới khi làm xong. Hàng đợi chưa xóa tin, chỉ giấu nó trong 30 giây.",
+        term: [T("A ← m-551 · ẩn tới giây 30", "p")] },
+      { bal: "500.000", msgs: [M1, ADD],
+        n: "A cộng 200.000đ và commit. Số dư đã đúng: 500.000đ. Chỉ còn việc ack.",
+        term: [T("A: COMMIT · số dư 500000", "ok")] },
+      { bal: "500.000", st: { 1: "bad" }, msgs: [M1, ADD, KILL],
+        n: "A bị SIGKILL đúng khe hở đó. Tiền đã vào ví nhưng hàng đợi không biết, vì nó chỉ nghe thấy ack.",
+        term: [T("A chết, chưa ack", "err")] },
+      { bal: "500.000", msgs: [M1, ADD, KILL, ["giao lại", 0, 2, "", "30 s"]],
+        n: "Hết 30 giây không có ack, hàng đợi giao tin cho B. Đây là hành vi đúng: nó đã hứa không làm mất tin.",
+        term: [T("B ← m-551 (lần giao thứ 2)", "warn")] },
+      { bal: "700.000", st: { 3: "bad" }, msgs: [M1, ADD, KILL, ["giao lại", 0, 2, "", "30 s"], ["cộng 200.000", 2, 3, "bad", ""], ["ack", 2, 0, "", ""]], v: "Cộng đôi: ví 700.000đ, đúng ra là 500.000đ",
+        n: "B không có cách nào biết A đã làm, nên cộng lần nữa. Code của A và B đều chạy đúng như viết. Cái thiếu là một dấu vết nói rằng pay_8812 đã được tính.",
+        term: [T("B: COMMIT · số dư 700000", "err")] },
+    ] },
+    { name: "Nguồn tin trùng", sub: "không chỉ do crash", L: STD, steps: [
+      { bal: "700.000", st: { 3: "bad" }, msgs: [M1, ADD, ["ack bị mất", 1, 0, "bad", ""], ["giao lại", 0, 2, "", "30 s"], ["cộng 200.000", 2, 3, "bad", ""]], v: "A vẫn sống và làm đúng, tin vẫn trùng",
+        n: "Ack bị rớt trên mạng. A tin là xong, hàng đợi thì không nhận được gì, nên 30 giây sau nó giao lại.",
+        term: [T("① ack mất", "warn")] },
+      { bal: "700.000", st: { 3: "bad" }, bars: [[1, 0.4, 6, "warn"]], msgs: [M1, null, ["giao lại", 0, 2, "", "30 s"], ["cộng 200.000", 2, 3, "bad", ""], null, ["cộng 200.000", 1, 3, "bad", "45 s"]], v: "Hai consumer cùng làm một tin",
+        n: "A không chết, chỉ đứng hình 45 giây (GC dừng lâu, máy quá tải). Hết 30 giây hàng đợi đã giao tin cho B. Lần trùng này xảy ra trong khi bản đầu vẫn đang chạy.",
+        term: [T("② visibility timeout hết giữa chừng", "warn")] },
+      { bal: "…", msgs: [["đọc 40 → 49", 0, 1, "", ""], ["xử lý xong", 1, 3, "ok", ""], ["rebalance", 1, 1, "bad", ""], ["đọc lại từ 40", 0, 2, "", ""], ["làm lại 10 tin", 2, 3, "bad", ""]], v: "Kafka: offset chưa commit thì đọc lại",
+        n: "Kafka không ack từng tin mà ghi “đã xong tới đâu”. A xử lý xong 10 tin nhưng mất partition trước khi commit offset 50, nên B bắt đầu lại từ 40.",
+        term: [T("③ rebalance: committed offset = 40", "warn")] },
+      { bal: "700.000", st: { 3: "bad" }, msgs: [["2 tin, 1 khoản", 0, 0, "bad", ""], ["m-551", 0, 1, "", ""], ["cộng 200.000", 1, 3, "ok", ""], ["m-902", 0, 2, "", ""], ["cộng 200.000", 2, 3, "bad", ""]], v: "Hai mã tin khác nhau, cùng pay_8812",
+        n: "Producer gửi pay_8812, không nhận được xác nhận, gửi lại. Hàng đợi giữ hai tin với hai mã khác nhau. Khử trùng theo mã tin sẽ để lọt trường hợp này.",
+        term: [T("④ producer gửi lại: m-551 và m-902", "warn")] },
+    ] },
+    { name: "Bảng đã xử lý", sub: "cùng transaction", L: STD, steps: [
+      { bal: "300.000", bars: [[3, 1, 2, "warn"]], msgs: [M1, ["ghi pay_8812", 1, 3, "", ""], ADD],
+        n: "Trong một transaction, A chèn pay_8812 vào bảng đã xử lý rồi cộng tiền. Chưa commit nên người khác chưa thấy gì.",
+        term: [T("BEGIN; INSERT processed 'pay_8812'; UPDATE +200000", "p")] },
+      { bal: "500.000", msgs: [M1, ["ghi pay_8812", 1, 3, "", ""], ADD, ["COMMIT", 1, 3, "ok", ""], KILL],
+        n: "Dấu đã làm và tiền cùng được ghi trong một lần commit. A chết ngay sau đó, vẫn chưa ack. Nếu A chết trước COMMIT thì cả hai cùng mất và B làm lại từ đầu, cũng đúng.",
+        term: [T("COMMIT", "ok"), T("A chết, chưa ack", "err")] },
+      { bal: "500.000", msgs: [M1, ["ghi pay_8812", 1, 3, "", ""], ADD, ["COMMIT", 1, 3, "ok", ""], KILL, ["giao lại", 0, 2, "", "30 s"], ["ghi pay_8812", 2, 3, "", ""], ["0 dòng: trùng", 3, 2, "ok", ""]],
+        n: "B nhận tin và thử chèn cùng mã. Khóa chính chặn lại, lệnh chèn trả về 0 dòng. B không cộng gì nữa.",
+        term: [T("INSERT … ON CONFLICT DO NOTHING → 0 dòng", "ok")] },
+      { bal: "500.000", msgs: [null, null, null, null, null, ["giao lại", 0, 2, "", "30 s"], ["0 dòng: trùng", 3, 2, "ok", ""], ["ack", 2, 0, "ok", ""]], v: "Giao hai lần, cộng một lần",
+        n: "B ack để hàng đợi xóa tin. Tin vẫn được giao hai lần như trước, chỉ là lần thứ hai không còn tác dụng.",
+        term: [T("số dư 500000 · duplicates_skipped +1", "ok")] },
+    ] },
+    { name: "Cùng lúc", sub: "B chờ A", L: STD, steps: [
+      { bal: "300.000", bars: [[1, 0.4, 7, "warn"]], msgs: [M1, ["ghi pay_8812", 1, 3, "", ""]],
+        n: "A đã chèn mã nhưng câu cộng tiền bị kẹt khóa, transaction chưa commit.",
+        term: [T("A: transaction đang mở", "p")] },
+      { bal: "300.000", bars: [[1, 0.4, 7, "warn"], [2, 3.4, 7, "warn"]], msgs: [M1, ["ghi pay_8812", 1, 3, "", ""], ["giao lại", 0, 2, "", "30 s"], ["ghi pay_8812", 2, 3, "", ""]],
+        n: "Timeout hết, B nhận cùng tin và chèn cùng mã. PostgreSQL chưa biết A sẽ commit hay rollback, nên bắt B đứng chờ. Một câu SELECT ở đây thì sẽ trả lời ngay là chưa có.",
+        term: [T("B: chờ transaction của A", "warn")] },
+      { bal: "500.000", bars: [[1, 0.4, 4, "warn"], [2, 3.4, 5, "warn"]], msgs: [M1, ["ghi pay_8812", 1, 3, "", ""], ["giao lại", 0, 2, "", "30 s"], ["ghi pay_8812", 2, 3, "", ""], ["+200k, COMMIT", 1, 3, "ok", "45 s"], ["0 dòng: trùng", 3, 2, "ok", ""], ["ack", 2, 0, "ok", ""]], v: "A commit → B nhận 0 dòng. A rollback → B làm thay",
+        n: "A commit, B được đánh thức và biết mình là bản trùng. Nếu A chết giữa chừng thì transaction của A rollback, B chèn được và cộng tiền. Đằng nào cũng đúng một lần.",
+        term: [T("B: 0 dòng → ack", "ok")] },
+    ] },
+    { name: "Gửi biên lai", sub: "ra ngoài database", L: MAIL, steps: [
+      { bal: "500.000", msgs: [M1, ["ghi + cộng", 1, 2, "ok", ""], KILL],
+        n: "Transaction đã commit, consumer chết trước khi gọi dịch vụ email. Database đúng, biên lai chưa đi.",
+        term: [T("COMMIT", "ok"), T("chết trước khi gửi biên lai", "err")] },
+      { bal: "500.000", st: { 3: "bad" }, msgs: [M1, ["ghi + cộng", 1, 2, "ok", ""], KILL, ["giao lại", 0, 1, "", "30 s"], ["0 dòng: trùng", 2, 1, "", ""], ["ack luôn", 1, 0, "bad", ""]], v: "Bỏ qua cả tin: khách không bao giờ có biên lai",
+        n: "Cách viết sai: thấy trùng thì ack rồi về. Trùng chỉ chứng minh phần trong database đã xong, không nói gì về email.",
+        term: [T("tin bị xóa, email chưa từng gửi", "err")] },
+      { bal: "500.000", msgs: [M1, ["ghi + cộng", 1, 2, "ok", ""], KILL, ["giao lại", 0, 1, "", "30 s"], ["0 dòng: trùng", 2, 1, "", ""], ["receipt:8812", 1, 3, "ok", ""], ["ack", 1, 0, "ok", ""]],
+        n: "Cách đúng: chỉ bỏ phần cộng tiền, vẫn gọi gửi biên lai với khóa suy ra từ mã khoản nạp, rồi mới ack.",
+        term: [T("send(key = receipt:pay_8812)", "ok")] },
+      { bal: "500.000", msgs: [["giao pay_8812", 0, 1, "", ""], ["receipt:8812", 1, 3, "ok", ""], KILL, ["giao lại", 0, 1, "", "30 s"], ["receipt:8812", 1, 3, "", ""], ["đã gửi rồi", 3, 1, "ok", ""], ["ack", 1, 0, "ok", ""]], v: "Gọi hai lần, khách nhận một thư",
+        n: "Còn nếu chết sau khi gửi, trước khi ack: lần sau gọi lại với đúng khóa cũ. Dịch vụ email nhận ra và không gửi thêm. Không có khóa ở phía nhận thì chỗ này không thể đúng một lần.",
+        term: [T("cùng key → dịch vụ bỏ qua", "ok")] },
+    ] },
+  ],
+  draw(g, S, M) {
+    const L = M.L.map((t, i) => ({ x: [120, 345, 570, 790][i], t: t === DB ? "ví " + S.bal : t }));
+    const self = m => m && m[1] === m[2];
+    seq(g, { ...S, st: {}, msgs: (S.msgs || []).map(m => self(m) ? null : m) }, L, { h: 440, dy: 42, w: 190 });
+    // viền trạng thái vẽ đè lên tiêu đề cột, khóa cố định để ô không nháy lại
+    Object.entries(S.st || {}).forEach(([i, st]) => g.box(L[i].x - 95, 12, 190, 44, { state: st, fill: "none", key: "st" + i }));
+    (S.msgs || []).forEach((m, i) => self(m) && g.text(L[m[1]].x, 80 + i * 42 + 10, m[0], { anchor: "middle", size: 14, weight: 700, color: m[3] === "bad" ? "bad" : "acc", halo: true, key: "s" + i + m[0] }));
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Bản đã gây sự cố: làm xong mới ack, nhưng không nhớ mình đã làm gì.
+async function handle(msg, { db, mailer, queue }) {
+  const { user, amount } = msg.body;
+  await db.addBalance(user, amount);
+  await mailer.send(msg.id, { user, amount });
+  await queue.ack(msg);
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+async function handle(msg, { db, mailer, queue }) {
+  const { paymentId, user, amount } = msg.body;
+
+  // 1. Dấu "đã làm" và tiền: cùng commit hoặc cùng mất
+  await db.tx(async t => {
+    if (!(await t.insertOnce(paymentId))) return;   // trùng: chỉ bỏ phần cộng tiền
+    await t.addBalance(user, amount);
+  });
+
+  // 2. Trùng hay không đều gọi, khóa suy ra từ khoản nạp
+  await mailer.send("receipt:" + paymentId, { user, amount });
+
+  // 3. Ack sau cùng
+  await queue.ack(msg);
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-9-1", file: "wallet-consumer.js", ntests: 10, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let lastW = null;
+    const START = 300000, never = () => new Promise(() => {});
+    const PAY = (id, paymentId, amount = 200000, user = 42) => ({ id, body: { paymentId, user, amount } });
+    function makeEnv(code) {
+      load(code, ["handle"]);
+      function world() {
+        const W = { bal: START, done: new Set(), locks: new Map(), mails: new Map(), sentAt: [], acked: new Set(), ackLost: 0, dbFail: 0, mailFail: 0, deliveries: 0, died: "" };
+        lastW = W;
+        const commit = tx => {
+          if (tx.add.length && W.dbFail > 0) { W.dbFail--; release(tx); throw new Error("database: mất kết nối lúc ghi ví"); }
+          tx.add.forEach(a => W.bal += a); tx.keys.forEach(k => W.done.add(k)); release(tx);
+        };
+        const release = tx => { tx.open = false; tx.keys.forEach(k => { const l = W.locks.get(k); if (l && l.tx === tx) { W.locks.delete(k); l.wake(); } }); };
+        // một "tiến trình" consumer; killAt = chết ở điểm thứ mấy (mỗi lệnh có 2 điểm: trước và sau)
+        W.spawn = (opt = {}) => {
+          const P = { dead: false, n: 0, killAt: opt.killAt || 0, delay: opt.delay || 1, txs: [], handle: load(code, ["handle"]).handle };
+          P.gone = new Promise(r => P.signal = r);
+          const hit = where => {
+            if (++P.n !== P.killAt) return false;
+            P.dead = true; W.died = where; P.txs.forEach(t => t.open && release(t)); P.signal("died"); return true;
+          };
+          const op = async (name, effect) => {
+            if (P.dead || hit("ngay trước " + name)) return never();
+            await sleep(P.delay);
+            if (P.dead) return never();
+            const r = await effect();
+            if (P.dead || hit("ngay sau " + name)) return never();
+            return r;
+          };
+          const lockKey = async (tx, key) => {
+            ok(typeof key === "string" && key, "insertOnce(key): key phải là chuỗi không rỗng");
+            for (;;) {
+              if (W.done.has(key) || tx.keys.includes(key)) return false;
+              const l = W.locks.get(key);
+              if (!l) break;
+              await l.wait;
+              if (P.dead) return never();
+            }
+            let wake; const wait = new Promise(r => wake = r);
+            W.locks.set(key, { tx, wait, wake }); tx.keys.push(key); return true;
+          };
+          const newTx = () => { const tx = { keys: [], add: [], open: true }; P.txs.push(tx); return tx; };
+          const money = (user, amount) => ok(user === 42 && amount > 0, "addBalance(user, amount): sai tham số, nhận " + user + ", " + amount);
+          const db = {
+            has: k => op("db.has", () => W.done.has(k)),
+            insertOnce: k => op("db.insertOnce", async () => { const tx = newTx(), r = await lockKey(tx, k); if (P.dead) return never(); commit(tx); return r; }),
+            addBalance: (u, a) => op("db.addBalance", () => { money(u, a); const tx = newTx(); tx.add.push(a); commit(tx); }),
+            tx: async fn => {
+              const tx = newTx();
+              await op("BEGIN", () => {});
+              const live = () => ok(tx.open, "Dùng t.… sau khi transaction đã kết thúc: thiếu await?");
+              const t = {
+                has: k => op("t.has", () => { live(); return W.done.has(k) || tx.keys.includes(k); }),
+                insertOnce: k => op("t.insertOnce", () => { live(); return lockKey(tx, k); }),
+                addBalance: (u, a) => op("t.addBalance", () => { live(); money(u, a); tx.add.push(a); }),
+              };
+              let out;
+              try { out = await fn(t); } catch (e) { release(tx); throw e; }
+              await op("COMMIT", () => commit(tx));
+              return out;
+            },
+          };
+          const mailer = { send: (key, data) => op("mailer.send", () => {
+            ok(typeof key === "string" && key, "mailer.send(key, data): key phải là chuỗi không rỗng");
+            if (W.mailFail > 0) { W.mailFail--; throw new Error("email: timeout"); }
+            W.sentAt.push(W.bal); if (!W.mails.has(key)) W.mails.set(key, data);
+          }) };
+          const queue = { ack: m => op("queue.ack", () => {
+            const id = m && typeof m === "object" ? m.id : m;
+            ok(id, "queue.ack(msg): truyền tin cần ack");
+            if (W.ackLost > 0) { W.ackLost--; return; }
+            W.acked.add(id);
+          }) };
+          P.env = { db, mailer, queue };
+          P.run = msg => { W.deliveries++; return Promise.race([Promise.resolve().then(() => P.handle({ id: msg.id, body: { ...msg.body } }, P.env)).then(() => "ok", e => { if (e && e.fail) throw e; P.err = e; return "error"; }), P.gone]); };
+          return P;
+        };
+        // giao tới khi mọi tin được ack; kills = điểm chết của lần giao thứ 1, 2, …
+        W.drain = async (msgs, kills = []) => {
+          const q = msgs.filter(m => !W.acked.has(m.id)); let P = null;
+          for (let i = 0; q.length && i < 8; i++) {
+            const m = q.shift();
+            if (!P || P.dead) P = W.spawn();
+            P.n = 0; P.killAt = kills[i] || 0;
+            await P.run(m);
+            if (!W.acked.has(m.id)) q.push(m);
+          }
+          ok(!q.length, "Tin " + (q[0] && q[0].id) + " vẫn không được ack sau 8 lần giao" + (P && P.err ? " (lỗi cuối: " + P.err.message + ")" : ""));
+        };
+        return W;
+      }
+      return { world };
+    }
+    const vnd = n => n.toLocaleString("vi-VN");
+    const check = (W, sum, mails, when) => {
+      ok(W.bal === START + sum, when + ": số dư phải là " + vnd(START + sum) + ", đang là " + vnd(W.bal) + (W.bal > START + sum ? " (cộng thừa)" : " (mất tiền)"));
+      ok(W.mails.size === mails, when + ": phải có đúng " + mails + " biên lai, đang có " + W.mails.size);
+    };
+    const ONE = PAY("m-551", "pay_8812");
+    const TESTS = [
+      { name: "Đường thuận", desc: "Một tin, không lỗi gì: ví 500.000, một biên lai, ack ngay lần giao đầu.",
+        async run(e) { const W = e.world(); await W.drain([ONE]); check(W, 200000, 1, "một tin"); ok(W.deliveries === 1, "Không lỗi gì mà tin bị giao " + W.deliveries + " lần: đã ack chưa?"); } },
+      { name: "Ack bị mất", desc: "Consumer làm xong nhưng ack rớt giữa đường: tin được giao lại và không có tác dụng thêm.",
+        async run(e) { const W = e.world(); W.ackLost = 2; await W.drain([ONE]); check(W, 200000, 1, "mất ack 2 lần"); } },
+      { name: "Producer gửi lại", desc: "Hai tin mang mã khác nhau (m-551, m-902) cho cùng một khoản pay_8812.",
+        async run(e) { const W = e.world(); await W.drain([ONE, PAY("m-902", "pay_8812")]); check(W, 200000, 1, "hai tin, một khoản"); } },
+      { name: "Hai khoản giống hệt", desc: "Cùng khách, cùng 200.000đ nhưng là hai lần nạp thật: phải cộng cả hai, hai biên lai.",
+        async run(e) { const W = e.world(); await W.drain([ONE, PAY("m-552", "pay_8813")]); check(W, 400000, 2, "hai khoản"); } },
+      { name: "Database hoặc email lỗi tạm", desc: "Lỗi thì không được ack mất tin; lần giao sau làm nốt phần còn thiếu.",
+        async run(e) { let W = e.world(); W.dbFail = 1; await W.drain([ONE]); check(W, 200000, 1, "database lỗi một lần"); W = e.world(); W.mailFail = 2; await W.drain([ONE]); check(W, 200000, 1, "email lỗi hai lần"); } },
+      { name: "Chết ở mọi điểm", desc: "Giết tiến trình trước và sau từng lệnh, rồi giao lại.",
+        async run(e) { for (let k = 1; k < 60; k++) { const W = e.world(); await W.drain([ONE], [k]); check(W, 200000, 1, "chết " + (W.died || "(không chết)")); if (!W.died) return; } ok(false, "handle() gọi quá nhiều lệnh"); } },
+      { name: "Chết hai lần liên tiếp", desc: "Lần giao lại cũng chết, ở mọi cặp điểm.",
+        async run(e) { for (let a = 1; a < 25; a++) for (let b = 1; b < 25; b++) { const W = e.world(); await W.drain([ONE], [a, b]); check(W, 200000, 1, "chết hai lần (điểm " + a + " rồi " + b + ")"); } } },
+      { name: "Biên lai sau tiền", desc: "Lúc gọi mailer.send, tiền đã được commit vào ví.",
+        async run(e) { for (let k = 0; k < 30; k++) { const W = e.world(); await W.drain([ONE], [k]); ok(W.sentAt.every(b => b === START + 200000), "Gửi biên lai khi ví mới có " + vnd(Math.min(...W.sentAt)) + (W.died ? " (chết " + W.died + ")" : "") + ": tiền chưa commit"); } } },
+      { name: "Hai consumer cùng lúc", desc: "Visibility timeout hết khi A còn đang chạy: B nhận cùng tin, ở mọi độ lệch thời gian.",
+        async run(e) { for (const [da, db_] of [[5, 5], [10, 1], [1, 10]]) for (let lag = 0; lag <= 40; lag++) { const W = e.world(), A = W.spawn({ delay: da }), B = W.spawn({ delay: db_ }); await Promise.all([A.run(ONE), sleep(lag).then(() => B.run(ONE))]); await W.drain([ONE]); check(W, 200000, 1, "B vào sau A " + lag + " ms"); } } },
+      { name: "A chết khi B đang chờ", desc: "Hai consumer cùng làm và A bị giết ở từng điểm một. Không mất tiền, không cộng đôi.",
+        async run(e) { for (const lag of [0, 3, 8, 12, 17, 23]) for (let k = 1; k < 25; k++) { const W = e.world(), A = W.spawn({ delay: 5, killAt: k }), B = W.spawn({ delay: 2 }); await Promise.all([A.run(ONE), sleep(lag).then(() => B.run(ONE))]); await W.drain([ONE]); check(W, 200000, 1, "A chết " + (W.died || "(không chết)") + ", B vào sau " + lag + " ms"); } } },
+    ];
+    function metaOf() { return lastW ? "số dư " + vnd(lastW.bal) + " · " + lastW.mails.size + " biên lai · giao " + lastW.deliveries + " lần" : ""; }
+  },
+});
+</script>
+</body>
+</html>
