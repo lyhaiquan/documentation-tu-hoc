@@ -667,29 +667,29 @@ window.KHOA = [
     "id": "11.6",
     "title": "Graceful shutdown: tắt pod mà không làm rơi request",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "11-6-graceful-shutdown.html",
+    "lab": true
    },
    {
     "id": "11.7",
     "title": "Health check: liveness và readiness khác nhau, và health check sai có thể giết cả cụm",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "11-7-health-check.html",
+    "lab": true
    },
    {
     "id": "11.8",
     "title": "Connection storm: nghìn client kết nối lại cùng lúc",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "11-8-connection-storm.html",
+    "lab": true
    },
    {
     "id": "11.9",
     "title": "Lỗi dây chuyền: một dịch vụ chậm kéo sập mười dịch vụ khác",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "11-9-loi-day-chuyen.html",
+    "lab": true
    }
   ]
  },
