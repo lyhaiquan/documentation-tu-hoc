@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>9.6 Kafka và RabbitMQ · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="9.6">
+<main>
+<div class="crumb">Phần 9 · Hàng đợi và xử lý bất đồng bộ · Bài 6</div>
+<h1>Kafka và RabbitMQ: log so với hàng đợi</h1>
+<p class="lede">20 worker in hóa đơn cùng chạy, 14 cái không làm gì, còn số hóa đơn chờ tăng 7.200 mỗi giờ. Không có lỗi nào trong log. Topic có 6 partition, và với một consumer group thì 6 cũng là số worker tối đa làm được việc.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một công ty bán hàng có hai luồng tin, cả hai đang nằm trên Kafka:</p>
+<ul>
+<li><code>order.created</code> là <b>sự kiện</b>: 50 đơn mỗi giây, kho và kế toán đều phải nhận.</li>
+<li><code>invoice.render</code> là <b>việc cần làm</b>: 5 hóa đơn mỗi giây, mỗi cái dựng PDF mất 2 giây, làm một lần là xong.</li>
+</ul>
+<p>Topic <code>invoice.render</code> có 6 partition. Để theo kịp, đội chạy 20 worker trong cùng một consumer group. Sau một giờ (số liệu minh họa, cột đã lược bớt):</p>
+<pre>$ kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group invoice-workers
+TOPIC           PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG
+invoice.render  0          1800            3000            <b>1200</b>
+invoice.render  1          1800            3000            1200
+…               (partition 2 tới 5 giống hệt)
+
+$ kafka-consumer-groups.sh … --describe --group invoice-workers --members
+CONSUMER-ID   #PARTITIONS
+worker-01     1
+…
+worker-07     <b>0</b>        ← từ đây tới worker-20 đều 0</pre>
+<ul>
+<li><code>LOG-END-OFFSET 3000</code>: partition này đã nhận 3.000 tin. Cả 6 partition là 18.000 = 5 tin/giây × 3.600.</li>
+<li><code>CURRENT-OFFSET 1800</code>: group mới xong 1.800 tin. <code>LAG</code> = 1.200 tin còn chờ, cả topic là 7.200.</li>
+<li><code>#PARTITIONS 0</code>: trong một group, mỗi partition chỉ có <b>một</b> consumer đọc. 6 partition thì nhiều nhất 6 worker có việc: 6 × 0,5 = 3 hóa đơn/giây, thấp hơn 5 hóa đơn đang vào.</li>
+</ul>
+<p>Đội chuyển riêng <code>invoice.render</code> sang một queue của RabbitMQ, vẫn 20 worker đó:</p>
+<pre>$ rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers
+name            messages_ready  messages_unacknowledged  consumers
+invoice.render  <b>0</b>               10                       20</pre>
+<p><code>messages_ready 0</code> là không còn tin chờ. <code>messages_unacknowledged 10</code> là đang có 10 hóa đơn được dựng: 5 tin/giây × 2 giây. Sức làm giờ là 20 × 0,5 = 10 hóa đơn/giây. Số tồn 7.200 được xả với tốc độ 10 − 5 = 5 tin/giây, hết sau 24 phút.</p>
+<p><code>order.created</code> thì <b>ở lại Kafka</b>. Tuần sau kế toán phát hiện lỗi tính thuế và cần đọc lại đơn của 3 ngày qua. Trên log việc đó là một lệnh. Trên queue, các tin đó đã bị xóa từ lúc được ack.</p>
+<div class="callout">Số trong bài là minh họa với giả định mỗi hóa đơn đúng 2 giây. Muốn chạy đúng như trên với Kafka, đặt <code>max.poll.records=10</code>: mặc định 500 tin × 2 giây = 1.000 giây một lượt, vượt <code>max.poll.interval.ms</code> (5 phút), consumer sẽ bị đá khỏi group liên tục.</div>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: tăng partition</h2>
+<p>Cách ít phải đổi nhất là tăng <code>invoice.render</code> lên 20 partition. Sức làm lên 10 hóa đơn/giây và lag sẽ hết. Với nhiều hệ thống thế là đủ. Nhưng có ba cái giá:</p>
+<ul>
+<li><b>Không giảm lại được.</b> Kafka chỉ cho thêm partition. Muốn bớt phải tạo topic mới rồi chuyển.</li>
+<li><b>Đổi chỗ của key.</b> Partition chọn theo hash của key chia cho số partition, nên sau khi tăng, cùng một key có thể sang partition khác (thứ tự: bài 9.3).</li>
+<li><b>Tin chậm vẫn chặn.</b> Một hóa đơn 5.000 dòng mất 60 giây. Mỗi partition nhận 0,25 tin/giây, nên khoảng 15 hóa đơn xếp sau nó phải chờ, dù chỉ cần 10 trong 20 worker là đủ sức làm.</li>
+</ul>
+<p>Điểm cuối là giới hạn của mô hình, không chỉnh cấu hình mà hết được: consumer group ghi tiến độ bằng <b>một con số</b> cho mỗi partition, nghĩa là “xong tới đây”. Nó không ghi được “xong tin 2, 3, 4 nhưng tin 1 còn đang làm”.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: chọn mô hình theo bài toán</h2>
+<table>
+<tr><th></th><th>Log (Kafka)</th><th>Hàng đợi (RabbitMQ)</th></tr>
+<tr><td>Broker lưu gì</td><td>Chuỗi tin chỉ nối thêm</td><td>Tin chưa được ack</td></tr>
+<tr><td>Đọc xong</td><td>Tin còn đó tới hết hạn giữ</td><td>Ack thì xóa</td></tr>
+<tr><td>Tiến độ</td><td>Một offset cho mỗi group, mỗi partition</td><td>Trạng thái của từng tin</td></tr>
+<tr><td>Song song</td><td>Số consumer có việc nhiều nhất bằng số partition</td><td>Thêm consumer là thêm sức làm</td></tr>
+<tr><td>Nhóm đọc mới</td><td>Đọc được tin cũ còn giữ</td><td>Queue mới chỉ nhận tin từ lúc bind</td></tr>
+<tr><td>Định tuyến</td><td>Producer chọn topic và key</td><td>Exchange phát theo routing key</td></tr>
+<tr><td>Hợp với</td><td>Sự kiện, đọc lại, luồng dữ liệu lớn</td><td>Việc cần làm, thời gian xử lý lệch nhau</td></tr>
+</table>
+<p><b>Câu hỏi để chọn, theo thứ tự:</b></p>
+<ol>
+<li>Sau này có ai cần đọc lại, hoặc có hệ thống mới cần dữ liệu cũ không? Có thì dùng log.</li>
+<li>Mỗi tin là một việc độc lập, có cái lâu cái nhanh, không cần thứ tự? Dùng hàng đợi.</li>
+<li>Cần giữ thứ tự theo một key (mọi sự kiện của một đơn)? Log làm sẵn việc này: cùng key vào cùng partition (bài 9.3).</li>
+<li>Lưu lượng nhỏ và đã có PostgreSQL? Xem mục c.</li>
+</ol>
+<h3>a. Một công ty hay dùng cả hai</h3>
+<p>Sự kiện đi vào log, mỗi dịch vụ đọc bằng group riêng. Dịch vụ nào cần chia việc nặng thì tự đẩy việc vào hàng đợi của mình. Ghi database rồi mới phát tin thì vẫn cần outbox (bài 9.2), dùng broker nào cũng vậy.</p>
+<h3>b. Ranh giới đang mờ đi</h3>
+<ul>
+<li><b>RabbitMQ streams</b> (từ bản 3.9): một kiểu queue dạng log, đọc không xóa, đọc lại được.</li>
+<li><b>Kafka share groups</b> (dùng cho production từ bản 4.2): nhiều consumer cùng đọc một partition, ack từng tin, nên số worker không còn bị số partition chặn. Đổi lại không còn đảm bảo thứ tự trong partition.</li>
+</ul>
+<p>Nếu đã vận hành một trong hai hệ, xem tính năng này trước khi dựng thêm hệ thứ hai, và kiểm thư viện client của bạn đã hỗ trợ chưa.</p>
+<h3>c. Khi một bảng PostgreSQL là đủ</h3>
+<p>5 hóa đơn mỗi giây không cần broker. <code>FOR UPDATE SKIP LOCKED</code> cho nhiều worker lấy việc mà không giẫm nhau:</p>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> jobs (id bigserial <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, payload jsonb <span class="kw">NOT</span> <span class="kw">NULL</span>);
+<span class="kw">INSERT</span> <span class="kw">INTO</span> jobs (payload) <span class="kw">VALUES</span> (<span class="s">'{"invoice": 1}'</span>), (<span class="s">'{"invoice": 2}'</span>);
+
+<span class="kw">BEGIN</span>;
+<span class="kw">SELECT</span> id, payload <span class="kw">FROM</span> jobs <span class="kw">ORDER</span> <span class="kw">BY</span> id <span class="kw">FOR</span> <span class="kw">UPDATE</span> SKIP LOCKED <span class="kw">LIMIT</span> <span class="s">1</span>;  <span class="c">-- worker khác bỏ qua dòng này</span>
+<span class="c">-- … dựng PDF …</span>
+<span class="kw">DELETE</span> <span class="kw">FROM</span> jobs <span class="kw">WHERE</span> id = <span class="s">1</span>;          <span class="c">-- id vừa lấy</span>
+<span class="kw">COMMIT</span>;                                 <span class="c">-- worker chết trước đây thì dòng tự nhả ra</span></pre>
+<p>Job nằm cùng transaction với dữ liệu, nên không cần outbox. Cái giá: mỗi việc đang làm giữ một kết nối và một transaction mở (pool, bài 6.7), transaction dài cản VACUUM, và bảng xóa liên tục dễ phình (bài 6.4). Chưa có ngưỡng chung “bao nhiêu tin một giây thì phải đổi”: nó tùy phần cứng, thời gian mỗi việc và tải khác trên database. Đo trên máy của bạn.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>a. Log: partition, offset, group</h3>
+<p>Topic chia thành nhiều <b>partition</b>, mỗi partition là một log chỉ nối thêm ở cuối (trên đĩa là nhiều file segment). Tin nhận một <b>offset</b> tăng dần trong partition của nó. Đọc không làm gì tới dữ liệu: consumer chỉ nhớ mình đã tới đâu, và commit con số đó vào một topic nội bộ (<code>__consumer_offsets</code>). Con số commit là offset của tin <b>kế tiếp</b> sẽ đọc.</p>
+<p>Vì tiến độ thuộc về group, hai group đọc cùng topic không ảnh hưởng nhau. Group mới bắt đầu từ đâu do <code>auto.offset.reset</code> quyết định, mặc định <code>latest</code> (chỉ nhận tin mới). Muốn đọc từ đầu phải đặt <code>earliest</code>.</p>
+<h3>b. Hàng đợi: trạng thái của từng tin</h3>
+<p>Producer gửi vào <b>exchange</b>, exchange chép tin vào các queue đã bind theo luật:</p>
+<table>
+<tr><th>Loại exchange</th><th>Tin vào queue nào</th></tr>
+<tr><td><code>direct</code></td><td>Routing key trùng đúng binding key</td></tr>
+<tr><td><code>topic</code></td><td>Khớp mẫu, ví dụ <code>order.*.vn</code> (<code>*</code> một từ, <code>#</code> không hoặc nhiều từ)</td></tr>
+<tr><td><code>fanout</code></td><td>Mọi queue đã bind</td></tr>
+</table>
+<p>Muốn kho và kế toán đều nhận, mỗi bên cần <b>queue riêng</b>. Hai dịch vụ cùng đọc một queue sẽ chia nhau tin, mỗi bên chỉ thấy một nửa.</p>
+<p>Broker đẩy tin xuống consumer, giữ nó ở trạng thái “chưa ack”, và chỉ xóa khi nhận ack. Kênh hoặc kết nối đóng thì các tin chưa ack quay lại queue, được giao lại với cờ <code>redelivered</code>. Còn có hạn chờ ack (<code>consumer_timeout</code>, mặc định 30 phút; từ 4.3 chỉ áp dụng cho quorum queue): quá hạn thì tin cũng quay lại hàng. Hạn này để bắt consumer bị treo, không phải thời gian ẩn ngắn cho từng tin như visibility timeout của SQS. <code>prefetch</code> giới hạn số tin chưa ack mỗi consumer được giữ: không đặt thì một consumer có thể ôm hết việc.</p>
+<p>Vị trí của tin bị trả lại và cách đếm số lần giao khác nhau theo loại queue và phiên bản (tin hỏng: bài 9.4).</p>
+<h3>c. Ack từng tin và commit offset</h3>
+<p>Cả hai đều là at-least-once nếu ack sau khi làm xong (bài 9.1). Khác nhau ở lượng phải làm lại. Một consumer Kafka vẫn có thể tự chạy nhiều luồng cho cùng một partition, nhưng chỉ nên commit tới hết đoạn đã xong <b>liền nhau</b>: tin 3 còn dở thì tin 4 chưa ghi nhận được. Consumer xong tin 1, 2, 4 còn tin 3 đang dở thì chết:</p>
+<table>
+<tr><th></th><th>Ghi nhận được</th><th>Phải làm lại</th></tr>
+<tr><td>Hàng đợi</td><td>Ack 1, 2, 4</td><td>Tin 3</td></tr>
+<tr><td>Log</td><td>Commit “xong tới hết tin 2”</td><td>Tin 3 và 4</td></tr>
+</table>
+<p>Trên log, tin chậm ở đầu làm cả partition đứng lại, gọi là head-of-line blocking. Muốn vượt qua thì phải chuyển tin đó sang một topic khác (bài 9.4). Trên hàng đợi các consumer khác cứ lấy tin sau, đổi lại thứ tự xử lý không còn như thứ tự gửi. Consumer chậm hơn producer thì cả hai đều dồn lại (bài 9.5).</p>
+<h3>d. Rebalance</h3>
+<p>Consumer vào, ra, hoặc poll quá lâu thì Kafka chia lại partition. Người nhận mới đọc từ offset đã commit. Với giao thức cũ kiểu eager, cả group dừng đọc trong lúc chia lại. Kiểu cooperative chỉ thu hồi những partition phải đổi chủ. Kafka 4.0 đưa ra giao thức mới (KIP-848) để broker tự tính việc chia, phía client phải bật bằng <code>group.protocol=consumer</code>.</p>
+<h3>e. Giữ tin: theo thời gian hoặc compaction</h3>
+<ul>
+<li><b>Theo thời gian hoặc dung lượng:</b> mặc định 7 ngày (<code>retention.ms</code>). Kafka xóa cả file segment cũ, <b>không cần biết ai đã đọc</b>. Consumer tắt lâu hơn hạn giữ sẽ mất tin, và với <code>latest</code> nó nhảy thẳng tới cuối mà không báo lỗi nghiệp vụ nào.</li>
+<li><b>Compaction</b> (<code>cleanup.policy=compact</code>): giữ ít nhất giá trị mới nhất của mỗi key, hợp với “trạng thái hiện tại” như giá sản phẩm. Segment đang ghi chưa bị dọn, offset của tin còn lại không đổi.</li>
+</ul>
+<p>Đọc lại 3 ngày <code>order.created</code> là 50 × 86.400 × 3 ≈ 13 triệu tin, nằm trong hạn 7 ngày. Mỗi tin 1 KB thì ba ngày chiếm khoảng 13 GB cho một bản, 39 GB với ba bản.</p>
+<h3>f. Vì sao log nhanh</h3>
+<p>Ghi chỉ nối vào cuối file. Producer gom nhiều tin thành một lô. Dữ liệu nằm trong page cache của hệ điều hành (bài 3.3), nên consumer bám sát đuôi gần như không chạm đĩa. Khi gửi cho consumer, broker dùng <code>sendfile</code> để khỏi chép qua bộ nhớ của tiến trình (bật TLS thì mất lợi thế này). Broker cũng không phải ghi trạng thái cho từng tin, chỉ có offset của group.</p>
+<h3>g. Nhân bản và độ bền</h3>
+<p>Mỗi partition của Kafka có một leader và các follower. <b>ISR</b> là tập replica đang theo kịp. Hai thiết lập đi cùng nhau:</p>
+<ul>
+<li><code>acks=all</code> (mặc định của producer từ 3.0): leader chỉ trả lời khi mọi replica <b>đang trong ISR</b> đã có tin.</li>
+<li><code>min.insync.replicas</code>: ISR còn ít hơn số này thì từ chối ghi. Mặc định là <b>1</b>, nghĩa là <code>acks=all</code> có thể chỉ còn một máy giữ tin.</li>
+</ul>
+<p>Cấu hình hay dùng là 3 bản, <code>min.insync.replicas=2</code>: mất một broker vẫn ghi được. Kafka mặc định không <code>fsync</code> từng tin mà dựa vào nhân bản (bài 3.4). Từ Kafka 4.0, metadata của cụm do KRaft quản lý, không còn ZooKeeper.</p>
+<p>Phía RabbitMQ, dùng <b>quorum queue</b> (nhân bản theo Raft). Nó chỉ xác nhận khi đa số node đã ghi, và mất đa số thì ngừng phục vụ. Producer phải bật <b>publisher confirms</b> mới biết điều đó. Gửi kèm <code>mandatory</code> để được trả lại tin không khớp queue nào, nếu không tin bị bỏ lặng lẽ. Mirrored classic queue đã bị gỡ từ RabbitMQ 4.0.</p>
+
+<h2><span class="no">⑤</span>Lab: viết log và hàng đợi, rồi cho chạy cùng kịch bản</h2>
+<p>Viết hai hàm <code>makeLog(n)</code> (một topic có <code>n</code> partition) và <code>makeQueue()</code>. Đây là bản thu nhỏ chạy trong bộ nhớ.</p>
+<table class=api>
+<tr><th>Log</th><th>Ý nghĩa</th></tr>
+<tr><td><code>send(key, value)</code></td><td>Nối vào partition <code>hash(key) % n</code>. Trả <code>{partition, offset}</code></td></tr>
+<tr><td><code>join(group, member)</code></td><td>Thêm thành viên, chia lại partition</td></tr>
+<tr><td><code>leave(group, member)</code></td><td>Bỏ thành viên, chia lại partition</td></tr>
+<tr><td><code>assigned(group, member)</code></td><td>Mảng số partition đang giữ, tăng dần</td></tr>
+<tr><td><code>poll(group, member, max)</code></td><td>Tối đa <code>max</code> tin <code>{partition, offset, key, value}</code></td></tr>
+<tr><td><code>commit(g, m, p, offset)</code></td><td>Tham số: group, member, partition, offset. Trả <code>true</code>/<code>false</code></td></tr>
+<tr><td><code>reset(group, p, offset)</code></td><td>Đặt lại tiến độ của group ở partition <code>p</code></td></tr>
+</table>
+<p><b>Quy tắc của log:</b></p>
+<ol>
+<li>Xếp tên thành viên của group theo thứ tự chữ. Partition <code>p</code> thuộc thành viên thứ <code>p % số_thành_viên</code>.</li>
+<li>Mỗi group giữ cho mỗi partition hai số, bắt đầu từ 0: <code>committed</code> và <code>position</code> (tin kế tiếp sẽ poll).</li>
+<li><code>poll</code> đi qua các partition mình giữ theo số tăng dần, đọc từ <code>position</code> và đẩy <code>position</code> lên. Tổng số tin không quá <code>max</code>.</li>
+<li><code>commit</code> chỉ nhận từ thành viên đang giữ partition. <code>offset</code> là tin kế tiếp cần đọc, được phép nhỏ hơn số cũ. Không đụng <code>position</code>.</li>
+<li>Sau mỗi <code>join</code> hoặc <code>leave</code>, mọi <code>position</code> của group quay về <code>committed</code>.</li>
+<li><code>reset</code> đặt cả <code>committed</code> và <code>position</code>.</li>
+</ol>
+<table class=api>
+<tr><th>Hàng đợi</th><th>Ý nghĩa</th></tr>
+<tr><td><code>publish(value)</code></td><td>Thêm vào cuối</td></tr>
+<tr><td><code>get(consumer, prefetch)</code></td><td>Trả <code>{tag, value, redelivered}</code> hoặc <code>null</code></td></tr>
+<tr><td><code>ack(consumer, tag)</code></td><td>Xóa hẳn tin. Trả <code>true</code>/<code>false</code></td></tr>
+<tr><td><code>nack(consumer, tag)</code></td><td>Trả một tin lại hàng. Trả <code>true</code>/<code>false</code></td></tr>
+<tr><td><code>close(consumer)</code></td><td>Consumer chết: trả lại mọi tin nó đang giữ</td></tr>
+<tr><td><code>size()</code></td><td><code>{ready, unacked}</code></td></tr>
+</table>
+<p><b>Quy tắc của hàng đợi:</b></p>
+<ol>
+<li><code>tag</code> là số thứ tự lúc publish, từ 1. <code>get</code> giao tin sẵn sàng có <code>tag</code> nhỏ nhất.</li>
+<li>Consumer đang giữ đủ <code>prefetch</code> tin chưa ack thì <code>get</code> trả <code>null</code>. Không truyền thì <code>prefetch = 1</code>.</li>
+<li>Chỉ consumer đang giữ tin mới <code>ack</code> hay <code>nack</code> được.</li>
+<li>Tin trả lại về đúng thứ tự cũ (trước các tin mới hơn) và mang <code>redelivered: true</code>.</li>
+</ol>
+<p>Quy tắc 4 và số <code>tag</code> là đơn giản hóa của lab, broker thật phức tạp hơn. Lab cho group mới đọc từ 0, tức <code>auto.offset.reset=earliest</code>.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: cấu trúc dữ liệu của log</summary>
+<p><code>parts</code> là mảng <code>n</code> mảng tin, không bao giờ xóa phần tử. Mỗi group là <code>{ members: [], committed: [0,…], position: [0,…] }</code>. Offset của tin chính là chỉ số trong mảng partition.</p></details>
+<details class="hint"><summary>Gợi ý: hàng đợi</summary>
+<p>Giữ hai chỗ: <code>ready</code> (mảng tin chờ) và <code>held</code> (Map từ <code>tag</code> sang tin và người đang giữ). Trả tin lại thì đẩy vào <code>ready</code> rồi sắp theo <code>tag</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Kafka: <code>docker run -d --name kafka apache/kafka:4.2.0</code>, rồi <code>docker exec -it kafka bash</code> và <code>cd /opt/kafka/bin</code>.</li>
+<li>Chờ broker: <code>until ./kafka-topics.sh --bootstrap-server localhost:9092 --list; do sleep 2; done</code></li>
+<li>Chạy lần lượt các lệnh trong <code>log.sh</code> ở mục ⑥. So hai lần <code>--describe</code>: group <code>ketoan</code> đọc đủ 30 tin dù <code>kho</code> đã đọc trước.</li>
+<li>Gõ <code>exit</code> để ra khỏi container Kafka. RabbitMQ: chạy <code>queue.sh</code> ở mục ⑥. Queue <code>muon</code> bind sau nên không có tin nào.</li>
+<li>Dọn: <code>docker rm -f kafka rabbit</code></li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">log.sh · chạy trong container kafka, tại /opt/kafka/bin</div>
+<pre>B=<span class="s">"--bootstrap-server localhost:9092"</span>
+./kafka-topics.sh $B --create --topic orders --partitions <span class="s">3</span>
+seq <span class="s">1</span> <span class="s">30</span> | awk <span class="s">'{print "kh" $1%5 ":don-" $1}'</span> | ./kafka-console-producer.sh $B --topic orders \
+  --reader-property parse.key=true --reader-property key.separator=:
+
+./kafka-console-consumer.sh $B --topic orders --group kho    --from-beginning --max-messages <span class="s">30</span>
+./kafka-console-consumer.sh $B --topic orders --group ketoan --from-beginning --max-messages <span class="s">30</span>
+./kafka-consumer-groups.sh $B --describe --group ketoan                 <span class="c"># LAG = 0</span>
+
+<span class="c"># đọc lại: chỉ làm được khi group không còn consumer nào đang chạy</span>
+./kafka-consumer-groups.sh $B --group ketoan --topic orders --reset-offsets --to-earliest --execute
+./kafka-consumer-groups.sh $B --describe --group ketoan                 <span class="c"># LAG trở lại, tổng 30</span></pre>
+<div class="file">queue.sh · chạy trên máy bạn (bash, có curl)</div>
+<pre>docker run -d --name rabbit -p <span class="s">15672</span>:<span class="s">15672</span> rabbitmq:<span class="s">4</span>-management
+until curl -sf -u guest:guest localhost:<span class="s">15672</span>/api/overview &gt;/dev/null; do sleep <span class="s">2</span>; done
+
+api() { curl -s -u guest:guest -H <span class="s">'content-type: application/json'</span> -X <span class="s">"$1"</span> <span class="s">"localhost:15672/api/$2"</span> -d <span class="s">"$3"</span>; echo; }
+queue() { api PUT <span class="s">"queues/%2F/$1"</span> <span class="s">'{"durable":true,"arguments":{"x-queue-type":"quorum"}}'</span>; }
+bind()  { api POST <span class="s">"bindings/%2F/e/orders/q/$1"</span> <span class="s">'{}'</span>; }
+
+api PUT exchanges/%2F/orders <span class="s">'{"type":"fanout","durable":true}'</span>
+queue kho;    bind kho
+queue ketoan; bind ketoan
+api POST exchanges/%2F/orders/publish <span class="s">'{"properties":{},"routing_key":"","payload":"don-1","payload_encoding":"string"}'</span>
+queue muon;   bind muon                       <span class="c"># bind sau khi đã publish</span>
+
+api POST queues/%2F/kho/get <span class="s">'{"count":1,"ackmode":"ack_requeue_false","encoding":"auto"}'</span>
+sleep <span class="s">5</span>                                       <span class="c"># số liệu thống kê cập nhật theo nhịp</span>
+docker exec rabbit rabbitmqctl list_queues name messages consumers   <span class="c"># kho 0, ketoan 1, muon 0</span></pre>
+<div class="file">consumer.js · commit offset (kafkajs) và ack từng tin (amqplib)</div>
+<pre><span class="c">// Kafka: commit offset của tin KẾ TIẾP, sau khi làm xong</span>
+<span class="kw">await</span> consumer.<span class="f">run</span>({
+  autoCommit: <span class="kw">false</span>,
+  eachMessage: <span class="kw">async</span> ({ topic, partition, message }) =&gt; {
+    <span class="kw">await</span> <span class="f">handle</span>(message.value);
+    <span class="kw">const</span> offset = (<span class="f">BigInt</span>(message.offset) + 1n).<span class="f">toString</span>();
+    <span class="kw">await</span> consumer.<span class="f">commitOffsets</span>([{ topic, partition, offset }]);   <span class="c">// commit từng tin: dễ hiểu, tốn hơn theo lô</span>
+  },
+});
+
+<span class="c">// RabbitMQ: giữ tối đa 10 tin chưa ack, ack từng tin</span>
+<span class="kw">await</span> ch.<span class="f">prefetch</span>(<span class="s">10</span>);
+<span class="kw">await</span> ch.<span class="f">consume</span>(<span class="s">"invoice.render"</span>, <span class="kw">async</span> msg =&gt; {
+  <span class="kw">if</span> (!msg) <span class="kw">return</span>;                          <span class="c">// broker hủy consumer</span>
+  <span class="kw">try</span> { <span class="kw">await</span> <span class="f">handle</span>(msg.content); ch.<span class="f">ack</span>(msg); }
+  <span class="kw">catch</span> (err) { ch.<span class="f">nack</span>(msg, <span class="kw">false</span>, <span class="kw">false</span>); }   <span class="c">// không trả lại hàng: cần dead letter exchange (bài 9.4)</span>
+});</pre>
+<div class="file">producer.js · gửi sao cho biết là tin đã được giữ</div>
+<pre><span class="c">// Kafka: topic tạo với replication.factor=3, min.insync.replicas=2</span>
+<span class="kw">await</span> producer.<span class="f">send</span>({ topic: <span class="s">"order.created"</span>, acks: -<span class="s">1</span>, messages: [{ key: orderId, value: json }] });
+
+<span class="c">// RabbitMQ: confirm channel + persistent + mandatory</span>
+<span class="kw">const</span> ch = <span class="kw">await</span> conn.<span class="f">createConfirmChannel</span>();
+ch.<span class="f">on</span>(<span class="s">"return"</span>, msg =&gt; console.<span class="f">error</span>(<span class="s">"không queue nào nhận"</span>, msg.fields.routingKey));
+ch.<span class="f">publish</span>(<span class="s">"jobs"</span>, <span class="s">"invoice.render"</span>, Buffer.<span class="f">from</span>(json), { persistent: <span class="kw">true</span>, mandatory: <span class="kw">true</span> });
+<span class="kw">await</span> ch.<span class="f">waitForConfirms</span>();</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).pdf" data-page="135" data-vi="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.mono.pdf">Kafka · Kafka Consumer Concepts</a><span class="why">Consumer group, partition và vì sao consumer thừa ngồi không.</span></li>
+<li><a class="book" data-file="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).pdf" data-page="255" data-vi="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.mono.pdf">Kafka · Compaction</a><span class="why">Giữ giá trị mới nhất theo key hoạt động ra sao.</span></li>
+<li><a class="book" data-file="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).pdf" data-page="273" data-vi="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.mono.pdf">Kafka · Minimum In-Sync Replicas</a><span class="why">acks=all chỉ có nghĩa khi đi cùng ngưỡng ISR.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="468" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Partitioned Logs</a><span class="why">So log với broker kiểu hàng đợi: đọc lại, offset, tin chậm.</span></li>
+<li><a class="book" data-file="Enterprise Integration Patterns (Hohpe, Woolf).pdf" data-page="446" data-vi="Enterprise Integration Patterns (Hohpe, Woolf).vi.mono.pdf">Enterprise Integration Patterns · Competing Consumers</a><span class="why">Nhiều consumer chia nhau một queue.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const PX = i => 20 + i * 125;
+const M = (n, st) => ["tin " + n, st || ""];
+const SIX = st => [1, 2, 3, 4, 5, 6].map((n, i) => M(n, (st || [])[i]));
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Log và hàng đợi cùng xử lý một chuỗi tin",
+  legend: [["hl", "đang xử lý"], ["ok", "xong"], ["warn", "làm lại hoặc phải chờ"], ["fail", "chết hoặc từ chối"]],
+  term: true,
+  modes: [
+    { name: "Đời một tin", sub: "đọc, xong, rồi sao", steps: [
+      { log: SIX(), q: SIX(), marks: [[0, "▲ kho", 0]], who: [["worker kho", "đang chờ việc"]],
+        term: [T("publish tin 1 … tin 6", "p")],
+        n: "Cùng sáu tin gửi vào hai nơi. Log nối chúng vào cuối một partition, mỗi tin có một offset. Hàng đợi xếp chúng chờ người nhận." },
+      { log: SIX(["hl"]), q: SIX(["hl"]), marks: [[0, "▲ kho", 0]], who: [["worker kho", "đang làm tin 1", "hl"]],
+        term: [T("log: poll · queue: deliver", "p")],
+        n: "Worker lấy tin 1. Ở hàng đợi, broker đánh dấu tin này là đang có người giữ. Ở log, broker không ghi gì về tin: consumer tự nhớ mình đang ở đâu." },
+      { log: SIX(["ok"]), q: [null, M(2), M(3), M(4), M(5), M(6)], marks: [[1, "▲ kho", 0]], who: [["worker kho", "xong tin 1", "ok"]],
+        term: [T("log: commit offset 1", "ok"), T("queue: ack tin 1 → xóa", "ok")],
+        v: "Hàng đợi xóa tin. Log chỉ dời con trỏ.", good: 1,
+        n: "Xong việc, hàng đợi xóa tin vì không còn lý do giữ. Log giữ nguyên tin và chỉ nhận con số 1: tin kế tiếp cần đọc của group kho." },
+      { log: SIX(["ok", "ok", "ok", "ok", "ok", "ok"]), q: [], marks: [[6, "▲ kho", 0]], who: [["worker kho", "xong 6 tin", "ok"]],
+        term: [T("queue: 0 tin · log: 6 tin, offset của kho = 6", "p")],
+        v: "Queue rỗng. Log vẫn còn đủ 6 tin.",
+        n: "Sau sáu tin, queue rỗng nên broker hàng đợi chỉ phải lo phần chưa làm. Log vẫn còn cả sáu, tốn đĩa hơn, và chỉ xóa khi quá hạn giữ, mặc định 7 ngày, bất kể ai đã đọc." },
+    ] },
+    { name: "Nhóm mới", sub: "đọc lại dữ liệu cũ", steps: [
+      { log: SIX(["ok", "ok", "ok", "ok", "ok", "ok"]), q: [], marks: [[6, "▲ kho", 0]], who: [["group kho", "đã đọc hết", "ok"]],
+        term: [T("tuần sau: thêm dịch vụ kế toán", "p")],
+        n: "Kho đã xử lý hết sáu đơn. Bây giờ kế toán mới triển khai và cần chính các đơn này." },
+      { log: SIX(["hl", "hl", "hl", "hl", "hl", "hl"]), q: [], marks: [[6, "▲ kho", 0], [0, "▲ kế toán", 1]], who: [["group kho", "offset 6", "ok"], ["group kế toán", "đọc từ offset 0", "hl"]],
+        term: [T("auto.offset.reset=earliest → đọc từ đầu", "ok"), T("queue kế toán vừa bind → 0 tin", "err")],
+        v: "Log: đọc đủ. Queue bind sau: không có gì.",
+        n: "Trên log, group mới có con trỏ riêng và được đặt ở đầu. Trên RabbitMQ, mỗi dịch vụ cần một queue riêng, và queue vừa bind chỉ nhận tin publish từ lúc đó." },
+      { log: SIX(["ok", "ok", "ok", "ok", "ok", "ok"]), q: [M(7, "hl")], qTitle: "queue của kế toán", marks: [[6, "▲ kho", 0], [6, "▲ kế toán", 1]], who: [["group kho", "offset 6", "ok"], ["group kế toán", "offset 6", "ok"]],
+        term: [T("publish tin 7 → queue kế toán nhận", "p")],
+        n: "Từ giờ hai bên đều nhận tin mới (trên log, tin 7 nối vào cuối, ngoài khung vẽ). Hai group đọc cùng một bản dữ liệu trên log, còn RabbitMQ chép mỗi tin vào từng queue được bind." },
+      { log: SIX(["ok", "ok", "warn", "warn", "warn", "warn"]), q: [], qTitle: "queue của kế toán", marks: [[6, "▲ kho", 0], [2, "▲ kế toán", 1]], who: [["group kho", "không bị ảnh hưởng", "ok"], ["group kế toán", "đọc lại từ 2", "warn"]],
+        term: [T("--reset-offsets --to-offset 2", "warn")],
+        v: "Sửa lỗi xong, đặt lại offset và đọc lại", good: 1,
+        n: "Kế toán phát hiện tính sai từ tin 3. Sửa code, dừng group, đặt offset về 2 rồi chạy lại. Consumer phải idempotent vì nó làm lại việc đã làm (bài 9.1)." },
+    ] },
+    { name: "Tin chậm", sub: "3 worker, tin 1 lâu", steps: [
+      { log: SIX(["hl"]), q: SIX(["hl", "hl", "hl"]), marks: [[0, "▲ nhóm", 0]], who: [["A: tin 1 (30 s)", "log và queue", "hl"], ["B: queue tin 2", "log: ngồi không", "hl"], ["C: queue tin 3", "log: ngồi không", "hl"]],
+        term: [T("log: 1 partition → 1 worker", "warn")],
+        n: "Ba worker cùng nhóm. Partition chỉ thuộc về một worker là A, nên B và C không có việc trên log. Trên hàng đợi mỗi worker nhận một tin." },
+      { log: SIX(["hl", "warn", "warn", "warn", "warn", "warn"]), q: [M(1, "hl"), M(4, "hl"), M(5, "hl"), M(6)], marks: [[0, "▲ nhóm", 0]], who: [["A: tin 1", "vẫn đang làm", "hl"], ["B: queue tin 4", "xong tin 2", "ok"], ["C: queue tin 5", "xong tin 3", "ok"]],
+        term: [T("queue: ack 2, ack 3", "ok")],
+        n: "Tin 1 gọi một API chậm, mất 30 giây. Trên log, năm tin sau phải đứng chờ vì A đọc lần lượt. Trên hàng đợi B và C làm xong là lấy tiếp." },
+      { log: SIX(["hl", "warn", "warn", "warn", "warn", "warn"]), q: [M(1, "hl")], marks: [[0, "▲ nhóm", 0]], who: [["A: tin 1", "vẫn đang làm", "hl"], ["B: rảnh", "xong tin 4, 6", "ok"], ["C: rảnh", "xong tin 5", "ok"]],
+        term: [T("queue còn 1 tin · log còn 6 tin", "warn")],
+        v: "Log: 5 tin chờ sau tin 1. Queue: không tin nào chờ.",
+        n: "Đó là head-of-line blocking. Thêm worker không giúp. Đổi lại, hàng đợi đã làm xong tin 6 trước tin 1, nên chỉ dùng được khi thứ tự không quan trọng." },
+    ] },
+    { name: "Worker chết", sub: "làm lại bao nhiêu", steps: [
+      { log: SIX(["ok", "ok", "hl", "ok"]), q: [null, null, M(3, "hl"), null, M(5), M(6)], marks: [[2, "▲ commit", 0]], who: [["worker A", "xong 1, 2, 4", "hl"], ["worker B", "chờ"]],
+        term: [T("queue: ack 1, ack 2, ack 4", "ok"), T("log: commit offset 2", "p")],
+        n: "A làm song song bốn tin, xong tin 1, 2 và 4, tin 3 còn dở. Hàng đợi ack được từng tin. Log chỉ ghi được một số, nên A commit 2, nghĩa là xong hết trước tin 3." },
+      { log: SIX(["ok", "ok", "hl", "ok"]), q: [null, null, M(3, "warn"), null, M(5), M(6)], marks: [[2, "▲ commit", 0]], who: [["worker A", "chết", "bad"], ["worker B", "chờ"]],
+        term: [T("A mất kết nối", "err")],
+        n: "A chết. Broker hàng đợi thấy kết nối đóng và trả tin chưa ack về hàng. Kafka thấy A không còn heartbeat và giao partition cho B." },
+      { log: SIX(["ok", "ok", "warn", "warn"]), q: [null, null, M(3, "warn"), null, M(5), M(6)], marks: [[2, "▲ commit", 0]], who: [["worker A", "chết", "bad"], ["worker B", "nhận việc", "warn"]],
+        term: [T("queue: giao lại tin 3 (redelivered)", "warn"), T("log: B đọc từ offset 2 → tin 3, 4", "warn")],
+        v: "Hàng đợi làm lại 1 tin. Log làm lại 2 tin.", good: 1,
+        n: "Trên log, tin 4 đã xong nhưng nằm sau con số đã commit nên bị làm lần nữa. Cả hai mô hình đều có thể giao trùng, nên cả hai đều cần consumer idempotent." },
+    ] },
+    { name: "Nhân bản", sub: "3 bản, mất máy", steps: [
+      { br: [["broker 1: leader", "trong ISR", "ok"], ["broker 2", "trong ISR", "ok"], ["broker 3", "trong ISR", "ok"]], cfg: "acks=all · min.insync.replicas=2",
+        v: "Ghi được: 3 máy giữ tin", good: 1, term: [T("ISR = 1,2,3 → ack", "ok")],
+        n: "Partition có ba bản. Leader nhận tin, follower chép theo. Với acks=all, producer chỉ được trả lời khi mọi replica đang trong ISR đã có tin." },
+      { br: [["broker 1: leader", "trong ISR", "ok"], ["broker 2", "trong ISR", "ok"], ["broker 3", "đã chết", "bad"]], cfg: "acks=all · min.insync.replicas=2",
+        v: "Vẫn ghi được: ISR còn 2", good: 1, term: [T("ISR = 1,2 → ack", "ok")],
+        n: "Một broker chết và bị loại khỏi ISR. Còn hai bản, vẫn đạt ngưỡng 2, nên hệ thống chạy tiếp mà tin mới vẫn nằm trên hai máy." },
+      { br: [["broker 1: leader", "trong ISR", "ok"], ["broker 2", "đã chết", "bad"], ["broker 3", "đã chết", "bad"]], cfg: "acks=all · min.insync.replicas=2",
+        v: "Từ chối ghi: NotEnoughReplicas", term: [T("ISR = 1 < 2 → từ chối", "err")],
+        n: "Còn một bản thì Kafka thà báo lỗi còn hơn nhận một tin chỉ có một máy giữ. Producer thử lại, hoặc tin chờ trong outbox (bài 9.2)." },
+      { br: [["broker 1: leader", "giữ tin một mình", "warn"], ["broker 2", "đã chết", "bad"], ["broker 3", "đã chết", "bad"]], cfg: "acks=all · min.insync.replicas=1",
+        v: "Nhận tin, nhưng hỏng đĩa broker 1 là mất", term: [T("ISR = 1 ≥ 1 → ack", "warn")],
+        n: "Với giá trị mặc định là 1, ISR co còn mỗi leader thì tin vẫn được xác nhận. Chữ all lúc này chỉ có nghĩa là một máy." },
+      { br: [["node 1", "còn sống", "warn"], ["node 2", "đã chết", "bad"], ["node 3", "đã chết", "bad"]], cfg: "RabbitMQ quorum queue, 3 bản",
+        v: "Mất đa số: queue ngừng nhận cho tới khi đủ 2 node", term: [T("1/3 node → không có quorum", "err")],
+        n: "Quorum queue dùng Raft: xác nhận khi đa số đã ghi. Mất hai trong ba node thì không còn đa số, nên nó dừng thay vì nhận tin không an toàn." },
+    ] },
+  ],
+  draw(g, S) {
+    const say = () => S.v && g.text(450, 428, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+    if (S.br) {
+      g.text(450, 50, S.cfg, { anchor: "middle", size: 16, weight: 700, color: "acc", mono: true, key: "c" + S.cfg });
+      g.box(313, 90, 274, 56, { title: "producer", center: true });
+      S.br.forEach(([t, s, st], k) => g.box(20 + k * 293, 230, 274, 70, { title: t, sub: s, state: st, center: true, key: "br" + k + t }));
+      g.line([450, 146], [157, 230], { color: S.br[0][2] === "bad" ? "bad" : "acc", width: 2 });
+      return say();
+    }
+    g.text(20, 30, "log: 1 partition, không xóa khi đọc", { size: 15, weight: 700 });
+    S.log.forEach(([t, st], k) => g.box(PX(k), 44, 116, 46, { title: t, state: st, center: true, key: "l" + k }));
+    S.marks.forEach(([p, t, row]) => g.text(PX(p) + 58, 116 + row * 26, t, { anchor: "middle", size: 14, weight: 700, color: row ? "warn" : "acc", key: "mk" + p + t }));
+    g.text(20, 190, S.qTitle || "hàng đợi: ack là xóa", { size: 15, weight: 700 });
+    for (let k = 0; k < 6; k++) g.box(PX(k), 204, 116, 46, { state: "ghost", key: "e" + k });
+    S.q.forEach((c, k) => c && g.box(PX(k), 204, 116, 46, { title: c[0], state: c[1], center: true, fill: "ent", key: "q" + c[0] }));
+    S.who.forEach(([t, s, st], k) => g.box(20 + k * 293, 304, 274, 70, { title: t, sub: s, state: st, center: true, key: "w" + k + t }));
+    say();
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// “Hàng đợi nào cũng là một mảng: thêm vào cuối, lấy ra từ đầu.” Hãy viết lại.
+const hash = s => [...String(s)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 0);
+
+function makeLog(n) {
+  const items = [];
+  return {
+    send(key, value) { items.push({ partition: 0, offset: items.length, key, value }); return { partition: 0, offset: items.length - 1 }; },
+    join(group, member) {},
+    leave(group, member) {},
+    assigned(group, member) { return [0]; },
+    poll(group, member, max) { return items.splice(0, max); },
+    commit(group, member, partition, offset) { return true; },
+    reset(group, partition, offset) {},
+  };
+}
+
+function makeQueue() {
+  const items = [];
+  let next = 1;
+  return {
+    publish(value) { items.push({ tag: next++, value, redelivered: false }); },
+    get(consumer, prefetch = 1) { return items.shift() || null; },
+    ack(consumer, tag) { return true; },
+    nack(consumer, tag) { return true; },
+    close(consumer) {},
+    size() { return { ready: items.length, unacked: 0 }; },
+  };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const hash = s => [...String(s)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 0);
+
+function makeLog(n) {
+  const parts = Array.from({ length: n }, () => []);
+  const groups = new Map();
+  const group = name => {
+    if (!groups.has(name)) groups.set(name, { members: [], committed: Array(n).fill(0), position: Array(n).fill(0) });
+    return groups.get(name);
+  };
+  const owner = (g, p) => g.members[p % g.members.length];
+  const rewind = g => { g.position = [...g.committed]; };
+  const log = {
+    send(key, value) {
+      const partition = hash(key) % n, offset = parts[partition].length;
+      parts[partition].push({ partition, offset, key, value });     // chỉ nối thêm
+      return { partition, offset };
+    },
+    join(name, member) {
+      const g = group(name);
+      g.members = [...g.members.filter(m => m !== member), member].sort();
+      rewind(g);
+    },
+    leave(name, member) {
+      const g = group(name);
+      g.members = g.members.filter(m => m !== member);
+      rewind(g);
+    },
+    assigned(name, member) {
+      const g = group(name);
+      return parts.map((_, p) => p).filter(p => owner(g, p) === member);
+    },
+    poll(name, member, max) {
+      const g = group(name), out = [];
+      for (const p of log.assigned(name, member)) {
+        while (out.length < max && g.position[p] < parts[p].length) out.push({ ...parts[p][g.position[p]++] });
+      }
+      return out;
+    },
+    commit(name, member, p, offset) {
+      const g = group(name);
+      if (owner(g, p) !== member) return false;                     // đã mất partition
+      g.committed[p] = offset;
+      return true;
+    },
+    reset(name, p, offset) {
+      const g = group(name);
+      g.committed[p] = g.position[p] = offset;
+    },
+  };
+  return log;
+}
+
+function makeQueue() {
+  let next = 1;
+  const ready = [], held = new Map();                               // tag → { msg, consumer }
+  const giveBack = tag => {
+    const { msg } = held.get(tag);
+    held.delete(tag);
+    ready.push({ ...msg, redelivered: true });
+    ready.sort((a, b) => a.tag - b.tag);                            // về đúng thứ tự cũ
+  };
+  const mine = (consumer, tag) => held.has(tag) && held.get(tag).consumer === consumer;
+  return {
+    publish(value) { ready.push({ tag: next++, value, redelivered: false }); },
+    get(consumer, prefetch = 1) {
+      const holding = [...held.values()].filter(h => h.consumer === consumer).length;
+      if (holding >= prefetch || !ready.length) return null;
+      const msg = ready.shift();
+      held.set(msg.tag, { msg, consumer });
+      return { ...msg };
+    },
+    ack(consumer, tag) {
+      if (!mine(consumer, tag)) return false;
+      held.delete(tag);                                             // xóa hẳn, chỉ đúng tin này
+      return true;
+    },
+    nack(consumer, tag) {
+      if (!mine(consumer, tag)) return false;
+      giveBack(tag);
+      return true;
+    },
+    close(consumer) {
+      for (const [tag, h] of [...held]) if (h.consumer === consumer) giveBack(tag);
+    },
+    size() { return { ready: ready.length, unacked: held.size }; },
+  };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-9-6", file: "broker.js", ntests: 15, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { const { makeLog, makeQueue } = load(code, ["makeLog", "makeQueue"]); return { log: makeLog, queue: makeQueue }; }
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const H = s => [...String(s)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 0);
+    const vals = list => list.map(x => x.value);
+    const off = list => list.map(x => x.offset);
+    const got = m => m && [m.value, !!m.redelivered];
+    const fill = (log, k) => { for (let i = 0; i < k; i++) log.send("k", "m" + i); return log; };
+    const TESTS = [
+      { name: "Cùng key, cùng partition", desc: "Partition là hash(key) % n, offset tăng dần riêng trong từng partition.",
+        run(e) { const log = e.log(3), seen = [0, 0, 0]; for (const k of ["an", "binh", "an", "chi", "dung", "an"]) { const p = H(k) % 3; eq(log.send(k, k), { partition: p, offset: seen[p]++ }, "send " + k); }
+          log.join("g", "a"); const all = log.poll("g", "a", 100); eq(all.length, 6, "số tin"); eq(all.map(x => x.partition), [...all.map(x => x.partition)].sort(), "thứ tự partition"); const an = all.filter(x => x.key === "an"); eq(an.length, 3, "tin của an"); ok(an.every(x => x.partition === H("an") % 3), "mọi tin của một key phải ở một partition"); } },
+      { name: "Mỗi partition một chủ", desc: "Chia theo tên đã sắp. Thành viên thừa không được partition nào. Group khác chia riêng.",
+        run(e) { const log = e.log(6); for (const m of ["w2", "w1", "w3"]) log.join("g", m); eq(["w1", "w2", "w3"].map(m => log.assigned("g", m)), [[0, 3], [1, 4], [2, 5]], "3 thành viên");
+          log.join("h", "solo"); eq(log.assigned("h", "solo"), [0, 1, 2, 3, 4, 5], "group khác");
+          for (const m of ["w4", "w5", "w6", "w7", "w8"]) log.join("g", m); eq([log.assigned("g", "w6"), log.assigned("g", "w7"), log.assigned("g", "w8")], [[5], [], []], "8 thành viên, 6 partition");
+          for (const m of ["w1", "w3", "w4", "w5", "w6", "w7", "w8"]) log.leave("g", m); eq(log.assigned("g", "w2"), [0, 1, 2, 3, 4, 5], "còn một người"); eq(log.assigned("g", "w1"), [], "người đã rời");
+          log.join("g", "w2"); log.join("g", "w9"); eq(log.assigned("g", "w9"), [1, 3, 5], "w2 join lần nữa rồi w9 vào"); } },
+      { name: "Đọc không xóa", desc: "Mỗi group có tiến độ riêng. Group vào sau vẫn đọc đủ từ đầu.",
+        run(e) { const log = fill(e.log(1), 4); log.join("kho", "a"); eq(vals(log.poll("kho", "a", 10)), ["m0", "m1", "m2", "m3"], "kho"); log.join("ketoan", "b"); eq(vals(log.poll("ketoan", "b", 10)), ["m0", "m1", "m2", "m3"], "kế toán vào sau"); eq(vals(log.poll("kho", "a", 10)), [], "kho đọc tiếp");
+          log.send("k", "m4"); eq(vals(log.poll("kho", "a", 10)), ["m4"], "tin mới, kho"); eq(vals(log.poll("ketoan", "b", 10)), ["m4"], "tin mới, kế toán"); eq(vals(log.poll("kho", "người lạ", 10)), [], "không phải thành viên"); } },
+      { name: "poll có trần", desc: "max tính trên tổng mọi partition, lần sau đọc tiếp chỗ đã dừng.",
+        run(e) { const log = e.log(2); ["a", "b", "a", "b", "a"].forEach((k, i) => log.send(k, i)); log.join("g", "x");
+          const one = log.poll("g", "x", 2), two = log.poll("g", "x", 2), three = log.poll("g", "x", 2), four = log.poll("g", "x", 2);
+          eq([one.length, two.length, three.length, four.length], [2, 2, 1, 0], "cỡ từng lượt"); eq(vals([...one, ...two, ...three]).sort(), [0, 1, 2, 3, 4], "đủ và không trùng"); } },
+      { name: "Chết giữa chừng", desc: "Người mới đọc từ offset đã commit, không phải từ chỗ người cũ đã poll.",
+        run(e) { const log = fill(e.log(1), 5); log.join("g", "a"); log.join("g", "b"); eq(off(log.poll("g", "a", 4)), [0, 1, 2, 3], "a poll"); eq(log.commit("g", "a", 0, 2), true, "a commit"); eq(off(log.poll("g", "a", 9)), [4], "commit không làm a đọc lại");
+          log.leave("g", "a"); eq(off(log.poll("g", "b", 9)), [2, 3, 4], "b đọc"); log.leave("g", "b"); log.join("g", "c"); eq(off(log.poll("g", "c", 9)), [2, 3, 4], "b chưa commit gì"); } },
+      { name: "Rebalance khi thêm người", desc: "Sau join, mọi partition đọc lại từ offset đã commit, kể cả của người cũ.",
+        run(e) { const log = e.log(2); for (const k of ["a", "a", "b", "b"]) log.send(k, k); log.join("g", "a"); eq(log.poll("g", "a", 9).length, 4, "a đọc hết"); log.commit("g", "a", 0, 1); log.join("g", "b");
+          eq(log.poll("g", "a", 9).map(x => [x.partition, x.offset]), [[0, 1]], "a đọc lại partition 0"); eq(log.poll("g", "b", 9).map(x => [x.partition, x.offset]), [[1, 0], [1, 1]], "b nhận partition 1"); } },
+      { name: "Kẻ đã mất partition không commit được", desc: "commit từ thành viên không còn giữ partition trả false và không đổi gì.",
+        run(e) { const log = fill(e.log(1), 3); log.join("g", "b"); log.poll("g", "b", 9); log.join("g", "a"); eq(log.commit("g", "b", 0, 3), false, "b commit muộn"); eq(off(log.poll("g", "a", 9)), [0, 1, 2], "a vẫn đọc từ 0");
+          eq(log.commit("g", "x", 0, 3), false, "người ngoài commit"); } },
+      { name: "Đọc lại", desc: "reset chỉ đổi một group. commit được phép lùi.",
+        run(e) { const log = fill(e.log(1), 4); log.join("g", "a"); log.join("h", "z"); log.poll("g", "a", 9); log.poll("h", "z", 9); log.commit("g", "a", 0, 4); log.commit("h", "z", 0, 4);
+          log.reset("g", 0, 1); eq(off(log.poll("g", "a", 9)), [1, 2, 3], "g sau reset"); eq(off(log.poll("h", "z", 9)), [], "h không đổi"); log.join("g", "a"); eq(off(log.poll("g", "a", 9)), [1, 2, 3], "reset đã lưu vào committed");
+          log.commit("g", "a", 0, 4); log.commit("g", "a", 0, 2); log.leave("g", "a"); log.join("g", "a"); eq(off(log.poll("g", "a", 9)), [2, 3], "commit lùi"); } },
+      { name: "Hàng đợi: mỗi tin một người", desc: "prefetch giới hạn số tin đang giữ. Ack thì tin biến mất.",
+        run(e) { const q = e.queue(); eq(q.get("a"), null, "queue rỗng"); [1, 2, 3, 4, 5].forEach(v => q.publish(v));
+          const m = q.get("a"); eq([m.tag, m.value, !!m.redelivered], [1, 1, false], "a lấy"); eq(q.get("a"), null, "a đã giữ 1 tin, prefetch 1"); eq(got(q.get("b")), [2, false], "b lấy"); eq(got(q.get("a", 2)), [3, false], "a với prefetch 2"); eq(q.get("a", 2), null, "a đủ 2");
+          eq(q.size(), { ready: 2, unacked: 3 }, "size"); eq(q.ack("a", 1), true, "a ack"); eq(q.size(), { ready: 2, unacked: 2 }, "size sau ack"); eq(got(q.get("a", 2)), [4, false], "a lấy tiếp"); } },
+      { name: "Ack từng tin", desc: "Ack tin 3 không đụng tin 1 và 2. Consumer chết thì chỉ tin chưa ack quay lại.",
+        run(e) { const q = e.queue(); [1, 2, 3, 4].forEach(v => q.publish(v)); q.get("a", 3); q.get("a", 3); q.get("a", 3); q.ack("a", 3); eq(q.size(), { ready: 1, unacked: 2 }, "size sau ack 3"); q.close("a"); eq(q.size(), { ready: 3, unacked: 0 }, "size sau close");
+          eq([got(q.get("b", 9)), got(q.get("b", 9)), got(q.get("b", 9)), got(q.get("b", 9))], [[1, true], [2, true], [4, false], null], "b nhận"); } },
+      { name: "Trả tin đúng chỗ", desc: "Chỉ tin của consumer chết quay lại, đứng trước tin mới. nack làm tương tự cho một tin.",
+        run(e) { const q = e.queue(); [1, 2, 3].forEach(v => q.publish(v)); q.get("a"); q.get("b"); q.close("a"); eq(got(q.get("c")), [1, true], "tin 1 giao lại trước tin 3"); eq(q.ack("b", 2), true, "b vẫn giữ tin 2");
+          eq(q.nack("c", 1), true, "c nack"); eq(got(q.get("c")), [1, true], "tin 1 quay lại"); eq(q.size(), { ready: 1, unacked: 1 }, "size"); } },
+      { name: "Sai chủ, ack hai lần", desc: "Chỉ người đang giữ mới ack hoặc nack được.",
+        run(e) { const q = e.queue(); q.publish("x"); q.get("a"); eq(q.ack("b", 1), false, "b ack tin của a"); eq(q.nack("b", 1), false, "b nack tin của a"); eq(q.size(), { ready: 0, unacked: 1 }, "size");
+          q.close("a"); eq(q.ack("a", 1), false, "a ack sau khi đã chết"); q.get("b"); eq(q.ack("a", 1), false, "a ack tin giờ của b"); eq(q.ack("b", 1), true, "b ack"); eq(q.ack("b", 1), false, "ack lần hai"); eq(q.nack("b", 1), false, "nack sau ack"); eq(q.size(), { ready: 0, unacked: 0 }, "size cuối"); } },
+      { name: "Cùng kịch bản: một tin chậm", desc: "6 tin, 2 worker, worker a kẹt ở tin đầu. Hàng đợi: b làm 5 tin còn lại. Log 1 partition: b không làm được gì.",
+        run(e) { const log = fill(e.log(1), 6), q = e.queue(); log.join("g", "a"); log.join("g", "b"); for (let i = 0; i < 6; i++) q.publish("m" + i);
+          eq(vals(log.poll("g", "a", 1)), ["m0"], "log: a giữ tin đầu"); eq(vals(log.poll("g", "b", 9)), [], "log: b"); q.get("a");
+          const done = []; for (let m; done.length < 9 && (m = q.get("b"));) { done.push(m.value); q.ack("b", m.tag); } eq(done, ["m1", "m2", "m3", "m4", "m5"], "queue: b"); eq(q.size(), { ready: 0, unacked: 1 }, "queue còn lại"); } },
+      { name: "nack đúng một tin", desc: "Đang giữ ba tin, nack từng cái: chỉ tin đó quay lại, có cờ redelivered, đúng thứ tự.",
+        run(e) { const q = e.queue(); [1, 2, 3].forEach(v => q.publish(v)); q.get("c", 3); q.get("c", 3); q.get("c", 3); eq(q.nack("c", 1), true, "nack 1"); eq(q.size(), { ready: 1, unacked: 2 }, "size sau nack 1"); eq(q.nack("c", 2), true, "nack 2"); eq(q.size(), { ready: 2, unacked: 1 }, "size sau nack 2");
+          eq([got(q.get("d", 9)), got(q.get("d", 9))], [[1, true], [2, true]], "d nhận"); } },
+      { name: "tag không trùng", desc: "Publish sau khi đã ack: tin mới mang số tiếp theo, không dùng lại số cũ.",
+        run(e) { const q = e.queue(); q.publish("a"); const m = q.get("c"); q.ack("c", m.tag); q.publish("b"); eq(q.get("c").tag, 2, "tag của tin thứ hai"); q.publish("c"); eq(q.get("d").tag, 3, "tag của tin thứ ba"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>
