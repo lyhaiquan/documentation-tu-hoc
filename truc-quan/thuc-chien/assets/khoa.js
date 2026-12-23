@@ -401,22 +401,22 @@ window.KHOA = [
     "id": "7.1",
     "title": "Migration không downtime: mẫu expand–contract qua 5 bước",
     "star": true,
-    "slug": null,
-    "lab": false
+    "slug": "7-1-expand-contract.html",
+    "lab": true
    },
    {
     "id": "7.2",
     "title": "Hàng đợi khóa: một lệnh `ALTER TABLE` đang chờ khóa làm treo cả bảng, và cách dùng `lock_timeout`",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-2-alter-table-lock.html",
+    "lab": true
    },
    {
     "id": "7.3",
     "title": "Backfill theo lô: cập nhật trăm triệu dòng mà không đè chết database",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-3-backfill-theo-lo.html",
+    "lab": true
    },
    {
     "id": "7.4",
