@@ -555,8 +555,8 @@ window.KHOA = [
     "id": "9.7",
     "title": "Job định kỳ phân tán: cron chạy hai lần trên hai máy",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "9-7-job-dinh-ky.html",
+    "lab": true
    }
   ]
  },

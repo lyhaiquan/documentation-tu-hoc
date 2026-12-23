@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>9.5 Backpressure · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="9.5">
+<main>
+<div class="crumb">Phần 9 · Hàng đợi và xử lý bất đồng bộ · Bài 5</div>
+<h1>Backpressure: producer nhanh hơn consumer thì chuyện gì xảy ra</h1>
+<p class="lede">Flash sale mở bán, số người đăng nhập tăng từ 80 lên 300 mỗi giây, còn worker chỉ gửi được 100 mã OTP mỗi giây. Không request nào lỗi, hàng đợi nhận hết. Nhưng suốt 16 phút, mã nào tới điện thoại cũng đã hết hạn.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Đăng nhập cần mã OTP, hạn 60 giây. API không gọi nhà mạng trực tiếp mà bỏ tin vào hàng đợi <code>otp</code>. Phía sau có 10 worker, mỗi worker gửi một tin mất 100 ms, tức cả đội gửi được <b>100 tin mỗi giây</b>. Bình thường có 80 tin/giây đi vào. Lúc 9:00 flash sale mở, lượng vào lên <b>300 tin/giây</b> trong 2 phút rồi trở lại 80.</p>
+<p>Đây là số đo lúc 9:02 (số liệu minh họa, <code>otp_oldest_age_seconds</code> và <code>otp_rejected_per_second</code> là metric do ứng dụng tự xuất):</p>
+<pre>$ rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers
+name   messages_ready   messages_unacknowledged   consumers
+otp    23990            10                        10
+
+otp_oldest_age_seconds     80        <b>← tin đang được lấy ra đã nằm 80 giây, quá hạn 60</b>
+otp_rejected_per_second    0         ← API vẫn báo "đã gửi mã" cho tất cả
+worker_cpu_percent         6         ← worker gần như chỉ ngồi chờ nhà mạng trả lời</pre>
+<ul>
+<li><code>messages_ready 23990</code>: tin đang xếp hàng. Mỗi giây thêm 300, bớt 100, hai phút dồn 200 × 120 = 24.000 (10 tin trong số đó đang nằm ở worker).</li>
+<li>Tin <b>vừa vào</b> lúc này đứng sau 24.000 tin, phải chờ 24.000 ÷ 100 = <b>240 giây</b>. Con số 80 giây ở trên là tuổi của tin đầu hàng, chưa phải điều người mới phải chịu.</li>
+<li>Sau đợt tải, hàng chỉ vơi 100 − 80 = 20 tin mỗi giây. Đuổi kịp mất 24.000 ÷ 20 = <b>1.200 giây</b>, tức 20 phút.</li>
+</ul>
+<p>Mọi tin vào từ giây 30 tới giây 1.020 đều phải chờ hơn 60 giây. Đó là 99.000 mã OTP được gửi đi, tốn tiền SMS, và không mã nào dùng được. Người dùng bấm “gửi lại” thì hàng càng dài.</p>
+<p>Sau khi sửa (hàng đợi chứa tối đa 1.000 tin, đầy thì từ chối), cùng đợt tải, cùng 10 worker:</p>
+<pre>$ rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers
+name   messages_ready   messages_unacknowledged   consumers
+otp    1000             10                        10
+
+otp_oldest_age_seconds     10        <b>← tin nào được nhận thì tới trong khoảng 10 giây</b>
+otp_rejected_per_second    200       ← API trả 503: người dùng biết ngay, được hẹn thử lại sau 5 giây
+worker_cpu_percent         6</pre>
+<p>Năng lực gửi không tăng chút nào. Trong 2 phút đó vẫn có khoảng 23.000 lượt không được phục vụ. Khác ở chỗ họ <b>biết ngay</b>, và những người được nhận thì nhận được mã còn dùng được.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: cứ để hàng đợi chứa</h2>
+<p>“Có hàng đợi thì tải đột biến không sao” chỉ đúng khi đợt tải đủ ngắn so với hạn của công việc. Hàng đợi đổi <b>lỗi ngay</b> lấy <b>chậm</b>. Nó không tạo thêm năng lực.</p>
+<p>Gọi λ là lượng vào, μ là lượng ra tối đa (tin/giây), L là số tin đang chờ:</p>
+<table>
+<tr><th>Đại lượng</th><th>Công thức</th><th>Trong bài</th></tr>
+<tr><td>Hàng dài thêm</td><td>(λ − μ) × thời gian tải cao</td><td>200 × 120 = 24.000 tin</td></tr>
+<tr><td>Tin mới phải chờ (hàng FIFO)</td><td>L ÷ μ</td><td>24.000 ÷ 100 = 240 s</td></tr>
+<tr><td>Thời gian đuổi kịp</td><td>L ÷ (μ − λ sau đợt tải)</td><td>24.000 ÷ 20 = 1.200 s</td></tr>
+</table>
+<p>Dòng cuối đáng nhớ nhất: phần dư μ − λ càng mỏng thì đuổi càng lâu. Nếu bình thường đã có 95 tin/giây vào thì phải mất 24.000 ÷ 5 = 4.800 giây. Nếu λ sau đợt tải không nhỏ hơn μ thì không bao giờ đuổi kịp.</p>
+<p>Lúc ổn định, định luật Little cho biết số việc đang làm trung bình = lượng vào × thời gian một việc = 80 × 0,1 = 8, tức 8 trên 10 worker đang bận. Little nói về trạng thái ổn định, còn lúc hàng đang dồn thì dùng các công thức ở bảng trên. Vì sao bận 80% đã bắt đầu nguy là chuyện của bài 10.5.</p>
+<p><b>Còn bộ nhớ?</b> Mỗi tin giả sử 2 KB thì 24.000 tin chỉ khoảng 48 MB. Đợt này bộ nhớ chưa phải vấn đề, độ trễ mới là vấn đề. Nhưng nếu lệch 200 tin/giây kéo dài một giờ thì hàng có 720.000 tin, khoảng 1,4 GB. Hàng đợi nằm trong tiến trình (channel, mảng) thì kết cục là OOM (bài 3.7). RabbitMQ khi chạm ngưỡng bộ nhớ sẽ chặn <b>mọi</b> kết nối đang gửi, kể cả những hàng không liên quan.</p>
+<p>Thêm RAM hay cho tràn xuống đĩa chỉ làm hàng chứa được nhiều hơn, tức là để người cuối hàng chờ lâu hơn.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: giới hạn hàng, bỏ việc quá hạn, báo ngược lên trên</h2>
+<p><b>Backpressure</b> là việc phía chậm làm cho phía nhanh phải biết và chậm lại, hoặc được báo rằng phần dư sẽ không được nhận. Muốn vậy, mọi chỗ chứa phải có trần.</p>
+<h3>a. Hàng đợi có giới hạn: đầy thì làm gì</h3>
+<table>
+<tr><th>Lựa chọn</th><th>Người gửi thấy gì</th><th>Mất gì</th><th>Hợp khi</th></tr>
+<tr><td>Chặn (block)</td><td>Lệnh gửi đứng chờ tới khi có chỗ</td><td>Không mất tin, mất thời gian và tài nguyên của người gửi</td><td>Người gửi chậm lại được: job nhập file, pipeline nội bộ</td></tr>
+<tr><td>Bỏ tin (drop) cũ nhất hoặc mới nhất</td><td>Thường không biết gì</td><td>Mất tin</td><td>Dữ liệu có bản mới thay bản cũ: vị trí xe, metric</td></tr>
+<tr><td>Từ chối (reject)</td><td>Lỗi ngay</td><td>Không nhận việc đó</td><td>Có người đang chờ và thử lại được: OTP, thanh toán, API</td></tr>
+</table>
+<p>Chọn độ dài từ <b>thời gian chờ chấp nhận được</b>: giới hạn = μ × thời gian chờ = 100 × 10 = 1.000 tin. Phép tính này giả định μ ổn định. Nhà mạng chậm gấp đôi thì μ còn 50 và 1.000 tin thành 20 giây.</p>
+<p>Với OTP, chặn là lựa chọn tệ: request đăng nhập nằm chờ, thread và kết nối của API bị giữ, rồi hết pool và kéo các API khác theo (bài 11.4). Nếu vẫn chặn thì phải đặt thời hạn chờ. Bỏ tin cũ nhất giữ được tin mới, nhưng người bị bỏ không hề biết và cứ ngồi đợi.</p>
+<h3>b. Bỏ việc đã quá hạn</h3>
+<p>Gắn hạn vào tin (<code>deadline = lúc tạo + 60 s</code>). Worker lấy tin ra, thấy đã quá hạn thì bỏ, không gọi nhà mạng (cùng ý với deadline lan truyền ở bài 5.8). Việc bỏ gần như không tốn gì nên worker dành sức cho tin còn dùng được.</p>
+<p>Chỉ bỏ quá hạn thôi thì chưa đủ. Hàng không giới hạn kèm FIFO sẽ ổn định quanh chỗ tin đầu hàng <b>vừa sắp hết hạn</b>: mã tới nơi sau gần 60 giây, người dùng đã bấm gửi lại từ lâu. Cần cả hai: giới hạn để thời gian chờ ngắn, hạn để dọn những gì lỡ nằm lâu (ví dụ nhà mạng đứng 2 phút).</p>
+<h3>c. Tách hàng theo độ gấp</h3>
+<p>Nếu OTP đi chung hàng với SMS quảng cáo, một chiến dịch 100.000 tin sẽ chặn đường mọi mã đăng nhập. Tách thành <code>otp</code> và <code>marketing</code>, mỗi hàng có worker riêng, hoặc worker luôn lấy <code>otp</code> trước. Ưu tiên không làm μ lớn hơn, nó chỉ chọn ai chịu chậm. Nếu ưu tiên tuyệt đối thì hàng thấp có thể không bao giờ được chạy, nên giữ cho nó vài worker riêng.</p>
+<h3>d. Thêm consumer</h3>
+<p>Autoscale theo CPU không cứu được: worker chờ mạng nên CPU chỉ 6% dù hàng dài 24.000. Scale theo <b>tuổi tin cũ nhất</b> hoặc số tin chờ. Một cách ước lượng, giả sử mỗi worker làm được μ₁ = 10 tin/giây và muốn xử lý hết hàng trong T giây:</p>
+<pre>số worker = λ ÷ μ₁  +  L ÷ (μ₁ × T)
+giây 30:   300 ÷ 10 +  6000 ÷ (10 × 60) = <b>40 worker</b></pre>
+<p>30 worker (λ ÷ μ₁) chỉ đủ để hàng ngừng dài ra, 10 worker thêm là để trả phần đã dồn trong T giây. Nếu tới giây 60 có 30 worker (300 tin/giây) thì hàng đứng ở 12.000, không tin nào chờ quá 40 giây, và đuổi kịp khoảng 55 giây sau khi đợt tải hết. Với điều kiện không chạm trần:</p>
+<ul>
+<li><b>Phía sau:</b> nhà mạng chỉ cho 150 tin/giây thì worker thứ 16 trở đi không thêm được gì. Database sau consumer cũng vậy, thêm worker chỉ thêm kết nối và tranh khóa (bài 6.7).</li>
+<li><b>Partition:</b> với consumer group thường của Kafka, số consumer có ích không vượt số partition. Tăng partition giữa chừng làm đổi chỗ của key, ảnh hưởng thứ tự (bài 9.3).</li>
+<li><b>Độ trễ khởi động:</b> pod mới cần thời gian để chạy, đợt tải 2 phút có thể hết trước khi nó sẵn sàng (bài 12.5).</li>
+</ul>
+<p>Vì vậy autoscale đi <b>cùng</b> giới hạn hàng đợi, không thay được nó.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Đẩy, kéo và prefetch</h3>
+<p>Hệ <b>kéo</b> (Kafka, SQS): consumer chỉ lấy khi rảnh, nên tự nó không bị ngập. Hàng dồn lại ở broker.</p>
+<p>Hệ <b>đẩy</b> (RabbitMQ <code>basic.consume</code>): broker chủ động gửi xuống, nên cần một trần cho số tin đã gửi mà chưa ack. Đó là <b>prefetch</b>, hay còn gọi là credit: mỗi ack trả lại một suất. Không đặt <code>basic.qos</code> thì không có trần: broker dồn cả hàng vào bộ đệm của consumer, worker thêm sau không còn gì để lấy, và consumer chết thì toàn bộ số đó phải giao lại (bài 9.1).</p>
+<p>Prefetch bắt đầu từ số tin một consumer xử lý đồng thời, cộng thêm ít tin để bù thời gian đi về tới broker. Việc 100 ms và mạng 2 ms thì prefetch 1 đã gần đủ. Việc 1 ms thì prefetch 1 bỏ phí phần lớn thời gian vào đường đi.</p>
+<h3>Lan ngược qua nhiều chặng</h3>
+<p>Một trần chỉ có tác dụng nếu chặng trước nó cũng chịu dừng. Trong bài:</p>
+<ol>
+<li>Nhà mạng chậm → 10 worker đều đang bận → không ack → broker ngừng đẩy (prefetch).</li>
+<li>Hàng <code>otp</code> đầy 1.000 → broker từ chối tin mới, publisher nhận <code>nack</code>.</li>
+<li>API đổi <code>nack</code> thành <code>503</code> kèm <code>Retry-After</code>.</li>
+<li>App trên điện thoại chờ rồi mới thử lại, có giãn cách và ngẫu nhiên (bài 11.2).</li>
+</ol>
+<p><code>503</code> nghĩa là dịch vụ đang quá tải. <code>429</code> nghĩa là <b>người gọi này</b> vượt hạn mức của họ (bài 15.6). Chủ động từ chối bớt ở cửa để cả hệ thống sống là load shedding (bài 11.5).</p>
+<p>TCP cũng làm đúng việc này ở tầng dưới. Bên nhận không đọc socket thì bộ đệm đầy, cửa sổ nhận báo về giảm tới 0. Bên gửi ngừng phát, và khi bộ đệm gửi của nó cũng đầy thì lệnh ghi đứng lại (hoặc báo “chưa ghi được” nếu socket không chặn). Lệnh ghi đứng mà không có timeout là một kiểu treo (bài 11.1).</p>
+<h3>Kafka khác một chút</h3>
+<p>Consumer chậm không làm producer chậm lại: tin nằm trên đĩa của broker, khoảng cách giữa tin mới nhất và offset của group gọi là <b>lag</b>. Nguy hiểm là lag kéo dài quá thời gian giữ (retention), tin bị xóa trước khi được đọc. Muốn hãm producer thì dùng quota theo lượng byte, broker trả lời chậm lại. Muốn từ chối theo lag thì ứng dụng tự làm. So sánh đầy đủ ở bài 9.6.</p>
+<h3>Theo dõi cái gì</h3>
+<table>
+<tr><th>Metric</th><th>Trả lời câu hỏi</th><th>Lưu ý</th></tr>
+<tr><td>Tuổi tin cũ nhất</td><td>Người dùng đang chờ bao lâu</td><td>Cảnh báo ở mức nhỏ hơn hạn của việc, ví dụ 20 s khi hạn 60 s</td></tr>
+<tr><td>Số tin chờ, lượng vào, lượng ra</td><td>Đang dồn hay đang vơi, bao lâu nữa hết</td><td>Một mình số tin chờ không cho biết nhanh hay chậm</td></tr>
+<tr><td>Số bị từ chối, số quá hạn</td><td>Đang hy sinh bao nhiêu</td><td>Khác 0 lâu dài nghĩa là thiếu năng lực thật</td></tr>
+</table>
+<p>Tuổi tin cũ nhất đi sau thực tế: lúc 9:02 nó là 80 giây, trong khi tin vừa vào sẽ chờ 240 giây. Nó còn tiếp tục tăng sau khi đợt tải đã hết, tới đỉnh 240 giây lúc 9:06. Đừng tưởng phần sửa của bạn làm tệ đi.</p>
+<p>Tin bị bỏ vì quá hạn hay bị từ chối không phải tin hỏng. Đừng đẩy chúng vào dead letter queue để chạy lại (bài 9.4), trừ khi việc đó còn giá trị.</p>
+
+<h2><span class="no">⑤</span>Lab: viết hàng đợi có giới hạn</h2>
+<p>Viết <code>createQueue({ limit, concurrency, handler })</code> trả về <code>{ push, stats }</code>. Có sẵn hàm <code>now()</code> (giờ ảo, mili giây). <code>handler(job)</code> trả về promise. Mỗi <code>job</code> là <code>{ id, deadline }</code>.</p>
+<p><b>Quy tắc:</b></p>
+<ol>
+<li>Tối đa <code>concurrency</code> việc chạy cùng lúc. Có chỗ trống thì chạy ngay, hết chỗ thì xếp hàng, ai tới trước chạy trước.</li>
+<li><code>limit</code> chỉ đếm việc <b>đang chờ</b>, không tính việc đang chạy. Hết chỗ chạy và hàng đã đủ <code>limit</code> thì <code>push</code> trả <code>false</code> ngay. Ngược lại trả <code>true</code>.</li>
+<li>Trước khi giao một việc cho <code>handler</code>: nếu <code>now() &gt;= deadline</code> thì bỏ, đếm vào <code>expired</code>, xét tiếp việc sau. Việc quá hạn vẫn chiếm chỗ trong hàng cho tới lúc được xét.</li>
+<li><code>handler</code> lỗi (promise bị reject, hoặc ném lỗi ngay) thì đếm vào <code>failed</code>, và chỗ chạy vẫn phải được trả lại.</li>
+<li><code>stats()</code> trả <code>{ waiting, running, done, failed, rejected, expired, oldestAge }</code>. <code>oldestAge</code> là số mili giây mà việc đứng đầu hàng đã chờ, hàng rỗng thì <code>0</code>.</li>
+</ol>
+<p>Hai bài kiểm cuối bơm 300 việc/giây vào đội làm được 100 việc/giây trong 30 giây ảo, rồi đo số việc giữ trong bộ nhớ và thời gian chờ.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: một hàm bơm</summary>
+<p>Viết <code>pump()</code>: chừng nào còn chỗ chạy và hàng còn việc thì lấy việc đầu ra. Gọi nó sau khi <code>push</code> và sau khi một việc kết thúc. Dùng <code>while</code>, vì có thể phải bỏ nhiều việc quá hạn liền nhau.</p></details>
+<details class="hint"><summary>Gợi ý: trả chỗ cho chắc</summary>
+<p><code>Promise.resolve().then(() =&gt; handler(job))</code> biến cả lỗi ném ngay thành promise bị reject. Giảm <code>running</code> trong <code>.finally(...)</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy RabbitMQ và chờ nó sẵn sàng: <code>docker run -d --name rmq rabbitmq:4.0-management</code>, rồi <code>docker exec rmq rabbitmqctl await_startup</code>. Nếu lệnh thứ hai báo chưa kết nối được thì chạy lại sau vài giây.</li>
+<li>Hàng không giới hạn: <code>docker run -d --name load --network container:rmq pivotalrabbitmq/perf-test:latest -u otp -f persistent -ad false -x 1 -r 300 -y 10 -q 1 -L 100000 -z 90</code>. Đó là 300 tin/giây vào, 10 consumer, mỗi tin mất 100 ms (<code>-L</code> tính bằng micro giây), prefetch 1.</li>
+<li>Đợi 30 giây: <code>docker exec rmq rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers</code>. Chạy lại vài lần, hàng dài thêm khoảng 200 mỗi giây. <code>docker logs load</code> in độ trễ tăng dần.</li>
+<li>Dọn bộ tạo tải: <code>docker rm -f load</code>.</li>
+<li>Hàng có trần: <code>docker run -d --name load --network container:rmq pivotalrabbitmq/perf-test:latest -u otp_limit -f persistent -ad false -x 1 -r 300 -y 10 -q 1 -L 100000 -c 100 -qa x-max-length=1000,x-overflow=reject-publish -z 90</code>. <code>-c 100</code> bật publisher confirm. Xem lại <code>list_queues</code> và <code>docker logs load</code>.</li>
+<li>Dọn hết: <code>docker rm -f load rmq</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">api.go · hàng đợi có giới hạn trong tiến trình, đầy thì trả 503</div>
+<pre><span class="kw">var</span> jobs = <span class="f">make</span>(<span class="kw">chan</span> Job, <span class="s">1000</span>)                        <span class="c">// trần: 100 việc/s × 10 s</span>
+<span class="kw">var</span> expired, failed atomic.Int64                       <span class="c">// xuất ra metric</span>
+
+<span class="kw">func</span> <span class="f">sendOTP</span>(w http.ResponseWriter, r *http.Request) {
+    job := Job{Phone: r.<span class="f">FormValue</span>(<span class="s">"phone"</span>), Deadline: time.<span class="f">Now</span>().<span class="f">Add</span>(<span class="s">60</span> * time.Second)}
+    <span class="kw">select</span> {
+    <span class="kw">case</span> jobs &lt;- job:
+        w.<span class="f">WriteHeader</span>(http.StatusAccepted)
+    default:                                           <span class="c">// đầy: không chờ, báo ngay</span>
+        w.<span class="f">Header</span>().<span class="f">Set</span>(<span class="s">"Retry-After"</span>, <span class="s">"5"</span>)
+        http.<span class="f">Error</span>(w, <span class="s">"đang quá tải, thử lại sau"</span>, http.StatusServiceUnavailable)
+    }
+}
+
+<span class="kw">func</span> <span class="f">worker</span>(sms Sender) {                              <span class="c">// chạy 10 goroutine như thế này</span>
+    <span class="kw">for</span> job := <span class="kw">range</span> jobs {
+        <span class="kw">if</span> !time.<span class="f">Now</span>().<span class="f">Before</span>(job.Deadline) {          <span class="c">// quá hạn: bỏ, không tốn tiền SMS</span>
+            expired.<span class="f">Add</span>(<span class="s">1</span>)
+            <span class="kw">continue</span>
+        }
+        ctx, cancel := context.<span class="f">WithDeadline</span>(context.<span class="f">Background</span>(), job.Deadline)
+        <span class="kw">if</span> <span class="kw">err</span> := sms.<span class="f">Send</span>(ctx, job.Phone); <span class="kw">err</span> != <span class="kw">nil</span> {
+            failed.<span class="f">Add</span>(<span class="s">1</span>)
+        }
+        <span class="f">cancel</span>()
+    }
+}</pre>
+<div class="file">rabbit.sh · trần cho hàng trong RabbitMQ, đặt bằng policy</div>
+<pre>rabbitmqctl set_policy otp-limit <span class="s">'^otp$'</span> \
+  <span class="s">'{"max-length":1000,"overflow":"reject-publish","message-ttl":60000}'</span> --apply-to queues
+<span class="c"># mặc định overflow là drop-head: lặng lẽ bỏ tin cũ nhất</span>
+<span class="c"># reject-publish: publisher chỉ biết mình bị từ chối khi đã bật publisher confirm</span>
+<span class="c"># max-length đếm tin đang chờ, không đếm tin đã giao mà chưa ack</span></pre>
+<p>Policy trên chỉ làm broker từ chối. API còn phải <b>nghe</b> lời từ chối đó, nếu không nó vẫn báo “đã gửi mã”:</p>
+<div class="file">publish.go · publisher confirm: nack thành 503</div>
+<pre><span class="c">// lúc mở channel, một lần:  err := ch.Confirm(false)</span>
+<span class="kw">func</span> <span class="f">publishOTP</span>(w http.ResponseWriter, r *http.Request, ch *amqp.Channel, body []<span class="kw">byte</span>) {
+    ctx, cancel := context.<span class="f">WithTimeout</span>(r.<span class="f">Context</span>(), <span class="s">2</span>*time.Second)
+    <span class="kw">defer</span> <span class="f">cancel</span>()
+    conf, <span class="kw">err</span> := ch.<span class="f">PublishWithDeferredConfirmWithContext</span>(ctx, <span class="s">""</span>, <span class="s">"otp"</span>, <span class="kw">false</span>, <span class="kw">false</span>,
+        amqp.Publishing{DeliveryMode: amqp.Persistent, Body: body})
+    acked := <span class="kw">false</span>
+    <span class="kw">if</span> <span class="kw">err</span> == <span class="kw">nil</span> {
+        acked, <span class="kw">err</span> = conf.<span class="f">WaitContext</span>(ctx)
+    }
+    <span class="kw">switch</span> {
+    <span class="kw">case</span> <span class="kw">err</span> != <span class="kw">nil</span>:                                   <span class="c">// lỗi hoặc hết giờ: KHÔNG biết broker đã nhận hay chưa</span>
+        http.<span class="f">Error</span>(w, <span class="s">"chưa rõ kết quả"</span>, http.StatusGatewayTimeout)
+    <span class="kw">case</span> !acked:                                       <span class="c">// nack: hàng đầy</span>
+        w.<span class="f">Header</span>().<span class="f">Set</span>(<span class="s">"Retry-After"</span>, <span class="s">"5"</span>)
+        http.<span class="f">Error</span>(w, <span class="s">"đang quá tải, thử lại sau"</span>, http.StatusServiceUnavailable)
+    default:
+        w.<span class="f">WriteHeader</span>(http.StatusAccepted)
+    }
+}</pre>
+<div class="callout">Trong <code>api.go</code>, trần 1.000 và 10 worker tính cho <b>một</b> tiến trình. Chạy 4 bản API thì mỗi bản chỉ được một phần tư, nếu không tổng trần và tổng lượng gọi nhà mạng gấp bốn.</div>
+<div class="callout">Hàng trong tiến trình (channel Go) mất sạch khi tiến trình chết. Với OTP có thể chấp nhận được vì người dùng bấm gửi lại. Việc không được phép mất thì dùng broker và ack (bài 9.1, 9.2).</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="463" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Messaging Systems</a><span class="why">Producer nhanh hơn consumer thì có ba đường: bỏ tin, đệm vào hàng đợi, hoặc backpressure.</span></li>
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="35" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · Flow Control</a><span class="why">Cửa sổ nhận của TCP: backpressure có sẵn ở tầng dưới.</span></li>
+<li><a class="book" data-file="Enterprise Integration Patterns (Hohpe, Woolf).pdf" data-page="164" data-vi="Enterprise Integration Patterns (Hohpe, Woolf).vi.mono.pdf">Enterprise Integration Patterns · Message Expiration</a><span class="why">Tin quá hạn thì vô dụng: gắn hạn vào tin.</span></li>
+<li><a class="book" data-file="Enterprise Integration Patterns (Hohpe, Woolf).pdf" data-page="446" data-vi="Enterprise Integration Patterns (Hohpe, Woolf).vi.mono.pdf">Enterprise Integration Patterns · Competing Consumers</a><span class="why">Nhiều consumer cùng lấy từ một hàng để tăng lượng ra.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="105" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · Queueing Theory</a><span class="why">Định luật Little và mô hình hàng đợi, nền cho bài 10.5.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* mọi số tính từ: vào 80/s, đợt tải 300/s trong 120 s, ra tối đa 100/s, hạn 60 s, trần 1.000 tin */
+const FLOW = (p, q, c, fill, fs, a, t, v, good) => ({ p, q, c, fill, fs, a, t, v, good });
+const CH = (bx, ar, v, good, n, term) => ({ bx, ar, v, good, n, term });
+TC.stepper({
+  el: "#demo", vb: [900, 330], aria: "Producer nhanh hơn consumer: hàng dồn, giới hạn, lan ngược, prefetch và thêm consumer",
+  legend: [["hl", "đang chạy"], ["ok", "trong hạn"], ["warn", "đầy / chậm"], ["fail", "quá hạn / từ chối"]],
+  term: true,
+  modes: [
+    { name: "Không giới hạn", sub: "cứ chứa", steps: [
+      { ...FLOW(["API", "80 tin/s", ""], ["hàng otp", "rỗng", ""], ["10 worker", "bận 8/10", "ok"], 0, "", ["80/s", "80/s"], [["chờ: 0", "tin đang xếp", "ok"], ["≈ 0,1 s", "tin mới phải chờ", "ok"], ["0 s", "tuổi tin cũ nhất", "ok"]], "Bình thường: ra được 100/s, vào chỉ 80/s", true),
+        n: "Đội worker gửi được 100 tin mỗi giây, vào chỉ 80. Theo định luật Little, trung bình 80 × 0,1 = 8 worker đang bận. Phần dư 20 tin/giây là tất cả những gì dùng để trả nợ khi hàng dồn.",
+        term: [T("8:59  ready=0  in=80/s  out=80/s", "p")] },
+      { ...FLOW(["API", "300 tin/s", "warn"], ["hàng otp", "6.000 tin", "warn"], ["10 worker", "bận 10/10", "hl"], 0.25, "warn", ["300/s", "100/s"], [["6.000", "tin đang xếp", "warn"], ["60 s", "tin mới phải chờ", "warn"], ["20 s", "tuổi tin cũ nhất", "ok"]], "Giây 30: tin vào từ đây sẽ tới nơi sau khi hết hạn", false),
+        n: "Mỗi giây dồn thêm 200 tin. Sau 30 giây, tin mới đã phải chờ đúng bằng hạn của nó. Tuổi tin cũ nhất mới có 20 giây, nên nếu chỉ nhìn số đó thì chưa thấy gì đáng lo.",
+        term: [T("9:00:30  ready=6000  in=300/s  out=100/s", "warn")] },
+      { ...FLOW(["API", "80 tin/s", ""], ["hàng otp", "24.000 tin", "bad"], ["10 worker", "bận 10/10", "hl"], 1, "bad", ["80/s", "100/s"], [["24.000", "khoảng 48 MB", "warn"], ["240 s", "tin mới phải chờ", "bad"], ["80 s", "tuổi tin cũ nhất", "bad"]], "9:02: đợt tải đã hết, hậu quả thì chưa", false),
+        n: "Đợt tải kết thúc với 24.000 tin trong hàng. Bộ nhớ chỉ tốn vài chục MB nên không cảnh báo nào kêu. Nhưng người đăng nhập lúc này phải chờ 4 phút cho một mã sống 60 giây.",
+        term: [T("9:02  ready=23990  unacked=10  oldest=80s", "err")] },
+      { ...FLOW(["API", "80 tin/s", ""], ["hàng otp", "19.200 tin", "bad"], ["10 worker", "gửi mã hết hạn", "bad"], 0.8, "bad", ["80/s", "100/s"], [["19.200", "vơi 20 tin/s", "warn"], ["192 s", "tin mới phải chờ", "bad"], ["240 s", "tuổi tin cũ nhất", "bad"]], "9:06: worker bận 100% để gửi những mã đã chết", false),
+        n: "Hàng đang vơi nhưng tuổi tin cũ nhất giờ mới lên đỉnh 240 giây. Worker không biết tin đã quá hạn nên vẫn gửi từng tin một, tốn tiền SMS và chiếm chỗ của tin còn kịp.",
+        term: [T("9:06  ready=19200  oldest=240s  sent=100/s", "err")] },
+      { ...FLOW(["API", "80 tin/s", ""], ["hàng otp", "rỗng", "ok"], ["10 worker", "bận 8/10", "ok"], 0, "", ["80/s", "80/s"], [["0", "đuổi kịp sau 20 phút", "ok"], ["≈ 0,1 s", "tin mới phải chờ", "ok"], ["99.000", "mã gửi đã hết hạn", "bad"]], "9:22: 2 phút quá tải, 20 phút trả nợ", false),
+        n: "24.000 tin chia cho phần dư 20 tin/giây là 1.200 giây. Mọi tin vào từ giây 30 tới giây 1.020 đều chờ quá 60 giây: 90 giây × 300 cộng 900 giây × 80 là 99.000 mã vô dụng.",
+        term: [T("9:22  ready=0", "ok")] },
+    ] },
+    { name: "Đầy thì sao", sub: "trần 1.000", steps: [
+      { ...FLOW(["API", "chờ chỗ trống", "warn"], ["hàng otp", "đầy 1.000", "warn"], ["10 worker", "bận 10/10", "hl"], 1, "warn", ["chặn", "100/s"], [["có biết", "vì bị đứng chờ", "warn"], ["≈ 23.000", "request treo lúc 9:02", "bad"], ["thread", "bị giữ, cạn dần", "bad"]], "Chặn: hàng đợi chuyển sang nằm trong API", false),
+        n: "Đầy sau 5 giây, rồi lệnh gửi đứng chờ. API nhận 300 request/giây mà chỉ đẩy được 100, nên 200 request mỗi giây nằm lại trong API, mỗi cái giữ một kết nối. Chặn chỉ hợp khi người gửi chậm lại được mà không giữ gì quý.",
+        term: [T("publish: blocked", "warn")] },
+      { ...FLOW(["API", "báo đã gửi", "warn"], ["hàng otp", "đầy 1.000", "warn"], ["10 worker", "bận 10/10", "hl"], 1, "warn", ["300/s", "100/s"], [["không biết", "người bị bỏ", "bad"], ["≈ 3,3 s", "tin sống sót chờ", "ok"], ["200/s", "bị bỏ âm thầm", "bad"]], "Bỏ tin cũ nhất: nhanh, nhưng 2/3 người đợi vô ích", false),
+        n: "Mỗi tin mới đẩy một tin cũ nhất ra. Hàng quay vòng nhanh nên tin sống sót chỉ chờ vài giây, nhưng 200 người mỗi giây nhận lời hứa không bao giờ được thực hiện. Hợp với vị trí xe hay metric, không hợp với OTP.",
+        term: [T("overflow=drop-head  (mặc định của RabbitMQ)", "p")] },
+      { ...FLOW(["API", "trả 503", "bad"], ["hàng otp", "đầy 1.000", "ok"], ["10 worker", "bận 10/10", "ok"], 1, "ok", ["nack", "100/s"], [["biết ngay", "kèm Retry-After", "ok"], ["≤ 10 s", "tin được nhận chờ", "ok"], ["200/s", "bị từ chối rõ ràng", "warn"]], "Từ chối: tin nào đã nhận thì còn dùng được", true),
+        n: "Broker trả nack, API đổi thành 503. Thời gian chờ tối đa là 1.000 ÷ 100 = 10 giây, không phụ thuộc đợt tải kéo dài bao lâu. Năng lực không tăng, chỉ là phần dư được báo ngay tại cửa.",
+        term: [T("x-overflow=reject-publish → basic.nack → HTTP 503", "ok")] },
+    ] },
+    { name: "Lan ngược", sub: "tới người gọi", steps: [
+      CH([["app", "gửi 300/s", ""], ["API", "nhận hết", ""], ["hàng", "trống", ""], ["worker", "10 × 10/s", "warn"], ["nhà mạng", "100 ms/tin", ""]], [0, 0, 0, 0], "Chỗ chậm nhất nằm ở cuối chuỗi", false,
+        "Nút thắt là đội worker: 10 chỗ, mỗi tin chờ nhà mạng 100 ms, ở xa người dùng. Nếu không chặng nào chịu dừng thì tin cứ chảy tới và dồn ở chỗ nào có chỗ chứa không trần.", [T("10 worker × 10 tin/s = 100 tin/s", "warn")]),
+      CH([["app", "gửi 300/s", ""], ["API", "nhận hết", ""], ["hàng", "đang đầy", "warn"], ["worker", "hết chỗ", "warn"], ["nhà mạng", "100 ms/tin", ""]], [0, 0, 1, 0], "Prefetch: worker chưa ack thì broker không đẩy thêm", false,
+        "Worker bận hết nên không ack. Broker không đẩy thêm vì hết suất. Áp lực đã lùi một chặng: tin nằm ở hàng đợi chứ không nằm trong bộ nhớ worker.", [T("unacked=10 = prefetch × consumer", "p")]),
+      CH([["app", "gửi 300/s", ""], ["API", "nhận nack", "warn"], ["hàng", "đầy 1.000", "bad"], ["worker", "hết chỗ", "warn"], ["nhà mạng", "100 ms/tin", ""]], [0, 1, 1, 0], "Hàng chạm trần: áp lực lùi tới API", false,
+        "Hàng có trần nên khi đầy nó trả lại cho publisher. Nếu hàng không trần, chuỗi đứt ở đây: API không bao giờ biết có gì sai.", [T("basic.nack (hàng đầy)", "err")]),
+      CH([["app", "chờ 5 s", "ok"], ["API", "trả 503", "ok"], ["hàng", "đầy 1.000", "warn"], ["worker", "chạy đều", "ok"], ["nhà mạng", "100 ms/tin", ""]], [1, 1, 1, 0], "Người gọi biết và tự giãn ra", true,
+        "API trả 503 kèm Retry-After. App chờ, thêm ngẫu nhiên rồi mới thử lại. Đến đây backpressure mới trọn vẹn: phía tạo ra tải cũng chậm lại. Nếu app thử lại ngay lập tức thì tải còn tăng thêm.", [T("HTTP/1.1 503 · Retry-After: 5", "ok")]),
+    ] },
+    { name: "Đẩy và prefetch", sub: "credit", steps: [
+      { k: "pf", q: ["broker", "còn 0 tin", ""], w: [["consumer A", "ôm 24.000", "bad"], ["consumer B", "không có gì", "warn"]], l: ["đẩy hết", ""], v: "Không basic.qos: cả hàng nằm trong RAM của A", good: false,
+        n: "RabbitMQ đẩy tin ngay khi có consumer. Không đặt prefetch thì không có trần, A nhận cả 24.000 tin vào bộ đệm. B vào sau không còn gì để lấy, và nếu A chết thì tất cả phải giao lại.",
+        term: [T("messages_ready=0  messages_unacknowledged=24000", "err")] },
+      { k: "pf", q: ["broker", "còn 23.998", "warn"], w: [["consumer A", "giữ 1 tin", "ok"], ["consumer B", "giữ 1 tin", "ok"]], l: ["1", "1"], v: "prefetch = 1: mỗi ack mở một suất mới", good: true,
+        n: "Mỗi consumer chỉ được giữ một tin chưa ack. Phần còn lại ở broker, nên consumer mới vào là có việc ngay. Số suất chính là credit: bên nhận quyết định bên gửi được đi nhanh tới đâu.",
+        term: [T("basic.qos(prefetch_count=1)", "ok")] },
+      { k: "pf", q: ["broker", "chờ được hỏi", ""], w: [["consumer A", "xong thì hỏi", "ok"], ["consumer B", "đang bận", "hl"]], l: ["poll", ""], v: "Kéo: consumer rảnh mới lấy", good: true,
+        n: "Kafka và SQS để consumer tự kéo. Không cần credit, vì không hỏi thì không có gì tới. Đổi lại, broker không thúc được ai, và phải tự theo dõi lag để biết consumer đang tụt lại.",
+        term: [T("consumer.poll() · lag = offset cuối − offset đã xử lý", "p")] },
+    ] },
+    { name: "Thêm consumer", sub: "và trần", steps: [
+      { ...FLOW(["API", "300 tin/s", "warn"], ["hàng otp", "6.000 tin", "warn"], ["10 worker", "CPU 6%", "warn"], 0.25, "warn", ["300/s", "100/s"], [["6%", "autoscale CPU: im", "bad"], ["60 s", "tin mới phải chờ", "warn"], ["20 s", "tuổi tin cũ nhất", "ok"]], "CPU thấp vì worker chờ mạng, không phải vì rảnh", false),
+        n: "Worker dành gần hết thời gian chờ nhà mạng trả lời, nên CPU rất thấp. Autoscale theo CPU sẽ không thêm pod nào, thậm chí muốn bớt đi. Phải scale theo số tin chờ hoặc tuổi tin cũ nhất.",
+        term: [T("HPA cpu: 6% < đích 70% → không thêm pod", "err")] },
+      { ...FLOW(["API", "300 tin/s", "warn"], ["hàng otp", "12.000 tin", "warn"], ["30 worker", "300 tin/s", "ok"], 0.5, "warn", ["300/s", "300/s"], [["đứng yên", "hàng hết dài ra", "ok"], ["40 s", "chờ lâu nhất", "ok"], ["≈ 175 s", "thì hết hàng", "ok"]], "Giây 60 có 30 worker: không mã nào quá hạn", true),
+        n: "Nếu kịp có 30 worker ở giây 60 và nhà mạng chịu được, ra bằng vào nên hàng đứng ở 12.000. Hết đợt tải, hàng vơi 220 tin/giây và cạn quanh giây 175.",
+        term: [T("scale theo lag: 10 → 30 consumer", "ok")] },
+      { ...FLOW(["API", "300 tin/s", "warn"], ["hàng otp", "vẫn dài ra", "bad"], ["30 worker", "nhà mạng 150/s", "bad"], 0.88, "bad", ["300/s", "150/s"], [["21.000", "lúc giây 120", "bad"], ["15 worker", "thừa, chỉ ngồi chờ", "warn"], ["≈ 420 s", "thì hết hàng", "bad"]], "Trần nằm sau consumer: thêm pod không thêm gì", false),
+        n: "Nhà mạng chỉ cho 150 tin/giây. Từ giây 60 hàng vẫn dài thêm 150 tin mỗi giây. Database phía sau, hay số partition của Kafka, cũng là loại trần này. Lúc đó chỉ còn giới hạn hàng và bỏ việc.",
+        term: [T("provider: 429 Too Many Requests", "err")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    const verdict = () => g.text(450, 318, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+    const box = (x, y, w, h, b, key) => g.box(x, y, w, h, { title: b[0], sub: b[1], state: b[2], center: true, key: key + b[0] + b[1] });
+    if (S.bx) {
+      S.bx.forEach((b, i) => box(4 + i * 186, 90, 148, 64, b, "c" + i));
+      for (let i = 0; i < 4; i++) g.arrow([154 + i * 186, 122], [188 + i * 186, 122], "", { key: "a" + i });
+      g.text(450, 48, "tải đi từ trái sang phải", { anchor: "middle", size: 15, color: "mu" });
+      for (let i = 0; i < 4; i++) if (S.ar[i]) g.arrow([262 + i * 186, 196], [96 + i * 186, 196], "", { bad: true, key: "b" + i });
+      if (S.ar.some(x => x)) g.text(450, 236, "mũi tên dưới: tín hiệu “chậm lại” đi ngược", { anchor: "middle", size: 15, color: "bad" });
+    } else if (S.k === "pf") {
+      box(20, 110, 240, 70, S.q, "q");
+      S.w.forEach((w, i) => {
+        const y = 40 + i * 150;
+        box(630, y, 250, 70, w, "w" + i);
+        if (S.l[i]) g.arrow([262, 145], [628, y + 35], S.l[i], { key: "p" + i + S.l[i] });
+        else g.line([262, 145], [628, y + 35], { dash: "5 5" });
+      });
+    } else {
+      box(6, 20, 176, 64, S.p, "p");
+      box(270, 20, 360, 64, S.q, "q");
+      box(718, 20, 176, 64, S.c, "c");
+      g.arrow([186, 52], [266, 52], S.a[0], { key: "i" + S.a[0] });
+      g.arrow([634, 52], [714, 52], S.a[1], { key: "o" + S.a[1] });
+      g.box(270, 104, 360, 30, { r: 6, state: "ghost", key: "g" });
+      if (S.fill) g.box(270, 104, 360 * S.fill, 30, { r: 6, state: S.fs, fill: "panel2", key: "f" + S.fill });
+      g.text(450, 160, m === 1 ? "so với trần 1.000" : "so với đỉnh 24.000", { anchor: "middle", size: 14, color: "mu" });
+      S.t.forEach((t, i) => box(6 + i * 301, 200, 286, 66, t, "t" + i));
+    }
+    verdict();
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// “Có hàng đợi thì tải đột biến không sao.” Bản này nhận hết, chạy hết cùng lúc.
+function createQueue({ limit, concurrency, handler }) {
+  let running = 0, done = 0, failed = 0;
+  function push(job) {
+    running++;
+    handler(job).then(() => { done++; running--; });
+    return true;
+  }
+  const stats = () => ({ waiting: 0, running, done, failed, rejected: 0, expired: 0, oldestAge: 0 });
+  return { push, stats };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function createQueue({ limit, concurrency, handler }) {
+  const waiting = [];                                   // { job, at }
+  let running = 0, done = 0, failed = 0, rejected = 0, expired = 0;
+
+  function push(job) {
+    if (running >= concurrency && waiting.length >= limit) {
+      rejected++;
+      return false;                                     // đầy: báo ngay cho người gọi
+    }
+    waiting.push({ job, at: now() });
+    pump();
+    return true;
+  }
+
+  function pump() {
+    while (running < concurrency && waiting.length) {
+      const { job } = waiting.shift();                  // tới trước, chạy trước
+      if (now() >= job.deadline) { expired++; continue; }
+      running++;
+      Promise.resolve()
+        .then(() => handler(job))
+        .then(() => done++, () => failed++)
+        .finally(() => { running--; pump(); });         // lỗi hay không cũng trả chỗ
+    }
+  }
+
+  const stats = () => ({
+    waiting: waiting.length, running, done, failed, rejected, expired,
+    oldestAge: waiting.length ? now() - waiting[0].at : 0,
+  });
+  return { push, stats };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-9-5", file: "queue.js", ntests: 12, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) {
+      const { createQueue } = load(code, ["createQueue"], { now });
+      return {
+        make({ limit = 100, concurrency = 1, time = () => 100 } = {}) {
+          const log = [], live = { n: 0, peak: 0 };
+          const handler = job => {
+            log.push({ id: job.id, at: now(), deadline: job.deadline });
+            live.n++; live.peak = Math.max(live.peak, live.n);
+            const t = time(job);
+            if (t === "throw") { live.n--; throw new Error("hỏng ngay"); }
+            return sleep(Math.abs(t)).then(() => { live.n--; if (t < 0) throw new Error("hỏng"); });
+          };
+          const q = createQueue({ limit, concurrency, handler });
+          ok(q && typeof q.push === "function" && typeof q.stats === "function", "createQueue() phải trả về { push, stats }");
+          const push = (id, deadline = Infinity) => { const r = q.push({ id, deadline }); ok(typeof r === "boolean", "push() phải trả về ngay true hoặc false, nhận " + String(r)); return r; };
+          const stats = () => { last = q.stats(); return last; };
+          return { push, stats, log, live, ids: () => log.map(x => x.id).join(" "), at: id => { const x = log.find(e => e.id === id); return x ? x.at : null; } };
+        },
+      };
+    }
+    const is = (got, want, what) => ok(got === want, what + ": nhận " + got + ", phải là " + want);
+    async function surge(e, ttl) {
+      const s = e.make({ limit: 1000, concurrency: 10 });
+      const born = new Map(); let accepted = 0, rejected = 0, peakHeld = 0, id = 0;
+      await sleep(5);
+      for (let tick = 0; tick < 3000; tick++) {
+        for (let k = 0; k < 3; k++) {
+          born.set(++id, now());
+          if (s.push(id, now() + ttl)) accepted++; else rejected++;
+        }
+        const st = s.stats();
+        peakHeld = Math.max(peakHeld, accepted - s.log.length - st.expired);
+        await sleep(10);
+      }
+      await sleep(30000);
+      const maxWait = s.log.reduce((m, x) => Math.max(m, x.at - born.get(x.id)), 0);
+      return { s, accepted, rejected, peakHeld, maxWait, st: s.stats() };
+    }
+    const TESTS = [
+      { name: "Chạy ngay, có trần đồng thời", desc: "concurrency = 3, đẩy 5 việc: 3 chạy ngay, 2 chờ. Không bao giờ quá 3 việc chạy cùng lúc.",
+        async run(e) { const s = e.make({ concurrency: 3 }); for (let i = 1; i <= 5; i++) is(s.push(i), true, "push " + i); await sleep(1); is(s.log.length, 3, "số việc đã bắt đầu"); is(s.stats().running, 3, "running"); is(s.stats().waiting, 2, "waiting"); await sleep(1000); is(s.live.peak, 3, "số việc chạy cùng lúc cao nhất"); is(s.stats().done, 5, "done"); is(s.stats().running, 0, "running sau khi xong"); } },
+      { name: "Tới trước chạy trước", desc: "Một chỗ chạy: năm việc phải được xử lý đúng thứ tự đẩy vào.",
+        async run(e) { const s = e.make({ concurrency: 1 }); for (const i of ["a", "b", "c", "d", "e"]) s.push(i); await sleep(1000); is(s.ids(), "a b c d e", "thứ tự xử lý"); } },
+      { name: "Chỗ trống là dùng ngay", desc: "Hai chỗ chạy, việc đầu lâu 300 ms, việc hai 100 ms: việc thứ ba bắt đầu lúc 100 ms chứ không đợi cả lô.",
+        async run(e) { const s = e.make({ concurrency: 2, time: j => j.id === "a" ? 300 : 100 }); ["a", "b", "c", "d"].forEach(i => s.push(i)); await sleep(1000); is(s.at("c"), 100, "giờ bắt đầu c"); is(s.at("d"), 200, "giờ bắt đầu d"); } },
+      { name: "Đầy thì từ chối", desc: "concurrency = 2, limit = 3: nhận 5 việc (2 chạy, 3 chờ), việc thứ 6 và 7 bị trả false và không bao giờ chạy. Có chỗ thì lại nhận.",
+        async run(e) { const s = e.make({ concurrency: 2, limit: 3 }); const r = []; for (let i = 1; i <= 7; i++) r.push(s.push(i)); is(r.join(","), "true,true,true,true,true,false,false", "kết quả push"); is(s.stats().rejected, 2, "rejected"); await sleep(101); is(s.push(8), true, "push sau khi có chỗ"); is(s.push(9), true, "push thứ hai"); is(s.push(10), false, "push khi đầy lại"); await sleep(2000); is(s.ids(), "1 2 3 4 5 8 9", "việc đã chạy"); is(s.stats().rejected, 3, "rejected"); } },
+      { name: "Không cho chờ", desc: "limit = 0: chỉ nhận khi có chỗ chạy trống.",
+        async run(e) { const s = e.make({ concurrency: 2, limit: 0 }); is(s.push("a"), true, "a"); is(s.push("b"), true, "b"); is(s.push("c"), false, "c"); await sleep(101); is(s.push("d"), true, "d"); await sleep(500); is(s.ids(), "a b d", "việc đã chạy"); } },
+      { name: "Bỏ việc quá hạn lúc lấy ra", desc: "b còn hạn khi đẩy vào nhưng hết hạn trong lúc chờ: không được gọi handler. c chạy ngay sau a.",
+        async run(e) { const s = e.make(); s.push("a"); is(s.push("b", 50), true, "push b"); s.push("c", 500); await sleep(1000); is(s.ids(), "a c", "việc đã chạy"); is(s.at("c"), 100, "giờ bắt đầu c"); is(s.stats().expired, 1, "expired"); is(s.stats().done, 2, "done"); is(s.stats().failed, 0, "failed"); const t = e.make({ limit: 1 }); t.push("a"); t.push("b", now() + 50); await sleep(60); is(t.push("c"), false, "hàng 1 chỗ đang giữ việc đã hết hạn nhưng chưa được xét, push"); } },
+      { name: "Đúng biên của hạn", desc: "deadline = 100 và lấy ra lúc 100 là quá hạn, 101 thì vẫn chạy. Việc đã quá hạn từ lúc đẩy vào cũng không được chạy.",
+        async run(e) { const s = e.make(); s.push("a"); s.push("b", 100); s.push("c", 101); await sleep(1000); is(s.ids(), "a c", "việc đã chạy"); is(s.push("cu", now() - 1), true, "push việc đã quá hạn khi còn chỗ"); is(s.push("dung", now()), true, "push việc hết hạn đúng lúc này khi còn chỗ"); s.push("moi"); await sleep(500); is(s.ids(), "a c moi", "việc đã chạy"); is(s.stats().expired, 3, "expired"); is(s.stats().running, 0, "running"); } },
+      { name: "Nhiều việc quá hạn liền nhau", desc: "Năm việc hết hạn đứng trước một việc tốt: bỏ cả năm trong một lượt, việc tốt chạy ngay.",
+        async run(e) { const s = e.make(); s.push("a"); for (let i = 1; i <= 5; i++) s.push("x" + i, 10); s.push("z"); await sleep(101); is(s.at("z"), 100, "giờ bắt đầu z"); is(s.stats().expired, 5, "expired"); is(s.stats().running, 1, "running"); is(s.stats().waiting, 0, "waiting"); } },
+      { name: "Lỗi vẫn trả chỗ", desc: "Một việc reject, một việc ném lỗi ngay: các việc sau vẫn chạy, lỗi được đếm riêng.",
+        async run(e) { const s = e.make({ time: j => j.id === "reject" ? -100 : j.id === "throw" ? "throw" : 100 }); ["reject", "throw", "a", "b"].forEach(i => s.push(i)); await sleep(1000); is(s.ids(), "reject throw a b", "việc đã chạy"); is(s.stats().failed, 2, "failed"); is(s.stats().done, 2, "done"); is(s.stats().running, 0, "running"); } },
+      { name: "Tuổi của việc đầu hàng", desc: "oldestAge là thời gian đã chờ của việc đứng đầu, không phải việc mới nhất; hàng rỗng là 0.",
+        async run(e) { const s = e.make(); is(s.stats().oldestAge, 0, "lúc đầu"); s.push("a"); s.push("b"); await sleep(40); s.push("c"); await sleep(20); is(s.stats().oldestAge, 60, "lúc 60 ms"); await sleep(50); is(s.stats().oldestAge, 70, "lúc 110 ms"); await sleep(1000); is(s.stats().oldestAge, 0, "khi hàng rỗng"); } },
+      { name: "Tải đột biến: bộ nhớ và độ trễ", desc: "300 việc/s vào, làm được 100 việc/s, 30 giây: không giữ quá 1.000 việc chờ, không ai chờ quá khoảng 10 giây, phần dư bị từ chối.",
+        async run(e) { const r = await surge(e, Infinity); ok(r.peakHeld <= 1000, "bộ nhớ đỉnh: đang giữ " + r.peakHeld + " việc chờ, trần là 1000"); ok(r.peakHeld >= 990, "hàng chỉ giữ tối đa " + r.peakHeld + " việc, phải dùng được hết 1000 chỗ"); is(r.s.live.peak, 10, "số việc chạy cùng lúc cao nhất"); ok(r.maxWait <= 10100, "chờ lâu nhất " + r.maxWait + " ms, phải không quá khoảng 10.000"); ok(r.rejected > 4900 && r.rejected < 5100, "từ chối " + r.rejected + " việc, phải khoảng 5.000"); is(r.st.done, r.accepted, "việc đã nhận đều phải xong"); is(r.st.rejected, r.rejected, "stats().rejected"); } },
+      { name: "Đột biến, hạn ngắn hơn hàng", desc: "Cùng tải nhưng hạn 5 giây: việc nào tới handler cũng còn hạn, việc quá hạn được đếm, không việc nào biến mất.",
+        async run(e) { const r = await surge(e, 5000); ok(r.s.log.every(x => x.at < x.deadline), "có việc quá hạn vẫn được đưa vào handler"); ok(r.maxWait < 5000, "chờ lâu nhất " + r.maxWait + " ms, phải dưới 5000"); ok(r.st.expired > 0, "expired phải lớn hơn 0"); is(r.st.done + r.st.expired, r.accepted, "done + expired so với số đã nhận"); ok(r.peakHeld <= 1000, "đang giữ " + r.peakHeld + " việc chờ, trần là 1000"); ok(r.st.done >= 3000, "chỉ xong " + r.st.done + " việc, đội worker phải luôn bận"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last) : ""; }
+  },
+});
+</script>
+</body>
+</html>
