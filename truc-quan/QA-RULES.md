@@ -25,6 +25,7 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
   code ban đầu và mỗi bản sai (do mình cố ý cài lỗi) phải trượt ít nhất một bài kiểm. Bản sai lại qua hết → bộ kiểm còn lỗ, thêm bài kiểm.
 - Kiểm trọn một bài (2 chế độ × 2 khổ + lab): nạp `thuc-chien/qa/qa-bai.js`, chạy `await qaBai({ bad: [["đoạn đúng", "đoạn sai"], …] })`.
 - Trang không được rộng hơn khung (cuộn ngang). Lỗi gốc: đoạn `code` dài trong bảng ở bài 1.1 và 3.1 đẩy cả trang rộng ra. `qaBuoc` nay báo lỗi này.
+- Hàng nút chế độ (`.modes`) phải tự xuống dòng, không được cuộn ngang. Lỗi gốc: bài 6.2 có 5 chế độ, khung hẹp hiện thanh cuộn trắng và giấu mất nút cuối.
 - Kiểm hàng loạt mọi bài ở một cỡ khung: nạp `thuc-chien/qa/qa-tat-ca.js`, chạy `await qaTatCa(1024, 768)`.
 - Kiểm **cả hai chế độ**: đặt `localStorage['thuc-chien-theme']` = `'giay'` (Sổ tay) rồi `'toi'` (Phòng tối), chạy `qaTatCa` mỗi chế độ.
   Font Be Vietnam Pro của Sổ tay có khung chữ cao và rộng hơn Inter: dòng phụ viết HOA có dấu chồng (Ộ, Ớ) dễ đè dòng tiêu đề,
