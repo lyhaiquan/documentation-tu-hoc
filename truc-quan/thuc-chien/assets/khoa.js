@@ -569,15 +569,15 @@ window.KHOA = [
     "id": "10.1",
     "title": "Microservice chậm hơn monolith bao nhiêu: đọc một benchmark có kiểm soát",
     "star": true,
-    "slug": null,
-    "lab": false
+    "slug": "10-1-microservice-monolith.html",
+    "lab": true
    },
    {
     "id": "10.2",
     "title": "p50, p95, p99: vì sao trung bình nói dối",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-2-percentile.html",
+    "lab": true
    },
    {
     "id": "10.3",
@@ -590,8 +590,8 @@ window.KHOA = [
     "id": "10.4",
     "title": "Coordinated omission: công cụ tạo tải cũng có thể nói dối",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-4-coordinated-omission.html",
+    "lab": true
    },
    {
     "id": "10.5",
