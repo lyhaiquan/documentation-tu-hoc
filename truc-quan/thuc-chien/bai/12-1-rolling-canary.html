@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12.1 Rolling, blue-green, canary · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="12.1">
+<main>
+<div class="crumb">Phần 12 · Triển khai và vận hành · Bài 1</div>
+<h1>Rolling update, blue-green, canary: V1 và V2 chạy song song</h1>
+<p class="lede">Deploy không tắt dịch vụ, không pod nào chết. Vậy mà có <b>90 giây</b> lỗi 500 rồi tự hết. Một phút sau khi hết lỗi, đội bấm rollback cho chắc, và <b>một nửa</b> số request lỗi. Cả hai lần đều do một chuyện: hai bản code cùng dùng một chỗ dữ liệu, và chỉ một chiều tương thích được kiểm.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>API xem sản phẩm chạy <b>6 pod</b> V1, nhận <b>600 request/giây</b>, cache giá trong Redis. Bản V2 đổi giá từ một con số thành object để hỗ trợ nhiều loại tiền:</p>
+<pre><span class="c">// V1 ghi:  {"price":1000}                                    V1 đọc:  price.toFixed(0)</span>
+<span class="c">// V2 ghi:  {"price":{"amount":1000,"currency":"VND"}}        V2 đọc:  (price.amount ?? price).toFixed(0)</span>
+<span class="c">// cả hai dùng chung khóa cache "p:&lt;id&gt;"</span></pre>
+<p>Người viết V2 đã nghĩ tới dữ liệu cũ: V2 đọc được cả hai dạng. Deploy bằng rolling update mặc định của Kubernetes, mỗi lần thay vài pod. Đây là kết quả chạy <code>rollout.js</code> (mục ⑥), một mô phỏng nhỏ: hai bản code đọc ghi chạy thật trên một <code>Map</code> đứng thay Redis, còn pod và thời gian là giả. Bên dưới đã bỏ bớt một số dòng và cột <code>query_db</code> (chạy file sẽ thấy đủ):</p>
+<pre>che_do=sai
+giay     lenh      v1  v2  request  loi_o_v1  loi_o_v2
+  0-30   deploy     5   0    18000         0         0
+ 30-60              5   3    18000       439         0     ← pod V2 đầu tiên nhận traffic
+ 90-120             2   6    18000      1608         0     <b>← đỉnh khi deploy: 9%</b>
+120-150             0   6    18000         0         0     ← hết pod V1, lỗi tự biến mất
+180-210  undo       0   5    18000         0         0     ← rollback “cho chắc”
+240-270             3   2    18000      8855         0
+270-300             6   2    18000      8923         0     <b>← 50% request lỗi</b>
+360-390             6   0    18000      1668         0
+450-480             6   0    18000         0         0     ← entry cuối do V2 ghi đã hết hạn</pre>
+<ul>
+<li><code>v1</code>, <code>v2</code>: số pod mỗi bản đang nhận traffic ở cuối khoảng 30 giây. <code>lenh</code>: lệnh vừa chạy.</li>
+<li><code>loi_o_v1</code>: request lỗi 500 <b>do pod V1 trả</b>. V1 đọc phải entry do V2 ghi, gọi <code>toFixed</code> trên một object và ném lỗi.</li>
+<li><code>loi_o_v2</code> luôn bằng 0. Nhìn lỗi theo phiên bản thì V2 “tốt hơn” V1, trong khi V2 là thủ phạm.</li>
+<li>Sau rollback lỗi cao hơn lúc deploy nhiều: lúc này mọi pod là V1, còn Redis đầy entry V2.</li>
+</ul>
+<p>Rolling update đã làm đúng việc của nó: lúc nào cũng có đủ pod sẵn sàng. Thứ hỏng là giả định “bản mới thay bản cũ”. Trong vài phút deploy, và cả lúc rollback, <b>V1 và V2 là hai thành viên của cùng một hệ thống</b>.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: rolling update</h2>
+<p>Thay pod theo từng đợt. Hai thông số quyết định tốc độ và sức chứa:</p>
+<div class="file">deployment.yaml</div>
+<pre><span class="kw">spec</span>:
+  <span class="kw">replicas</span>: <span class="s">6</span>
+  <span class="kw">minReadySeconds</span>: <span class="s">30</span>            <span class="c"># pod Ready liên tục 30s mới được tính là xong (mặc định 0)</span>
+  <span class="kw">progressDeadlineSeconds</span>: <span class="s">600</span>   <span class="c"># quá 10 phút không tiến thì báo thất bại (mặc định 600)</span>
+  <span class="kw">strategy</span>:
+    <span class="kw">type</span>: RollingUpdate
+    <span class="kw">rollingUpdate</span>:
+      <span class="kw">maxSurge</span>: <span class="s">25</span>%              <span class="c"># được tạo dư tối đa: ceil(6 × 25%) = 2  → tối đa 8 pod</span>
+      <span class="kw">maxUnavailable</span>: <span class="s">25</span>%        <span class="c"># được thiếu tối đa:   floor(6 × 25%) = 1 → ít nhất 5 pod sẵn sàng</span></pre>
+<p><b>Làm tròn ngược chiều nhau:</b> surge làm tròn lên, unavailable làm tròn xuống. Cả hai đều nghiêng về phía giữ sức chứa. Với 6 pod, mỗi pod khởi động 30 giây, deploy diễn ra như sau:</p>
+<table>
+<tr><th>Giây</th><th>V1</th><th>V2</th><th>Việc vừa làm</th></tr>
+<tr><td>0</td><td>5</td><td>3 đang khởi động</td><td>Xóa 1 V1 (còn 5, đúng mức tối thiểu), tạo 3 V2 cho đủ 8</td></tr>
+<tr><td>30</td><td>5</td><td>3 Ready</td><td>V2 <b>nhận traffic ngay</b>, nhưng chưa được tính là xong</td></tr>
+<tr><td>60</td><td>2</td><td>3 xong, 3 đang khởi động</td><td>Xóa 3 V1, tạo nốt 3 V2</td></tr>
+<tr><td>120</td><td>0</td><td>6 xong</td><td>Xóa 2 V1 cuối</td></tr>
+</table>
+<ul>
+<li><b>Sức chứa:</b> đáy là 5 pod. Nếu mỗi pod chịu được 125 request/giây thì 5 pod chịu 625 cho tải 600, tức chạy ở 96%: không lỗi nhưng độ trễ sẽ xấu (bài 10.5). Muốn không hụt thì đặt <code>maxUnavailable: 0</code>, khi đó đáy là 6 pod nhưng cần 3 đợt: khoảng 180 giây thay vì 120.</li>
+<li><b>Tổng thời gian</b> xấp xỉ số đợt × (thời gian khởi động + <code>minReadySeconds</code>), ở đây 2 × 60 giây.</li>
+<li><b>Readiness</b> là cái phanh duy nhất (bài 11.7). Không có readiness probe thì container vừa chạy đã được coi là Ready, và rollout thay sạch pod trước khi biết bản mới có phục vụ được không.</li>
+<li>Pod đang tắt không được tính vào giới hạn, nên số pod thật (và số kết nối database) có lúc vượt 8. Tắt từng pod cho êm là chuyện của bài 11.6.</li>
+</ul>
+<h3>Rollout kẹt: báo thất bại, không tự quay lại</h3>
+<p>V2 cấu hình sai, không bao giờ Ready. Rollout dừng ở <b>5 V1 + 3 V2 hỏng</b> và đứng yên. Sau <code>progressDeadlineSeconds</code>, Deployment có điều kiện <code>Progressing=False</code>, lý do <code>ProgressDeadlineExceeded</code>, và lệnh dưới trả mã lỗi:</p>
+<pre>kubectl rollout status deployment/api      <span class="c"># error: deployment "api" exceeded its progress deadline</span>
+kubectl rollout undo deployment/api        <span class="c"># việc này phải do người hoặc pipeline của bạn gọi</span></pre>
+<div class="callout">Kubernetes <b>không tự rollback</b>. Pipeline phải chờ <code>rollout status</code>, và khi nó lỗi thì tự gọi <code>undo</code> hoặc gọi người. Không chờ thì pipeline báo xanh trong khi cụm đang chạy dở dang.</div>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: tương thích hai chiều, rồi chọn cách chuyển</h2>
+<h3>a. Điều kiện đầu tiên: V1 và V2 đọc được của nhau</h3>
+<p>Rolling, blue-green và canary đều có lúc hai bản cùng phục vụ. Trước khi chọn cách nào, kiểm <b>cả hai chiều</b> ở mọi chỗ hai bản gặp nhau:</p>
+<table>
+<tr><th>Chỗ gặp nhau</th><th>Chiều hay bị quên</th></tr>
+<tr><td>API</td><td>Client vừa tải trang từ V2 gọi endpoint mới, request rơi vào pod V1: <code>404</code></td></tr>
+<tr><td>Cache, session</td><td>V1 đọc thứ V2 vừa ghi (đúng lỗi ở trên)</td></tr>
+<tr><td>Tin nhắn</td><td>Consumer V1 nhận sự kiện V2 đẩy vào hàng đợi (bài 7.5)</td></tr>
+<tr><td>Schema database</td><td>V1 còn chạy khi cột đã đổi: dùng expand–contract (bài 7.1), thời điểm chạy migration ở bài 12.6</td></tr>
+</table>
+<p>Cách sửa cho ca này: <b>tách việc dạy đọc khỏi việc bắt đầu ghi</b> thành hai lần deploy.</p>
+<ol>
+<li>Bản 1.5 đọc được cả hai dạng, <b>vẫn ghi dạng cũ</b>.</li>
+<li>Khi bản 1.5 đã chạy ổn ở mọi pod, bản 2 mới ghi dạng mới. Rollback từ 2 về 1.5 an toàn.</li>
+</ol>
+<p>Với cache thuần còn một cách: V2 dùng <b>khóa riêng</b> <code>p:v2:&lt;id&gt;</code>. Chạy <code>node rollout.js sua</code> thì cả deploy lẫn rollback đều 0 lỗi. Giá phải trả:</p>
+<ul>
+<li>V2 khởi đầu với cache rỗng. Trong mô phỏng, số query trong 30 giây tăng từ khoảng 120 lên 618.</li>
+<li>Khi giá đổi, <b>bản nào cũng phải xóa cả hai khóa</b> trong suốt thời gian hai bản cùng chạy, nếu không bản kia đọc giá cũ. V1 không biết khóa mới, nên lại cần một bản đi trước dạy nó.</li>
+<li>Không dùng được cho dữ liệu chỉ nằm trong Redis như session hay giỏ hàng: đổi khóa là mất.</li>
+</ul>
+<h3>b. Blue-green: chuyển một lần</h3>
+<p>Dựng đủ 6 pod V2 (green) bên cạnh 6 pod V1 (blue), kiểm thử green, rồi đổi selector của Service:</p>
+<pre>kubectl patch service api -p <span class="s">'{"spec":{"selector":{"app":"api","color":"green"}}}'</span></pre>
+<ul>
+<li><b>Được:</b> green đủ sức chứa trước khi nhận khách; quay lại chỉ là đổi selector ngược lại, vài giây, nếu blue còn đó.</li>
+<li><b>Tốn:</b> gấp đôi pod trong lúc chuyển. Pool 20 kết nối mỗi pod thì database phải chịu 240 kết nối thay vì 120 (bài 6.7).</li>
+<li><b>Kết nối cũ còn sống:</b> đổi selector chỉ tác động tới kết nối <b>mới</b>. Client giữ keep-alive (bài 4.3) vẫn gọi vào blue cho tới khi kết nối đóng.</li>
+<li><b>Cache lạnh:</b> cache trong bộ nhớ của green rỗng mà nhận 100% traffic một lúc. Làm nóng trước, hoặc chuyển theo nấc.</li>
+<li><b>Database vẫn là một.</b> Blue-green không tách dữ liệu, nên bảng ở mục a vẫn áp dụng nguyên.</li>
+</ul>
+<h3>c. Canary: cho ít người thử trước, đo, rồi mới đi tiếp</h3>
+<p>Đưa một phần nhỏ traffic vào V2, so với V1, chỉ tăng khi số liệu cho phép (ví dụ 5% → 25% → 100%).</p>
+<ul>
+<li><b>Chia theo tỉ lệ pod:</b> 1 pod V2 cạnh 6 pod V1 sau một Service nhận khoảng 1/7. Muốn 1% phải có 99 pod V1. Service chia theo kết nối, nên client HTTP/2 giữ kết nối lâu làm tỉ lệ lệch xa hơn (bài 4.7).</li>
+<li><b>Chia theo trọng số:</b> ingress, service mesh hay load balancer L7 chia đúng 5% request, không phụ thuộc số pod.</li>
+<li><b>Dính người dùng:</b> nếu gieo ngẫu nhiên mỗi request với 10% canary, một người gửi 20 request có khoảng 88% khả năng thấy <b>cả hai</b> bản. Chia bằng <code>hash(salt + user_id) % 100 &lt; phần_trăm</code>: cùng người luôn cùng bản, tăng phần trăm không đẩy ai quay lại bản cũ. Đổi <code>salt</code> theo mỗi lần phát hành (và giữ nguyên suốt lần canary đó) để không phải luôn là một nhóm người chịu rủi ro.</li>
+<li><b>Đối chứng chạy cùng lúc:</b> so canary với pod V1 <b>mới khởi động</b>, cùng cỡ, cùng khoảng thời gian. So với hôm qua thì lệch giờ cao điểm, lệch loại request, lệch cả sự cố bên ngoài. So với pod V1 đã chạy lâu thì canary thua vì cache lạnh.</li>
+<li><b>Kèm trần tuyệt đối trên toàn hệ thống:</b> ca ở mục ① cho thấy bản mới có thể làm bản <b>cũ</b> lỗi. Chỉ so tương đối thì V2 được thăng cấp.</li>
+</ul>
+<h3>d. Chọn cách nào</h3>
+<table>
+<tr><th>Cách</th><th>Pod dư</th><th>Ai gặp lỗi nếu V2 hỏng</th><th>Quay lại</th><th>Hợp khi</th></tr>
+<tr><td>Recreate</td><td>0</td><td>Mọi người, kèm downtime</td><td>Deploy lại</td><td>Hai bản không thể cùng chạy, chấp nhận tắt</td></tr>
+<tr><td>Rolling</td><td>0–25%</td><td>Tăng dần theo số pod đã thay</td><td>Một đợt rolling nữa</td><td>Mặc định cho thay đổi thường ngày</td></tr>
+<tr><td>Blue-green</td><td>100%</td><td>Mọi người, ngay sau khi chuyển</td><td>Vài giây</td><td>Cần quay lại nhanh, đủ tài nguyên</td></tr>
+<tr><td>Canary</td><td>Ít</td><td>Phần traffic canary</td><td>Đưa trọng số về 0</td><td>Thay đổi rủi ro, traffic đủ lớn để đo</td></tr>
+</table>
+<p>Tắt bật một tính năng mà không deploy lại là việc của feature flag (bài 12.2), dùng kèm được với cả bốn cách.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Một vòng của Deployment controller</h3>
+<p>Deployment không tự quản pod. Nó quản hai <b>ReplicaSet</b> (V1 và V2) và lặp: đếm pod, so với hai giới hạn, chỉnh số bản sao của từng ReplicaSet một chút. Lab bên dưới viết đúng vòng lặp này. Ba loại “đếm” khác nhau:</p>
+<ul>
+<li><b>Đang tồn tại</b> (không tính pod đang tắt): không vượt <code>replicas + surge</code>.</li>
+<li><b>Ready:</b> readiness probe đang qua. Pod Ready là đã nhận traffic.</li>
+<li><b>Available:</b> Ready liên tục ít nhất <code>minReadySeconds</code>. Chỉ số này không được dưới <code>replicas − unavailable</code>.</li>
+</ul>
+<p>Pod V1 đang hỏng (chưa Available) xóa được mà không làm giảm số Available. Nếu không cho xóa, một bản V1 đang crash sẽ chặn luôn bản vá của nó.</p>
+<p>Phần trăm có thể làm tròn thành 0 cả hai (ví dụ 3 pod với surge <code>0%</code>, unavailable <code>25%</code>). Khi đó controller lấy unavailable = 1, vì nếu không thì không có bước nào đi được.</p>
+<h3>Cần bao nhiêu request để kết luận V2 lỗi nhiều hơn</h3>
+<p>Lỗi là chuyện ngẫu nhiên, nên vài trăm request chưa nói được gì. Cỡ mẫu cho <b>mỗi nhóm</b>, để phát hiện tỉ lệ lỗi tăng từ <code>p0</code> lên <code>p1</code>:</p>
+<pre>pm = (p0 + p1) / 2
+n  = ( 1,645·√(2·pm·(1−pm))  +  0,842·√(p0(1−p0) + p1(1−p1)) )²  /  (p1 − p0)²
+     └ báo động giả 5%          └ 80% cơ hội bắt được nếu đúng là tệ hơn</pre>
+<table>
+<tr><th>Tỉ lệ lỗi V1 → V2</th><th>Request mỗi nhóm</th><th>Thời gian ở 30 request/giây (5% của 600)</th></tr>
+<tr><td>1% → 2%</td><td>khoảng 1.800</td><td>1 phút</td></tr>
+<tr><td>0,1% → 0,5%</td><td>khoảng 2.300</td><td>77 giây</td></tr>
+<tr><td>0,1% → 0,2%</td><td>khoảng 18.500</td><td>hơn 10 phút</td></tr>
+</table>
+<p>Công thức giả định các request <b>độc lập</b>, hai nhóm <b>bằng nhau</b>, và bạn chỉ nhìn kết quả <b>một lần</b>. Thực tế một người dùng gửi lại nhiều request lỗi giống nhau, và cứ 10 giây nhìn một lần thì báo động giả nhiều hơn 5% đáng kể. Vì vậy coi các con số trên là mức sàn. Hai hệ quả:</p>
+<ul>
+<li>Chưa đủ mẫu nghĩa là <b>chờ</b>, không phải “đạt”.</li>
+<li>Dịch vụ ít traffic thì canary không bắt được chênh lệch nhỏ. Khi đó nó chỉ chặn được lỗi lộ rõ.</li>
+</ul>
+<p>Tỉ lệ lỗi không phải số duy nhất: xem cả p99 (bài 10.2), CPU, bộ nhớ, và một chỉ số nghiệp vụ như tỉ lệ đặt hàng thành công. Công cụ như Argo Rollouts hay Flagger làm vòng “đo, tăng trọng số, hoặc rollback” này giúp bạn.</p>
+<h3>Rollback không quay ngược được dữ liệu</h3>
+<p><code>rollout undo</code> đổi <b>code</b> về bản trước. Nó không đụng tới những gì V2 đã làm:</p>
+<table>
+<tr><th>V2 đã làm</th><th>Sau rollback</th></tr>
+<tr><td>Ghi cache dạng mới</td><td>V1 đọc lỗi tới khi hết hạn, hoặc bạn xóa các khóa đó</td></tr>
+<tr><td>Ghi dòng database dạng mới, xóa cột cũ</td><td>Phải sửa dữ liệu; thường sửa tiến (bài 7.6)</td></tr>
+<tr><td>Đẩy tin nhắn dạng mới vào hàng đợi</td><td>Consumer V1 vẫn phải xử lý hoặc chuyển chúng sang dead letter queue (bài 9.4)</td></tr>
+<tr><td>Gửi email, trừ tiền</td><td>Không thu hồi được, chỉ bù trừ</td></tr>
+</table>
+<p>Vì vậy câu hỏi trước khi deploy không phải “rollback được không” mà là “<b>V1 có chạy được trên dữ liệu V2 để lại không</b>”. Cách trả lời chắc chắn là thử: chạy test của V1 trên dữ liệu do V2 ghi.</p>
+
+<h2><span class="no">⑤</span>Lab: viết một vòng của bộ điều phối rolling update</h2>
+<p>Viết <code>step(spec, pods, now)</code>, được gọi lặp lại cho tới khi nó không còn việc gì để làm ở thời điểm đó.</p>
+<ul>
+<li><code>spec = { replicas, maxSurge, maxUnavailable, minReadySeconds, version }</code>. <code>maxSurge</code> và <code>maxUnavailable</code> là số (<code>2</code>) hoặc phần trăm (<code>"25%"</code>). <code>version</code> là bản <b>muốn có</b>.</li>
+<li><code>pods</code> là mảng <code>{ name, version, ready, readySince, terminating }</code>, thứ tự bất kỳ. <code>readySince</code> chỉ có nghĩa khi <code>ready</code> là <code>true</code>.</li>
+<li>Trả về <code>{ create, remove }</code>: số pod bản <code>spec.version</code> cần tạo thêm, và mảng <code>name</code> các pod cần xóa.</li>
+</ul>
+<p><b>Quy tắc:</b></p>
+<ol>
+<li>Surge làm tròn lên, unavailable làm tròn xuống. Cả hai ra 0 thì unavailable = 1.</li>
+<li>Pod <code>terminating</code> coi như không còn: không đếm, không xóa lại.</li>
+<li>Available = <code>ready</code> và <code>now − readySince ≥ minReadySeconds</code>.</li>
+<li>Chỉ xóa pod khác <code>spec.version</code>. Pod cũ chưa Available thì xóa được ngay. Pod cũ Available chỉ xóa khi số Available còn lại không dưới <code>replicas − unavailable</code>.</li>
+<li>Tổng số pod không vượt <code>replicas + surge</code>, số pod bản mới không vượt <code>replicas</code>. Tạo càng nhiều càng tốt trong hai giới hạn đó.</li>
+</ol>
+<p>Bộ kiểm chạy hàm của bạn trên một cụm ảo: pod mới khởi động 30 giây, và sau mỗi hành động kiểm lại hai giới hạn. Lab bỏ qua việc scale giữa lúc rollout, và đơn giản hóa quy tắc 4: controller thật xóa pod cũ đang hỏng dè dặt hơn, mỗi lần một ít.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: ngân sách xóa</summary>
+<p>Tính <code>budget = số Available − (replicas − unavailable)</code> một lần. Duyệt pod cũ: pod Available thì chỉ xóa khi <code>budget &gt; 0</code> và trừ đi 1; pod chưa Available thì xóa luôn.</p></details>
+<details class="hint"><summary>Gợi ý: phần trăm</summary>
+<p><code>replicas * parseInt(v, 10) / 100</code>. Nhân trước, chia sau: <code>100 * 0.29</code> cho ra <code>28.999999999999996</code>, làm tròn xuống thành 28.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<p>Cần một cụm Kubernetes thử (Docker Desktop bật Kubernetes, hoặc <code>kind create cluster</code>) và một shell kiểu bash.</p>
+<div class="lab">
+<ol>
+<li>Tạo: <code>kubectl create deployment demo --image=nginx:1.26-alpine --replicas=6</code>, rồi <code>kubectl rollout status deployment/demo --timeout=120s</code>.</li>
+<li>Đặt nhịp: <code>kubectl patch deployment demo -p '{"spec":{"minReadySeconds":15,"progressDeadlineSeconds":60}}'</code>.</li>
+<li>Mở terminal thứ hai chạy <code>kubectl get replicasets -w</code>.</li>
+<li>Deploy: <code>kubectl set image deployment/demo nginx=nginx:1.27-alpine</code>. Xem hai ReplicaSet đổi số: không quá 8 pod, không dưới 5 available. Chờ xong hẳn rồi mới làm bước 5: <code>kubectl rollout status deployment/demo --timeout=180s</code>.</li>
+<li>Làm kẹt: <code>kubectl set image deployment/demo nginx=nginx:khong-co-that</code>, rồi <code>kubectl rollout status deployment/demo</code>. Sau khoảng 60 giây lệnh trả lỗi; <code>kubectl get pods</code> vẫn còn 5 pod bản cũ.</li>
+<li>Quay lại: <code>kubectl rollout undo deployment/demo</code>.</li>
+<li>Dọn: <code>kubectl delete deployment demo</code> (và <code>kind delete cluster</code> nếu bạn dùng kind).</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<p>Mô phỏng ở mục ①. Chạy <code>node rollout.js sai</code> và <code>node rollout.js sua</code>, không cần thư viện.</p>
+<div class="file">rollout.js</div>
+<pre><span class="kw">const</span> che_do = process.argv[<span class="s">2</span>] === <span class="s">"sua"</span> ? <span class="s">"sua"</span> : <span class="s">"sai"</span>;
+<span class="kw">const</span> REPLICAS = <span class="s">6</span>, SURGE = <span class="s">2</span>, UNAVAIL = <span class="s">1</span>;        <span class="c">// 25% của 6</span>
+<span class="kw">const</span> START = <span class="s">30</span>, MIN_READY = <span class="s">30</span>, TTL = <span class="s">120</span>;       <span class="c">// giây</span>
+<span class="kw">const</span> RPS = <span class="s">600</span>, PRODUCTS = <span class="s">500</span>, UNDO_AT = <span class="s">180</span>;    <span class="c">// TTL trung bình 120, lệch ±30</span>
+
+<span class="kw">let</span> seed = <span class="s">7</span>;                                      <span class="c">// ngẫu nhiên có hạt giống: chạy lại ra đúng số cũ</span>
+<span class="kw">const</span> rand = () =&gt; (seed = (seed * <span class="s">48271</span>) % <span class="s">2147483647</span>) / <span class="s">2147483647</span>;
+
+<span class="c">// Hai bản của cùng một đoạn đọc/ghi cache (Map đứng thay Redis)</span>
+<span class="kw">const</span> APP = {
+  v1: { key: id =&gt; <span class="s">"p:"</span> + id,
+        write: price =&gt; JSON.<span class="f">stringify</span>({ price }),
+        read: s =&gt; JSON.<span class="f">parse</span>(s).price.<span class="f">toFixed</span>(<span class="s">0</span>) },
+  v2: { key: id =&gt; (che_do === <span class="s">"sua"</span> ? <span class="s">"p:v2:"</span> : <span class="s">"p:"</span>) + id,
+        write: price =&gt; JSON.<span class="f">stringify</span>({ price: { amount: price, currency: <span class="s">"VND"</span> } }),
+        read: s =&gt; { <span class="kw">const</span> p = JSON.<span class="f">parse</span>(s).price; <span class="kw">return</span> (p.amount ?? p).<span class="f">toFixed</span>(<span class="s">0</span>); } },
+};
+<span class="kw">const</span> cache = <span class="kw">new</span> <span class="f">Map</span>();
+<span class="kw">for</span> (<span class="kw">let</span> id = <span class="s">0</span>; id &lt; PRODUCTS; id++) cache.<span class="f">set</span>(<span class="s">"p:"</span> + id, { val: APP.v1.<span class="f">write</span>(<span class="s">1000</span> + id), exp: <span class="s">1</span> + id % TTL });
+
+<span class="kw">let</span> pods = Array.<span class="f">from</span>({ length: REPLICAS }, () =&gt; ({ v: <span class="s">"v1"</span>, born: -<span class="s">999</span> }));
+<span class="kw">let</span> target = <span class="s">"v1"</span>;
+<span class="kw">const</span> ready = (p, t) =&gt; t - p.born &gt;= START;                   <span class="c">// nhận traffic</span>
+<span class="kw">const</span> available = (p, t) =&gt; t - p.born &gt;= START + MIN_READY;   <span class="c">// được tính là xong</span>
+
+<span class="kw">function</span> <span class="f">reconcile</span>(t) {
+  <span class="kw">const</span> old = pods.<span class="f">filter</span>(p =&gt; p.v !== target), fresh = pods.<span class="f">filter</span>(p =&gt; p.v === target);
+  <span class="kw">let</span> budget = pods.<span class="f">filter</span>(p =&gt; <span class="f">available</span>(p, t)).length - (REPLICAS - UNAVAIL);
+  <span class="kw">for</span> (<span class="kw">const</span> p <span class="kw">of</span> old) {
+    <span class="kw">if</span> (<span class="f">available</span>(p, t)) { <span class="kw">if</span> (budget &lt;= <span class="s">0</span>) continue; budget--; }
+    pods.<span class="f">splice</span>(pods.<span class="f">indexOf</span>(p), <span class="s">1</span>);
+  }
+  <span class="kw">let</span> n = Math.<span class="f">min</span>(REPLICAS + SURGE - pods.length, REPLICAS - fresh.length);
+  <span class="kw">while</span> (n-- &gt; <span class="s">0</span>) pods.<span class="f">push</span>({ v: target, born: t });
+}
+
+console.<span class="f">log</span>(<span class="s">"che_do="</span> + che_do);
+console.<span class="f">log</span>(<span class="s">"giay     lenh      v1  v2  request  loi_o_v1  loi_o_v2  query_db"</span>);
+<span class="kw">let</span> row = <span class="kw">null</span>;
+<span class="kw">for</span> (<span class="kw">let</span> t = <span class="s">0</span>; t &lt; <span class="s">480</span>; t++) {
+  <span class="kw">if</span> (t === <span class="s">0</span>) target = <span class="s">"v2"</span>;                      <span class="c">// kubectl set image ...</span>
+  <span class="kw">if</span> (t === UNDO_AT) target = <span class="s">"v1"</span>;                <span class="c">// kubectl rollout undo ...</span>
+  <span class="f">reconcile</span>(t);
+  <span class="kw">if</span> (t % <span class="s">30</span> === <span class="s">0</span>) row = { req: <span class="s">0</span>, v1: <span class="s">0</span>, v2: <span class="s">0</span>, db: <span class="s">0</span>, cmd: t === <span class="s">0</span> ? <span class="s">"deploy"</span> : t === UNDO_AT ? <span class="s">"undo"</span> : <span class="s">""</span> };
+  <span class="kw">const</span> serving = pods.<span class="f">filter</span>(p =&gt; <span class="f">ready</span>(p, t));
+  <span class="kw">for</span> (<span class="kw">let</span> i = <span class="s">0</span>; i &lt; RPS; i++) {
+    <span class="kw">const</span> v = serving[Math.<span class="f">floor</span>(<span class="f">rand</span>() * serving.length)].v, app = APP[v];
+    <span class="kw">const</span> id = Math.<span class="f">floor</span>(<span class="f">rand</span>() * PRODUCTS), k = app.<span class="f">key</span>(id);
+    <span class="kw">let</span> e = cache.<span class="f">get</span>(k);
+    <span class="kw">if</span> (!e || e.exp &lt;= t) { row.db++; e = { val: app.<span class="f">write</span>(<span class="s">1000</span> + id), exp: t + TTL - <span class="s">30</span> + Math.<span class="f">floor</span>(<span class="f">rand</span>() * <span class="s">60</span>) }; cache.<span class="f">set</span>(k, e); }
+    row.req++;
+    <span class="kw">try</span> { app.<span class="f">read</span>(e.val); } <span class="kw">catch</span> { row[v]++; }   <span class="c">// handler trả 500</span>
+  }
+  <span class="kw">if</span> (t % <span class="s">30</span> === <span class="s">29</span>) {
+    <span class="kw">const</span> c = v =&gt; serving.<span class="f">filter</span>(p =&gt; p.v === v).length;
+    console.<span class="f">log</span>(<span class="s">`${String(t - 29).padStart(3)}-${String(t + 1).padEnd(3)}  ${row.cmd.padEnd(6)}  ${String(c("v1")).padStart(4)}${String(c("v2")).padStart(4)}`</span> +
+      <span class="s">`${String(row.req).padStart(9)}${String(row.v1).padStart(10)}${String(row.v2).padStart(10)}${String(row.db).padStart(10)}`</span>);
+  }
+}</pre>
+<p>Quyết định canary: trần tuyệt đối trước, đủ mẫu sau, rồi mới so hai nhóm.</p>
+<div class="file">judge.js</div>
+<pre><span class="c">// control, canary: { n: số request, err: số lỗi } trong cùng một cửa sổ thời gian</span>
+<span class="kw">function</span> <span class="f">judge</span>(control, canary, total, { minN = <span class="s">2300</span>, maxTotal = <span class="s">0.02</span> } = {}) {
+  <span class="kw">if</span> (total.n &gt;= <span class="s">500</span> &amp;&amp; total.err / total.n &gt; maxTotal) <span class="kw">return</span> <span class="s">"rollback"</span>;   <span class="c">// cả hệ thống đang lỗi</span>
+  <span class="kw">if</span> (control.n &lt; minN || canary.n &lt; minN) <span class="kw">return</span> <span class="s">"wait"</span>;                    <span class="c">// chưa đủ để kết luận</span>
+  <span class="kw">const</span> p = (control.err + canary.err) / (control.n + canary.n);
+  <span class="kw">const</span> se = Math.<span class="f">sqrt</span>(p * (<span class="s">1</span> - p) * (<span class="s">1</span> / control.n + <span class="s">1</span> / canary.n));
+  <span class="kw">const</span> z = se ? (canary.err / canary.n - control.err / control.n) / se : <span class="s">0</span>;
+  <span class="kw">return</span> z &gt; <span class="s">1.645</span> ? <span class="s">"rollback"</span> : <span class="s">"promote"</span>;
+}</pre>
+<div class="callout"><code>minN = 2300</code> và <code>maxTotal = 2%</code> là ví dụ cho dịch vụ có tỉ lệ lỗi nền 0,1%. Tính lại theo số của bạn. “promote” chỉ có nghĩa là chưa thấy tệ hơn ở mức mẫu này đủ sức phát hiện. Bản này còn chậm khi canary hỏng nặng: ở trọng số 5%, canary lỗi 30% chỉ đẩy lỗi toàn hệ thống lên khoảng 1,6%, chưa chạm trần, nên phải chờ đủ <code>minN</code>. Thêm một ngưỡng dừng sớm, ví dụ canary đã có 100 request và lỗi trên 10% (số minh họa) thì rollback ngay.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf" data-page="155" data-vi="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.mono.pdf">Kubernetes Up and Running · Configuring a rolling update</a><span class="why">maxSurge, maxUnavailable, minReadySeconds và thời hạn của một rollout.</span></li>
+<li><a class="book" data-file="Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf" data-page="267" data-vi="Cloud Native DevOps with Kubernetes (Arundel, Domingus).vi.mono.pdf">Cloud Native DevOps with Kubernetes · Deployment Strategies</a><span class="why">Rolling, blue-green và canary trên Kubernetes.</span></li>
+<li><a class="book" data-file="Continuous Delivery (Humble, Farley).pdf" data-page="294" data-vi="Continuous Delivery (Humble, Farley).vi.mono.pdf">Continuous Delivery · Rolling Back and Zero-Downtime Releases</a><span class="why">Quay lại, blue-green, canary và chỗ database làm mọi thứ khó hơn.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="133" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Encoding and Evolution</a><span class="why">Tương thích xuôi và ngược khi code cũ và mới cùng chạy.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* một hàng tối đa 8 pod: chuỗi "1" = V1, "2" = V2; hậu tố: s khởi động, r Ready, x hỏng */
+const PODS = (g, y, list) => list.forEach((c, i) => {
+  if (!c) return;
+  const v = c[0] === "1" ? "V1" : "V2", st = c[1];
+  const sub = st === "s" ? "đang lên" : st === "r" ? "Ready" : st === "x" ? "hỏng" : v === "V1" ? "phục vụ" : "xong";
+  g.box(13 + i * 110, y, 104, 60, { title: v, sub, center: true, state: st === "x" ? "bad" : st === "s" ? "ghost" : v === "V2" ? "ok" : "hl", key: "p" + i + c[0] });
+});
+const line = (g, y, s, color, size = 16) => g.text(450, y, s, { anchor: "middle", size, weight: 700, color, key: "t" + y + s });
+const GRID = (g, x0, n, sub, state, name) => { for (let i = 0; i < n; i++) g.box(x0 + (i % 3) * 142, 154 + Math.floor(i / 3) * 68, 130, 58, { title: name, sub, center: true, state, key: name + i }); };
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Rolling update, blue-green, canary và cảnh hai bản cùng dùng một cache",
+  term: true,
+  modes: [
+    { name: "Rolling", sub: "25% / 25%", steps: [
+      { p: ["1", "1", "1", "1", "1", "1"], a: "Ready: 6 pod, sức chứa 750 req/s", b: "tải: 600 req/s", n: "Trước khi deploy: 6 pod V1. Với 25%, được tạo dư 2 pod (làm tròn lên) và được thiếu 1 pod (làm tròn xuống). Tức là tối đa 8 pod, tối thiểu 5 pod sẵn sàng.", term: [T("$ kubectl set image deployment/api api=api:v2", "p")] },
+      { p: ["1", "1", "1", "1", "1", "2s", "2s", "2s"], a: "Ready: 5 pod, sức chứa 625 req/s", b: "tải 600 req/s: chạy ở 96%", warn: 1, n: "Giây 0: xóa ngay 1 pod V1 và tạo 3 pod V2. Tổng là 8, đúng trần. Pod mới chưa nhận traffic, nên đây là lúc sức chứa thấp nhất.", term: [T("t=0   V1 6→5, V2 0→3", "p")] },
+      { p: ["1", "1", "1", "1", "1", "2r", "2r", "2r"], a: "Ready: 8 pod, V2 đã nhận traffic", b: "nhưng V2 chưa được tính là xong", n: "Giây 30: 3 pod V2 qua readiness và nhận request ngay. Chúng phải Ready thêm 30 giây (minReadySeconds) mới được tính, để lỗi sớm kịp lộ ra trước khi xóa thêm V1.", term: [T("t=30  3 pod V2 Ready", "ok")] },
+      { p: ["1", "1", "2s", "2s", "2s", "2", "2", "2"], a: "Ready: 5 pod, sức chứa 625 req/s", b: "đợt hai", n: "Giây 60: 3 pod V2 đã đủ 30 giây, số available là 8. Xóa được 3 pod V1 và tạo nốt 3 pod V2. Hai bản tiếp tục cùng phục vụ.", term: [T("t=60  V1 5→2, V2 3→6", "p")] },
+      { p: ["", "", "2", "2", "2", "2", "2", "2"], a: "xong sau 120 giây", b: "V1 và V2 cùng phục vụ từ giây 30 tới giây 120", n: "Giây 120: đợt V2 thứ hai đủ điều kiện, 2 pod V1 cuối bị xóa. Trong 90 giây ở giữa, một người dùng có thể gặp V1 ở request này và V2 ở request sau.", term: [T('deployment "api" successfully rolled out', "ok")] },
+    ] },
+    { name: "Kẹt", sub: "V2 không Ready", steps: [
+      { p: ["1", "1", "1", "1", "1", "2s", "2s", "2s"], a: "Ready: 5 pod", b: "giống hệt một deploy bình thường", n: "V2 thiếu một biến môi trường. Lúc đầu không khác gì deploy lành: xóa 1 pod V1, tạo 3 pod V2.", term: [T("t=0   V1 6→5, V2 0→3", "p")] },
+      { p: ["1", "1", "1", "1", "1", "2x", "2x", "2x"], a: "Ready: 5 pod, sức chứa 625 req/s", b: "rollout đứng yên", warn: 1, n: "Pod V2 không bao giờ Ready. Không được xóa thêm V1 (đã ở mức tối thiểu 5), không được tạo thêm (đã đủ 8). Readiness đang làm phanh.", term: [T("Waiting for deployment rollout to finish…", "warn")] },
+      { p: ["1", "1", "1", "1", "1", "2x", "2x", "2x"], a: "quá progressDeadlineSeconds", b: "báo thất bại, KHÔNG tự quay lại", warn: 1, n: "Sau 600 giây không tiến, Deployment bị đánh dấu ProgressDeadlineExceeded. Đó chỉ là một trạng thái. Cụm vẫn chạy 5 pod, ai đó hoặc pipeline phải hành động.", term: [T("error: deployment \"api\" exceeded its progress deadline", "err")] },
+      { p: ["1", "1", "1", "1", "1", "1s"], a: "undo: V2 bị xóa ngay", b: "tạo bù 1 pod V1", n: "Rollback là một rolling update theo chiều ngược. Pod V2 hỏng chưa bao giờ available nên xóa không tốn ngân sách. Pod V1 thứ sáu được tạo lại.", term: [T("$ kubectl rollout undo deployment/api", "p")] },
+    ] },
+    { name: "Blue-green", sub: "chuyển một lần", steps: [
+      { bg: ["ok", ""], lab: ["100%", ""], a: "6 pod", c: "blue đang phục vụ", n: "Blue (V1) đang nhận toàn bộ traffic. Green chưa tồn tại.", term: [T("service/api → color=blue", "p")] },
+      { bg: ["ok", "idle"], lab: ["100%", ""], a: "12 pod, database chịu gấp đôi kết nối", c: "green chạy nhưng chưa có khách", n: "Dựng đủ 6 pod V2 và kiểm thử trong khi khách vẫn ở blue. Tốn gấp đôi pod. Cả hai màu nối vào cùng một database, nên V2 đã phải tương thích từ lúc này.", term: [T("$ kubectl apply -f api-green.yaml", "p")] },
+      { bg: ["old", "ok"], lab: ["conn cũ", "conn mới"], a: "kết nối keep-alive vẫn vào blue", c: "cache trong bộ nhớ của green còn rỗng", warn: 1, n: "Đổi selector: kết nối mới đi sang green. Kết nối đã mở vẫn bám blue tới khi đóng, nên hai bản vẫn cùng phục vụ. Green nhận tải khi cache còn lạnh.", term: [T("$ kubectl patch service api … color=green", "p")] },
+      { bg: ["ok", "idle"], lab: ["100%", ""], a: "quay lại trong vài giây", c: "V2 lỗi: đổi selector về blue", n: "Phát hiện V2 lỗi thì đổi selector ngược lại. Blue vẫn chạy và còn ấm. Thứ không quay lại được là dữ liệu V2 đã ghi.", term: [T("$ kubectl patch service api … color=blue", "warn")] },
+      { bg: ["", "ok"], lab: ["", "100%"], a: "6 pod", c: "bỏ blue sau khi đã yên", n: "Lần này V2 ổn. Đợi đủ lâu, đóng nốt kết nối cũ rồi xóa blue. Xóa sớm thì mất đường quay lại nhanh.", term: [T("$ kubectl delete deployment api-blue", "p")] },
+    ] },
+    { name: "Canary", sub: "đo rồi quyết", steps: [
+      { w: ["100%", "0%", "0%"], n: "Chỉ có V1. Muốn canary công bằng thì dựng thêm một nhóm đối chứng: pod V1 mới khởi động, cùng cỡ với pod canary.", term: [T("V1: lỗi nền khoảng 0,1%", "p")] },
+      { w: ["90%", "5%", "5%"], m: ["đang đếm", "đang đếm"], n: "Trọng số do ingress hoặc mesh chia: 5% đối chứng, 5% canary, chọn theo hash của user_id. Ở 600 req/s, mỗi nhóm nhận 30 request mỗi giây.", term: [T("weight: stable=90 control=5 canary=5", "p")] },
+      { w: ["90%", "5%", "5%"], m: ["1 / 600", "3 / 600"], v: "600 request: chưa đủ, CHỜ", n: "Sau 20 giây, canary có 3 lỗi, đối chứng 1. Gấp ba nghe đáng sợ, nhưng với số đếm nhỏ thế này chênh lệch do may rủi là chuyện thường. Chưa đủ mẫu thì chờ.", term: [T("t=20s  n=600  →  wait", "warn")] },
+      { w: ["90%", "5%", "5%"], m: ["2 / 2400", "12 / 2400"], bad: 1, v: "0,08% và 0,50%: ROLLBACK", n: "Sau 80 giây mỗi nhóm có 2.400 request. Canary lỗi 0,50%, đối chứng 0,08%, z khoảng 2,7, vượt ngưỡng 1,645. Chênh lệch này khó là may rủi.", term: [T("t=80s  n=2400  z=2,7  →  rollback", "err")] },
+      { w: ["100%", "0%", "0%"], m: ["2 / 2400", "12 / 2400"], bad: 1, v: "chỉ 5% traffic đã gặp V2", n: "Đưa trọng số canary về 0, không cần người. Thiệt hại giới hạn ở một phần nhỏ traffic trong hơn một phút. Rolling update lúc này đã thay hàng loạt pod.", term: [T("weight: stable=100 canary=0", "ok")] },
+    ] },
+    { name: "Chung cache", sub: "và rollback", steps: [
+      { e: [["p:12 = {\"price\":1000}", ""]], ar: ["ghi", ""], v: "chỉ có V1: mọi thứ khớp", good: 1, n: "V1 ghi giá là một con số và đọc lại đúng con số đó. Redis không kiểm hình dạng dữ liệu.", term: [T("SET p:12 {\"price\":1000}", "p")] },
+      { e: [["p:12 = {\"price\":1000}", ""]], ar: ["", "đọc"], v: "V2 đọc dạng cũ: được", good: 1, n: "V2 lên. Nó đọc entry cũ bình thường vì người viết đã xử lý chiều này. Test với dữ liệu cũ đều qua.", term: [T("V2 GET p:12 → 200", "ok")] },
+      { e: [["p:12 = {\"price\":{\"amount\":1000}}", "warn"]], ar: ["đọc", "ghi"], one: "bad", v: "V1 đọc dạng mới: lỗi 500", n: "Entry hết hạn, V2 ghi lại theo dạng mới (vẽ gọn, bỏ currency). Request sau rơi vào V1: price giờ là object, không có toFixed. Lỗi xuất hiện ở pod V1.", term: [T("V1 TypeError: price.toFixed is not a function", "err")] },
+      { e: [["p:12 = {\"price\":{\"amount\":1000}}", "bad"]], ar: ["đọc", ""], one: "bad", gone: 1, v: "rollback: toàn V1, dữ liệu V2 còn đó", n: "Rollback xóa pod V2 nhưng không xóa gì trong Redis. Giờ mọi request đều do V1 xử lý, nên tỉ lệ lỗi cao hơn cả lúc deploy, cho tới khi các entry đó hết hạn.", term: [T("$ kubectl rollout undo → lỗi 9% lên 50%", "err")] },
+      { e: [["p:12 = {\"price\":1000}", "ok"], ["p:v2:12 = {\"price\":{\"amount\":1000}}", "ok"]], ar: ["đọc", "đọc"], v: "khóa riêng: không bản nào đọc nhầm", good: 1, n: "V2 dùng khóa p:v2:. Mỗi bản chỉ thấy dạng nó hiểu, rollback cũng an toàn. Đổi lại cache của V2 lạnh, và khi giá đổi phải xóa cả hai khóa.", term: [T("node rollout.js sua → 0 lỗi", "ok")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m < 2) {
+      g.text(13, 70, "pod của Deployment (tối đa 8)", { size: 15, weight: 700 });
+      PODS(g, 86, S.p);
+      line(g, 220, S.a, S.warn ? "bad" : "ok", 17);
+      line(g, 262, S.b, "mu");
+      if (m === 0) { line(g, 340, "maxSurge 25% của 6 = 1,5 → 2", "acc"); line(g, 380, "maxUnavailable 25% của 6 = 1,5 → 1", "acc"); }
+    } else if (m === 2) {
+      g.box(330, 8, 240, 50, { title: "Service api", center: true, key: "svc" });
+      [[S.bg[0], 227, 20, "blue (V1)", "V1", S.lab[0]], [S.bg[1], 673, 466, "green (V2)", "V2", S.lab[1]]].forEach(([st, cx, x0, name, v, lab]) => {
+        g.text(cx, 140, name, { anchor: "middle", size: 15, weight: 700 });
+        if (lab) g.arrow([450 + (cx - 450) * 0.2, 60], [cx, 116], lab, { ok: st === "ok", color: st === "ok" ? "ok" : "warn", key: "a" + v + lab, lx: cx, ly: 90 });
+        if (st) GRID(g, x0, 6, st === "ok" ? "nhận tải" : st === "old" ? "còn conn" : "chờ", st === "ok" ? "ok" : st === "old" ? "warn" : "ghost", v);
+      });
+      line(g, 340, S.a, S.warn ? "bad" : "acc");
+      line(g, 382, S.c, "mu");
+      line(g, 424, "một database chung cho cả hai màu", "text", 15);
+    } else if (m === 3) {
+      g.box(330, 8, 240, 50, { title: "chia theo trọng số", center: true, key: "w" });
+      [["V1 ổn định", ""], ["V1 đối chứng", "hl"], ["V2 canary", "ok"]].forEach(([t, st], k) => {
+        const off = S.w[k] === "0%";
+        g.box(13 + k * 297, 122, 280, 60, { title: t, sub: "nhận " + S.w[k], center: true, state: off ? "ghost" : st, key: "c" + k });
+        if (!off) g.line([450, 60], [153 + k * 297, 120]);
+      });
+      if (S.m) {
+        g.text(13, 262, "lỗi / request", { size: 15, weight: 700 });
+        S.m.forEach((t, k) => g.box(310 + k * 297, 230, 280, 56, { title: t, center: true, state: k && S.bad ? "bad" : "", key: "m" + k + t }));
+      }
+      if (S.v) line(g, 350, S.v, S.bad ? "bad" : "acc", 18);
+      line(g, 410, "ngưỡng: z > 1,645, mẫu ≥ 2300 mỗi nhóm", "mu", 15);
+    } else {
+      g.box(13, 90, 220, 70, { title: "pod V1", sub: "giá là số", center: true, state: S.one || "hl", key: "v1" });
+      g.box(330, 90, 240, 70, { title: "Redis", sub: "dùng chung", center: true, key: "rd" });
+      g.box(667, 90, 220, 70, { title: "pod V2", sub: S.gone ? "đã xóa" : "giá là object", center: true, state: S.gone || i === 0 ? "ghost" : "ok", key: "v2" });
+      if (S.ar[0]) g.arrow([235, 125], [328, 125], S.ar[0], { key: "l" + S.ar[0], bad: !!S.one });
+      if (S.ar[1]) g.arrow([665, 125], [572, 125], S.ar[1], { key: "r" + S.ar[1], ok: true });
+      S.e.forEach(([t, st], k) => g.box(150, 220 + k * 76, 600, 56, { title: t, center: true, mono: true, ts: 14, state: st, key: "e" + k + t }));
+      line(g, 420, S.v, S.good ? "ok" : "bad", 17);
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// “Deploy là xóa bản cũ, tạo bản mới.” Hãy viết lại để lúc nào cũng còn đủ pod phục vụ.
+function step(spec, pods, now) {
+  const old = pods.filter(p => p.version !== spec.version);
+  const fresh = pods.length - old.length;
+  return { create: Math.max(0, spec.replicas - fresh), remove: old.map(p => p.name) };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function amount(value, replicas, round) {
+  if (typeof value === "number") return value;
+  return round(replicas * parseInt(value, 10) / 100);        // nhân trước, chia sau
+}
+
+function step(spec, pods, now) {
+  const surge = amount(spec.maxSurge, spec.replicas, Math.ceil);
+  let unavailable = amount(spec.maxUnavailable, spec.replicas, Math.floor);
+  if (surge === 0 && unavailable === 0) unavailable = 1;
+
+  const alive = pods.filter(p => !p.terminating);
+  const isAvailable = p => p.ready && now - p.readySince >= spec.minReadySeconds;
+  const old = alive.filter(p => p.version !== spec.version);
+  const fresh = alive.length - old.length;
+
+  let budget = alive.filter(isAvailable).length - (spec.replicas - unavailable);
+  const remove = [];
+  for (const p of old) {
+    if (isAvailable(p)) {
+      if (budget <= 0) continue;                             // giữ lại cho đủ sức chứa
+      budget--;
+    }
+    remove.push(p.name);                                     // pod cũ đang hỏng: xóa không mất gì
+  }
+
+  const room = spec.replicas + surge - (alive.length - remove.length);
+  const create = Math.max(0, Math.min(room, spec.replicas - fresh));
+  return { create, remove };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-12-1", file: "rollout.js", ntests: 14, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = "", SERIAL = 0;
+    const SPEC = o => ({ replicas: 6, maxSurge: "25%", maxUnavailable: "25%", minReadySeconds: 30, version: "v2", ...o });
+    const P = (version, n, o = {}) => Array.from({ length: n }, () => ({ name: version + "-" + (++SERIAL), version, ready: true, readySince: -999, terminating: false, ...o }));
+    const DOWN = { ready: false, readySince: null };
+    function makeEnv(code) {
+      const { step } = load(code, ["step"]); last = ""; SERIAL = 0;
+      return { call(spec, pods, now) {
+        const r = step({ ...spec }, pods.map(p => ({ name: p.name, version: p.version, ready: p.ready, readySince: p.readySince, terminating: p.terminating })), now);
+        ok(r && Number.isInteger(r.create) && r.create >= 0 && Array.isArray(r.remove), "step() phải trả về { create: số nguyên không âm, remove: mảng tên pod }, nhận " + JSON.stringify(r));
+        return r;
+      } };
+    }
+    const alive = pods => pods.filter(p => !p.terminating);
+    const count = (pods, version) => alive(pods).filter(p => p.version === version).length;
+    // Cụm ảo. surge/unavail là giá trị ĐÚNG của spec, bộ kiểm dùng để soát giới hạn sau mỗi hành động.
+    function cluster(e, spec, pods, surge, unavail, o = {}) {
+      const until = o.until ?? 1000, removed = [];
+      let created = 0;
+      const isAv = (p, t) => !p.terminating && p.ready && t - p.readySince >= spec.minReadySeconds;
+      const min = spec.replicas - unavail;
+      for (let t = 0; t <= until; t++) {
+        if (o.undoAt === t) spec = { ...spec, version: "v1" };
+        pods = pods.filter(p => !(p.terminating && t >= p.gone));
+        pods.forEach(p => { if (!p.terminating && !p.ready && p.born != null && t - p.born >= 30 && p.version !== o.broken) { p.ready = true; p.readySince = t; } });
+        for (let k = 0; ; k++) {
+          ok(k < 40, "t=" + t + "s: step() cứ trả thêm việc mãi ở cùng một thời điểm");
+          const r = e.call(spec, pods, t);
+          if (!r.create && !r.remove.length) break;
+          const before = pods.filter(p => isAv(p, t)).length, size = alive(pods).length;
+          ok(new Set(r.remove).size === r.remove.length, "t=" + t + "s: remove có tên lặp lại");
+          for (const name of r.remove) {
+            const p = pods.find(x => x.name === name);
+            ok(p, "t=" + t + "s: không có pod tên " + name);
+            ok(!p.terminating, "t=" + t + "s: xóa lại pod đang tắt " + name);
+            ok(p.version !== spec.version, "t=" + t + "s: xóa nhầm pod đúng bản " + name);
+            p.terminating = true; p.gone = t + 10; removed.push(name);
+          }
+          for (let j = 0; j < r.create; j++) pods.push({ name: "new-" + (++SERIAL), version: spec.version, ready: false, readySince: null, terminating: false, born: t });
+          created += r.create;
+          const after = pods.filter(p => isAv(p, t)).length;
+          ok(after >= Math.min(before, min), "t=" + t + "s: số pod available tụt còn " + after + ", tối thiểu phải là " + min);
+          if (r.create) {
+            ok(alive(pods).length <= spec.replicas + surge, "t=" + t + "s: có " + alive(pods).length + " pod, vượt trần replicas + surge = " + (spec.replicas + surge) + " (đang có " + size + " trước hành động)");
+            ok(count(pods, spec.version) <= spec.replicas, "t=" + t + "s: số pod bản mới vượt replicas");
+          }
+        }
+        const done = alive(pods).length === spec.replicas && alive(pods).every(p => p.version === spec.version && isAv(p, t));
+        if (done && !(o.undoAt > t)) { last = "xong ở t=" + t + "s"; return { time: t, pods, removed, created }; }
+      }
+      last = "chưa xong: " + count(pods, "v1") + " pod v1, " + count(pods, "v2") + " pod v2";
+      return { time: null, pods, removed, created };
+    }
+    const first = (e, spec, pods, surge, unavail) => cluster(e, spec, pods, surge, unavail, { until: 0 });
+    const plan = (r, rm, cr, label) => ok(r.removed.length === rm && r.created === cr, label + ": ở giây 0 phải xóa " + rm + " và tạo " + cr + ", nhận xóa " + r.removed.length + " và tạo " + r.created);
+    const finishes = (r, at, label) => { ok(r.time !== null, label + ": rollout không bao giờ xong (" + last + ")"); ok(r.time === at, label + ": phải xong ở giây " + at + ", nhận giây " + r.time); };
+    const TESTS = [
+      { name: "Phần trăm làm tròn đúng chiều", desc: "25% của 6: surge 2, unavailable 1. 25% của 10: surge 3, unavailable 2.",
+        run(e) { plan(first(e, SPEC(), P("v1", 6), 2, 1), 1, 3, "6 pod"); plan(first(e, SPEC({ replicas: 10 }), P("v1", 10), 3, 2), 2, 5, "10 pod"); } },
+      { name: "Phần trăm không lệch vì số thực", desc: "100 pod, surge 7% và unavailable 29% phải ra đúng 7 và 29.",
+        run(e) { plan(first(e, SPEC({ replicas: 100, maxSurge: "7%", maxUnavailable: "29%" }), P("v1", 100), 7, 29), 29, 36, "100 pod"); } },
+      { name: "Số tuyệt đối", desc: "surge 2, unavailable 0: tạo trước, chưa xóa gì. surge 0, unavailable 2: xóa trước rồi mới tạo.",
+        run(e) { plan(first(e, SPEC({ maxSurge: 2, maxUnavailable: 0 }), P("v1", 6), 2, 0), 0, 2, "surge 2"); plan(first(e, SPEC({ maxSurge: 0, maxUnavailable: 2 }), P("v1", 6), 0, 2), 2, 2, "surge 0"); } },
+      { name: "Cả hai ra 0", desc: "3 pod, surge 0%, unavailable 25% (làm tròn xuống thành 0) → unavailable = 1, rollout vẫn đi.",
+        run(e) { const s = SPEC({ replicas: 3, maxSurge: "0%" }); plan(first(e, s, P("v1", 3), 0, 1), 1, 1, "giây 0"); finishes(cluster(e, s, P("v1", 3), 0, 1), 180, "cả rollout"); } },
+      { name: "Trọn một rollout 25%", desc: "6 pod: hai đợt, xong ở giây 120, không lúc nào quá 8 pod hay dưới 5 available.",
+        run(e) { finishes(cluster(e, SPEC(), P("v1", 6), 2, 1), 120, "rollout"); } },
+      { name: "Không cho thiếu pod nào", desc: "maxUnavailable 0, surge 2: ba đợt, xong ở giây 180.",
+        run(e) { finishes(cluster(e, SPEC({ maxUnavailable: 0 }), P("v1", 6), 2, 0), 180, "rollout"); } },
+      { name: "minReadySeconds đúng ở biên", desc: "Pod mới Ready 29 giây chưa được tính; đủ 30 giây thì được xóa tiếp pod cũ.",
+        run(e) { const s = SPEC({ replicas: 4, maxSurge: 0, maxUnavailable: 1 }); const pods = [...P("v1", 2), ...P("v2", 2, { readySince: 71 })]; let r = e.call(s, pods, 100); ok(r.remove.length === 0 && r.create === 0, "Ready 29 giây: chưa được xóa hay tạo gì, nhận " + JSON.stringify(r)); r = e.call(s, pods, 101); ok(r.remove.length === 1, "Ready đủ 30 giây: phải xóa đúng 1 pod cũ, nhận " + r.remove.length); } },
+      { name: "Pod mới mất readiness", desc: "4 pod, unavailable 1: một pod mới vừa hết Ready thì không được xóa pod cũ nào, dù readySince cũ còn đó.",
+        run(e) { const s = SPEC({ replicas: 4, maxSurge: 0, maxUnavailable: 1 }); const r = e.call(s, [...P("v1", 2), ...P("v2", 1), ...P("v2", 1, { ready: false, readySince: 0 })], 100); ok(r.remove.length === 0 && r.create === 0, "phải đứng yên, nhận " + JSON.stringify(r)); } },
+      { name: "Pod đang tắt", desc: "Pod terminating không còn phục vụ: không đếm, không xóa lại.",
+        run(e) { const s = SPEC({ replicas: 4, maxSurge: 0, maxUnavailable: 1 }); const pods = [...P("v1", 1, { terminating: true }), ...P("v1", 3)]; const r = e.call(s, pods, 100); ok(r.remove.length === 0, "còn đúng 3 pod phục vụ (mức tối thiểu), không được xóa, nhận " + JSON.stringify(r.remove)); ok(r.create === 1, "còn 3 trên trần 4: phải tạo 1, nhận " + r.create); } },
+      { name: "Bản mới không bao giờ Ready", desc: "Dừng ở 5 pod cũ + 3 pod mới, đứng yên, không đụng thêm vào bản cũ, không tự rollback.",
+        run(e) { const r = cluster(e, SPEC(), P("v1", 6), 2, 1, { broken: "v2" }); ok(r.time === null, "bản mới hỏng thì rollout không thể xong"); ok(count(r.pods, "v1") === 5 && count(r.pods, "v2") === 3, "phải còn 5 pod v1 và 3 pod v2, " + last); ok(r.created === 3, "chỉ được tạo 3 pod, nhận " + r.created); } },
+      { name: "Bản cũ đang hỏng hết", desc: "6 pod cũ đều crash: vẫn phải thay được chúng bằng bản vá.",
+        run(e) { const r = cluster(e, SPEC(), P("v1", 6, DOWN), 2, 1); ok(r.time !== null, "rollout bản vá kẹt vĩnh viễn: " + last); ok(count(r.pods, "v2") === 6, "phải kết thúc với 6 pod v2"); } },
+      { name: "Xóa pod hỏng trước, thứ tự nào cũng vậy", desc: "4 pod cũ lành, 2 pod cũ hỏng nằm cuối mảng: xóa đúng 2 pod hỏng, giữ pod lành.",
+        run(e) { const bad = P("v1", 2, DOWN), good = P("v1", 4); for (const pods of [[...good, ...bad], [bad[0], ...good, bad[1]]]) { const r = e.call(SPEC(), pods, 0); ok(JSON.stringify([...r.remove].sort()) === JSON.stringify(bad.map(p => p.name).sort()), "phải xóa đúng " + bad.map(p => p.name).join(", ") + ", nhận " + JSON.stringify(r.remove)); ok(r.create >= 2 && r.create <= 4, "nhận create = " + r.create); } } },
+      { name: "Rollback giữa chừng", desc: "Đổi spec.version về v1 ở giây 45: pod v2 giờ là bản cũ. Kết thúc với 6 pod v1, giới hạn vẫn giữ.",
+        run(e) { const r = cluster(e, SPEC(), P("v1", 6), 2, 1, { undoAt: 45 }); ok(r.time !== null && count(r.pods, "v1") === 6 && count(r.pods, "v2") === 0, "phải kết thúc với 6 pod v1, " + last); } },
+      { name: "Một pod và không pod", desc: "1 pod, 25%: tạo bản mới trước, đủ điều kiện mới xóa bản cũ. 0 pod: chỉ xóa, không tạo.",
+        run(e) { const s = SPEC({ replicas: 1 }); plan(first(e, s, P("v1", 1), 1, 0), 0, 1, "1 pod"); finishes(cluster(e, s, P("v1", 1), 1, 0), 60, "1 pod"); plan(first(e, SPEC({ replicas: 0 }), P("v1", 2), 0, 1), 2, 0, "0 pod"); } },
+    ];
+    function metaOf() { return last; }
+  },
+});
+</script>
+</body>
+</html>
