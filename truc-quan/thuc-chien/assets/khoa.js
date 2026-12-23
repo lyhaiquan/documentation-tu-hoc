@@ -429,22 +429,22 @@ window.KHOA = [
     "id": "7.5",
     "title": "Tương thích xuôi và ngược của schema: Avro, Protobuf, JSON",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-5-tuong-thich-schema.html",
+    "lab": true
    },
    {
     "id": "7.6",
     "title": "Fix forward thay vì rollback: vì sao không khôi phục từ backup",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-6-fix-forward.html",
+    "lab": true
    },
    {
     "id": "7.7",
     "title": "Chuyển dữ liệu giữa hai hệ thống: dual-write, CDC, đối soát",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-7-dual-write-cdc.html",
+    "lab": true
    }
   ]
  },
