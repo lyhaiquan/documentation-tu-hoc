@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12.5 Autoscaling · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="12.5">
+<main>
+<div class="crumb">Phần 12 · Triển khai và vận hành · Bài 5</div>
+<h1>Autoscaling: vì sao tải tăng vọt thì autoscale luôn đến muộn</h1>
+<p class="lede">20 giờ, lượng request nhảy từ 200 lên 900 mỗi giây. HPA đã bật, <code>maxReplicas: 20</code>, thừa chỗ để lớn. Vậy mà hơn 7 phút sau hàng chờ mới hết. Không thành phần nào hỏng. Mỗi thành phần chỉ chậm một ít, và các khoảng chậm đó cộng lại.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>API chạy 4 pod. Mỗi request tốn 10 ms CPU, mỗi pod có <code>requests.cpu: 1</code> và <code>limits.cpu: 1</code>, nên một pod làm tối đa 100 request/giây. HPA giữ CPU trung bình ở 60%. Bình thường tải là 200 request/giây, CPU 50%. Đúng 20 giờ tải lên 900 và đứng ở đó.</p>
+<pre>$ kubectl get hpa api -w                                   (minh họa, giây tính từ 20:00)
+NAME  REFERENCE       TARGETS     MINPODS  MAXPODS  REPLICAS   giây
+api   Deployment/api  50%/60%     4        20       4            0
+api   Deployment/api  75%/60%     4        20       5           15
+api   Deployment/api  100%/60%    4        20       7           30
+api   Deployment/api  100%/60%    4        20       9          120
+api   Deployment/api  100%/60%    4        20       12         135
+api   Deployment/api  100%/60%    4        20       14         225
+api   Deployment/api  100%/60%    4        20       20         345
+
+$ kubectl get events                                                      (giây 121)
+Warning  FailedScheduling  pod/api-6c9f-x2k  0/1 nodes are available: 1 Insufficient cpu.
+Normal   TriggeredScaleUp  pod/api-6c9f-x2k  pod triggered scale-up
+
+Số đo ở load balancer (kể cả request còn đang chờ):
+giây   pod ready   request dồn lại
+  60       4           30.000
+ 180       7           61.500
+ 300       8        <b>   73.500</b>   ← đỉnh
+ 435      16                0</pre>
+<p>Đọc từng con số:</p>
+<ul>
+<li><code>75%</code> ở giây 15: tải đã gấp 4,5 lần, nhưng CPU là trung bình của 30 giây gần nhất, mới một nửa cửa sổ nằm sau 20 giờ.</li>
+<li><code>100%</code> đứng mãi: CPU không thể quá 100% của limit. Tải cần 900% của một pod hay 2.000% thì đồng hồ vẫn chỉ 100%.</li>
+<li>Từ giây 30 tới 120 không thêm pod nào, dù CPU vẫn kịch trần. Pod mới chưa đo được CPU (mục ④).</li>
+<li><code>Insufficient cpu</code>: cụm chỉ còn chỗ cho 8 pod. Pod thứ 9 phải chờ cả một node mới.</li>
+<li><code>73.500</code>: số request đến mà chưa phục vụ được, giả sử không ai bỏ cuộc. Ngoài thật chúng thành timeout, rồi client gửi lại (bài 11.2).</li>
+</ul>
+<p>Sau khi sửa (mục ③: scale theo số request ở cửa vào, giữ sẵn chỗ trên node, khởi động 30 giây thay vì 60, <code>minReplicas: 6</code>), cùng đợt tải:</p>
+<pre>NAME  REFERENCE       TARGETS        MINPODS  MAXPODS  REPLICAS   giây
+api   Deployment/api  33/60 (avg)    6        16       6            0
+api   Deployment/api  92/60 (avg)    6        16       10          15
+api   Deployment/api  90/60 (avg)    6        16       15          30
+
+đỉnh request dồn lại <b>13.500</b> ở giây 45 · hết hàng ở giây <b>80</b></pre>
+<p>Vẫn muộn. Đỡ hơn năm lần, nhưng không bằng 0. Muốn bằng 0 thì pod phải có sẵn <b>trước</b> khi tải tới.</p>
+<div class="callout">Các số trong bài là từ một mô hình đơn giản (mục ④ nói rõ giả định), không phải số đo trên cụm thật. Thời gian chờ node, kéo image, khởi động của bạn sẽ khác. Cách cộng thì giống.</div>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: hạ mục tiêu CPU, tăng minReplicas</h2>
+<p>Hai nút chỉnh có sẵn:</p>
+<pre><span class="kw">spec</span>:
+  <span class="kw">minReplicas</span>: <span class="s">6</span>          <span class="c"># trước: 4</span>
+  <span class="kw">metrics</span>:
+    - <span class="kw">type</span>: Resource
+      <span class="kw">resource</span>:
+        <span class="kw">name</span>: cpu
+        <span class="kw">target</span>: { type: Utilization, averageUtilization: <span class="s">40</span> }   <span class="c"># trước: 60</span></pre>
+<p>Trong mô hình, hàng hết ở giây <b>245</b> thay vì 435, đỉnh còn <b>34.500</b>. Hai lý do:</p>
+<ul>
+<li><b>Bắt đầu từ nhiều pod hơn.</b> 6 pod làm được 600 request/giây, thiếu 300 thay vì 500.</li>
+<li><b>Mỗi vòng lớn nhanh hơn.</b> CPU tối đa 100%, nên một vòng nhân tối đa <code>100 / mục tiêu</code>: 1,67 lần với mục tiêu 60%, 2,5 lần với mục tiêu 40%.</li>
+</ul>
+<p>Cái giá: trả tiền cho phần dư cả ngày để dùng trong vài phút. Và đợt tải to hơn thì lại thiếu.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Chừa chỗ bao nhiêu thì tính được</h3>
+<p>Gọi <code>D</code> là thời gian từ lúc tải đổi tới lúc pod mới phục vụ. Nếu tải <b>tăng đều</b> <code>r</code> request/giây mỗi giây, pod đang có phải tự gánh thêm <code>r × D</code>. Muốn không quá tải thì mục tiêu CPU không quá:</p>
+<pre>mục tiêu ≤ L0 / (L0 + r × D)              L0 = tải lúc bắt đầu tăng
+
+L0 = 200, r = 2, D = 150 s  →  200 / 500 = <b>40%</b>
+L0 = 200, r = 2, D = 60 s   →  200 / 320 = 62%</pre>
+<p>Giảm <code>D</code> cũng là chừa chỗ, và không tốn tiền máy. Công thức này coi mọi thứ tới 100% CPU là còn chịu được; độ trễ thường xấu đi trước đó (bài 10.5), nên trừ thêm.</p>
+<p>Với tải <b>nhảy bậc</b> như đầu bài (200 lên 900 trong một giây), không autoscaler nào kịp. Chỉ có số pod đang chạy đỡ được: ít nhất 9 pod.</p>
+<h3>b. Scale theo tín hiệu chưa bị chặn trần</h3>
+<p>CPU của pod không nói được "cần gấp mấy". Số request <b>đến</b> ở load balancer thì nói được: 900, chia cho 60 mỗi pod, ra 15. Trong mô hình HPA đòi đủ 15 pod ở giây 30, không cần chờ pod vòng đầu ready.</p>
+<p>Chọn tín hiệu đo <b>nhu cầu</b>, không đo việc đã làm:</p>
+<table>
+<tr><th>Tín hiệu</th><th>Khi quá tải</th><th>Dùng cho</th></tr>
+<tr><td>Request/giây đo ở cửa vào</td><td>Vẫn tăng theo tải thật</td><td>API</td></tr>
+<tr><td>Request đang chạy và đang chờ</td><td>Phình ra ngay khi thiếu chỗ</td><td>API có request dài ngắn khác nhau</td></tr>
+<tr><td>Độ dài hàng, tuổi việc cũ nhất, lag</td><td>Tăng khi consumer không kịp</td><td>Worker (bài 9.5)</td></tr>
+<tr><td>Request/giây do pod <b>xử lý xong</b></td><td>Kẹt ở sức chứa, y như CPU</td><td>Đừng dùng</td></tr>
+</table>
+<p>Riêng tín hiệu chưa đủ: chỉ đổi metric, mô hình vẫn mất <b>295 giây</b> vì 7 pod đứng chờ node.</p>
+<h3>c. Scale theo lịch</h3>
+<p>Biết trước 20 giờ mở bán thì nâng sàn trước giờ đó. Trong mô hình, đặt <code>minReplicas: 15</code> từ trước 20 giờ thì hàng chờ bằng <b>0</b>.</p>
+<pre>kubectl patch hpa api -p <span class="s">'{"spec":{"minReplicas":15}}'</span>    <span class="c"># 19:45</span>
+kubectl patch hpa api -p <span class="s">'{"spec":{"minReplicas":6}}'</span>     <span class="c"># sau đợt bán</span></pre>
+<p>Chạy tự động bằng CronJob (cần ServiceAccount được quyền <code>patch</code> HPA) hoặc trigger <code>cron</code> của KEDA. Đặt giờ đủ sớm để kịp cả việc thêm node.</p>
+<h3>d. Giữ sẵn chỗ bằng pod giữ chỗ</h3>
+<p>Tạo một Deployment pod không làm gì, ưu tiên thấp, request bằng pod thật. Khi pod API cần chỗ, scheduler đuổi pod giữ chỗ ngay. Pod giữ chỗ chuyển sang <code>Pending</code>, và Cluster Autoscaler thêm node cho chúng <b>ở phía sau</b>. Cộng với mục b, hàng hết ở giây <b>155</b>, đỉnh 39.000. Bạn trả tiền cho phần chỗ giữ sẵn.</p>
+<h3>e. Làm pod mới sẵn sàng nhanh hơn</h3>
+<p>Cộng từng phần rồi cắt phần to nhất: image nhỏ và đã có sẵn trên node (bài 1.7), bỏ việc nạp nặng lúc khởi động, <code>periodSeconds</code> của readiness ngắn (bài 11.7). Pod vừa ready còn <b>nguội</b>: cache rỗng, connection pool trống, JIT chưa biên dịch (bài 1.8, 10.7), nên nó chưa làm được đủ sức. Làm nóng trước khi báo ready. Khởi động 30 giây, thêm <code>minReplicas: 6</code>, cùng b và d: hết hàng ở giây <b>80</b>, đỉnh 13.500.</p>
+<h3>f. Sống sót trong lúc chờ: load shedding</h3>
+<p>Giây nào cũng còn muộn, nên phải quyết định request thừa ra sao. Trong đợt ở đầu bài, nếu không có trần hàng, phục vụ theo thứ tự đến và không ai bỏ cuộc, thì request đến quanh giây 214 phải chờ lâu nhất, khoảng 82 giây. Câu trả lời tới lúc đó không còn dùng được. Đặt trần hàng và trả <code>503</code> sớm (bài 11.5) thì request được nhận vẫn nhanh. Trong mô hình với hàng tối đa 900, khoảng 72.600 request bị từ chối, và HPA dừng ở 14 pod thay vì vọt lên 20.</p>
+<table>
+<tr><th>Cách làm (dòng “thêm” cộng vào dòng trên)</th><th>Hết hàng ở giây</th><th>Đỉnh request dồn</th></tr>
+<tr><td>CPU 60%, min 4</td><td>435</td><td>73.500</td></tr>
+<tr><td>CPU 40%, min 6</td><td>245</td><td>34.500</td></tr>
+<tr><td>Request/giây ở cửa vào, min 4</td><td>295</td><td>51.000</td></tr>
+<tr><td>thêm pod giữ chỗ</td><td>155</td><td>39.000</td></tr>
+<tr><td>thêm khởi động 30 s, min 6</td><td>80</td><td>13.500</td></tr>
+<tr><td>Lịch: min 15 trước giờ</td><td>0</td><td>0</td></tr>
+</table>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Một vòng HPA</h3>
+<p>Mỗi 15 giây (mặc định, <code>--horizontal-pod-autoscaler-sync-period</code>), HPA đọc metric và tính:</p>
+<pre>tỉ lệ  = giá trị hiện tại trung bình / mục tiêu
+muốn   = ceil(số pod hiện có × tỉ lệ)
+nếu |tỉ lệ − 1| ≤ 0,1  →  không làm gì           (dung sai mặc định)</pre>
+<p>Với metric CPU, "giá trị" là phần trăm so với <b>request</b>, không phải so với limit hay cả node. Pod thiếu <code>requests.cpu</code> thì HPA không tính được phần trăm. Trần của con số này là <code>limit / request</code>: bằng 100% trong bài vì limit = request. Nếu bỏ CPU limit (bài 12.4), CPU có thể vượt 100% request và mỗi vòng nhân được nhiều hơn, nhưng vẫn bị chặn bởi số luồng, số nhân rảnh trên node.</p>
+<p>Với metric tổng như request/giây ở cửa vào, đích là "mỗi pod 60", nên <code>muốn = ceil(tổng / 60)</code>, không phụ thuộc đang có mấy pod.</p>
+<h3>Pod chưa ready bị tính là 0% khi scale lên</h3>
+<p>Ở giây 60 đầu bài có 4 pod cũ 100% và 3 pod đang khởi động. HPA thấy tỉ lệ 1,67 và muốn thêm. Trước khi làm, nó tính lại với giả định thận trọng là 3 pod mới dùng 0%: (4 × 100 + 3 × 0) / 7 = 57%, tỉ lệ 0,95. Nằm trong dung sai nên <b>đứng yên</b>. Nếu tỉ lệ mới đảo chiều (đang tăng thành giảm) cũng đứng yên.</p>
+<p>Đây là lý do một "vòng" của HPA theo CPU không dài 15 giây mà dài bằng thời gian một pod khởi động xong <b>và</b> được đo. Với CPU, mẫu lấy trước khi pod ready bị bỏ qua.</p>
+<div class="callout">HPA không quên pod mới đang tới, nên không đẻ thêm vô tội vạ. Cái giá của sự cẩn thận đó là chậm khi tải tăng thật.</div>
+<h3>Cộng các khoảng trễ</h3>
+<table>
+<tr><th>Khoảng</th><th>Trong mô hình</th><th>Ngoài thật phụ thuộc vào</th></tr>
+<tr><td>Metric thấy tải</td><td>15–30 s</td><td>Chu kỳ lấy mẫu của metrics-server, cửa sổ tính trung bình</td></tr>
+<tr><td>HPA quyết định</td><td>tới 15 s</td><td>Chu kỳ đồng bộ</td></tr>
+<tr><td>Xếp pod</td><td>≈ 0</td><td>Còn chỗ theo <b>request</b> hay không (bài 12.4)</td></tr>
+<tr><td>Chờ node mới</td><td>120 s</td><td>Cloud, loại máy. Thường tính bằng phút</td></tr>
+<tr><td>Kéo image + khởi động + readiness</td><td>20 + 30 + 10 s</td><td>Cỡ image, runtime, việc nạp lúc khởi động</td></tr>
+<tr><td>Cache, JIT nguội</td><td>bỏ qua</td><td>Ứng dụng</td></tr>
+<tr><td>Trả nợ hàng</td><td>134 s</td><td>Sức chứa dư sau khi đủ pod</td></tr>
+</table>
+<p>Khoảng cuối hay bị quên. Pod đủ rồi (giây 301) nhưng hàng còn 73.500 request. Nó chỉ rút bằng phần <b>dư</b>: <code>nợ / (sức chứa − tải)</code>. Đủ sức chứa vừa bằng tải thì hàng không bao giờ ngắn đi.</p>
+<p>Trong lúc còn nợ, mọi pod chạy 100% CPU, nên HPA tưởng vẫn thiếu: ở giây 345, 14 pod (1.400/giây, đã thừa) bị nâng tiếp lên 20.</p>
+<h3>Trần tốc độ tăng</h3>
+<p>Mặc định mỗi 15 giây HPA thêm tối đa 100% số pod đang có hoặc 4 pod, lấy số lớn hơn (<code>behavior.scaleUp.policies</code>). Từ 2 pod thì lên tối đa 6, từ 10 pod thì tối đa 20.</p>
+<h3>Scale xuống và dao động</h3>
+<p>Giảm thì HPA chậm có chủ ý: nó nhớ các đề xuất trong <b>300 giây</b> gần nhất (mặc định) và lấy số <b>lớn nhất</b>. Tải lên xuống theo từng phút mà giảm ngay thì pod bị tạo rồi xóa liên tục, lần tải lên nào cũng trả đủ độ trễ khởi động. Hệ quả cần biết: sau đợt 20 giờ, 20 pod còn đứng đó thêm ít nhất 5 phút. Khi giảm, pod bị tắt phải tắt cho êm (bài 11.6).</p>
+<h3>Giới hạn: thêm pod không phải lúc nào cũng thêm sức</h3>
+<ul>
+<li><b>Connection database.</b> 20 pod × pool 16 = 320 kết nối, rolling update thêm 25% thành 400 (bài 12.1). <code>maxReplicas</code> phải tính từ đây: với <code>max_connections = 400</code>, chừa 20 cho việc khác thì 16 pod (lúc deploy là 20 × 16 = 320) còn an toàn. Vượt nữa cần PgBouncer (bài 6.7, 17.1).</li>
+<li><b>maxReplicas.</b> Chạm trần thì HPA đứng yên dù tỉ lệ bao nhiêu. Cảnh báo khi số pod bằng <code>maxReplicas</code>.</li>
+<li><b>Phía sau không lớn theo.</b> Database, API bên thứ ba có trần riêng. Thêm pod chỉ đổ thêm tải xuống đó (bài 11.9).</li>
+<li><b>Consumer.</b> Scale theo lag, nhưng trong một consumer group thường của Kafka, consumer có ích không quá số partition (bài 9.5, 9.3).</li>
+</ul>
+<h3>Giả định của mô hình</h3>
+<p>Request đều tay, pod chia tải hoàn hảo, HPA đọc trung bình 30 giây và chỉ tính pod đã ready trọn 30 giây, không ai timeout (trừ mục f), pod mới đủ sức ngay khi ready, cụm còn chỗ cho 8 pod API và node mới tới sau 120 giây.</p>
+
+<h2><span class="no">⑤</span>Lab: viết bộ não của HPA</h2>
+<p>Viết ba hàm. Phần cụm (pod khởi động, chờ node, hàng request) do bài kiểm lo.</p>
+<p><code>recommend(pods, target)</code>: số pod HPA muốn. <code>pods = [{ ready, value }]</code>, <code>value</code> là CPU % (hay số request) của pod đó.</p>
+<ol>
+<li>Danh sách rỗng → 0. Không pod nào ready → giữ nguyên số pod.</li>
+<li><code>tỉ lệ</code> = trung bình <code>value</code> của các pod <b>ready</b> / <code>target</code>.</li>
+<li>Nếu tỉ lệ > 1 và có pod chưa ready: tính lại, coi pod chưa ready là 0. Tỉ lệ mới ≤ 1 → giữ nguyên.</li>
+<li><code>|tỉ lệ − 1| ≤ 0,1</code> → giữ nguyên.</li>
+<li>Tăng: <code>ceil(tổng số pod × tỉ lệ)</code>. Giảm: <code>ceil(số pod ready × tỉ lệ)</code>.</li>
+</ol>
+<p>Số thực không chính xác: <code>66/60 − 1</code> ra <code>0.10000000000000009</code>. Cộng <code>1e-9</code> khi so dung sai, trừ <code>1e-9</code> trước khi <code>ceil</code>.</p>
+<p><code>createHpa({ target, min, max, window })</code>: trả về <code>tick(now, pods)</code>, được gọi mỗi 15 giây, trả số replicas mới. <code>now</code> và <code>window</code> tính bằng giây, <code>pods.length</code> là số replicas hiện tại.</p>
+<ol>
+<li>Ghi lại đề xuất của <code>recommend</code> kèm thời điểm.</li>
+<li>Nếu đề xuất nhỏ hơn hiện tại: lấy đề xuất <b>lớn nhất</b> có thời điểm <code>&gt; now − window</code>, nhưng không vượt số hiện tại. Tăng thì làm ngay.</li>
+<li>Mỗi lần gọi tăng tối đa tới <code>max(2 × hiện tại, hiện tại + 4)</code>.</li>
+<li>Cuối cùng kẹp vào <code>[min, max]</code>.</li>
+</ol>
+<p><code>backlog(load, capacity)</code>: hai mảng cùng độ dài, mỗi phần tử một giây. Request không kịp phục vụ dồn sang giây sau. Trả <code>{ peak, emptyFrom }</code>: hàng dài nhất, và chỉ số sớm nhất mà <b>từ đó tới hết mảng</b> hàng luôn rỗng (<code>null</code> nếu cuối mảng còn hàng; mảng rỗng hoặc không bao giờ dồn thì là 0).</p>
+<details class="hint"><summary>Vì sao bước 3 của recommend không bỏ luôn pod chưa ready</summary>
+<p>Bỏ chúng ra thì cứ 15 giây HPA lại thấy 100% và đòi thêm, dù pod vừa đặt chưa kịp chạy. Tính chúng là 0% là cách nhớ rằng "đã gọi rồi".</p></details>
+<details class="hint"><summary>backlog</summary>
+<p>Giữ một biến <code>q</code>. Mỗi giây <code>q = Math.max(0, q + load[i] - capacity[i])</code>. Hễ <code>q &gt; 0</code> thì <code>emptyFrom</code> chưa biết; lần sau <code>q</code> về 0 thì ghi lại chỉ số đó.</p></details>
+<div id="ide"></div>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<p>Cần Docker, <code>kind</code>, <code>kubectl</code>, shell kiểu bash. Cụm một node nên không thấy được phần chờ node, chỉ thấy phần còn lại.</p>
+<pre>kind create cluster --name hpa
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+<span class="c"># kubelet của kind dùng chứng chỉ tự ký, chỉ thêm cờ này ở cụm thử</span>
+kubectl patch deployment metrics-server -n kube-system --type=json \
+  -p=<span class="s">'[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'</span>
+kubectl rollout status deployment/metrics-server -n kube-system --timeout=180s
+
+kubectl apply -f https://k8s.io/examples/application/php-apache.yaml
+kubectl rollout status deployment/php-apache --timeout=180s
+kubectl apply -f hpa-thu.yaml        <span class="c"># file ở mục ⑥</span>
+kubectl get hpa php-apache -w        <span class="c"># đợi cột TARGETS hết &lt;unknown&gt;</span></pre>
+<p>Ở cửa sổ khác, bật tải và ghi giờ:</p>
+<pre>date; kubectl run load --image=busybox:<span class="s">1.36</span> --restart=Never -- /bin/sh -c <span class="s">"while true; do wget -q -O- http://php-apache; done"</span>
+kubectl get pods -l run=php-apache -w</pre>
+<p>Ghi ba mốc: cột TARGETS đổi, số pod tăng, pod mới <code>1/1 Running</code>. Sau đó <code>kubectl delete pod load</code> và đếm bao lâu thì số pod bắt đầu giảm. Dọn: <code>kind delete cluster --name hpa</code>.</p>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">hpa.yaml · bản sau khi sửa (cần adapter cung cấp external metric)</div>
+<pre><span class="kw">apiVersion</span>: autoscaling/v2
+<span class="kw">kind</span>: HorizontalPodAutoscaler
+<span class="kw">metadata</span>:
+  <span class="kw">name</span>: api
+<span class="kw">spec</span>:
+  <span class="kw">scaleTargetRef</span>: { apiVersion: apps/v1, kind: Deployment, name: api }
+  <span class="kw">minReplicas</span>: <span class="s">6</span>
+  <span class="kw">maxReplicas</span>: <span class="s">16</span>             <span class="c"># tính từ số kết nối database</span>
+  <span class="kw">metrics</span>:
+    - <span class="kw">type</span>: External          <span class="c"># do Prometheus Adapter cung cấp. Dùng KEDA thì khai ScaledObject, KEDA tự tạo HPA</span>
+      <span class="kw">external</span>:
+        <span class="kw">metric</span>: { name: ingress_requests_per_second }   <span class="c"># tên do bạn cấu hình ở adapter</span>
+        <span class="kw">target</span>: { type: AverageValue, averageValue: <span class="s">"60"</span> }
+    - <span class="kw">type</span>: Resource          <span class="c"># nhiều metric: HPA lấy số pod lớn nhất</span>
+      <span class="kw">resource</span>:
+        <span class="kw">name</span>: cpu
+        <span class="kw">target</span>: { type: Utilization, averageUtilization: <span class="s">60</span> }
+  <span class="kw">behavior</span>:
+    <span class="kw">scaleUp</span>:
+      <span class="kw">policies</span>:
+        - { type: Percent, value: <span class="s">100</span>, periodSeconds: <span class="s">15</span> }
+        - { type: Pods, value: <span class="s">10</span>, periodSeconds: <span class="s">15</span> }   <span class="c"># nới so với mặc định 4</span>
+      <span class="kw">selectPolicy</span>: Max
+    <span class="kw">scaleDown</span>:
+      <span class="kw">stabilizationWindowSeconds</span>: <span class="s">300</span>
+<span class="c"># Trong Deployment: bỏ dòng replicas để mỗi lần apply không ghi đè số HPA đang đặt.</span></pre>
+<div class="file">giu-cho.yaml · 8 pod giữ chỗ, bằng một node trong bài</div>
+<pre><span class="kw">apiVersion</span>: scheduling.k8s.io/v1
+<span class="kw">kind</span>: PriorityClass
+<span class="kw">metadata</span>:
+  <span class="kw">name</span>: giu-cho
+<span class="kw">value</span>: -<span class="s">1</span>                     <span class="c"># thấp hơn pod thường (0). Dưới -10 thì Cluster Autoscaler mặc định không thêm node cho nó</span>
+<span class="kw">globalDefault</span>: false
+---
+<span class="kw">apiVersion</span>: apps/v1
+<span class="kw">kind</span>: Deployment
+<span class="kw">metadata</span>:
+  <span class="kw">name</span>: giu-cho
+<span class="kw">spec</span>:
+  <span class="kw">replicas</span>: <span class="s">8</span>
+  <span class="kw">selector</span>: { matchLabels: { app: giu-cho } }
+  <span class="kw">template</span>:
+    <span class="kw">metadata</span>: { labels: { app: giu-cho } }
+    <span class="kw">spec</span>:
+      <span class="kw">priorityClassName</span>: giu-cho
+      <span class="kw">terminationGracePeriodSeconds</span>: <span class="s">0</span>
+      <span class="kw">containers</span>:
+        - <span class="kw">name</span>: pause
+          <span class="kw">image</span>: registry.k8s.io/pause:<span class="s">3.9</span>
+          <span class="kw">resources</span>:
+            <span class="kw">requests</span>: { cpu: <span class="s">"1"</span>, memory: 512Mi }   <span class="c"># đúng bằng request của pod API</span></pre>
+<div class="file">hpa-thu.yaml · cho phần làm thử</div>
+<pre><span class="kw">apiVersion</span>: autoscaling/v2
+<span class="kw">kind</span>: HorizontalPodAutoscaler
+<span class="kw">metadata</span>:
+  <span class="kw">name</span>: php-apache
+<span class="kw">spec</span>:
+  <span class="kw">scaleTargetRef</span>: { apiVersion: apps/v1, kind: Deployment, name: php-apache }
+  <span class="kw">minReplicas</span>: <span class="s">1</span>
+  <span class="kw">maxReplicas</span>: <span class="s">10</span>
+  <span class="kw">metrics</span>:
+    - <span class="kw">type</span>: Resource
+      <span class="kw">resource</span>:
+        <span class="kw">name</span>: cpu
+        <span class="kw">target</span>: { type: Utilization, averageUtilization: <span class="s">50</span> }</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf" data-page="195" data-vi="Cloud Native DevOps with Kubernetes (Arundel, Domingus).vi.mono.pdf">Cloud Native DevOps · Horizontal Pod Autoscaler</a><span class="why">HPA so CPU với request và đổi số replicas theo tỉ lệ (ví dụ dùng API bản cũ).</span></li>
+<li><a class="book" data-file="Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf" data-page="129" data-vi="Cloud Native DevOps with Kubernetes (Arundel, Domingus).vi.mono.pdf">Cloud Native DevOps · Autoscaling node</a><span class="why">Thêm bớt node theo tải hoặc theo lịch, và khi nào chưa cần.</span></li>
+<li><a class="book" data-file="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf" data-page="136" data-vi="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.mono.pdf">Kubernetes: Up and Running · Autoscaling based on CPU</a><span class="why">metrics-server và phân biệt scale pod với scale cụm.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="623" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · 11.1 Dynamic sizing</a><span class="why">Scale theo quy luật trong ngày, và bursting làm lớp đệm trong lúc chờ.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="39" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Coping with Load</a><span class="why">Hệ co giãn tự động hay scale tay: đánh đổi.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const X = t => 270 + t * 1.33;
+const WF = [["đo CPU: 30 s", 0, 30, "hl"], ["khởi động: 60 s", 31, 91, "hl"], ["đo pod mới: 30 s", 91, 121, "hl"], ["chờ node: 120 s", 121, 241, "warn"], ["khởi động: 60 s", 241, 301, "hl"], ["trả nợ hàng: 134 s", 301, 435, "bad"]];
+function waterfall(g, S) {
+  g.text(12, 26, S.title, { size: 15, weight: 700 });
+  for (const t of [0, 100, 200, 300, 400]) {
+    g.line([X(t), 44], [X(t), 316], { dash: "4 4" });
+    g.text(X(t), 340, t + " s", { anchor: "middle", size: 13 });
+  }
+  WF.slice(0, S.k).forEach(([lab, a, b, st], i) => {
+    g.text(12, 76 + i * 44, lab, { size: 14, weight: 700 });
+    g.box(X(a), 56 + i * 44, (b - a) * 1.33, 30, { state: st, fill: "panel2", r: 4, key: "w" + i });
+  });
+  g.text(450, 384, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+function pods(g, S) {
+  g.text(22, 28, S.title, { size: 15, weight: 700 });
+  const [ready, fresh, wait] = S.p;
+  for (let i = 0; i < 20; i++) {
+    const st = i < ready ? "ok" : i < ready + fresh ? "hl" : i < ready + fresh + wait ? "warn" : "ghost";
+    const lab = i < ready ? S.cpu : i < ready + fresh ? "0%" : i < ready + fresh + wait ? "chờ" : "";
+    g.box(22 + (i % 10) * 86, 48 + Math.floor(i / 10) * 66, 80, 56, { title: lab, state: st, center: true, ts: 14, key: "p" + i + st });
+  }
+  g.text(22, 218, "HPA đọc và tính", { size: 14, weight: 700 });
+  g.text(22, 254, S.calc, { size: 14, mono: true });
+  g.text(22, 296, S.real, { size: 14 });
+  g.text(450, 346, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const TX = t => 100 + t * 1.72, RY = v => 200 - v * 0.075;
+const CAP = [[0, 4], [76, 5], [91, 7], [181, 8], [301, 14], [406, 16]];
+const Q = [[0, 0], [30, 15000], [60, 30000], [90, 43500], [120, 49500], [150, 55500], [180, 61500], [210, 64500], [240, 67500], [270, 70500], [300, 73500], [330, 58500], [360, 43500], [390, 28500], [420, 10500], [435, 0], [450, 0]];
+function debt(g, S) {
+  g.text(12, 26, S.title, { size: 15, weight: 700 });
+  g.text(888, 56, "đỏ: tải · xanh: sức chứa", { size: 13, anchor: "end", color: "mu" });
+  g.text(12, RY(900) + 4, "900/s", { size: 13 });
+  g.text(12, RY(400) + 6, "400/s", { size: 13 });
+  g.line([TX(0), RY(200)], [TX(0), RY(900)], { color: "bad", width: 3 });
+  g.line([TX(0), RY(900)], [TX(S.T), RY(900)], { color: "bad", width: 3, key: "load" + S.T });
+  CAP.forEach(([a, n], i) => {
+    if (a > S.T) return;
+    const b = Math.min(S.T, CAP[i + 1] ? CAP[i + 1][0] : 450), y = RY(n * 100);
+    g.line([TX(a), y], [TX(b), y], { color: "ok", width: 3, key: "c" + i + b });
+    if (i) g.line([TX(a), RY(CAP[i - 1][1] * 100)], [TX(a), y], { color: "ok", width: 3, key: "v" + i });
+  });
+  g.text(12, 238, "request dồn lại", { size: 14, weight: 700 });
+  for (const [t, q] of Q) if (t && t <= S.T && q) g.box(TX(t) - 10, 344 - q / 900, 20, q / 900, { state: "bad", fill: "panel2", r: 2, key: "q" + t });
+  g.line([TX(0), 344], [TX(450), 344]);
+  for (const t of [0, 100, 200, 300, 400]) g.text(TX(t), 370, t + " s", { anchor: "middle", size: 13 });
+  g.text(450, 410, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const WAYS = [["CPU 60%, min 4", 435, "73.500"], ["CPU 40%, min 6", 245, "34.500"], ["request/s, min 4", 295, "51.000"], ["+ pod giữ chỗ", 155, "39.000"], ["+ start 30 s, min 6", 80, "13.500"], ["lịch: min 15", 0, "0"]];
+function fixes(g, S) {
+  g.text(12, 26, S.title, { size: 15, weight: 700 });
+  g.text(888, 58, "giây hết hàng · đỉnh", { anchor: "end", size: 13, color: "mu" });
+  WAYS.slice(0, S.k).forEach(([lab, t, q], i) => {
+    const y = 76 + i * 46, w = Math.max(6, t * 0.86), st = i === S.k - 1 ? (t < 100 ? "ok" : "hl") : "";
+    g.text(12, y + 22, lab, { size: 14, weight: 700 });
+    g.box(260, y, w, 32, { state: st, fill: "panel2", r: 4, key: "f" + i });
+    g.text(268 + w, y + 22, t + " s · " + q, { size: 14, key: "ft" + i });
+  });
+  g.text(450, 384, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const LOAD = [900, 400, 900, 400, 400, 400, 400, 400, 400, 400];
+function down(g, S) {
+  g.text(12, 26, S.title, { size: 15, weight: 700 });
+  g.text(888, 26, "mỗi ô là 1 phút", { anchor: "end", size: 13, color: "mu" });
+  const row = (y, title, vals, st) => {
+    g.text(12, y - 14, title, { size: 14, weight: 700 });
+    vals.slice(0, S.k).forEach((v, i) => g.box(14 + i * 87.5, y, 80, 46, { title: String(v), state: st(v, i), center: true, ts: 14, key: title + i }));
+  };
+  row(78, "tải (request/giây)", LOAD, v => v > 500 ? "warn" : "");
+  row(176, "giảm ngay: số pod", LOAD.map(v => Math.ceil(v / 60)), (v, i) => i === 2 ? "bad" : "hl");
+  row(274, "cửa sổ 300 giây: số pod", LOAD.map((v, i) => i < 8 ? 15 : 7), v => v === 15 ? "ok" : "hl");
+  g.text(450, 364, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const DRAW = [waterfall, pods, debt, fixes, down];
+TC.stepper({
+  el: "#demo", vb: [900, 424], aria: "Các khoảng trễ của autoscaling, hàng request dồn lại và các cách rút ngắn",
+  legend: [["hl", "đang khởi động / đang đo"], ["ok", "đã sẵn sàng"], ["miss", "đang chờ"], ["fail", "request dồn lại"]],
+  term: true,
+  modes: [
+    { name: "Cộng độ trễ", sub: "từng khoảng", steps: [
+      { title: "20:00, tải 200 → 900. Trước hết phải thấy đã", k: 1, v: "30 giây: vẫn 4 pod làm 400/s", term: [T("t=30  HPA thấy 100%, xin 7 pod")],
+        n: "CPU mà HPA đọc là trung bình của một khoảng thời gian, lại được lấy theo nhịp. Ở giây 15 nó mới thấy 75%, tới giây 30 mới thấy trọn 100%." },
+      { title: "Pod vòng đầu khởi động", k: 2, v: "91 giây: 7 pod ready, sức chứa 700/s, vẫn thiếu",
+        n: "Kéo image 20 giây, khởi động ứng dụng 30 giây, chờ readiness 10 giây. Trong suốt thời gian đó pod cũ vẫn gánh một mình và hàng dài thêm mỗi giây." },
+      { title: "Đo lại, rồi mới xin tiếp", k: 3, v: "120–135 giây: giờ mới xin 9 rồi 12 pod",
+        n: "Pod mới ready chưa đủ. HPA cần mẫu CPU lấy sau khi nó ready. Vòng sau vì thế bắt đầu muộn hơn vòng đầu khoảng một lần khởi động cộng một lần đo." },
+      { title: "Hết chỗ: chờ node mới", k: 4, v: "241 giây: node mới tới", term: [T("t=121  Insufficient cpu → thêm node", "warn")],
+        n: "Cụm chỉ chứa được 8 pod. Số còn lại nằm Pending, Cluster Autoscaler xin cloud thêm máy. Đây thường là khoảng to nhất." },
+      { title: "Lại khởi động", k: 5, v: "301 giây: sức chứa mới vượt 900/s", term: [T("t=301  14 pod ready", "ok")],
+        n: "Node mới chưa có image, pod lại đi qua đủ kéo, khởi động, readiness. Năm phút sau đợt tải, sức chứa mới đủ." },
+      { title: "Đủ pod chưa phải là xong", k: 6, v: "435 giây: hàng mới hết", term: [T("t=435  hàng = 0", "ok")],
+        n: "73.500 request đã dồn lại. Chúng chỉ được rút bằng phần sức chứa dư so với 900 đang đổ vào. Khoảng này dài hơn cả khoảng chờ node." },
+    ] },
+    { name: "HPA nhân dần", sub: "CPU kịch trần", steps: [
+      { title: "t = 30 s: cả 4 pod 100%", p: [4, 3, 0], cpu: "100%", calc: "ceil(4 × 100/60) = 7", real: "Tải cần thật: 900 / 60 = 15 pod. HPA không thấy con số này.", v: "Một vòng nhân tối đa 100/60 = 1,67 lần", term: [T("cpu 100%/60% → replicas 7")],
+        n: "CPU không vượt được limit, nên đồng hồ chỉ 100% dù tải cần gấp 2,25 lần sức hiện có. Công thức chỉ biết nhân với 1,67." },
+      { title: "t = 60 s: 3 pod đang khởi động", p: [4, 3, 0], cpu: "100%", calc: "(4×100 + 3×0) / 7 = 57%  → tỉ lệ 0,95", real: "Pod chưa ready được tính là 0% khi HPA định tăng.", v: "Trong dung sai 10%: đứng yên", term: [T("t=45..90  không đổi")],
+        n: "HPA thấy 4 pod cũ quá tải, nhưng nó nhớ đã gọi thêm 3 pod. Coi 3 pod đó đang rảnh thì trung bình chỉ 57%, nên nó không gọi thêm." },
+      { title: "t = 120 s: 2 pod nữa vẫn chưa đo được", p: [5, 2, 0], cpu: "100%", calc: "(5×100 + 2×0)/7 = 71% → ceil(7×1,19) = 9", real: "Pod ready ở giây 91 phải đủ 30 giây mới có số đo.", v: "Thêm 2 pod: còn chờ rất lâu mới đủ 15",
+        term: [T("replicas 9", "warn")],
+        n: "Mỗi khi thêm được vài pod vào phép đo, HPA nhích thêm vài pod. Nó tiến lên theo nhịp khởi động của pod, không theo nhịp 15 giây." },
+      { title: "t = 135 s: đủ số đo 7 pod", p: [7, 1, 4], cpu: "100%", calc: "ceil(7 × 100/60) = 12", real: "Cụm chỉ còn chỗ cho 1 pod. 4 pod nằm Pending.", v: "Bị chặn bởi node, không phải bởi HPA", term: [T("0/1 nodes are available: 1 Insufficient cpu.", "err")],
+        n: "HPA chỉ đổi con số replicas. Có chỗ đặt pod hay không là việc của scheduler và Cluster Autoscaler." },
+      { title: "t = 345 s: đủ pod rồi mà vẫn xin thêm", p: [14, 2, 4], cpu: "100%", calc: "ceil(14 × 100/60) = 24 → max 20", real: "14 pod đã làm được 1.400/s, hơn tải 900/s.", v: "CPU 100% là do trả nợ hàng: xin dư 5 pod", term: [T("replicas 20 (maxReplicas)", "warn")],
+        n: "Còn hàng thì pod nào cũng bận hết cỡ, và HPA không phân biệt được bận vì tải hiện tại hay bận vì nợ cũ. Với pool 16 kết nối mỗi pod, 20 pod là 320 kết nối database." },
+    ] },
+    { name: "Hàng chờ", sub: "pod tới, nợ còn", steps: [
+      { title: "Giây 0–30: tải nhảy, sức chứa đứng yên", T: 30, v: "Mỗi giây dồn thêm 500 request", term: [T("t=30  dồn 15.000", "err")],
+        n: "Phần nằm giữa đường đỏ và đường xanh là request không phục vụ được. Diện tích đó cộng dồn thành hàng." },
+      { title: "Giây 30–120: pod vòng đầu vào", T: 120, v: "7 pod = 700/s: hàng chậm lại nhưng vẫn dài ra", term: [T("t=120  dồn 49.500", "err")],
+        n: "Thêm pod mà sức chứa còn dưới tải thì hàng chỉ dài chậm hơn. Nó không ngắn đi." },
+      { title: "Giây 120–300: chờ node", T: 300, v: "Đỉnh 73.500 request ở giây 300", term: [T("t=300  dồn 73.500", "err")],
+        n: "Gần ba phút chỉ thêm được một pod. Phục vụ theo thứ tự đến thì request vào lúc này còn phải chờ khoảng 53 giây, kể cả khi pod mới tới ngay sau đó." },
+      { title: "Giây 301: đủ sức, bắt đầu trả nợ", T: 390, v: "Rút 500/s = 1.400 − 900",
+        n: "Chỉ phần sức chứa dư mới rút được hàng. Muốn rút nhanh phải có nhiều dư, mà dư nhiều thì sau đó thừa pod." },
+      { title: "Giây 435: hết hàng", T: 450, v: "Hơn 7 phút sau 20:00", good: 1, term: [T("t=435  dồn 0", "ok")],
+        n: "Người dùng thấy lỗi suốt quãng này, không chỉ tới lúc pod đủ. Load shedding không làm pod tới sớm hơn, nhưng đổi hàng chờ dài thành từ chối sớm (bài 11.5)." },
+    ] },
+    { name: "Cách chữa", sub: "so sánh", steps: [
+      { title: "Ban đầu", k: 1, v: "Mốc để so", n: "CPU 60%, tối thiểu 4 pod, khởi động 60 giây, chờ node 120 giây." },
+      { title: "Hạ mục tiêu, tăng sàn", k: 2, v: "Đỡ một nửa, trả tiền cả ngày", n: "Nhiều pod sẵn hơn nên thiếu ít hơn, và mỗi vòng được nhân 2,5 thay vì 1,67. Đây là cách rẻ về công sức nhất." },
+      { title: "Đổi tín hiệu sang request ở cửa vào", k: 3, v: "Biết ngay cần 15 pod, nhưng node vẫn chậm", n: "Vẫn min 4. Tín hiệu này không bị chặn ở 100% nên HPA đòi đủ pod ở giây 30. Số pod đúng từ sớm, còn chỗ đặt thì chưa có." },
+      { title: "Thêm pod giữ chỗ", k: 4, v: "Bỏ được 120 giây chờ node", n: "Pod giữ chỗ bị đuổi ngay, pod API vào thế chỗ. Node mới vẫn được xin, nhưng không ai phải đứng chờ nó." },
+      { title: "Khởi động nhanh và min 6", k: 5, v: "80 giây: muộn ít, vẫn muộn", good: 1, n: "Mỗi giây khởi động bớt được là một giây không dồn hàng. 6 pod ban đầu làm khoảng thiếu nhỏ đi." },
+      { title: "Lịch: nâng sàn trước 20:00", k: 6, v: "0: chỉ khi biết trước", good: 1, n: "Không có độ trễ nào vì pod đã ở đó. Chỉ dùng được cho đợt tải bạn đoán được, còn đợt bất ngờ vẫn cần các cách ở trên." },
+    ] },
+    { name: "Giảm pod", sub: "dao động", steps: [
+      { title: "Tải xuống", k: 2, v: "Giảm ngay thì bỏ 8 pod", n: "Phút thứ hai tải còn 400. Công thức nói 7 pod là đủ." },
+      { title: "Một phút sau tải lại lên", k: 3, v: "Pod vừa xóa phải khởi động lại từ đầu", term: [T("giảm ngay: 15 → 7 → 15", "err")],
+        n: "Nếu đã giảm ngay thì đợt này lại đi qua đủ đo, khởi động, readiness. Cửa sổ 300 giây giữ 15 pod nên không có gì xảy ra." },
+      { title: "Tải yên ở 400", k: 8, v: "Chưa đủ 5 phút: vẫn 15 pod",
+        n: "Trong cửa sổ còn đề xuất 15, HPA lấy số lớn nhất. Năm phút này là tiền máy trả để khỏi phải khởi động lại." },
+      { title: "Đề xuất 15 hết hạn", k: 10, v: "Lúc này mới về 7", good: 1, term: [T("đề xuất cuối cùng > 7 ra khỏi cửa sổ → 7", "ok")],
+        n: "Đề xuất 15 cuối cùng đã quá 300 giây. Số lớn nhất còn lại là 7, HPA giảm. Scale lên thì làm ngay, scale xuống thì đợi: hai chiều cố ý không đối xứng." },
+    ] },
+  ],
+  draw(g, S, M, i, mode) { DRAW[mode](g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// pods = [{ ready, value }]. Bản này chỉ biết công thức trong sách.
+function recommend(pods, target) {
+  const avg = pods.reduce((s, p) => s + p.value, 0) / pods.length;
+  return Math.ceil(pods.length * avg / target);
+}
+function createHpa({ target, min, max, window }) {
+  return function tick(now, pods) {
+    return recommend(pods, target);
+  };
+}
+function backlog(load, capacity) {
+  return { peak: 0, emptyFrom: 0 };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const EPS = 1e-9;
+const sum = list => list.reduce((s, p) => s + p.value, 0);
+
+function recommend(pods, target) {
+  const n = pods.length;
+  const ready = pods.filter(p => p.ready);
+  if (!ready.length) return n;
+  let ratio = sum(ready) / ready.length / target;
+  if (ratio > 1 && ready.length < n) {
+    ratio = sum(ready) / n / target;          // pod chưa ready dùng 0
+    if (ratio <= 1) return n;                 // đảo chiều: đứng yên
+  }
+  if (Math.abs(ratio - 1) <= 0.1 + EPS) return n;
+  const base = ratio > 1 ? n : ready.length;
+  return Math.ceil(base * ratio - EPS);
+}
+
+function createHpa({ target, min, max, window }) {
+  let history = [];
+  return function tick(now, pods) {
+    const current = pods.length;
+    const want = recommend(pods, target);
+    history.push({ at: now, want });
+    history = history.filter(h => h.at > now - window);
+    let next = want;
+    if (want < current) next = Math.min(current, Math.max(want, ...history.map(h => h.want)));
+    next = Math.min(next, Math.max(current * 2, current + 4));
+    return Math.min(max, Math.max(min, next));
+  };
+}
+
+function backlog(load, capacity) {
+  let q = 0, peak = 0, emptyFrom = 0;
+  load.forEach((x, i) => {
+    q = Math.max(0, q + x - capacity[i]);
+    peak = Math.max(peak, q);
+    if (q > 0) emptyFrom = null;
+    else if (emptyFrom === null) emptyFrom = i;
+  });
+  return { peak, emptyFrom };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-12-5", file: "hpa.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = "";
+    function makeEnv(code) {
+      const f = load(code, ["recommend", "createHpa", "backlog"]);
+      last = "";
+      return f;
+    }
+    const P = (ready, value, unready = 0, junk = 0) => [...Array(ready)].map(() => ({ ready: true, value })).concat([...Array(unready)].map(() => ({ ready: false, value: junk })));
+    const eq = (got, want, what) => ok(got === want, what + ": phải là " + want + ", nhận " + got);
+    const HPA = (e, o = {}) => e.createHpa({ target: 60, min: 1, max: 100, window: 300, ...o });
+    // cụm thu nhỏ: 1 giây một nhịp, pod khởi động 60 s, chờ node 120 s, HPA đo trung bình 30 s
+    function cluster(e, cfg) {
+      const tick = e.createHpa({ window: 300, max: 20, ...cfg });
+      const list = [...Array(cfg.min)].map(() => ({ born: -999, ready: -999, u: {} }));
+      let slots = 8, nodeAt = null, q = 0;
+      const load = [], cap = [];
+      for (let t = 1; t <= 600; t++) {
+        if (nodeAt !== null && t >= nodeAt) { slots += 8; nodeAt = null; }
+        let used = list.filter(p => p.born !== null).length;
+        for (const p of list) if (p.born === null) { if (used < slots) { p.born = t; p.ready = t + 60; used++; } else if (nodeAt === null) nodeAt = t + 120; }
+        const ready = list.filter(p => p.born !== null && p.ready <= t), c = ready.length * 100;
+        const served = Math.min(c, q + 900); q += 900 - served;
+        for (const p of ready) p.u[t] = served / c * 100;
+        load.push(900); cap.push(c);
+        if (t % 15) continue;
+        const view = list.map(p => {
+          if (p.born === null || p.ready > t - (p.born < 0 ? 0 : 30)) return { ready: false, value: 0 };
+          let s = 0; for (let k = t - 29; k <= t; k++) s += p.u[k] === undefined ? 200 / cfg.min : p.u[k];
+          return { ready: true, value: s / 30 };
+        });
+        const n = tick(t, view);
+        ok(Number.isInteger(n) && n >= 0 && n <= 200, "tick() phải trả số pod nguyên, nhận " + n);
+        while (list.length < n) list.push({ born: null, ready: 1e9, u: {} });
+        list.length = n;
+      }
+      return { load, cap };
+    }
+    const TESTS = [
+      { name: "Công thức và trung bình", desc: "4 pod 100% với mục tiêu 60% → 7. Pod lệch nhau thì lấy trung bình.",
+        run(e) { eq(e.recommend(P(4, 100), 60), 7, "4 pod 100%, mục tiêu 60"); eq(e.recommend(P(4, 30), 60), 2, "4 pod 30%"); eq(e.recommend([...P(2, 100), ...P(2, 40)], 50), 6, "100,100,40,40 mục tiêu 50"); eq(e.recommend(P(15, 60), 25), 36, "15 pod 60% mục tiêu 25"); } },
+      { name: "Dung sai 10%", desc: "Đúng 1,1 và 0,9 vẫn đứng yên; vượt một chút thì đổi.",
+        run(e) { eq(e.recommend(P(10, 66), 60), 10, "66/60"); eq(e.recommend(P(10, 54), 60), 10, "54/60"); eq(e.recommend(P(10, 67), 60), 12, "67/60"); eq(e.recommend(P(10, 53), 60), 9, "53/60"); } },
+      { name: "Sai số khi ceil", desc: "25 pod 14%, mục tiêu 50% → đúng 7, không phải 8.",
+        run(e) { eq(e.recommend(P(25, 14), 50), 7, "25 pod × 0,28"); eq(e.recommend(P(5, 72), 60), 6, "5 pod × 1,2"); } },
+      { name: "Pod chưa ready khi tăng", desc: "Chúng được tính là 0, nên HPA không gọi thêm lần nữa cho cùng một đợt.",
+        run(e) { eq(e.recommend(P(4, 100, 3, 999), 60), 7, "4 pod 100% + 3 chưa ready (tỉ lệ mới 0,95)"); eq(e.recommend(P(5, 100, 2), 60), 9, "5 pod 100% + 2 chưa ready"); eq(e.recommend(P(4, 100, 4), 40), 10, "4 + 4 chưa ready, mục tiêu 40"); } },
+      { name: "Đảo chiều thì đứng yên", desc: "Đang định tăng mà tính lại ra giảm thì không đổi. Không pod nào ready cũng không đổi.",
+        run(e) { eq(e.recommend(P(4, 100, 8), 60), 12, "4 pod 100% + 8 chưa ready"); eq(e.recommend(P(0, 0, 3), 60), 3, "3 pod đều chưa ready"); eq(e.recommend([], 60), 0, "danh sách rỗng"); } },
+      { name: "Giảm không tính pod chưa ready", desc: "4 pod ready 30%, 2 pod chưa ready → 2.",
+        run(e) { eq(e.recommend(P(4, 30, 2, 999), 60), 2, "4 ready 30% + 2 chưa ready"); eq(e.recommend(P(10, 30, 4), 60), 5, "10 ready 30% + 4 chưa ready"); } },
+      { name: "Cửa sổ giữ số lớn nhất", desc: "Đang 15 pod, tải xuống thì chưa giảm cho tới khi đề xuất 15 quá 300 giây. Tăng thì làm ngay.",
+        run(e) { let t = HPA(e); eq(t(0, P(15, 60)), 15, "t=0"); eq(t(15, P(15, 24)), 15, "t=15, tải thấp"); eq(t(299, P(15, 24)), 15, "t=299"); eq(t(300, P(15, 24)), 6, "t=300, đề xuất ở t=0 hết hạn"); t = HPA(e); t(0, P(15, 60)); eq(t(100, P(15, 48)), 15, "t=100"); eq(t(310, P(15, 24)), 12, "t=310: lớn nhất trong cửa sổ là 12"); t = HPA(e); t(0, P(10, 60)); eq(t(15, P(10, 90)), 15, "tăng không phải chờ cửa sổ"); t = HPA(e); t(0, P(15, 60)); eq(t(15, P(5, 30)), 5, "cửa sổ không bao giờ làm tăng pod"); t = HPA(e); t(0, P(15, 36)); eq(t(15, P(15, 48)), 12, "lấy số lớn nhất, không phải số cũ nhất"); eq(t(30, P(15, 24)), 12, "vẫn lớn nhất là 12"); } },
+      { name: "Trần tốc độ tăng", desc: "Mỗi lần tối đa gấp đôi hoặc thêm 4, lấy số lớn hơn.",
+        run(e) { eq(HPA(e, { target: 10 })(15, P(2, 100)), 6, "từ 2 pod: +4"); eq(HPA(e, { target: 10 })(15, P(10, 100)), 20, "từ 10 pod: gấp đôi"); eq(HPA(e, { target: 25 })(15, P(4, 100)), 8, "từ 4 pod"); } },
+      { name: "min và max", desc: "Kẹp sau cùng, kể cả khi số hiện tại đang nằm ngoài khoảng.",
+        run(e) { eq(HPA(e, { max: 16 })(15, P(14, 100)), 16, "chạm max"); eq(HPA(e, { min: 6 })(15, P(6, 10)), 6, "chạm min"); eq(HPA(e, { min: 8 })(15, P(1, 60)), 8, "min lớn hơn trần tốc độ"); eq(HPA(e, { max: 16 })(15, P(20, 60)), 16, "đang vượt max"); } },
+      { name: "Hàng request dồn và rút", desc: "Sức chứa dư không để dành. Hàng lên lại lần hai thì emptyFrom tính từ lần rỗng cuối.",
+        run(e) { const run = (l, c, peak, from, label) => { const r = e.backlog(l, c); eq(r.peak, peak, label + " · peak"); eq(r.emptyFrom, from, label + " · emptyFrom"); }; const c = n => Array(n).fill(400); run([500, 500, 300, 300, 100], c(5), 200, 3, "một đợt"); run([500, 300, 300, 600, 300, 300], c(6), 200, 5, "hai đợt"); run([100, 600, 300], c(3), 200, null, "dư trước đó không trừ cho đợt sau"); run([900, 900, 900, 900], [400, 400, 1400, 1400], 1000, 3, "sức chứa đổi"); run([100, 200], c(2), 0, 0, "không bao giờ dồn"); run([], [], 0, 0, "mảng rỗng"); } },
+      { name: "Cả đợt tải 20:00", desc: "Ghép vào cụm mô phỏng: CPU 60% cho đỉnh 73.500; CPU 40% và min 6 cho đỉnh 34.500.",
+        run(e) { const go = (cfg, peak, from, label) => { const s = cluster(e, cfg); const r = e.backlog(s.load, s.cap); last = label + ": đỉnh " + r.peak + ", rỗng từ giây " + (r.emptyFrom === null ? "?" : r.emptyFrom + 1); eq(r.peak, peak, label + " · đỉnh"); eq(r.emptyFrom, from, label + " · emptyFrom"); }; go({ target: 60, min: 4 }, 73500, 434, "CPU 60%"); go({ target: 40, min: 6 }, 34500, 244, "CPU 40%"); } },
+    ];
+    function metaOf() { return last; }
+  },
+});
+</script>
+</body>
+</html>

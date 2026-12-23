@@ -730,29 +730,29 @@ window.KHOA = [
     "id": "12.5",
     "title": "Autoscaling: vì sao tải tăng vọt thì autoscale luôn đến muộn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "12-5-autoscaling.html",
+    "lab": true
    },
    {
     "id": "12.6",
     "title": "Migration trong pipeline: chạy trước, chạy sau hay chạy song song với deploy",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "12-6-migration-pipeline.html",
+    "lab": true
    },
    {
     "id": "12.7",
     "title": "Build có thể tái lập: cache layer Docker, khóa phiên bản dependency",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "12-7-build-tai-lap.html",
+    "lab": true
    },
    {
     "id": "12.8",
     "title": "Phát hành hàng chục lần mỗi ngày: điều kiện kỹ thuật và văn hóa",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "12-8-phat-hanh-lien-tuc.html",
+    "lab": true
    }
   ]
  },
