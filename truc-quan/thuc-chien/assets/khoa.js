@@ -422,8 +422,8 @@ window.KHOA = [
     "id": "7.4",
     "title": "Online schema change: gh-ost và pt-osc làm bảng bóng như thế nào",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-4-online-schema-change.html",
+    "lab": true
    },
    {
     "id": "7.5",
