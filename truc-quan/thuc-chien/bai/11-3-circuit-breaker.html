@@ -1,0 +1,744 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11.3 Circuit breaker · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="11.3">
+<main>
+<div class="crumb">Phần 11 · Độ tin cậy khi chạy thật · Bài 3</div>
+<h1>Circuit breaker: ngừng gọi dịch vụ đang chết</h1>
+<p class="lede">Bạn đã đặt timeout 1 giây, dịch vụ không sập nữa. Nhưng <code>payment-api</code> vẫn đang chết, và mỗi request checkout vẫn đứng đợi trọn 1 giây, giữ một connection, để nhận đúng câu trả lời mà 1.000 request trước đã nhận. Circuit breaker nhớ điều đó và thôi gọi.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Tiếp ví dụ ở bài 11.1: <code>checkout</code> có pool <b>80 connection</b>, nhận <b>50 request/giây</b>, mỗi request ghi đơn 20 ms rồi gọi <code>payment-api</code> trong khi giữ connection, timeout <b>1 giây</b> (số minh họa). Lần này <code>payment-api</code> treo 25 giây, từ giây 10 tới giây 35. Dưới đây là log thật của chương trình ở mục ⑥, chạy trên một máy, <code>payment-api</code> là server giả cùng tiến trình:</p>
+<pre>go run . -breaker=false
+t= 15.0s  InUse=<b>51</b>  payment đã nhận lúc treo=250    từ chối tại chỗ=0
+t= 25.0s  InUse=51  payment đã nhận lúc treo=750    từ chối tại chỗ=0
+t= 35.0s  InUse=51  payment đã nhận lúc treo=<b>1250</b>   từ chối tại chỗ=0
+checkout tới trong lúc treo: 1250, p50=<b>1.021s</b> p99=1.023s</pre>
+<p>Dịch vụ sống, đúng như timeout hứa. Nhưng:</p>
+<ul>
+<li><code>InUse=51</code>: 50 request/giây × 1,02 giây giữ. 51 trong 80 connection chỉ để <b>chờ</b>.</li>
+<li><code>1250</code>: mọi request đều gọi sang một dịch vụ đang chết. Lúc nó gượng dậy, nó lại ăn ngay 50 request/giây.</li>
+<li><code>p50=1.021s</code>: người dùng đợi một giây để được báo là không được.</li>
+</ul>
+<p>Cùng kịch bản, bật circuit breaker:</p>
+<pre>go run .
+t= 15.0s  InUse=51  payment đã nhận lúc treo=250    từ chối tại chỗ=0
+t= 15.5s  breaker <b>closed → open</b>
+t= 20.0s  InUse=<b>1</b>   payment đã nhận lúc treo=277    từ chối tại chỗ=223
+t= 20.5s  breaker open → half-open
+t= 21.5s  breaker half-open → open
+          ... lặp lại mỗi 6 giây ...
+t= 38.6s  breaker open → half-open
+t= 38.7s  breaker half-open → closed
+t= 40.0s  InUse=5   payment đã nhận lúc treo=<b>286</b>    từ chối tại chỗ=1148
+checkout tới trong lúc treo: 1250, p50=<b>20ms</b> p99=1.022s</pre>
+<ul>
+<li><code>closed → open</code> ở giây 15,5: breaker cần <b>5,5 giây</b> mới tin là bên kia hỏng. Mục ④ tính vì sao.</li>
+<li><code>286</code> thay vì <code>1250</code>: 277 lời gọi đã đi trước khi breaker mở, cộng 9 lời gọi thăm dò (3 đợt, mỗi đợt 3).</li>
+<li><code>p50</code> còn 20 ms (đúng thời gian ghi đơn). <code>p99</code> vẫn 1 giây vì những request đi trước lúc mở vẫn phải chờ.</li>
+<li>Giây 35 payment đã sống, nhưng tới <b>38,6</b> breaker mới thử lại. Khoảng 180 request bị từ chối oan. Đó là giá phải trả.</li>
+</ul>
+<div id="demo"></div>
+<div class="callout">Request bị breaker từ chối <b>chắc chắn chưa được gửi</b>. Đơn để <code>chưa thanh toán</code>, trả tiền sau là an toàn. Điều đó chỉ đúng cho <b>lần này</b>: đơn từng có một lần gọi bị timeout trước đó thì vẫn là chưa rõ. Khác hẳn timeout ở bài 11.1, khi kết quả là <b>chưa rõ</b> và phải đối soát. Đừng gộp hai lỗi này làm một.</div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: đếm lỗi liên tiếp</h2>
+<p>Cách đầu tiên ai cũng nghĩ ra: 5 lỗi liên tiếp thì ngừng gọi 30 giây, hết 30 giây gọi lại bình thường.</p>
+<pre><span class="kw">if</span> (Date.<span class="f">now</span>() &lt; blockedUntil) <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"tạm ngừng gọi"</span>);
+<span class="kw">try</span> { <span class="kw">await</span> <span class="f">pay</span>(); fails = <span class="s">0</span>; }
+<span class="kw">catch</span> (e) { <span class="kw">if</span> (++fails &gt;= <span class="s">5</span>) { blockedUntil = Date.<span class="f">now</span>() + <span class="s">30000</span>; fails = <span class="s">0</span>; } <span class="kw">throw</span> e; }</pre>
+<p>Nó đỡ được trường hợp chết hẳn, và hỏng ở năm chỗ:</p>
+<ul>
+<li>Chuỗi liên tiếp không nói lên tỉ lệ. Cứ một tốt một lỗi (50%) thì không bao giờ mở, còn ở 50 request/giây một bên chỉ lỗi ngẫu nhiên 30% cũng dính 5 lần liền sau chừng chục giây.</li>
+<li>Bên kia không lỗi mà chỉ chậm 0,9 giây mỗi lần: không tính là lỗi.</li>
+<li>Năm request sai dữ liệu (<code>400</code>) của một khách hàng làm ngừng thanh toán của <b>mọi người</b>.</li>
+<li>Hết 30 giây là thả cả 50 request/giây vào một dịch vụ có khi vừa mới dậy.</li>
+<li>Lời gọi gửi đi từ trước lúc ngắt, trả về sau, vẫn được tính vào bộ đếm mới.</li>
+</ul>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: ba trạng thái, đếm theo tỉ lệ</h2>
+<table>
+<tr><th>Trạng thái</th><th>Làm gì</th><th>Rời đi khi</th></tr>
+<tr><td><code>closed</code></td><td>Gọi bình thường, ghi lại kết quả</td><td>Đủ mẫu và tỉ lệ lỗi ≥ ngưỡng → <code>open</code></td></tr>
+<tr><td><code>open</code></td><td>Từ chối ngay, không gửi gì</td><td>Hết thời gian mở → <code>half-open</code></td></tr>
+<tr><td><code>half-open</code></td><td>Cho vài lời gọi <b>thăm dò</b>, còn lại từ chối</td><td>Đủ lần tốt → <code>closed</code>; một lần xấu → <code>open</code></td></tr>
+</table>
+<p>Cấu hình dùng cho log ở trên và cho lab:</p>
+<table>
+<tr><th>Tham số</th><th>Giá trị</th><th>Ý nghĩa</th></tr>
+<tr><td>Cửa sổ</td><td>10 giây</td><td>Chỉ tính kết quả trong 10 giây gần nhất</td></tr>
+<tr><td>Số mẫu tối thiểu</td><td>20</td><td>Ít hơn thì không kết luận gì</td></tr>
+<tr><td>Ngưỡng tỉ lệ xấu</td><td>50%</td><td>Lỗi hoặc chậm</td></tr>
+<tr><td>Chậm</td><td>trên 800 ms</td><td>p99,9 lúc bình thường ở bài 11.1</td></tr>
+<tr><td>Thời gian mở</td><td>5 giây</td><td>Sau đó mới thăm dò</td></tr>
+<tr><td>Thăm dò</td><td>3</td><td>Tối đa 3 cùng lúc, cần 3 lần tốt để đóng</td></tr>
+</table>
+<div class="callout">Đây không phải bộ số đúng cho mọi nơi. Chúng khớp với 50 lời gọi/giây và độ trễ đã đo. Dịch vụ 2 request/giây mỗi tiến trình chỉ có 20 mẫu trong cửa sổ này, gần như không đủ để mở.</div>
+<h3>a. Cái gì được tính là xấu</h3>
+<table>
+<tr><th>Kết quả</th><th>Tính là</th><th>Vì sao</th></tr>
+<tr><td>Timeout, đứt kết nối, <code>5xx</code></td><td>Xấu</td><td>Bên được gọi không làm được việc</td></tr>
+<tr><td>Thành công nhưng quá 800 ms</td><td>Xấu</td><td>Chậm cũng chiếm connection y như lỗi</td></tr>
+<tr><td><code>429</code>, <code>408</code></td><td>Xấu</td><td>Bên kia đang quá tải hoặc không kịp</td></tr>
+<tr><td><code>4xx</code> còn lại</td><td><b>Không tính</b></td><td>Request của người gọi sai, bên kia vẫn khỏe</td></tr>
+<tr><td>Người gọi tự hủy</td><td><b>Không tính</b></td><td>Không nói gì về bên được gọi</td></tr>
+</table>
+<p>“Không tính” nghĩa là không vào tử số, cũng không vào mẫu số. Đếm <code>4xx</code> là thành công thì một đợt request rác làm loãng tỉ lệ, che mất lỗi thật. <code>429</code> cần xem lại nếu nó là hạn mức riêng cho <b>một</b> khách hàng: lúc đó một người không được phép ngắt đường của mọi người. Nghe <code>Retry-After</code> thế nào ở bài 11.2.</p>
+<p>Lưu ý trong Go: <code>client.Do</code> trả <code>err == nil</code> cho <code>503</code>. Breaker chỉ nhìn <code>err</code> sẽ không bao giờ mở trước một bên trả lỗi nhanh.</p>
+<h3>b. Fallback: trả lời gì khi mạch mở</h3>
+<p>Breaker chỉ quyết định <b>không gọi</b>. Trả gì cho người dùng là quyết định nghiệp vụ.</p>
+<table>
+<tr><th>An toàn</th><th>Nguy hiểm</th></tr>
+<tr><td>Ẩn khối gợi ý sản phẩm</td><td>Báo “thanh toán thành công” rồi tính sau</td></tr>
+<tr><td>Phí ship tạm tính, ghi rõ là tạm</td><td>Kiểm quyền, chống gian lận lỗi thì <b>cho qua</b></td></tr>
+<tr><td>Đơn <code>chưa thanh toán</code>, mời trả sau</td><td>Lấy số dư, tồn kho từ cache cũ để quyết định trừ</td></tr>
+<tr><td>Lỗi <code>503</code> nhanh, nói rõ thử lại sau</td><td>Chuyển hết sang database hay dịch vụ dự phòng nhỏ hơn</td></tr>
+</table>
+<p>Cột phải có chung một điểm: khi dùng tới fallback, hệ thống làm điều mà bình thường nó không cho phép, hoặc dồn tải sang chỗ chưa bao giờ chịu tải đó. Fallback ít chạy nên ít được thử. Không có câu trả lời thay thế đúng thì trả lỗi.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Cửa sổ trượt: theo thời gian hay theo số lời gọi</h3>
+<p>Đếm <b>N lời gọi gần nhất</b> thì luôn đủ mẫu, nhưng ít tải thì lỗi từ sáng vẫn còn tính. Đếm <b>N giây gần nhất</b> phản ánh hiện tại, nhưng ít tải thì thiếu mẫu. Lab dùng kiểu theo thời gian. Kết quả được ghi lúc lời gọi <b>xong</b>, và một mẫu còn được tính khi tuổi của nó nhỏ hơn 10 giây. Bản thật thường chia 10 giây thành vài ô (bucket) rồi cộng dồn, không lưu từng mẫu.</p>
+<div class="callout">Cần <b>số mẫu tối thiểu</b>: lúc 3 giờ sáng, một request, một lỗi, tỉ lệ 100%. Không có ngưỡng này thì một gói tin xui là đủ ngắt mạch.</div>
+<h3>Vì sao mở ở giây thứ 5,5</h3>
+<p>Trước khi treo, cửa sổ đầy lời gọi tốt. Payment treo ở giây 0. Lỗi đầu tiên chỉ xuất hiện ở giây 1 (hết timeout). Tại giây <code>t</code>, cửa sổ còn <code>50 × (10 − t)</code> mẫu tốt và có <code>50 × (t − 1)</code> mẫu lỗi. Hai số bằng nhau khi <code>t = 5,5</code>. Công thức gần đúng cho trường hợp treo hẳn, tải đều:</p>
+<pre>thời gian phát hiện ≈ timeout + ngưỡng × (cửa sổ − timeout) = 1 + 0,5 × 9 = <b>5,5 giây</b></pre>
+<p>Muốn nhanh hơn: cửa sổ ngắn hơn hoặc ngưỡng thấp hơn, đổi lại dễ mở nhầm vì một cơn chập chờn ngắn.</p>
+<h3>Half-open: chỉ vài lời gọi</h3>
+<p>Lab cho một lời gọi đi khi <code>đang bay + đã tốt &lt; 3</code>. Lời gọi thừa bị <b>từ chối ngay</b>, không xếp hàng chờ: xếp hàng là lại giữ connection. Lời gọi thăm dò bị bỏ qua (<code>404</code>, người gọi hủy) phải <b>trả lại chỗ</b>, nếu không breaker kẹt ở <code>half-open</code> mãi. Và lời gọi nào cũng phải có timeout (bài 11.1): một lời thăm dò treo vĩnh viễn là giữ chỗ vĩnh viễn, còn lời gọi treo ở <code>closed</code> không bao giờ được ghi nên breaker không bao giờ mở.</p>
+<h3>Kết quả về muộn</h3>
+<p>Ở giây 15,5, khi breaker vừa mở, còn khoảng 50 lời gọi đang trên đường. Chúng trả về sau đó, trong một thời kỳ khác. Mỗi lần đổi trạng thái, breaker tăng một số <b>thế hệ</b>. Lời gọi ghi nhớ thế hệ lúc nó đi, về mà khác thì bỏ: không tính, không trả chỗ thăm dò. Người gọi vẫn nhận kết quả của mình. So tên trạng thái là không đủ: <code>closed</code> của năm phút trước và <code>closed</code> bây giờ trùng tên.</p>
+<h3>Phạm vi: một breaker canh cái gì</h3>
+<p>Một <code>inventory-api</code> chia 4 shard theo kho, 100 request/giây chia đều, shard 3 chết:</p>
+<table>
+<tr><th>Cách đặt</th><th>Chuyện xảy ra</th></tr>
+<tr><td>Một breaker, ngưỡng 50%</td><td>Tỉ lệ lỗi 25%, <b>không bao giờ mở</b>. 25 request/giây vẫn chờ timeout</td></tr>
+<tr><td>Một breaker, ngưỡng 20%</td><td>Mở, và chặn luôn 75 request/giây đang <b>khỏe</b></td></tr>
+<tr><td>Mỗi shard một breaker</td><td>Chỉ shard 3 bị ngắt</td></tr>
+</table>
+<p>Nguyên tắc: breaker nên trùng với <b>đơn vị hỏng</b>. Một host hỏng sau load balancer cũng vậy: theo host (hoặc để proxy loại host đó) tốt hơn ngắt cả dịch vụ. Đổi lại, chia càng nhỏ thì mỗi breaker càng ít mẫu.</p>
+<h3>Mỗi tiến trình một breaker</h3>
+<p>Breaker nằm trong RAM của từng tiến trình, và thường như vậy là đúng: không thêm một phụ thuộc dùng chung có thể hỏng theo, và một máy bị đứt mạng riêng chỉ tự ngắt mình. Hệ quả cần tính:</p>
+<ul>
+<li>50 request/giây chia đều cho 20 bản chạy là 2,5 mỗi bản, chỉ 25 mẫu trong 10 giây. Chia cho 40 bản thì còn 12,5: <b>không bản nào mở</b>.</li>
+<li>Thăm dò cộng dồn: 20 bản × 3 = 60 lời gọi mỗi đợt.</li>
+<li>Cùng một lúc có bản <code>open</code>, có bản <code>closed</code>. Log của hai bản kể hai chuyện khác nhau.</li>
+</ul>
+<h3>Giám sát</h3>
+<ul>
+<li>Trạng thái của từng breaker trên từng bản chạy (gauge), và <b>số bản đang mở</b>.</li>
+<li>Mỗi lần chuyển trạng thái: một dòng log, kèm tên bên được gọi.</li>
+<li>Số request bị từ chối, đếm <b>riêng</b> khỏi số lỗi. Gộp chung thì không biết bên kia đang lỗi hay mình đang chặn.</li>
+<li>Cảnh báo khi mở quá vài phút, hoặc đóng mở liên tục.</li>
+</ul>
+<h3>Khi nào breaker gây hại</h3>
+<ul>
+<li><b>Hỏng một phần:</b> payment lỗi 60%, tức còn 40% đơn đi được. Breaker mở biến 40% đó thành 0%. Đáng khi lời gọi lỗi còn làm bạn tốn tài nguyên hoặc làm bên kia không dậy nổi, không đáng nếu lỗi trả về ngay.</li>
+<li><b>Ngưỡng chậm sát độ trễ thường:</b> một ngày cao điểm chậm hơn chút là tự ngắt một dịch vụ đang chạy tốt.</li>
+<li><b>Lỗi ở chính mình:</b> tiến trình nghẽn CPU hay dừng GC lâu làm mọi lời gọi trông chậm, breaker đổ cho bên kia.</li>
+<li><b>Đóng là dồn về:</b> <code>half-open</code> tốt 3 lần là thả lại toàn bộ tải. Bên kia yếu thì gục tiếp. Cần mở lại từ từ, hoặc để bên kia tự từ chối bớt (bài 11.5).</li>
+</ul>
+<p>Breaker cũng không thay thế việc chia riêng hạn mức tài nguyên cho từng phụ thuộc (bulkhead, bài 11.4): trong 5,5 giây đầu nó chưa làm gì. Chuỗi nhiều dịch vụ kéo nhau sập nói ở bài 11.9.</p>
+
+<h2><span class="no">⑤</span>Lab: viết circuit breaker</h2>
+<p>Viết <code>createBreaker(opt)</code> trả về <code>{ call(fn), state() }</code>. Mọi thời gian lấy từ <code>opt.now()</code> (ms), đây là đồng hồ ảo.</p>
+<table class=api>
+<tr><th>Trong <code>opt</code></th><th>Ý nghĩa</th></tr>
+<tr><td><code>windowMs</code></td><td>Cửa sổ trượt</td></tr>
+<tr><td><code>minCalls</code></td><td>Số mẫu tối thiểu</td></tr>
+<tr><td><code>failRate</code></td><td>Ngưỡng tỉ lệ xấu, từ 0 tới 1</td></tr>
+<tr><td><code>slowMs</code></td><td>Lâu hơn mốc này là xấu</td></tr>
+<tr><td><code>openMs</code></td><td>Thời gian mở</td></tr>
+<tr><td><code>probes</code></td><td>Số thăm dò tối đa, cũng là số lần tốt để đóng</td></tr>
+</table>
+<p><b>Quy tắc:</b></p>
+<ol>
+<li><code>call(fn)</code> trả về Promise. Được phép đi thì gọi <code>fn()</code> <b>ngay</b> và trả đúng giá trị hoặc đúng lỗi của nó. Không được thì reject lỗi có <code>code: "OPEN"</code> và <b>không gọi</b> <code>fn</code>.</li>
+<li>Xấu: lỗi (kể cả <code>fn</code> ném lỗi ngay khi gọi), hoặc chạy lâu hơn <code>slowMs</code>. Không tính (dù chậm): lỗi có <code>cancelled: true</code>, hoặc <code>status</code> từ 400 tới 499 trừ 408 và 429.</li>
+<li><code>closed</code>: ghi mẫu lúc lời gọi xong. Mẫu còn hiệu lực khi <code>now − lúc ghi &lt; windowMs</code>. Sau <b>mỗi</b> mẫu (cả mẫu tốt): nếu số mẫu ≥ <code>minCalls</code> và xấu / tổng ≥ <code>failRate</code> thì mở.</li>
+<li><code>open</code>: lời gọi đầu tiên tới khi đã đủ <code>openMs</code> chuyển sang <code>half-open</code> và đi làm thăm dò.</li>
+<li><code>half-open</code>: cho đi khi <code>đang bay + đã tốt &lt; probes</code>. Đủ <code>probes</code> lần tốt thì <code>closed</code> với cửa sổ <b>trống</b>. Một lần xấu thì <code>open</code>, đếm <code>openMs</code> từ đầu.</li>
+<li>Lời gọi đi từ trước lần đổi trạng thái gần nhất: kết quả của nó không ảnh hưởng gì tới breaker.</li>
+</ol>
+<p><code>state()</code> trả <code>"closed"</code>, <code>"open"</code> hoặc <code>"half-open"</code>.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: nhớ thế hệ</summary>
+<p>Một biến <code>gen</code> tăng trong hàm đổi trạng thái. Trong <code>call</code>, chụp <code>const g = gen</code> trước khi gọi <code>fn</code>. Khi xong mà <code>g !== gen</code> thì không làm gì với breaker.</p></details>
+<details class="hint"><summary>Gợi ý: fn ném lỗi ngay</summary>
+<p><code>new Promise(r =&gt; r(fn()))</code> gọi <code>fn</code> ngay lập tức và biến lỗi ném thẳng thành reject.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 10 phút)</h3>
+<div class="lab">
+<p>Cần Go 1.21 trở lên. Không cần Docker hay server ngoài.</p>
+<ol>
+<li>Tạo thư mục: <code>mkdir breakerdemo &amp;&amp; cd breakerdemo &amp;&amp; go mod init breakerdemo</code></li>
+<li>Lưu <code>breaker.go</code> và <code>demo.go</code> ở mục ⑥ vào đó.</li>
+<li><code>go run . -breaker=false</code> rồi <code>go run .</code>, mỗi lần khoảng 45 giây. Số có thể lệch vài đơn vị.</li>
+<li>Trong <code>demo.go</code>, đổi <code>Window</code> còn 5 giây. Đoán giây breaker mở trước khi chạy.</li>
+<li>Đổi nhịp <code>20 * time.Millisecond</code> thành <code>600 * time.Millisecond</code> (dưới 2 request/giây). Xem breaker có mở không và vì sao.</li>
+<li>Dọn: <code>cd .. &amp;&amp; rm -rf breakerdemo</code></li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">breaker.go · cửa sổ trượt, số mẫu tối thiểu, half-open có giới hạn, thế hệ</div>
+<pre><span class="kw">package</span> main
+
+<span class="kw">import</span> (
+    <span class="s">"context"</span>
+    <span class="s">"errors"</span>
+    <span class="s">"sync"</span>
+    <span class="s">"time"</span>
+)
+
+<span class="kw">type</span> State <span class="kw">string</span>
+
+<span class="kw">const</span> (
+    Closed   State = <span class="s">"closed"</span>
+    Open     State = <span class="s">"open"</span>
+    HalfOpen State = <span class="s">"half-open"</span>
+)
+
+<span class="kw">type</span> Outcome <span class="kw">int</span>
+
+<span class="kw">const</span> (
+    Good Outcome = iota
+    Bad
+    Ignore <span class="c">// lỗi của người gọi: không tính vào đâu cả</span>
+)
+
+<span class="c">// ErrOpen: chưa gửi gì đi, khác hẳn timeout (không rõ kết quả).</span>
+<span class="kw">var</span> ErrOpen = errors.<span class="f">New</span>(<span class="s">"breaker mở: chưa gửi request"</span>)
+
+<span class="kw">type</span> Config <span class="kw">struct</span> {
+    Window, SlowAfter, OpenFor time.Duration
+    MinCalls, Probes           <span class="kw">int</span>
+    FailRate                   float64
+    OnChange                   <span class="kw">func</span>(from, to State) <span class="c">// chạy trong khóa: phải nhanh</span>
+}
+
+<span class="kw">type</span> sample <span class="kw">struct</span> {
+    at  time.Time
+    bad <span class="kw">bool</span>
+}
+
+<span class="kw">type</span> Breaker <span class="kw">struct</span> {
+    mu               sync.Mutex
+    cfg              Config
+    state            State
+    gen              uint64 <span class="c">// tăng mỗi lần đổi trạng thái</span>
+    win              []sample
+    openedAt         time.Time
+    inflight, passed <span class="kw">int</span> <span class="c">// chỉ dùng khi half-open</span>
+}
+
+<span class="kw">func</span> <span class="f">New</span>(cfg Config) *Breaker { <span class="kw">return</span> &amp;Breaker{cfg: cfg, state: Closed} }
+
+<span class="c">// Allow xin phép gọi. Được phép thì PHẢI gọi done đúng một lần.</span>
+<span class="kw">func</span> (b *Breaker) <span class="f">Allow</span>() (done <span class="kw">func</span>(Outcome), <span class="kw">err</span> <span class="kw">error</span>) {
+    b.mu.<span class="f">Lock</span>()
+    <span class="kw">defer</span> b.mu.<span class="f">Unlock</span>()
+    start := time.<span class="f">Now</span>()
+    <span class="kw">if</span> b.state == Open {
+        <span class="kw">if</span> start.<span class="f">Sub</span>(b.openedAt) &lt; b.cfg.OpenFor {
+            <span class="kw">return</span> <span class="kw">nil</span>, ErrOpen
+        }
+        b.<span class="f">to</span>(HalfOpen)
+    }
+    <span class="kw">if</span> b.state == HalfOpen {
+        <span class="kw">if</span> b.inflight+b.passed &gt;= b.cfg.Probes {
+            <span class="kw">return</span> <span class="kw">nil</span>, ErrOpen
+        }
+        b.inflight++
+    }
+    gen := b.gen
+    <span class="kw">return</span> <span class="kw">func</span>(o Outcome) { b.<span class="f">record</span>(gen, start, o) }, <span class="kw">nil</span>
+}
+
+<span class="kw">func</span> (b *Breaker) <span class="f">record</span>(gen uint64, start time.Time, o Outcome) {
+    b.mu.<span class="f">Lock</span>()
+    <span class="kw">defer</span> b.mu.<span class="f">Unlock</span>()
+    <span class="kw">if</span> gen != b.gen {
+        <span class="kw">return</span> <span class="c">// kết quả của thời kỳ trước</span>
+    }
+    <span class="kw">if</span> b.state == HalfOpen {
+        b.inflight--
+    }
+    <span class="kw">if</span> o == Ignore {
+        <span class="kw">return</span>
+    }
+    now := time.<span class="f">Now</span>()
+    bad := o == Bad || now.<span class="f">Sub</span>(start) &gt; b.cfg.SlowAfter
+    <span class="kw">if</span> b.state == HalfOpen {
+        <span class="kw">if</span> bad {
+            b.<span class="f">to</span>(Open)
+        } <span class="kw">else</span> <span class="kw">if</span> b.passed++; b.passed &gt;= b.cfg.Probes {
+            b.<span class="f">to</span>(Closed)
+        }
+        <span class="kw">return</span>
+    }
+    b.win = <span class="f">append</span>(b.win, sample{now, bad})
+    <span class="kw">for</span> <span class="f">len</span>(b.win) &gt; <span class="s">0</span> &amp;&amp; now.<span class="f">Sub</span>(b.win[<span class="s">0</span>].at) &gt;= b.cfg.Window {
+        b.win = b.win[<span class="s">1</span>:]
+    }
+    fails := <span class="s">0</span> <span class="c">// đếm lại cho dễ đọc; tải cao thì chia bucket và cộng dồn</span>
+    <span class="kw">for</span> _, s := <span class="kw">range</span> b.win {
+        <span class="kw">if</span> s.bad {
+            fails++
+        }
+    }
+    <span class="kw">if</span> n := <span class="f">len</span>(b.win); n &gt;= b.cfg.MinCalls &amp;&amp; <span class="f">float64</span>(fails)/<span class="f">float64</span>(n) &gt;= b.cfg.FailRate {
+        b.<span class="f">to</span>(Open)
+    }
+}
+
+<span class="kw">func</span> (b *Breaker) <span class="f">to</span>(s State) {
+    from := b.state
+    b.state, b.gen = s, b.gen+<span class="s">1</span>
+    b.inflight, b.passed, b.win = <span class="s">0</span>, <span class="s">0</span>, <span class="kw">nil</span>
+    <span class="kw">if</span> s == Open {
+        b.openedAt = time.<span class="f">Now</span>()
+    }
+    <span class="kw">if</span> b.cfg.OnChange != <span class="kw">nil</span> {
+        b.cfg.<span class="f">OnChange</span>(from, s)
+    }
+}
+
+<span class="c">// Classify: cái gì là lỗi của bên được gọi. parent là context của NGƯỜI GỌI,</span>
+<span class="c">// không phải context đã gắn timeout cho lời gọi này.</span>
+<span class="kw">func</span> <span class="f">Classify</span>(parent context.Context, status <span class="kw">int</span>, <span class="kw">err</span> <span class="kw">error</span>) Outcome {
+    <span class="kw">switch</span> {
+    <span class="kw">case</span> errors.<span class="f">Is</span>(parent.<span class="f">Err</span>(), context.Canceled):
+        <span class="kw">return</span> Ignore <span class="c">// người dùng bỏ đi</span>
+    <span class="kw">case</span> <span class="kw">err</span> != <span class="kw">nil</span>:
+        <span class="kw">return</span> Bad <span class="c">// timeout, đứt kết nối</span>
+    <span class="kw">case</span> status &gt;= <span class="s">500</span>, status == <span class="s">429</span>, status == <span class="s">408</span>:
+        <span class="kw">return</span> Bad <span class="c">// client.Do trả err == nil cho 503</span>
+    <span class="kw">case</span> status &gt;= <span class="s">400</span>:
+        <span class="kw">return</span> Ignore <span class="c">// request của mình sai</span>
+    }
+    <span class="kw">return</span> Good
+}</pre>
+<div class="file">demo.go · checkout 50 request/giây, payment giả treo từ giây 10 tới 35</div>
+<pre><span class="kw">package</span> main
+
+<span class="kw">import</span> (
+    <span class="s">"context"</span>
+    <span class="s">"flag"</span>
+    <span class="s">"fmt"</span>
+    <span class="s">"net/http"</span>
+    <span class="s">"net/http/httptest"</span>
+    <span class="s">"slices"</span>
+    <span class="s">"sync"</span>
+    <span class="s">"sync/atomic"</span>
+    <span class="s">"time"</span>
+)
+
+<span class="kw">var</span> (
+    start              time.Time
+    hung               atomic.Bool
+    received, rejected atomic.Int64
+    mu                 sync.Mutex
+    took               []time.Duration
+    pool               = <span class="f">make</span>(<span class="kw">chan</span> <span class="kw">struct</span>{}, <span class="s">80</span>) <span class="c">// pool database</span>
+)
+
+<span class="kw">func</span> <span class="f">at</span>() float64 { <span class="kw">return</span> time.<span class="f">Since</span>(start).<span class="f">Seconds</span>() }
+
+<span class="kw">func</span> <span class="f">main</span>() {
+    use := flag.<span class="f">Bool</span>(<span class="s">"breaker"</span>, <span class="kw">true</span>, <span class="s">"bật circuit breaker"</span>)
+    flag.<span class="f">Parse</span>()
+
+    srv := httptest.<span class="f">NewServer</span>(http.<span class="f">HandlerFunc</span>(<span class="kw">func</span>(w http.ResponseWriter, r *http.Request) {
+        <span class="kw">if</span> hung.<span class="f">Load</span>() {
+            received.<span class="f">Add</span>(<span class="s">1</span>)
+            &lt;-r.<span class="f">Context</span>().<span class="f">Done</span>() <span class="c">// nhận rồi im</span>
+            <span class="kw">return</span>
+        }
+        time.<span class="f">Sleep</span>(<span class="s">80</span> * time.Millisecond)
+    }))
+    client := &amp;http.Client{Transport: &amp;http.Transport{MaxIdleConnsPerHost: <span class="s">100</span>}}
+    br := <span class="f">New</span>(Config{
+        Window: <span class="s">10</span> * time.Second, MinCalls: <span class="s">20</span>, FailRate: <span class="s">0.5</span>,
+        SlowAfter: <span class="s">800</span> * time.Millisecond, OpenFor: <span class="s">5</span> * time.Second, Probes: <span class="s">3</span>,
+        OnChange: <span class="kw">func</span>(from, to State) { fmt.<span class="f">Printf</span>(<span class="s">"t=%5.1fs  breaker %s → %s\n"</span>, <span class="f">at</span>(), from, to) },
+    })
+
+    checkout := <span class="kw">func</span>() {
+        t0 := time.<span class="f">Now</span>()
+        inHang := hung.<span class="f">Load</span>()
+        pool &lt;- <span class="kw">struct</span>{}{}
+        <span class="kw">defer</span> <span class="kw">func</span>() {
+            &lt;-pool
+            <span class="kw">if</span> inHang {
+                mu.<span class="f">Lock</span>()
+                took = <span class="f">append</span>(took, time.<span class="f">Since</span>(t0))
+                mu.<span class="f">Unlock</span>()
+            }
+        }()
+        time.<span class="f">Sleep</span>(<span class="s">20</span> * time.Millisecond) <span class="c">// ghi đơn</span>
+        done := <span class="kw">func</span>(Outcome) {}
+        <span class="kw">if</span> *use {
+            d, <span class="kw">err</span> := br.<span class="f">Allow</span>()
+            <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+                rejected.<span class="f">Add</span>(<span class="s">1</span>)
+                <span class="kw">return</span>
+            }
+            done = d
+        }
+        parent := context.<span class="f">Background</span>()
+        ctx, cancel := context.<span class="f">WithTimeout</span>(parent, time.Second)
+        <span class="kw">defer</span> <span class="f">cancel</span>()
+        req, _ := http.<span class="f">NewRequestWithContext</span>(ctx, <span class="s">"POST"</span>, srv.URL, <span class="kw">nil</span>)
+        resp, <span class="kw">err</span> := client.<span class="f">Do</span>(req)
+        status := <span class="s">0</span>
+        <span class="kw">if</span> <span class="kw">err</span> == <span class="kw">nil</span> {
+            status = resp.StatusCode
+            resp.Body.<span class="f">Close</span>()
+        }
+        <span class="f">done</span>(<span class="f">Classify</span>(parent, status, <span class="kw">err</span>))
+    }
+
+    start = time.<span class="f">Now</span>()
+    tick := time.<span class="f">NewTicker</span>(<span class="s">20</span> * time.Millisecond) <span class="c">// 50 request/giây</span>
+    <span class="kw">var</span> wg sync.WaitGroup
+    next := <span class="s">15.0</span>
+    <span class="kw">for</span> <span class="f">at</span>() &lt; <span class="s">45</span> {
+        &lt;-tick.C
+        t := <span class="f">at</span>()
+        hung.<span class="f">Store</span>(t &gt;= <span class="s">10</span> &amp;&amp; t &lt; <span class="s">35</span>) <span class="c">// payment treo từ giây 10 tới giây 35</span>
+        <span class="kw">if</span> t &gt;= next &amp;&amp; next &lt;= <span class="s">40</span> {
+            fmt.<span class="f">Printf</span>(<span class="s">"t=%5.1fs  InUse=%-3d payment đã nhận lúc treo=%-5d từ chối tại chỗ=%d\n"</span>, t, <span class="f">len</span>(pool), received.<span class="f">Load</span>(), rejected.<span class="f">Load</span>())
+            next += <span class="s">5</span>
+        }
+        wg.<span class="f">Add</span>(<span class="s">1</span>)
+        <span class="kw">go</span> <span class="kw">func</span>() { <span class="kw">defer</span> wg.<span class="f">Done</span>(); <span class="f">checkout</span>() }()
+    }
+    wg.<span class="f">Wait</span>()
+    slices.<span class="f">Sort</span>(took)
+    fmt.<span class="f">Printf</span>(<span class="s">"checkout tới trong lúc treo: %d, p50=%v p99=%v\n"</span>, <span class="f">len</span>(took), took[<span class="f">len</span>(took)/<span class="s">2</span>].<span class="f">Round</span>(time.Millisecond), took[<span class="f">len</span>(took)*<span class="s">99</span>/<span class="s">100</span>].<span class="f">Round</span>(time.Millisecond))
+}</pre>
+<div class="callout">Trong code thật: tạo <b>một</b> breaker cho mỗi bên được gọi và dùng lại, không tạo mới theo request. <code>demo.go</code> gọi <code>done</code> thẳng cho gọn. Code thật nên gọi bằng <code>defer</code> để <code>panic</code> không giữ mất chỗ thăm dò. Không giữ khóa trong lúc gọi mạng. Nhiều thư viện có sẵn breaker: trước khi dùng, đọc xem nó đếm lỗi liên tiếp hay tỉ lệ, cửa sổ kiểu gì, và có bỏ kết quả về muộn không.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="99">Cloud Native Go · Circuit Breaker</a><span class="why">Cài đặt breaker đơn giản bằng Go, đếm lỗi liên tiếp. So với bản đếm tỉ lệ ở bài này.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="302">Cloud Native Go · Circuit Breaking</a><span class="why">Breaker khác throttle ở đâu.</span></li>
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="108" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · Handling partial failure</a><span class="why">Timeout, giới hạn số request đang chờ, breaker, và chọn câu trả lời thay thế.</span></li>
+<li><a class="book" data-file="Database Internals - A Deep Dive (Alex Petrov).pdf" data-page="201" data-vi="Database Internals - A Deep Dive (Alex Petrov).vi.mono.pdf">Database Internals · Cascading Failures</a><span class="why">Vì sao cần ngắt đường lỗi lan.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="303" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Timeouts and Unbounded Delays</a><span class="why">Vì sao không biết được bên kia chết hay chậm.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const big = (g, x, y, w, title, sub, state, key) => g.box(x, y, w, 60, { title, sub, state, center: true, key: key + title + sub });
+const mid = (g, y, s, color, key) => g.text(450, y, s, { anchor: "middle", size: 16, weight: 700, color, key: (key || "m") + s });
+const X = t => 40 + t * 18.2;
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Circuit breaker: trước và sau, ba trạng thái, cách đếm lỗi, kết quả về muộn, phạm vi",
+  legend: [["hl", "đang xét"], ["ok", "tốt"], ["warn", "thăm dò hoặc đang chờ"], ["fail", "lỗi hoặc đang ngắt"]],
+  term: true,
+  modes: [
+    { name: "Payment treo", sub: "25 giây, có breaker", steps: [
+      { t: 9, st: "closed", use: "5 / 80", sent: "0", rej: "0",
+        n: "Trước khi treo. Mạch đóng, mọi lời gọi đi qua và breaker ghi lại kết quả. Gần như không tốn gì.",
+        term: [T("t=9s   closed · payment trả lời 80 ms", "p")] },
+      { t: 15, st: "closed", use: "51 / 80", sent: "250", rej: "0",
+        n: "Payment đã treo 5 giây. Lỗi đang dồn lại nhưng cửa sổ 10 giây vẫn còn nhiều lời gọi tốt từ trước, tỉ lệ chưa tới 50%. Breaker chưa làm gì cả.",
+        term: [T("t=15s  InUse=51 đã gửi=250", "warn")] },
+      { t: 15.5, st: "open", use: "đang rút", sent: "277", rej: "0",
+        n: "Lỗi chiếm một nửa cửa sổ nên mạch mở. Khoảng 50 lời gọi đã gửi vẫn đang chờ và sẽ hết giờ trong 1 giây tới.",
+        term: [T("t=15.5s  closed → open", "err")] },
+      { t: 20, st: "open", use: "1 / 80", sent: "277", rej: "223",
+        n: "Request mới bị từ chối ngay, không đụng tới mạng. Connection được trả sau 20 ms thay vì 1 giây, payment cũng không phải nhận thêm.",
+        term: [T("t=20s  InUse=1 đã gửi=277 từ chối=223", "ok")] },
+      { t: 21, st: "half", use: "vài cái", sent: "280", rej: "đang tăng",
+        n: "Hết 5 giây mở, breaker cho đúng 3 lời gọi đi thử. Payment vẫn treo nên chúng hết giờ, mạch mở lại thêm 5 giây. Chỉ tốn 3 lời gọi để biết.",
+        term: [T("t=20.5s  open → half-open", "warn"), T("t=21.5s  half-open → open", "err")] },
+      { t: 36, st: "open", use: "1 / 80", sent: "286", rej: "đang tăng", up: 1,
+        n: "Payment đã sống lại từ giây 35, nhưng breaker chưa biết vì đang trong 5 giây mở. Request vẫn bị từ chối oan. Đây là cái giá của việc không hỏi liên tục.",
+        term: [T("t=35s  đã gửi=286 từ chối=964", "warn")] },
+      { t: 40, st: "closed", use: "5 / 80", sent: "286", rej: "1148", up: 1,
+        n: "Ba lời thăm dò ở giây 38,6 đều tốt nên mạch đóng. Không có breaker, payment đã phải nhận 1250 lời gọi trong lúc treo thay vì 286.",
+        term: [T("t=38.7s  half-open → closed", "ok")] },
+    ] },
+    { name: "Ba trạng thái", sub: "đường đi giữa chúng", steps: [
+      { on: 0, v: "closed: gọi bình thường và đếm",
+        n: "Đây là trạng thái gần như suốt đời. Mỗi kết quả được ghi vào cửa sổ. Chỉ khi đủ mẫu và đủ tỉ lệ xấu mới đổi.", term: [T("mẫu=500 xấu=2 (0,4%)", "ok")] },
+      { on: 1, a: 0, v: "open: từ chối ngay, không gửi gì",
+        n: "Người gọi nhận lỗi trong vài micro giây và biết chắc request chưa đi. Bên đang hỏng được nghỉ.", term: [T("ErrOpen: chưa gửi request", "err")] },
+      { on: 2, a: 1, v: "half-open: tối đa 3 lời gọi thăm dò",
+        n: "Hết thời gian mở không có nghĩa là bên kia đã khỏe. Cho vài lời gọi thật đi thử, mọi request khác vẫn bị từ chối.", term: [T("thăm dò 1, 2, 3 đang bay; còn lại: ErrOpen", "warn")] },
+      { on: 1, a: 3, v: "Một lần xấu: mở lại, đếm giờ từ đầu",
+        n: "Chỉ cần một lời thăm dò hỏng hay chậm là đủ. Đồng hồ 5 giây chạy lại từ lúc này.", term: [T("thăm dò 2: timeout → open", "err")] },
+      { on: 0, a: 2, v: "Đủ 3 lần tốt: đóng, cửa sổ trống",
+        n: "Cửa sổ bắt đầu lại từ số 0. Giữ lỗi cũ thì lỗi đầu tiên sau khi đóng có thể ngắt mạch ngay.", term: [T("3/3 thăm dò tốt → closed", "ok")] },
+    ] },
+    { name: "Đếm lỗi", sub: "cửa sổ 10 giây", steps: [
+      { c: "oooooooooo", bad: "0", n50: "500", rate: "0%", v: "Đủ mẫu, không lỗi", good: 1,
+        n: "Mỗi ô là một giây, 50 lời gọi. Cửa sổ trượt theo thời gian: ô cũ nhất rơi ra khi giây mới vào.", term: [T("500 mẫu, 0 xấu", "ok")] },
+      { c: "oooooooo.x", bad: "50", n50: "450", rate: "11%", v: "Treo 2 giây: 11%, chưa mở",
+        n: "Giây đầu sau khi treo không có kết quả nào: lời gọi chưa hết giờ. Lỗi luôn tới trễ đúng bằng timeout.", term: [T("t=2s  50/450 = 11%", "warn")] },
+      { c: "ooooo.xxxx", bad: "200", n50: "450", rate: "44%", v: "Treo 5 giây: 44%, vẫn chưa mở",
+        n: "Các lời gọi tốt cũ vẫn kéo tỉ lệ xuống. Cửa sổ càng dài thì phát hiện càng chậm.", term: [T("t=5s  200/450 = 44%", "warn")] },
+      { c: "oooo.xxxxx", bad: "250", n50: "450", rate: "56%", v: "Vượt 50% từ giây 5,5: mở",
+        n: "Đúng nửa cửa sổ xấu ở giây 5,5, khớp với log. Ô ở đây vẽ tại giây 6 cho chẵn ô.", term: [T("t=5,5s  225/450 = 50% → open", "err")] },
+      { low: 1, c: "xxxxxxxxxx", bad: "10", n50: "10", rate: "100%", v: "1 request/giây: 100% lỗi nhưng chỉ 10 mẫu",
+        n: "Ít tải thì cửa sổ không bao giờ đủ 20 mẫu, breaker không mở. Muốn mở phải hạ số mẫu tối thiểu hoặc kéo dài cửa sổ, và chấp nhận phản ứng chậm hơn.", term: [T("10 mẫu < 20 → giữ closed", "warn")] },
+    ] },
+    { name: "Về muộn", sub: "số thế hệ", steps: [
+      { e: 0, a: 1, v: "Lời gọi A đi ở thế hệ 1",
+        n: "A là lời gọi chậm bất thường, được phép chờ lâu (ví dụ hoàn tiền hàng loạt, timeout 10 giây). Nó nhớ thế hệ lúc ra đi.", term: [T("A: đi ở gen 1", "p")] },
+      { e: 1, a: 1, v: "Mạch mở: sang thế hệ 2", late: "khoảng 50 lỗi cũ về: bỏ",
+        n: "Lời gọi khác gửi trước lúc mở lần lượt hết giờ. Chúng thuộc gen 1, không còn gì để quyết định nên bị bỏ.", term: [T("gen 1 ≠ gen 2 → bỏ", "warn")] },
+      { e: 2, a: 1, p: 1, v: "half-open, thế hệ 3: đang thăm dò",
+        n: "Lời thăm dò P đi ở gen 3. Kết quả của P mới nói được bên kia bây giờ ra sao.", term: [T("P: thăm dò, gen 3", "warn")] },
+      { e: 2, a: 2, p: 1, v: "A về, thành công. Gen 1 ≠ 3: bỏ", good: 1,
+        n: "A đã chạy phần lớn việc từ trước khi sự cố bắt đầu, nên không chứng minh gì về hiện tại. Người gọi A vẫn nhận kết quả, breaker không đổi.", term: [T("A: gen 1 → không tính", "ok")] },
+      { e: 2, a: 2, p: 1, wrong: 1, v: "Không có gen: A thành lời thăm dò chậm, mở lại nhầm",
+        n: "A chạy hơn 5 giây, vượt ngưỡng chậm 800 ms. Breaker không nhớ thế hệ sẽ coi đó là một lần thăm dò xấu và ngắt tiếp, kể cả khi payment đã khỏe. Nó còn trả chỗ cho một lời thăm dò mà A chưa từng giữ.", term: [T("sai: A về chậm → half-open → open", "err")] },
+    ] },
+    { name: "Phạm vi", sub: "4 shard, 1 chết", steps: [
+      { cut: [], dead: 1, br: "một breaker · ngưỡng 50%", stt: "closed", v: "25% lỗi < 50%: không bao giờ mở",
+        n: "Shard 3 chết nhưng ba shard kia kéo tỉ lệ chung xuống 25%. Breaker nhìn tổng thể thấy ổn, 25 request mỗi giây vẫn chờ tới timeout.", term: [T("tổng: 25/100 xấu → closed", "warn")] },
+      { cut: [0, 1, 2, 3], dead: 1, br: "một breaker · ngưỡng 20%", stt: "open", v: "Mở: chặn cả 75 request đang khỏe",
+        n: "Hạ ngưỡng để bắt được thì phản ứng lại quá tay. Ba phần tư khách hàng bị từ chối vì một shard họ không dùng.", term: [T("tổng: 25% ≥ 20% → open cả 4 shard", "err")] },
+      { cut: [2], dead: 1, br: "mỗi shard một breaker", stt: "chỉ số 3", v: "Chỉ shard 3 bị ngắt", good: 1,
+        n: "Breaker trùng với đơn vị hỏng. Giá phải trả: mỗi breaker chỉ còn một phần tư số mẫu.", term: [T("shard 3: open · shard 1,2,4: closed", "ok")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m === 0) {
+      const open = S.st === "open", half = S.st === "half", hung = S.t > 10 && !S.up;
+      big(g, 10, 12, 260, "checkout", "50 request/giây", "", "a");
+      big(g, 320, 12, 260, "breaker", half ? "half-open" : S.st, open ? "bad" : half ? "warn" : "ok", "b");
+      big(g, 630, 12, 260, "payment-api", hung ? "treo" : "trả lời", hung ? "bad" : "ok", "c");
+      g.arrow([272, 42], [318, 42], "", { key: "a1" });
+      if (!open) g.arrow([582, 42], [628, 42], "", { key: "a2" + S.st, color: half ? "warn" : "acc" });
+      big(g, 10, 100, 280, "InUse", S.use, S.use[0] === "5" && S.use[1] === "1" ? "warn" : "", "d");
+      big(g, 310, 100, 280, "gửi lúc treo", S.sent, "", "e");
+      big(g, 610, 100, 280, "từ chối tại chỗ", S.rej, "", "f");
+      g.text(40, 214, "payment-api", { size: 14, weight: 700 });
+      g.line([X(0), 232], [X(45), 232], { color: "ok", width: 10 });
+      g.line([X(10), 232], [X(35), 232], { color: "bad", width: 10 });
+      g.text(40, 282, "breaker", { size: 14, weight: 700 });
+      const seg = [[0, 15.5, "ok"], [15.5, 20.5, "bad"], [20.5, 21.5, "warn"], [21.5, 26.6, "bad"], [26.6, 27.6, "warn"], [27.6, 32.6, "bad"], [32.6, 33.6, "warn"], [33.6, 38.6, "bad"], [38.6, 38.9, "warn"], [38.9, 45, "ok"]];
+      for (const [a, b, c] of seg) if (a < S.t) g.line([X(a), 300], [X(Math.min(b, S.t)), 300], { color: c, width: 14, key: "s" + a });
+      g.line([X(S.t), 220], [X(S.t), 316], { color: "acc", width: 3, key: "now" + S.t });
+      [0, 10, 20, 30, 40].forEach(t => g.text(X(t), 346, t + " s", { anchor: "middle", size: 14, color: "mu" }));
+      mid(g, 392, open ? "mạch mở: không gửi gì đi" : half ? "3 lời gọi đi thử" : hung ? "vẫn gửi, vẫn chờ" : "mạch đóng: gọi bình thường", open ? "bad" : half ? "warn" : hung ? "bad" : "ok");
+    } else if (m === 1) {
+      const st = k => S.on === k ? (k === 0 ? "ok" : k === 1 ? "bad" : "warn") : "";
+      g.box(20, 40, 260, 70, { title: "closed", sub: "gọi và đếm", center: true, state: st(0) });
+      g.box(620, 40, 260, 70, { title: "open", sub: "từ chối ngay", center: true, state: st(1) });
+      g.box(320, 260, 260, 70, { title: "half-open", sub: "3 thăm dò", center: true, state: st(2) });
+      [[[282, 75], [616, 75], "đủ mẫu, ≥ 50% xấu", 449, 65], [[760, 112], [560, 258], "sau 5 s", 728, 200],
+        [[340, 258], [140, 114], "3 lần tốt", 172, 200], [[470, 258], [640, 113], "1 lần xấu", 488, 170]].forEach(([a, b, t, x, y], k) => {
+        g.arrow(a, b, "", { still: S.a !== k, color: S.a === k ? "acc" : "line" });
+        g.text(x, y, t, { anchor: "middle", size: 15, weight: 700, color: S.a === k ? "acc" : "mu", halo: true });
+      });
+      mid(g, 396, S.v, S.on === 0 ? "ok" : S.on === 1 ? "bad" : "warn");
+    } else if (m === 2) {
+      g.text(20, 40, "10 giây gần nhất, cũ → mới", { size: 15, weight: 700 });
+      [...S.c].forEach((c, k) => g.box(20 + k * 86, 62, 80, 62, { title: c === "." ? "–" : S.low ? "1" : "50", sub: c === "o" ? "tốt" : c === "x" ? "lỗi" : "chờ", center: true, state: c === "o" ? "ok" : c === "x" ? "bad" : "ghost", key: "c" + k + c + !!S.low }));
+      big(g, 10, 180, 280, "mẫu xấu", S.bad, "", "a");
+      big(g, 310, 180, 280, "tổng mẫu", S.n50, S.low ? "warn" : "", "b");
+      big(g, 610, 180, 280, "tỉ lệ xấu", S.rate, S.low || parseInt(S.rate) > 50 ? "bad" : "", "c");
+      g.text(450, 296, "mở khi: tổng ≥ 20 và tỉ lệ ≥ 50%", { anchor: "middle", size: 15, color: "mu" });
+      mid(g, 370, S.v, S.good ? "ok" : parseInt(S.rate) > 50 ? "bad" : "warn");
+    } else if (m === 3) {
+      ["gen 1 · closed", "gen 2 · open", "gen 3 · half-open"].forEach((t, k) => g.box(10 + k * 296, 20, 288, 56, { title: t, center: true, state: k === S.e ? (k === 0 ? "ok" : k === 1 ? "bad" : "warn") : "", key: "g" + k }));
+      g.text(20, 148, "lời gọi A", { size: 15, weight: 700 });
+      g.line([80, 176], [S.a === 2 ? 800 : S.e === 0 ? 240 : S.e === 1 ? 500 : 700, 176], { color: "blue", width: 8, key: "A" + S.e + S.a });
+      g.dot(80, 176, { color: "blue", r: 9 });
+      if (S.a === 2) g.dot(800, 176, { color: S.wrong ? "bad" : "ok", r: 11, key: "Aend" + !!S.wrong });
+      if (S.late) g.text(450, 238, S.late, { anchor: "middle", size: 15, color: "warn", key: "late" });
+      if (S.p) {
+        g.text(620, 238, "thăm dò P", { size: 15, weight: 700 });
+        g.line([620, 264], [860, 264], { color: "warn", width: 8, key: "P" });
+      }
+      big(g, 310, 300, 280, "breaker", S.wrong ? "mở lại (sai)" : ["closed", "open", "half-open"][S.e], S.wrong ? "bad" : "", "n");
+      mid(g, 408, S.v, S.wrong ? "bad" : S.good ? "ok" : "acc");
+    } else {
+      g.box(250, 16, 400, 64, { title: "checkout", sub: S.br, center: true, state: S.stt === "open" ? "bad" : "hl", key: "br" + S.br });
+      for (let k = 0; k < 4; k++) {
+        const x = 10 + k * 225, dead = k === 2, cut = S.cut.includes(k);
+        g.line([450, 82], [x + 102, 200], { color: cut ? "bad" : "ok", width: cut ? 2 : 3, dash: cut ? "6 5" : "", key: "l" + k + cut });
+        g.box(x, 204, 205, 62, { title: "shard " + (k + 1), sub: dead ? "chết" : "khỏe", center: true, state: dead ? "bad" : "ok" });
+        g.text(x + 102, 300, cut ? "bị ngắt" : dead ? "chờ timeout" : "25/s qua", { anchor: "middle", size: 15, weight: 700, color: cut ? "bad" : dead ? "warn" : "ok", key: "s" + k + cut + S.br });
+      }
+      mid(g, 370, S.v, S.good ? "ok" : "bad");
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// “5 lỗi liên tiếp thì ngừng gọi một lúc.” Viết lại cho đúng.
+function createBreaker(opt) {
+  let fails = 0, openedAt = null;
+  return {
+    state: () => (openedAt === null ? "closed" : "open"),
+    async call(fn) {
+      if (openedAt !== null) {
+        if (opt.now() - openedAt < opt.openMs) throw Object.assign(new Error("open"), { code: "OPEN" });
+        openedAt = null;
+      }
+      try {
+        const value = await fn();
+        fails = 0;
+        return value;
+      } catch (e) {
+        if (++fails >= 5) { openedAt = opt.now(); fails = 0; }
+        throw e;
+      }
+    },
+  };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function createBreaker(opt) {
+  const { now, windowMs, minCalls, failRate, slowMs, openMs, probes } = opt;
+  let state = "closed", gen = 0, samples = [], openedAt = 0, inflight = 0, passed = 0;
+
+  function to(next) {                          // đổi trạng thái là sang thế hệ mới
+    state = next;
+    gen++;
+    samples = [];
+    inflight = 0;
+    passed = 0;
+    if (next === "open") openedAt = now();
+  }
+
+  const ignored = e => !!e && (e.cancelled === true ||
+    (e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429));
+
+  function record(myGen, bad) {                // bad = null: không tính
+    if (myGen !== gen) return;                 // kết quả của thời kỳ trước
+    if (state === "half-open") {
+      inflight--;                              // trả chỗ, kể cả khi không tính
+      if (bad === null) return;
+      if (bad) to("open");
+      else if (++passed >= probes) to("closed");
+      return;
+    }
+    if (bad === null) return;
+    const t = now();
+    samples.push({ t, bad });
+    samples = samples.filter(s => t - s.t < windowMs);
+    const fails = samples.filter(s => s.bad).length;
+    if (samples.length >= minCalls && fails / samples.length >= failRate) to("open");
+  }
+
+  function call(fn) {
+    if (state === "open" && now() - openedAt >= openMs) to("half-open");
+    if (state === "open" || (state === "half-open" && inflight + passed >= probes)) {
+      return Promise.reject(Object.assign(new Error("breaker mở"), { code: "OPEN" }));
+    }
+    if (state === "half-open") inflight++;     // giữ chỗ TRƯỚC khi gọi
+    const myGen = gen, start = now();
+    return new Promise(resolve => resolve(fn())).then(
+      value => { record(myGen, now() - start > slowMs); return value; },
+      error => { record(myGen, ignored(error) ? null : true); throw error; });
+  }
+
+  return { call, state: () => state };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-11-3", file: "breaker.js", ntests: 22, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) {
+      const { createBreaker } = load(code, ["createBreaker"]);
+      return { make(over = {}) {
+        const b = createBreaker({ now, windowMs: 10000, minCalls: 10, failRate: 0.5, slowMs: 800, openMs: 5000, probes: 3, ...over });
+        ok(b && typeof b.call === "function" && typeof b.state === "function", "createBreaker phải trả về { call, state }");
+        const h = { b, used: 0 };
+        // what: "ok" | số status | "net" | "cancel" | "throw" | "throw404"
+        h.call = (what = "ok", ms = 10) => {
+          const value = {}, error = new Error(String(what));
+          if (typeof what === "number") error.status = what;
+          if (what === "cancel") error.cancelled = true;
+          if (what === "throw404") error.status = 404;
+          let ran = false;
+          const fn = () => {
+            ran = true; h.used++;
+            if (what === "throw" || what === "throw404") throw error;
+            return sleep(ms).then(() => { if (what === "ok") return value; throw error; });
+          };
+          const p = b.call(fn);
+          ok(p && typeof p.then === "function", "call() phải trả về Promise, kể cả khi fn ném lỗi ngay");
+          return p.then(v => ({ ok: true, ran, same: v === value }), e => ({ ok: false, ran, code: e && e.code, same: e === error }));
+        };
+        h.many = async (n, what, ms) => { for (let i = 0; i < n; i++) await h.call(what, ms); };
+        h.trip = () => h.many(10, "net");
+        h.is = (want, label) => { last = { "trạng thái": b.state(), "lúc": now() }; ok(b.state() === want, label + ": state() phải là " + want + ", nhận " + b.state()); };
+        return h;
+      } };
+    }
+    const refused = (r, label) => { ok(!r.ran, label + ": fn không được chạy"); ok(!r.ok && r.code === "OPEN", label + ": phải reject lỗi có code OPEN"); };
+    const passed = (r, label) => ok(r.ran, label + ": lời gọi phải được đi, lại bị từ chối");
+    const TESTS = [
+      { name: "Số mẫu tối thiểu", desc: "9 lỗi trên 9 mẫu chưa đủ để kết luận. Mẫu thứ 10 mới mở.",
+        run: async e => { const h = e.make(); await h.many(9, "net"); h.is("closed", "9 mẫu"); await h.call("net"); h.is("open", "10 mẫu"); } },
+      { name: "Tỉ lệ chứ không phải chuỗi", desc: "Xen kẽ tốt và lỗi: không bao giờ 2 lỗi liền, nhưng đủ 50% là mở. 40% thì không.",
+        run: async e => { const h = e.make(); for (let i = 0; i < 5; i++) { await h.call("ok"); await h.call("net"); } h.is("open", "5/10 lỗi"); const k = e.make(); await k.many(6, "ok"); await k.many(4, "net"); k.is("closed", "4/10 lỗi"); } },
+      { name: "Mẫu tốt cũng làm xét lại", desc: "9 lỗi rồi 1 thành công: đủ 10 mẫu, 90% xấu, phải mở.",
+        run: async e => { const h = e.make(); await h.many(9, "net"); const r = await h.call("ok"); ok(r.ok && r.same, "phải trả đúng giá trị của fn"); h.is("open", "9 lỗi 1 tốt"); } },
+      { name: "Cửa sổ trượt", desc: "Mẫu đủ 10 giây tuổi thì bỏ, 9,999 giây thì còn. Cửa sổ trượt theo từng mẫu, không reset theo đợt.",
+        run: async e => { let h = e.make(); await h.call("net"); await h.many(8, "net", 1); await sleep(10000 - 18); await h.call("net"); h.is("closed", "mẫu đầu vừa tròn 10 giây"); h = e.make(); await h.call("net"); await h.many(8, "net", 1); await sleep(10000 - 19); await h.call("net"); h.is("open", "mẫu đầu 9,999 giây"); h = e.make(); await h.call("ok"); await sleep(9000); await h.many(5, "net"); await sleep(2000); await h.many(5, "net"); h.is("open", "10 lỗi trong vòng 3 giây, vắt qua mốc 10 giây"); } },
+      { name: "Theo thời gian, không theo số lời gọi", desc: "30 lời gọi tốt vừa xong vẫn nằm trong cửa sổ: thêm 10 lỗi mới là 25%.",
+        run: async e => { const h = e.make(); await h.many(30, "ok"); await h.many(10, "net"); h.is("closed", "10 lỗi trên 40 mẫu"); } },
+      { name: "4xx và hủy không tính", desc: "Không vào tử số lẫn mẫu số. 9 lỗi, 40 lần bị bỏ qua, vẫn là 9 mẫu; lỗi thật thứ 10 thì mở.",
+        run: async e => { const h = e.make(); await h.many(9, "net"); await h.many(20, 404); await h.many(10, "cancel"); await h.many(10, 400); h.is("closed", "9 mẫu xấu và 40 lần không tính"); const r = await h.call(404); ok(!r.ok && r.same, "lỗi 404 vẫn phải tới tay người gọi, đúng object"); await h.call("net"); h.is("open", "mẫu xấu thứ 10"); } },
+      { name: "429, 408, 5xx là lỗi", desc: "Quá tải và lỗi server được tính, dù 429 và 408 thuộc dải 4xx.",
+        run: async e => { for (const s of [429, 408, 500, 503]) { const h = e.make(); await h.many(10, s); h.is("open", "10 lần " + s); } } },
+      { name: "Chậm cũng là xấu", desc: "Thành công sau 801 ms là xấu, 800 ms thì tốt. Người gọi vẫn nhận giá trị.",
+        run: async e => { let h = e.make(); await h.many(10, "ok", 800); h.is("closed", "10 lần 800 ms"); h = e.make(); await h.many(9, "ok", 801); const r = await h.call("ok", 801); ok(r.ok && r.same, "lời gọi chậm vẫn phải trả giá trị"); h.is("open", "10 lần 801 ms"); } },
+      { name: "Mở thì từ chối ngay", desc: "Không chạy fn, không tốn thời gian. Đủ openMs thì lời gọi kế tiếp được thăm dò.",
+        run: async e => { const h = e.make(); await h.trip(); const t = now(); refused(await h.call(), "vừa mở"); ok(now() === t, "từ chối phải xong ngay"); await sleep(4999); refused(await h.call(), "sau 4999 ms"); h.is("open", "sau 4999 ms"); await sleep(1); const p = h.call("ok", 100); h.is("half-open", "đủ 5000 ms, đang thăm dò"); passed(await p, "đủ 5000 ms"); } },
+      { name: "Giới hạn thăm dò đồng thời", desc: "10 lời gọi cùng lúc khi half-open: đúng 3 được đi, 7 bị từ chối ngay.",
+        run: async e => { const h = e.make(); await h.trip(); await sleep(5000); h.used = 0; const ps = []; for (let i = 0; i < 10; i++) ps.push(h.call("ok", 100)); ok(h.used === 3, "phải có đúng 3 lời gọi được đi, nhận " + h.used); const rs = await Promise.all(ps); rs.slice(3).forEach(r => refused(r, "lời thừa")); h.is("closed", "3 thăm dò tốt"); } },
+      { name: "Đủ 3 lần tốt mới đóng", desc: "2 lần tốt vẫn half-open và chỉ còn 1 chỗ. Lần thứ 3 đóng.",
+        run: async e => { const h = e.make(); await h.trip(); await sleep(5000); await h.call("ok"); h.is("half-open", "1 lần tốt"); await h.call("ok"); h.is("half-open", "2 lần tốt"); const a = h.call("ok", 100), b = h.call("ok", 100); refused(await b, "đã 2 tốt, 1 đang bay"); await a; h.is("closed", "3 lần tốt"); const q = []; for (let i = 0; i < 6; i++) q.push(h.call()); (await Promise.all(q)).forEach(r => passed(r, "sau khi đóng")); } },
+      { name: "Thăm dò xấu thì mở lại", desc: "Lỗi hoặc chậm đều mở lại, và openMs đếm từ đầu.",
+        run: async e => { for (const [what, ms] of [["net", 10], ["ok", 900]]) { const h = e.make(); await h.trip(); await sleep(5000); await h.call("ok"); await h.call(what, ms); h.is("open", "thăm dò xấu"); await sleep(4999); refused(await h.call(), "4999 ms sau khi mở lại"); await sleep(1); passed(await h.call(), "5000 ms sau khi mở lại"); } } },
+      { name: "Thăm dò không tính phải trả chỗ", desc: "404 hay hủy trong half-open: không đóng, không mở, chỗ được trả lại.",
+        run: async e => { const h = e.make(); await h.trip(); await sleep(5000); for (const w of [404, "cancel", 404, 404]) passed(await h.call(w), "thăm dò bị bỏ qua"); h.is("half-open", "toàn lời không tính"); for (let i = 0; i < 3; i++) passed(await h.call(), "thăm dò tốt"); h.is("closed", "3 lần tốt"); } },
+      { name: "fn ném lỗi ngay", desc: "Lỗi ném thẳng (không qua Promise) vẫn thành reject, được phân loại và trả chỗ.",
+        run: async e => { let h = e.make(); for (let i = 0; i < 10; i++) { const r = await h.call("throw"); ok(!r.ok && r.same, "phải reject đúng lỗi fn ném"); } h.is("open", "10 lần ném lỗi"); h = e.make(); await h.trip(); await sleep(5000); for (let i = 0; i < 4; i++) passed(await h.call("throw404"), "ném 404"); for (let i = 0; i < 3; i++) passed(await h.call(), "thăm dò sau đó"); h.is("closed", "3 lần tốt"); h = e.make(); await h.trip(); await sleep(5000); await h.call("throw"); h.is("open", "thăm dò ném lỗi"); } },
+      { name: "Cửa sổ trống sau khi đóng", desc: "Lỗi cũ còn dưới 10 giây tuổi cũng không được tính sau khi đã đóng lại.",
+        run: async e => { const h = e.make(); await h.trip(); await sleep(5000); await h.many(3, "ok"); h.is("closed", "3 lần tốt"); await h.call("net"); h.is("closed", "1 lỗi sau khi đóng"); await h.many(8, "net"); h.is("closed", "9 lỗi sau khi đóng"); await h.call("net"); h.is("open", "10 lỗi sau khi đóng"); } },
+      { name: "Kết quả cũ không quyết định half-open", desc: "Lời gọi gửi trước khi mở, về lúc đang thăm dò: không làm mở lại, không tính là lần tốt.",
+        run: async e => { const h = e.make({ slowMs: 60000 }); const olds = [h.call("ok", 6000), h.call("ok", 6000), h.call("ok", 6000)], oldBad = h.call("net", 7000); await h.trip(); await sleep(5000); const probe = h.call("ok", 3000); await sleep(1000); const rs = await Promise.all(olds); rs.forEach(r => ok(r.ok && r.same, "lời gọi cũ vẫn phải nhận giá trị của nó")); h.is("half-open", "3 lời cũ thành công về"); ok(!(await oldBad).ok, "lời cũ lỗi vẫn phải reject"); h.is("half-open", "lời cũ lỗi về"); await probe; h.is("half-open", "mới 1 thăm dò tốt"); } },
+      { name: "Kết quả cũ không lọt vào cửa sổ mới", desc: "Đi ở closed thời trước, về ở closed thời sau: trùng tên trạng thái nhưng khác thời kỳ.",
+        run: async e => { const h = e.make(); const olds = []; for (let i = 0; i < 9; i++) olds.push(h.call("net", 20000)); await h.trip(); await sleep(5000); await h.many(3, "ok"); h.is("closed", "đã phục hồi"); await Promise.all(olds); await h.call("net"); h.is("closed", "1 lỗi mới, 9 lỗi cũ vừa về"); } },
+      { name: "Thăm dò muộn không trả chỗ đợt sau", desc: "Lời thăm dò của đợt half-open trước về giữa đợt sau: chỗ của đợt sau vẫn kín.",
+        run: async e => { const h = e.make({ slowMs: 60000 }); await h.trip(); await sleep(5000); const slow = h.call("ok", 8000); await h.call("net"); h.is("open", "đợt 1 hỏng"); await sleep(5000); const now3 = [h.call("ok", 6000), h.call("ok", 6000), h.call("ok", 6000)]; await slow; h.is("half-open", "lời của đợt 1 về"); refused(await h.call(), "3 chỗ của đợt 2 vẫn đang bay"); await Promise.all(now3); h.is("closed", "đợt 2 đủ 3 lần tốt"); } },
+      { name: "Lỗi cũ về lúc đang mở", desc: "Kết quả của thời kỳ trước không được đẩy lùi đồng hồ openMs.",
+        run: async e => { const h = e.make(); const ps = []; for (let i = 0; i < 20; i++) ps.push(h.call("net", 1000 + i * 10)); await Promise.all(ps); h.is("open", "20 lỗi"); await sleep(6089 - now()); refused(await h.call(), "4999 ms sau khi mở"); await sleep(1); passed(await h.call(), "đúng 5000 ms sau lúc mở (mẫu thứ 10)"); } },
+      { name: "404 chậm vẫn không tính", desc: "Không tính là không tính, dù mất 900 ms, ở cả closed lẫn half-open.",
+        run: async e => { let h = e.make(); await h.many(10, 404, 900); await h.many(10, "cancel", 900); h.is("closed", "toàn lời chậm không tính"); await h.trip(); await sleep(5000); await h.call(404, 900); await h.call("cancel", 900); h.is("half-open", "thăm dò chậm không tính"); } },
+      { name: "Đổi cấu hình", desc: "Mọi con số lấy từ opt: cửa sổ 2 giây, 4 mẫu, ngưỡng 75%, mở 1 giây, 1 thăm dò, chậm trên 100 ms.",
+        run: async e => { const cfg = { windowMs: 2000, minCalls: 4, failRate: 0.75, openMs: 1000, probes: 1, slowMs: 100 }; let h = e.make(cfg); await h.many(2, "ok"); await h.many(2, "net"); h.is("closed", "2/4 lỗi, ngưỡng 75%"); h = e.make(cfg); await h.many(3, "net"); await sleep(2000); await h.call("net"); h.is("closed", "3 lỗi đã quá cửa sổ 2 giây"); h = e.make(cfg); await h.call("ok"); await h.many(2, "net"); await h.call("ok", 101); h.is("open", "3/4 xấu"); await sleep(999); refused(await h.call(), "999 ms"); await sleep(1); const a = h.call("ok", 50), b = h.call("ok", 50); refused(await b, "probes = 1"); await a; h.is("closed", "1 lần tốt là đủ"); } },
+      { name: "Ghi mẫu lúc xong", desc: "Lời gọi mất 9 giây rồi lỗi: tuổi của mẫu tính từ lúc nó về, không phải lúc đi.",
+        run: async e => { const h = e.make({ slowMs: 60000 }); const ps = []; for (let i = 0; i < 9; i++) ps.push(h.call("net", 9000)); await Promise.all(ps); await sleep(1500); await h.call("net"); h.is("open", "9 mẫu mới 1,5 giây tuổi và 1 mẫu nữa"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last) : ""; }
+  },
+});
+</script>
+</body>
+</html>
