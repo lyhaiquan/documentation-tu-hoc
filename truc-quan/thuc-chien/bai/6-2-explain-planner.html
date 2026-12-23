@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.2 Đọc EXPLAIN · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="6.2">
+<main>
+<div class="crumb">Phần 6 · Database bên trong · Bài 2</div>
+<h1>Đọc <code>EXPLAIN</code>: planner chọn kế hoạch thế nào</h1>
+<p class="lede">Truy vấn lấy các đơn ở Nhật kèm dòng hàng chạy 48 giây. Index có đủ, SQL không sai. <code>EXPLAIN</code> cho thấy planner tưởng có 1.000 đơn, thật ra có 100.000, và vì tin con số đó nó chọn một kiểu join chỉ hợp khi có ít dòng.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Sàn thương mại có bảng <code>orders</code> 10 triệu đơn (125.000 page) và <code>order_items</code> 30 triệu dòng (250.000 page), có index trên <code>order_items(order_id)</code>. Câu báo cáo cho thị trường Nhật:</p>
+<pre><span class="kw">SELECT</span> o.id, i.sku, i.qty
+<span class="kw">FROM</span> orders o <span class="kw">JOIN</span> order_items i <span class="kw">ON</span> i.order_id = o.id
+<span class="kw">WHERE</span> o.country = <span class="s">'JP'</span> <span class="kw">AND</span> o.currency = <span class="s">'JPY'</span>;</pre>
+<p>Đây là <code>EXPLAIN (ANALYZE, BUFFERS)</code> của nó (đầu ra minh họa, rút gọn, đã tắt chạy song song):</p>
+<pre>Nested Loop  (cost=0.56..291000.00 rows=3000) (actual time=0.5..48000.0 rows=300000 loops=1)
+  Buffers: shared read=525000
+  -&gt;  Seq Scan on orders o  (cost=0.00..275000.00 <b>rows=1000</b>) (actual time=0.0..900.0 <b>rows=100000</b> loops=1)
+        Filter: ((country = 'JP') AND (currency = 'JPY'))
+        Rows Removed by Filter: 9900000
+        Buffers: shared read=125000
+  -&gt;  Index Scan using order_items_order_id on order_items i
+        (cost=0.56..16.00 rows=3) (actual time=0.4..0.47 rows=3 <b>loops=100000</b>)
+        Index Cond: (order_id = o.id)
+        Buffers: shared read=400000</pre>
+<p>Ba con số cần nhìn:</p>
+<ul>
+<li><code>rows=1000</code> so với <code>actual … rows=100000</code>: planner đoán thiếu <b>100 lần</b> số đơn.</li>
+<li><code>loops=100000</code>: nhánh bên trong chạy 100.000 lần. Số <code>0.47</code> ms và <code>rows=3</code> là <b>mỗi lần</b>, nên tổng là khoảng 47 giây và 300.000 dòng.</li>
+<li><code>Buffers: shared read=400000</code>: 100.000 lần tra index, mỗi lần khoảng 4 page nằm rải.</li>
+</ul>
+<p>Sửa bằng cách cho planner biết hai cột đi cùng nhau. Không đổi SQL, không thêm index:</p>
+<pre><span class="kw">CREATE</span> STATISTICS orders_cc (dependencies, mcv) <span class="kw">ON</span> country, currency <span class="kw">FROM</span> orders;
+<span class="kw">ANALYZE</span> orders;</pre>
+<pre>Hash Join  (cost=276250.00..901250.00 rows=300000) (actual time=950.0..6500.0 rows=300000 loops=1)
+  Hash Cond: (i.order_id = o.id)
+  Buffers: shared read=375000
+  -&gt;  Seq Scan on order_items i  (cost=0.00..550000.00 rows=30000000) (actual rows=30000000 loops=1)
+  -&gt;  Hash  (cost=275000.00..275000.00 rows=100000) (actual rows=100000 loops=1)
+        Batches: 1  Memory Usage: 3200kB
+        -&gt;  Seq Scan on orders o  (cost=0.00..275000.00 <b>rows=100000</b>) (actual rows=100000 loops=1)</pre>
+<p>Ước lượng khớp, planner tự đổi sang <code>Hash Join</code>: đọc <code>order_items</code> một lượt theo thứ tự thay vì tra 100.000 lần. Thời gian trong ví dụ giảm từ 48 giây còn 6,5 giây.</p>
+<div class="callout">Chi phí và thời gian trong bài là số minh họa theo một mô hình rút gọn (mục ④), không phải số đo. PostgreSQL thật tính nhiều khoản hơn, nên số trên máy bạn sẽ khác. Cách đọc thì giống.</div>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: ép planner, hoặc viết lại cho “thông minh” hơn</h2>
+<p>Thấy <code>Nested Loop</code> chạy lâu, phản xạ thường gặp là tắt nó:</p>
+<pre><span class="kw">SET</span> enable_nestloop = off;</pre>
+<p>Câu này chạy nhanh lại. Nhưng đặt cho cả ứng dụng thì câu “lấy dòng hàng của một đơn”, vốn chỉ cần một lần tra index, cũng mất kiểu join hợp với nó. Theo mô hình của bài, với 1 đơn thì nested loop tốn 16, còn hash join hay merge join đều tốn hàng trăm nghìn.</p>
+<p>Phản xạ thứ hai là bọc truy vấn vào <code>WITH x AS MATERIALIZED (…)</code> hoặc chèn <code>OFFSET 0</code> để chặn planner gộp truy vấn con. Cách này đổi hình dạng kế hoạch nhưng không sửa con số sai. Dữ liệu đổi là phải dò lại.</p>
+<p>Dùng <code>enable_*</code> để <b>thử</b>: tắt một kiểu join, xem kế hoạch khác tốn bao nhiêu thật, rồi <code>RESET</code>.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: sửa con số mà planner đang tin</h2>
+<p>Chỗ sai nằm ở nút <b>thấp nhất</b> có ước lượng lệch. Các nút phía trên sai theo. Sửa theo nguyên nhân:</p>
+<table>
+<tr><th>Triệu chứng ở nút thấp nhất</th><th>Nguyên nhân hay gặp</th><th>Cách sửa</th></tr>
+<tr><td>Bảng vừa nạp hoặc xóa nhiều, <code>rows</code> lệch xa</td><td>Thống kê cũ</td><td><code>ANALYZE bảng;</code></td></tr>
+<tr><td>Hai điều kiện trên hai cột đi cùng nhau, đoán quá ít</td><td>Planner coi hai cột độc lập</td><td><code>CREATE STATISTICS … (dependencies, mcv)</code>, rồi <code>ANALYZE</code></td></tr>
+<tr><td>Cột lệch mạnh, có nhiều giá trị, đoán sai cho giá trị cỡ vừa</td><td>Danh sách MCV quá ngắn</td><td><code>ALTER TABLE t ALTER COLUMN c SET STATISTICS 1000;</code> rồi <code>ANALYZE</code></td></tr>
+<tr><td><code>GROUP BY</code> hoặc <code>=</code> trên cột có rất nhiều giá trị, đoán sai cỡ lớn</td><td><code>n_distinct</code> lấy từ mẫu bị thấp</td><td><code>ALTER TABLE t ALTER COLUMN c SET (n_distinct = …);</code> rồi <code>ANALYZE</code></td></tr>
+<tr><td>Điều kiện trên biểu thức: <code>lower(email) = …</code></td><td>Không có thống kê cho biểu thức</td><td>Index biểu thức (bài 6.1) hoặc statistics trên biểu thức (bản 14 trở lên), rồi <code>ANALYZE</code></td></tr>
+</table>
+<div class="callout">Extended statistics chỉ mô tả các cột <b>trong cùng một bảng</b>. Nó không sửa được ước lượng số dòng sau khi join hai bảng có dữ liệu phụ thuộc nhau.</div>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Đọc cây từ trong ra</h3>
+<p>Kế hoạch là một cây. Nút thụt vào sâu hơn đưa dòng lên cho nút cha. Với mỗi nút:</p>
+<table>
+<tr><th>Trường</th><th>Nghĩa</th></tr>
+<tr><td><code>cost=a..b</code></td><td>Giá ước lượng: <code>a</code> để ra dòng đầu tiên, <code>b</code> để ra hết. Nút cha đã gồm cả nút con</td></tr>
+<tr><td><code>rows</code></td><td>Số dòng <b>ước lượng</b> nút trả lên, mỗi lần chạy</td></tr>
+<tr><td><code>actual time</code>, <code>actual rows</code></td><td>Đo thật khi có <code>ANALYZE</code>, trung bình <b>mỗi lần chạy</b></td></tr>
+<tr><td><code>loops</code></td><td>Số lần nút được chạy. Tổng = giá trị mỗi lần × <code>loops</code></td></tr>
+<tr><td><code>Buffers</code></td><td>Số page đụng tới, cộng dồn mọi lần chạy, gồm cả nút con. <code>hit</code> có sẵn trong bộ đệm, <code>read</code> phải xin hệ điều hành</td></tr>
+<tr><td><code>Rows Removed by Filter</code></td><td>Đọc lên rồi bỏ, tính mỗi lần chạy</td></tr>
+</table>
+<p><code>EXPLAIN ANALYZE</code> <b>chạy thật</b> câu lệnh. Với <code>UPDATE</code>, <code>DELETE</code> hãy bọc trong <code>BEGIN; … ROLLBACK;</code>. Từ PostgreSQL 18, <code>ANALYZE</code> tự kèm <code>BUFFERS</code>; bản cũ hơn phải ghi thêm.</p>
+<h3>Đoán số dòng bằng gì</h3>
+<p><code>ANALYZE</code> lấy một mẫu ngẫu nhiên (mặc định khoảng 30.000 dòng, theo <code>default_statistics_target = 100</code>) rồi lưu vào <code>pg_statistic</code>. Xem qua view <code>pg_stats</code>:</p>
+<table>
+<tr><th>Thống kê</th><th>Là gì</th><th>Dùng cho</th></tr>
+<tr><td><code>null_frac</code></td><td>Tỉ lệ <code>NULL</code></td><td>Trừ ra trước khi chia</td></tr>
+<tr><td><code>most_common_vals</code>, <code>most_common_freqs</code></td><td>Các giá trị hay gặp nhất và tần suất (MCV)</td><td><code>=</code> trên giá trị có trong danh sách</td></tr>
+<tr><td><code>n_distinct</code></td><td>Số giá trị khác nhau. Số âm là tỉ lệ so với số dòng: <code>-1</code> là cột duy nhất</td><td><code>=</code> trên giá trị ngoài danh sách</td></tr>
+<tr><td><code>histogram_bounds</code></td><td>Mốc chia phần còn lại (ngoài MCV) thành các xô có số dòng bằng nhau</td><td><code>&lt;</code>, <code>&gt;</code>, khoảng</td></tr>
+<tr><td><code>correlation</code></td><td>Thứ tự trên đĩa có khớp thứ tự giá trị không (bài 6.1)</td><td>Giá của index scan</td></tr>
+</table>
+<p>Công thức rút gọn:</p>
+<pre>= v, v nằm trong MCV     : tần suất của v
+= v, v ngoài MCV         : (1 − tổng MCV − null_frac) / (n_distinct − số MCV)
+                           và không lớn hơn tần suất nhỏ nhất trong MCV
+&lt; v                      : (MCV nhỏ hơn v) + phần histogram dưới v × (1 − tổng MCV − null_frac)
+điều kiện A AND B        : sel(A) × sel(B)          ← coi A và B độc lập
+rows                     : số dòng của bảng × sel, ít nhất là 1</pre>
+<p>Dòng “độc lập” là chỗ bài này vấp. <code>JP</code> chiếm 1%, <code>JPY</code> chiếm 1%, nhân ra 0,01% = 1.000 đơn. Thật ra đơn ở Nhật gần như luôn trả bằng yên, nên là 1% = 100.000 đơn.</p>
+<p><code>CREATE STATISTICS</code> thu thêm thống kê trên <b>cặp cột</b>: <code>dependencies</code> ghi mức cột này quyết định cột kia, <code>mcv</code> ghi tần suất các cặp hay gặp, <code>ndistinct</code> ghi số cặp khác nhau (dùng cho <code>GROUP BY</code>).</p>
+<h3>Ba kiểu join</h3>
+<table>
+<tr><th>Kiểu</th><th>Cách làm</th><th>Hợp khi</th><th>Đoán thiếu thì</th></tr>
+<tr><td>Nested Loop</td><td>Với mỗi dòng ngoài, đi tìm ở bảng trong</td><td>Ít dòng ngoài và bảng trong có index</td><td>Chi phí tăng thẳng theo số dòng thật</td></tr>
+<tr><td>Hash Join</td><td>Dựng bảng băm từ phía nhỏ, quét phía lớn để dò</td><td>Hai phía đều nhiều dòng, điều kiện <code>=</code></td><td>Bảng băm tràn <code>work_mem</code>, chia lô ra đĩa (<code>Batches</code> > 1)</td></tr>
+<tr><td>Merge Join</td><td>Hai phía đã sắp theo khóa join, đi song song</td><td>Đã có thứ tự sẵn từ index, hoặc kết quả lớn</td><td>Phải sắp xếp nhiều hơn dự tính</td></tr>
+</table>
+<p>Mô hình chi phí của bài (đơn vị “đọc tuần tự một page = 1”; <code>n</code> là số đơn ở phía ngoài; chỉ tính phần join, không tính việc quét <code>orders</code> vì cả ba đều phải làm):</p>
+<pre>nested loop = n × 16                                    ← 16: một lần tra index order_items (≈ 4 page ngẫu nhiên × 4)
+hash        = 550.000 + 30 triệu × 0,0025 + n × 0,0125  ← 550.000: quét order_items
+              + nếu n × 32 byte &gt; 4 MB: 2 × (page phía ngoài + 250.000)
+merge       = 700.000 + n·log2(n) × 0,005 + (n + 30 triệu) × 0,0025
+                                                         ← 700.000: đọc order_items theo thứ tự order_id</pre>
+<p>Với các giả định đó, nested loop thua hash từ khoảng 39.000 đơn. Đổi <code>random_page_cost</code>, độ rộng dòng hay <code>work_mem</code> thì mốc này đổi theo, nên đừng nhớ con số.</p>
+<p>4 MB là <code>work_mem</code> mặc định. Từ PostgreSQL 15, hash được dùng tới <code>work_mem × hash_mem_multiplier</code> (mặc định 2). Mô hình và lab bỏ hệ số này cho gọn.</p>
+<h3>Generic plan: một kế hoạch cho mọi tham số</h3>
+<p>Câu có tham số (<code>PREPARE</code>, và nhiều driver tự làm việc này) có hai cách lập kế hoạch:</p>
+<ul>
+<li><b>Custom plan:</b> lập lại mỗi lần, biết giá trị của <code>$1</code>, dùng được MCV.</li>
+<li><b>Generic plan:</b> lập một lần, không biết <code>$1</code>. Với <code>=</code> nó lấy mức trung bình theo <code>n_distinct</code>: 50 quốc gia thì đoán 2% = 200.000 đơn cho <b>mọi</b> nước.</li>
+</ul>
+<p>Mặc định (<code>plan_cache_mode = auto</code>), 5 lần đầu dùng custom plan. Sau đó PostgreSQL chuyển sang generic plan nếu giá ước lượng của nó không cao hơn đáng kể so với giá trung bình của các custom plan (đã cộng cả công lập kế hoạch). Nếu 5 lần đầu đều là nước lớn (đắt), generic plan trông rẻ và được giữ lại, rồi nước chỉ có 500 đơn cũng chạy kế hoạch dành cho 200.000 đơn.</p>
+<p>Nhận ra bằng cách <code>EXPLAIN EXECUTE</code>: generic plan hiện <code>$1</code> thay cho giá trị. Sửa: <code>SET plan_cache_mode = force_custom_plan;</code> cho phiên hoặc cho role chạy câu đó, đổi lại tốn công lập kế hoạch mỗi lần.</p>
+
+<h2><span class="no">⑤</span>Lab: viết bộ đoán số dòng và chọn join</h2>
+<p>Viết ba hàm.</p>
+<p><b>1. <code>estimateRows(table, conds)</code></b> trả về số dòng ước lượng (số nguyên).</p>
+<ul>
+<li><code>table = { rows, cols: { tên: { nullFrac, nDistinct, mcv: [[giá trị, tần suất]], hist: [mốc] } }, ext: [{ cols: [a, b], mcv: [[va, vb, tần suất]] }] }</code>. <code>mcv</code> đã xếp từ hay gặp tới ít gặp, <code>hist</code> có thể rỗng.</li>
+<li><code>conds</code> là mảng <code>{ col, op, value }</code> nối bằng AND, <code>op</code> là <code>=</code> hoặc <code>&lt;</code>.</li>
+<li>Áp đúng các công thức ở mục ④. <code>nDistinct</code> âm nghĩa là <code>-nDistinct × rows</code>. Giữa hai mốc histogram thì nội suy thẳng; <code>k + 1</code> mốc tạo <code>k</code> xô.</li>
+<li>Nếu <code>ext</code> có thống kê cho hai cột đều có điều kiện <code>=</code> và <b>cặp giá trị có trong <code>ext.mcv</code></b>, dùng tần suất của cặp thay cho tích hai điều kiện. Không có cặp đó thì nhân như thường.</li>
+<li>Kết quả làm tròn bằng <code>Math.round</code>, ít nhất là 1.</li>
+</ul>
+<p><b>2. <code>pickJoin(outer, inner, memBytes)</code></b> trả về <code>{ type, cost }</code>, <code>type</code> là <code>nested</code>, <code>hash</code> hoặc <code>merge</code>, lấy cách rẻ nhất.</p>
+<ul>
+<li><code>outer = { rows, width, sorted }</code></li>
+<li><code>inner = { rows, pages, scanCost, lookupCost, sortedCost }</code>. <code>lookupCost = null</code> là không có index, mỗi dòng ngoài phải quét cả bảng trong. <code>sortedCost = null</code> là không có thứ tự sẵn, phải quét rồi sắp.</li>
+</ul>
+<pre>sort(n) = n &gt; 1 ? n × log2(n) × 0.005 : 0
+nested  = outer.rows × (lookupCost, hoặc scanCost nếu null)
+hash    = scanCost + inner.rows × 0.0025 + outer.rows × 0.0125
+          nếu outer.rows × width &gt; memBytes: + 2 × (ceil(outer.rows × width / 8192) + inner.pages)
+merge   = (outer.sorted ? 0 : sort(outer.rows))
+          + (sortedCost, hoặc scanCost + sort(inner.rows) nếu null)
+          + (outer.rows + inner.rows) × 0.0025</pre>
+<p>Lab giả định phía ngoài luôn là phía nhỏ, nên bảng băm dựng từ nó.</p>
+<p><b>3. <code>culprit(plan)</code></b> tìm chỗ ước lượng bắt đầu sai. Mỗi nút là <code>{ id, rows, actualRows, loops, children }</code>, <code>rows</code> và <code>actualRows</code> đều là <b>mỗi lần chạy</b>.</p>
+<ul>
+<li>Độ lệch của một nút: <code>max(a, b) / min(a, b)</code> với <code>a</code>, <code>b</code> là <code>rows</code> và <code>actualRows</code>, số nhỏ hơn 1 coi là 1.</li>
+<li>Một nút “đáng ngờ” khi lệch <b>hơn</b> 10 lần và không nút nào bên dưới nó lệch hơn 10 lần.</li>
+<li>Trả về <code>{ id, factor, totalRows }</code> của nút đáng ngờ lệch nhiều nhất, <code>totalRows = actualRows × loops</code>. Không có thì trả <code>null</code>.</li>
+</ul>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: ext statistics</summary>
+<p>Tính trước một tập <code>đã dùng</code>. Duyệt từng <code>ext</code>, tìm điều kiện <code>=</code> cho cột a và cột b, tra cặp giá trị. Tìm thấy thì nhân tần suất cặp vào <code>sel</code> và đánh dấu cả hai điều kiện. Vòng sau chỉ nhân những điều kiện chưa đánh dấu.</p></details>
+<details class="hint"><summary>Gợi ý: culprit</summary>
+<p>Viết hàm đệ quy trả về “cây con này có nút lệch quá 10 lần không”. Nút chỉ đáng ngờ khi chính nó lệch và mọi con đều trả <code>false</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy PostgreSQL và chờ nó sẵn sàng: <code>docker run -d --name pg62 -e POSTGRES_PASSWORD=pg postgres:17</code>, rồi lặp lại <code>docker exec pg62 pg_isready -U postgres -h 127.0.0.1</code> tới khi thấy <code>accepting connections</code>.</li>
+<li><code>docker exec -it pg62 psql -U postgres</code>, dán <code>setup.sql</code> ở mục ⑥ (2 triệu đơn, 6 triệu dòng hàng).</li>
+<li>Chạy <code>join.sql</code>. Ghi lại <code>rows</code> và <code>actual rows</code> ở nút <code>orders</code>.</li>
+<li>Chạy <code>fix.sql</code> rồi chạy lại. <code>rows</code> ở nút <code>orders</code> phải tiến sát <code>actual rows</code>. Kiểu join có đổi hay không còn tùy cấu hình: bảng ở đây nhỏ hơn trong bài.</li>
+<li>Chạy <code>generic.sql</code>, so hai kế hoạch cho cùng giá trị <code>'IS'</code>.</li>
+<li>Dọn: <code>docker rm -f pg62</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">setup.sql · dữ liệu có hai cột phụ thuộc nhau</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> orders <span class="kw">AS</span>
+<span class="kw">SELECT</span> id, country,
+       CASE country WHEN <span class="s">'VN'</span> THEN <span class="s">'VND'</span> WHEN <span class="s">'TH'</span> THEN <span class="s">'THB'</span> WHEN <span class="s">'JP'</span> THEN <span class="s">'JPY'</span>
+                    WHEN <span class="s">'IS'</span> THEN <span class="s">'ISK'</span> ELSE <span class="s">'C'</span> || substr(country, <span class="s">2</span>) END <span class="kw">AS</span> currency
+<span class="kw">FROM</span> (<span class="kw">SELECT</span> g::bigint <span class="kw">AS</span> id,
+             CASE WHEN g % <span class="s">4000</span> = <span class="s">0</span> THEN <span class="s">'IS'</span>
+                  WHEN r &lt; <span class="s">0.60</span> THEN <span class="s">'VN'</span>
+                  WHEN r &lt; <span class="s">0.75</span> THEN <span class="s">'TH'</span>
+                  WHEN r &lt; <span class="s">0.76</span> THEN <span class="s">'JP'</span>
+                  ELSE <span class="s">'X'</span> || (<span class="s">1</span> + floor(random() * <span class="s">46</span>))::int END <span class="kw">AS</span> country
+      <span class="kw">FROM</span> (<span class="kw">SELECT</span> g, random() <span class="kw">AS</span> r <span class="kw">FROM</span> generate_series(<span class="s">1</span>, <span class="s">2000000</span>) g) a) b;
+
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> order_items <span class="kw">AS</span>
+<span class="kw">SELECT</span> o.id <span class="kw">AS</span> order_id, <span class="s">'sku'</span> || n <span class="kw">AS</span> sku, <span class="s">1</span> <span class="kw">AS</span> qty
+<span class="kw">FROM</span> orders o, generate_series(<span class="s">1</span>, <span class="s">3</span>) n;
+
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> <span class="kw">PRIMARY</span> <span class="kw">KEY</span> (id);
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> order_items_order_id <span class="kw">ON</span> order_items (order_id);
+<span class="kw">ANALYZE</span> orders, order_items;
+<span class="kw">SET</span> max_parallel_workers_per_gather = <span class="s">0</span>;   <span class="c">-- cho kế hoạch dễ đọc, chỉ trong phiên này</span></pre>
+<div class="file">join.sql · câu ở đầu bài</div>
+<pre><span class="kw">EXPLAIN</span> (<span class="kw">ANALYZE</span>, BUFFERS)
+<span class="kw">SELECT</span> o.id, i.sku, i.qty
+<span class="kw">FROM</span> orders o <span class="kw">JOIN</span> order_items i <span class="kw">ON</span> i.order_id = o.id
+<span class="kw">WHERE</span> o.country = <span class="s">'JP'</span> <span class="kw">AND</span> o.currency = <span class="s">'JPY'</span>;</pre>
+<div class="file">fix.sql · cho planner biết hai cột đi cùng nhau</div>
+<pre><span class="kw">CREATE</span> STATISTICS orders_cc (dependencies, mcv) <span class="kw">ON</span> country, currency <span class="kw">FROM</span> orders;
+<span class="kw">ANALYZE</span> orders;
+<span class="kw">SELECT</span> attname, n_distinct, most_common_vals, most_common_freqs
+<span class="kw">FROM</span> pg_stats <span class="kw">WHERE</span> tablename = <span class="s">'orders'</span> <span class="kw">AND</span> attname <span class="kw">IN</span> (<span class="s">'country'</span>, <span class="s">'currency'</span>);</pre>
+<div class="file">generic.sql · cùng một giá trị, hai cách lập kế hoạch</div>
+<pre>PREPARE q(text) <span class="kw">AS</span>
+<span class="kw">SELECT</span> count(*) <span class="kw">FROM</span> orders o <span class="kw">JOIN</span> order_items i <span class="kw">ON</span> i.order_id = o.id
+<span class="kw">WHERE</span> o.country = $<span class="s">1</span>;
+
+<span class="kw">SET</span> plan_cache_mode = force_generic_plan;
+<span class="kw">EXPLAIN</span> (<span class="kw">ANALYZE</span>, BUFFERS) EXECUTE q(<span class="s">'IS'</span>);
+<span class="kw">SET</span> plan_cache_mode = force_custom_plan;
+<span class="kw">EXPLAIN</span> (<span class="kw">ANALYZE</span>, BUFFERS) EXECUTE q(<span class="s">'IS'</span>);
+RESET plan_cache_mode;
+DEALLOCATE q;</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="257" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Planning</a><span class="why">Planner dựng các kế hoạch, ước lượng số dòng và giá rồi chọn ra sao.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="277" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Most Common Values và Histogram</a><span class="why">Hai thống kê chính đứng sau con số rows.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="288" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Multivariate Statistics</a><span class="why">Phụ thuộc hàm, n_distinct nhiều cột và MCV nhiều cột.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="351" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Nested Loop Joins</a><span class="why">Join có tham số, memoize và cách tính giá.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="405" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Comparison of Join Methods</a><span class="why">Đặt ba kiểu join cạnh nhau.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const wide = (g, y, title, sub, state, key) => g.box(20, y, 860, 58, { title, sub, state, center: true, key: key + title });
+const node = (g, x, y, w, title, sub, state, key) => g.box(x, y, w, 58, { title, sub, state, center: true, key: key + sub });
+const cell = (g, x, y, w, t, state, key) => g.box(x, y, w, 48, { title: t, state, center: true, mono: true, ts: 14, key: key + t });
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Cách planner đoán số dòng và chọn kiểu join",
+  legend: [["hl", "đang xét"], ["ok", "đúng, được chọn"], ["warn", "đắt hoặc thừa"], ["fail", "ước lượng sai"]],
+  term: true,
+  modes: [
+    { name: "Đọc cây", sub: "kế hoạch chạy 48 s", steps: [
+      { hl: [], info: ["Nút con đưa dòng lên nút cha", "đọc từ nút thụt sâu nhất"],
+        n: "Kế hoạch là một cây. Hai nút dưới làm trước: một nút lấy các đơn, một nút tìm dòng hàng cho từng đơn. Nút trên ghép chúng lại, nên đọc từ dưới lên mới thấy nguyên nhân.",
+        term: [T("Nested Loop → Seq Scan + Index Scan", "p")] },
+      { hl: [0], info: ["cost=0.00..275000 là giá đoán", "không phải mili giây"],
+        n: "Cost là đơn vị giá, tính bằng số lần đọc page và xử lý dòng. Planner dùng nó để so các kế hoạch với nhau. Giá của nút cha đã gồm giá các nút con: 291.000 = 275.000 + 1.000 × 16.",
+        term: [T("cost: cha 291000 = con 275000 + join 16000", "p")] },
+      { bad: [1], info: ["đoán 1.000 đơn, thật 100.000", "lệch 100 lần"],
+        n: "So rows với actual rows ở nút thấp nhất. Đây là chỗ sai đầu tiên: planner tưởng có 1.000 đơn khớp hai điều kiện. Mọi quyết định phía trên đều dựa trên con số này.",
+        term: [T("orders: rows=1000, actual rows=100000", "err")] },
+      { hl: [2], info: ["0,47 ms × 100.000 lần = 47 s", "3 dòng × 100.000 = 300.000"],
+        n: "Nút bên trong ghi số trung bình cho mỗi lần chạy. Nhìn 0,47 ms và 3 dòng thì thấy vô hại, nhân với loops mới ra phần lớn thời gian của cả câu.",
+        term: [T("Index Scan: loops=100000", "warn")] },
+      { hl: [2], info: ["Buffers: 400.000 page", "cộng dồn mọi lần chạy"],
+        n: "Buffers không chia cho loops: đó là tổng. 100.000 lần tra, mỗi lần khoảng 4 page ở những chỗ khác nhau, tốn hơn nhiều so với đọc một lượt 250.000 page liền nhau của order_items.",
+        term: [T("read=400000 ở Index Scan", "warn")] },
+      { after: 1, info: ["đoán đúng 100.000 → Hash Join", "48 s còn 6,5 s (minh họa)"],
+        n: "Sửa con số ở nút thấp nhất thì cả cây đổi theo. Planner tự chọn Hash Join: dựng bảng băm từ 100.000 đơn rồi đọc order_items đúng một lượt.",
+        term: [T("CREATE STATISTICS … ; ANALYZE orders;", "p"), T("Hash Join: actual 6500 ms", "ok")] },
+    ] },
+    { name: "Đoán số dòng", sub: "thống kê", steps: [
+      { a: "hl", out: ["country = 'JP'", "tần suất 0,01 → 100.000 đơn"],
+        n: "Cột country chỉ có 50 giá trị, ít hơn 100 chỗ của danh sách MCV, nên giá trị nào cũng có tần suất riêng. Một điều kiện đơn được đoán rất sát.",
+        term: [T("MCV country: VN .60, TH .15, …, JP .01", "p")] },
+      { a: "hl", b: "hl", out: ["currency = 'JPY'", "tần suất 0,01 → 100.000 đơn"],
+        n: "Cột currency cũng vậy: 1% số đơn. Đến đây planner vẫn đúng, vì mỗi cột được xét riêng.",
+        term: [T("MCV currency: VND .60, THB .15, …, JPY .01", "p")] },
+      { a: "bad", b: "bad", out: ["0,01 × 0,01 × 10 triệu = 1.000", "giả định hai cột độc lập"],
+        n: "Với AND, planner nhân hai tỉ lệ như thể biết nước không cho biết gì về tiền tệ. Thật ra gần như mọi đơn ở Nhật đều trả bằng yên, nên số đúng là 100.000.",
+        term: [T("rows=1000, thật 100000", "err")] },
+      { a: "ok", b: "ok", out: ["cặp (JP, JPY): 0,01 → 100.000", "CREATE STATISTICS + ANALYZE"],
+        n: "Extended statistics lưu tần suất của từng cặp hay gặp. Hỏi đúng cặp đó thì planner lấy thẳng tần suất của cặp, không nhân nữa.",
+        term: [T("rows=100000", "ok")] },
+      { kind: "nd", out: ["10 triệu / 250.000 = 40 đơn", "theo n_distinct"],
+        n: "Cột customer_id có 250.000 giá trị, danh sách MCV không chứa hết. Với khách không nằm trong danh sách (ở đây coi như không ai nổi trội), planner chia đều phần còn lại cho số giá trị còn lại.",
+        term: [T("customer_id = 8123 → rows=40", "p")] },
+      { kind: "hist", out: ["total < 350 nghìn: 62,5%", "2 xô đủ + nửa xô thứ ba"],
+        n: "Điều kiện khoảng dùng histogram. Mỗi xô chứa cùng số dòng nên chỉ cần đếm số xô nằm dưới mốc, xô bị cắt ngang thì nội suy thẳng. Hình vẽ 4 xô, mặc định thật là 100.",
+        term: [T("total < 350000 → rows=6250000", "p")] },
+    ] },
+    { name: "Chọn join", sub: "theo số dòng", steps: [
+      { q: "planner tin: 1.000 đơn", c: ["16.000", "625.013", "775.052"], pick: 0,
+        n: "Với 1.000 đơn, tra index 1.000 lần rẻ hơn hẳn việc đọc cả 30 triệu dòng hàng. Chọn Nested Loop là đúng với con số mà planner có.",
+        term: [T("n=1000 → Nested Loop (16.000)", "p")] },
+      { q: "chạy thật: 100.000 đơn", c: ["1.600.000", "626.250", "783.555"], pick: 0, wrong: 1,
+        n: "Kế hoạch đã chọn không đổi giữa chừng. Nested Loop tăng thẳng theo số đơn, từ 16.000 thành 1,6 triệu, trong khi hash join gần như không đổi giá.",
+        term: [T("thật ra phải trả 1.600.000", "err")] },
+      { q: "planner biết: 100.000 đơn", c: ["1.600.000", "626.250", "783.555"], pick: 1,
+        n: "Cùng dữ liệu, nhưng giờ planner thấy đúng số đơn. Bảng băm 100.000 dòng × 32 byte = 3,2 MB, vừa trong 4 MB, nên Hash Join rẻ nhất.",
+        term: [T("n=100000 → Hash Join (626.250)", "ok")] },
+      { q: "1.000.000 đơn", c: ["16.000.000", "1.145.314", "877.158"], pick: 2,
+        n: "Bảng băm cần 32 MB, vượt 4 MB, phải chia lô ghi ra đĩa rồi đọc lại cả hai phía. Lúc này đọc order_items theo thứ tự index rồi Merge Join lại rẻ hơn.",
+        term: [T("n=1000000 → Merge Join, hash bị tràn", "warn")] },
+    ] },
+    { name: "Ba cách join", sub: "chạy từng bước", steps: [
+      { t: "Nested Loop: đơn 3", o: ["hl", "", ""], i: ["ok", "ok", "", "", ""],
+        n: "Lấy đơn đầu tiên ở phía ngoài rồi đi tìm trong index của order_items. Index dẫn thẳng tới hai dòng của đơn 3, không đụng các dòng khác.",
+        term: [T("loop 1: order_id = 3 → 2 dòng", "p")] },
+      { t: "Nested Loop: đơn 7", o: ["", "hl", ""], i: ["", "", "ok", "", ""],
+        n: "Mỗi đơn là một lần tra riêng, đó là con số loops. Số lần tra bằng đúng số dòng phía ngoài.",
+        term: [T("loop 2: order_id = 7 → 1 dòng", "p")] },
+      { t: "Hash: dựng bảng băm từ các đơn", o: ["hl", "hl", "hl"], i: ["", "", "", "", ""],
+        n: "Hash Join đọc phía nhỏ trước và xếp vào bảng băm trong bộ nhớ. Chưa dòng nào được trả ra, nên cost khởi đầu của nó cao.",
+        term: [T("build: 3, 7, 9", "p")] },
+      { t: "Hash: quét order_items và dò", o: ["ok", "ok", "ok"], i: ["ok", "ok", "ok", "warn", "ok"],
+        n: "Sau đó đọc phía lớn đúng một lượt, mỗi dòng dò bảng băm một lần. Dòng của đơn 8 không khớp thì bỏ. Không cần index.",
+        term: [T("probe: 5 dòng, khớp 4", "ok")] },
+      { t: "Merge: hai con trỏ ở 3 và 3", o: ["hl", "", ""], i: ["hl", "", "", "", ""],
+        n: "Merge Join cần cả hai phía đã sắp theo khóa. Hai con trỏ đứng ở đầu, bằng nhau thì xuất cặp và nhích phía có dòng lặp.",
+        term: [T("3 = 3 → xuất", "p")] },
+      { t: "Merge: 8 < 9, nhích phía trong", o: ["", "", "hl"], i: ["", "", "", "warn", ""],
+        n: "Phía nào nhỏ hơn thì nhích phía đó. Không bao giờ phải quay lại xa, nên mỗi phía chỉ đi một lượt. Đổi lại phải có thứ tự sẵn hoặc trả công sắp xếp.",
+        term: [T("8 < 9 → bỏ 8", "p")] },
+    ] },
+    { name: "Generic plan", sub: "câu có tham số", steps: [
+      { calls: 5, row: ["custom plan", "biết $1 = 'VN'"], cost: "giá join khoảng 1.247.000", st: "hl",
+        n: "Năm lần gọi đầu đều là Việt Nam, 6 triệu đơn. Mỗi lần planner lập kế hoạch riêng cho giá trị đó và ghi lại giá ước lượng.",
+        term: [T("EXECUTE q('VN') × 5", "p")] },
+      { calls: 6, row: ["generic plan", "$1 chưa biết: đoán 200.000"], cost: "Merge Join, giá 793.110", st: "warn",
+        n: "Lần sáu, PostgreSQL thử lập một kế hoạch không biết giá trị. Nó đoán mức trung bình: 10 triệu chia 50 nước. Giá này thấp hơn trung bình của năm custom plan nên được giữ lại.",
+        term: [T("793.110 < 1.247.000 → dùng generic", "warn")] },
+      { calls: 7, row: ["'IS' chỉ có 500 đơn", "vẫn chạy generic plan"], cost: "trả khoảng 775.000", st: "bad",
+        n: "Nước nhỏ dùng chung kế hoạch đó và phải đọc cả 30 triệu dòng hàng cho 500 đơn. Cùng một câu, cùng một app, có người bị chậm có người không.",
+        term: [T("EXECUTE q('IS') → đọc hết order_items", "err")] },
+      { calls: 7, row: ["force_custom_plan", "biết $1 = 'IS', 500 đơn"], cost: "Nested Loop, giá 8.000", st: "ok",
+        n: "Buộc lập kế hoạch theo từng giá trị thì nước nhỏ được Nested Loop, rẻ hơn gần trăm lần theo mô hình. Cái giá là công lập kế hoạch ở mỗi lần gọi.",
+        term: [T("SET plan_cache_mode = force_custom_plan;", "p")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m === 0) {
+      const st = k => (S.after ? "ok" : (S.bad || []).includes(k) ? "bad" : (S.hl || []).includes(k) ? "hl" : "");
+      g.line([450, 88], [230, 160]); g.line([450, 88], [670, 160]);
+      node(g, 220, 30, 460, S.after ? "Hash Join" : "Nested Loop", S.after ? "ước 300.000 · thật 300.000" : "ước 3.000 · thật 300.000", S.after ? "ok" : "", "r");
+      node(g, 20, 160, 420, "Seq Scan orders", S.after ? "ước 100.000 · thật 100.000" : "ước 1.000 · thật 100.000", st(S.after ? 0 : (S.hl || []).includes(0) ? 0 : 1), "a");
+      node(g, 460, 160, 420, S.after ? "Seq Scan order_items" : "Index Scan order_items", S.after ? "30 triệu dòng · chạy 1 lần" : "mỗi lần 3 dòng · 100.000 lần", S.after ? "ok" : (S.hl || []).includes(2) ? "hl" : "", "b");
+      wide(g, 300, S.info[0], S.info[1], S.after ? "ok" : (S.bad || []).length ? "bad" : "hl", "i");
+    } else if (m === 1) {
+      const rows = (y, label, list, st) => {
+        g.text(20, y - 14, label, { size: 15, weight: 700 });
+        list.forEach(([t, hit], k) => cell(g, 20 + k * 218, y, 206, t, hit ? st : "", label + k));
+      };
+      if (S.kind === "nd") {
+        rows(50, "customer_id trong pg_stats", [["n_distinct", 1], ["250.000", 1], ["null_frac", 0], ["0", 0]], "hl");
+      } else if (S.kind === "hist") {
+        g.text(20, 36, "histogram_bounds của total (nghìn đồng)", { size: 15, weight: 700 });
+        ["0–100", "100–200", "200–500", "500–2000"].forEach((t, k) => cell(g, 20 + k * 218, 50, 206, t, k < 2 ? "ok" : k === 2 ? "hl" : "", "h" + k));
+        wide(g, 150, "mỗi xô 25% số dòng", "(2 + 0,5) / 4 = 62,5%", "hl", "f");
+      } else {
+        rows(50, "MCV của country", [["VN 0,60", 0], ["TH 0,15", 0], ["JP 0,01", 1], ["47 nước nữa", 0]], S.a || "");
+        rows(150, "MCV của currency", [["VND 0,60", 0], ["THB 0,15", 0], ["JPY 0,01", 1], ["47 loại nữa", 0]], S.b || "");
+      }
+      wide(g, 260, S.out[0], S.out[1], S.a === "bad" ? "bad" : S.a === "ok" ? "ok" : "hl", "o");
+      g.text(450, 364, "thật: 100.000 đơn có (JP, JPY)", { anchor: "middle", size: 15, weight: 700, color: "mu", key: "real" });
+    } else if (m === 2) {
+      g.text(450, 44, S.q, { anchor: "middle", size: 18, weight: 700, color: S.wrong ? "bad" : "acc", key: "q" + S.q });
+      ["Nested Loop", "Hash Join", "Merge Join"].forEach((t, k) => g.box(20 + k * 293, 100, 274, 60, { title: t, sub: S.c[k], center: true, state: S.pick === k ? (S.wrong ? "bad" : "ok") : "", key: "j" + k + S.c[k] }));
+      const v = S.c.map(x => +x.replace(/\./g, "")), max = Math.max(...v);
+      v.forEach((x, k) => { const x0 = 157 + k * 293, h = Math.max(4, 180 * x / max);
+        g.line([x0, 380], [x0, 380 - h], { width: 60, color: S.pick === k ? (S.wrong ? "bad" : "ok") : "line", key: "bar" + k + x }); });
+      g.text(450, 420, "cột cao là đắt", { anchor: "middle", size: 14, color: "mu" });
+    } else if (m === 3) {
+      g.text(450, 44, S.t, { anchor: "middle", size: 18, weight: 700, color: "acc", key: "t" + S.t });
+      g.text(20, 108, "phía ngoài: orders", { size: 15, weight: 700 });
+      ["đơn 3", "đơn 7", "đơn 9"].forEach((t, k) => cell(g, 20 + k * 176, 122, 160, t, S.o[k], "o" + k));
+      g.text(20, 248, "phía trong: order_items", { size: 15, weight: 700 });
+      ["đơn 3", "đơn 3", "đơn 7", "đơn 8", "đơn 9"].forEach((t, k) => cell(g, 20 + k * 176, 262, 160, t, S.i[k], "i" + k));
+    } else {
+      g.text(20, 50, "các lần gọi", { size: 15, weight: 700 });
+      ["VN", "VN", "VN", "VN", "VN", "VN", "IS"].slice(0, S.calls).forEach((t, k) => cell(g, 20 + k * 124, 66, 112, t, k === S.calls - 1 ? S.st : "", "c" + k));
+      wide(g, 180, S.row[0], S.row[1], S.st, "p");
+      wide(g, 280, S.cost, "đơn vị giá của mô hình, phần join", S.st, "k");
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// “Nhân các tỉ lệ, rồi cứ Nested Loop.” Hãy viết lại cho đúng.
+function estimateRows(table, conds) {
+  let sel = 1;
+  for (const c of conds) sel *= 1 / table.cols[c.col].nDistinct;
+  return Math.round(table.rows * sel);
+}
+
+function pickJoin(outer, inner, memBytes) {
+  return { type: "nested", cost: outer.rows * inner.lookupCost };
+}
+
+function culprit(plan) {
+  return { id: plan.id, factor: plan.actualRows / plan.rows, totalRows: plan.actualRows };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function selectivity(col, c, rows) {
+  const total = col.mcv.reduce((s, m) => s + m[1], 0);
+  const rest = Math.max(0, 1 - total - col.nullFrac);
+  if (c.op === "=") {
+    const hit = col.mcv.find(m => m[0] === c.value);
+    if (hit) return hit[1];
+    const nd = col.nDistinct < 0 ? -col.nDistinct * rows : col.nDistinct;
+    let sel = rest / Math.max(1, nd - col.mcv.length);
+    if (col.mcv.length) sel = Math.min(sel, col.mcv[col.mcv.length - 1][1]);
+    return sel;
+  }
+  // "<": phần MCV nhỏ hơn value + phần histogram nằm dưới value
+  let sel = col.mcv.reduce((s, m) => (m[0] < c.value ? s + m[1] : s), 0);
+  const h = col.hist, k = h.length - 1;
+  if (k > 0 && c.value > h[0]) {
+    let frac = 1;
+    if (c.value < h[k]) {
+      let i = 0;
+      while (c.value >= h[i + 1]) i++;
+      frac = (i + (c.value - h[i]) / (h[i + 1] - h[i])) / k;
+    }
+    sel += frac * rest;
+  }
+  return sel;
+}
+
+function estimateRows(table, conds) {
+  const used = new Set();
+  let sel = 1;
+  for (const e of table.ext || []) {
+    const [a, b] = e.cols.map(n => conds.find(c => c.col === n && c.op === "=" && !used.has(c)));
+    if (!a || !b) continue;
+    const hit = e.mcv.find(m => m[0] === a.value && m[1] === b.value);
+    if (!hit) continue;
+    sel *= hit[2];
+    used.add(a).add(b);
+  }
+  for (const c of conds) if (!used.has(c)) sel *= selectivity(table.cols[c.col], c, table.rows);
+  return Math.max(1, Math.round(table.rows * sel));
+}
+
+const sort = n => (n > 1 ? n * Math.log2(n) * 0.005 : 0);
+
+function pickJoin(outer, inner, memBytes) {
+  const n = outer.rows;
+  const nested = n * (inner.lookupCost ?? inner.scanCost);
+  let hash = inner.scanCost + inner.rows * 0.0025 + n * 0.0125;
+  if (n * outer.width > memBytes) hash += 2 * (Math.ceil(n * outer.width / 8192) + inner.pages);
+  const merge = (outer.sorted ? 0 : sort(n))
+    + (inner.sortedCost ?? inner.scanCost + sort(inner.rows))
+    + (n + inner.rows) * 0.0025;
+  return [{ type: "nested", cost: nested }, { type: "hash", cost: hash }, { type: "merge", cost: merge }]
+    .sort((a, b) => a.cost - b.cost)[0];
+}
+
+function culprit(plan) {
+  let worst = null;
+  function visit(node) {             // trả về true nếu cây con này có nút lệch quá 10 lần
+    let below = false;
+    for (const child of node.children) if (visit(child)) below = true;
+    const a = Math.max(1, node.rows), b = Math.max(1, node.actualRows);
+    const factor = Math.max(a, b) / Math.min(a, b);
+    if (factor > 10 && !below && (!worst || factor > worst.factor))
+      worst = { id: node.id, factor, totalRows: node.actualRows * node.loops };
+    return below || factor > 10;
+  }
+  visit(plan);
+  return worst;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-6-2", file: "join-planner.js", ntests: 12, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const NAMES = ["estimateRows", "pickJoin", "culprit"];
+    function makeEnv(code) {
+      const f = load(code, NAMES);
+      const copy = x => JSON.parse(JSON.stringify(x));
+      return {
+        rows(t, conds) { const r = f.estimateRows(copy(t), copy(conds)); last = { rows: r }; return r; },
+        join(o, i, mem) { const r = f.pickJoin(copy(o), copy(i), mem); ok(r && typeof r === "object", "pickJoin() phải trả về { type, cost }"); last = r; return r; },
+        culprit(p) { const r = f.culprit(copy(p)); last = r; return r; },
+      };
+    }
+    const col = (mcv, nDistinct, hist = [], nullFrac = 0) => ({ mcv, nDistinct, hist, nullFrac });
+    const eq = (c, value) => ({ col: c, op: "=", value }), lt = (c, value) => ({ col: c, op: "<", value });
+    const ORDERS = { rows: 10000000, ext: [], cols: {
+      country: col([["VN", 0.6], ["TH", 0.15], ["JP", 0.01]], 50),
+      currency: col([["VND", 0.6], ["THB", 0.15], ["JPY", 0.01]], 50),
+      customer_id: col([], 250000),
+      total: col([], -0.3, [0, 100, 200, 500, 2000]),
+      paid: col([["yes", 0.5]], 2) } };
+    const EXT = { ...ORDERS, ext: [{ cols: ["country", "currency"], mcv: [["VN", "VND", 0.6], ["TH", "THB", 0.15], ["JP", "JPY", 0.01]] }] };
+    const one = (cols, rows = 1000) => ({ rows, ext: [], cols });
+    const want = (got, exp, what) => ok(got === exp, what + ": nhận " + got + ", phải là " + exp);
+    const INNER = { rows: 30000000, pages: 250000, scanCost: 550000, lookupCost: 16, sortedCost: 700000 };
+    const MB4 = 4194304;
+    const O = (rows, width = 32, sorted = false) => ({ rows, width, sorted });
+    const plan = (r, type, cost, label) => { ok(r.type === type, label + ": type phải là " + type + ", nhận " + r.type); ok(Math.abs(r.cost - cost) <= Math.max(0.5, cost * 0.0005), label + ": cost phải khoảng " + Math.round(cost) + ", nhận " + Math.round(r.cost)); };
+    const N = (id, rows, actualRows, loops = 1, children = []) => ({ id, rows, actualRows, loops, children });
+    const found = (r, id, factor, total, label) => { ok(r && r.id === id, label + ": phải chỉ ra nút " + id + ", nhận " + (r ? r.id : r)); ok(Math.abs(r.factor - factor) < 1e-6, label + ": factor phải là " + factor + ", nhận " + r.factor); want(r.totalRows, total, label + " · totalRows"); };
+    const TESTS = [
+      { name: "Giá trị nằm trong MCV", desc: "country = 'JP' là 1% của 10 triệu, 'VN' là 60%. Không điều kiện nào thì cả bảng.",
+        run(e) { want(e.rows(ORDERS, [eq("country", "JP")]), 100000, "JP"); want(e.rows(ORDERS, [eq("country", "VN")]), 6000000, "VN"); want(e.rows(ORDERS, []), 10000000, "không điều kiện"); } },
+      { name: "Giá trị ngoài MCV", desc: "Chia phần còn lại (trừ MCV và NULL) cho số giá trị còn lại, không lớn hơn tần suất nhỏ nhất trong MCV. nDistinct âm là tỉ lệ.",
+        run(e) { want(e.rows(ORDERS, [eq("customer_id", 8123)]), 40, "customer_id"); want(e.rows(one({ c: col([["a", 0.4], ["b", 0.2]], 12, [], 0.1) }), [eq("c", "z")]), 30, "có MCV và NULL"); want(e.rows(one({ c: col([["a", 0.5], ["b", 0.02]], 4) }), [eq("c", "z")]), 20, "chặn trên bởi MCV nhỏ nhất"); want(e.rows(one({ c: col([], -0.5) }), [eq("c", 7)]), 2, "nDistinct = -0.5"); } },
+      { name: "Hai điều kiện, coi như độc lập", desc: "Không có extended statistics thì nhân: JP và JPY ra 1.000, đảo thứ tự cũng vậy.",
+        run(e) { want(e.rows(ORDERS, [eq("country", "JP"), eq("currency", "JPY")]), 1000, "JP, JPY"); want(e.rows(ORDERS, [eq("currency", "JPY"), eq("country", "JP")]), 1000, "đảo thứ tự"); } },
+      { name: "Extended statistics", desc: "Cặp có trong ext.mcv thì dùng tần suất của cặp, rồi nhân tiếp điều kiện còn lại. Cặp không có thì nhân như thường.",
+        run(e) { want(e.rows(EXT, [eq("country", "JP"), eq("currency", "JPY")]), 100000, "JP, JPY"); want(e.rows(EXT, [eq("currency", "JPY"), eq("paid", "yes"), eq("country", "JP")]), 50000, "thêm điều kiện thứ ba"); want(e.rows(EXT, [eq("country", "JP"), eq("currency", "VND")]), 60000, "cặp không có trong ext"); want(e.rows(EXT, [eq("country", "JP")]), 100000, "chỉ một cột"); want(e.rows(EXT, [eq("country", "JP"), lt("total", 100)]), 25000, "cột kia không có điều kiện ="); const T2 = { rows: 1000, ext: [{ cols: ["a", "b"], mcv: [[1, 5, 0.4]] }], cols: { a: col([[1, 0.5]], 2), b: col([[5, 0.4], [3, 0.2]], 10) } }; want(e.rows(T2, [eq("a", 1), lt("b", 5)]), 100, "điều kiện < không được tra cặp"); } },
+      { name: "Histogram", desc: "total < 350 nằm giữa xô thứ ba: (2 + 0,5)/4 = 62,5%. Đúng mốc 200 là 50%. Dưới mốc đầu ra 1 dòng, trên mốc cuối ra cả bảng.",
+        run(e) { want(e.rows(ORDERS, [lt("total", 350)]), 6250000, "< 350"); want(e.rows(ORDERS, [lt("total", 200)]), 5000000, "< 200"); want(e.rows(ORDERS, [lt("total", 1250)]), 8750000, "< 1250"); want(e.rows(ORDERS, [lt("total", 0)]), 1, "< 0"); want(e.rows(ORDERS, [lt("total", 9999)]), 10000000, "< 9999"); } },
+      { name: "Histogram cùng MCV và NULL", desc: "MCV nhỏ hơn mốc được cộng nguyên; histogram chỉ đại diện cho phần không phải MCV và không NULL.",
+        run(e) { const t = one({ v: col([[0, 0.3], [1000, 0.1]], 100, [0, 100, 200], 0.2) }); want(e.rows(t, [lt("v", 150)]), 600, "< 150"); want(e.rows(t, [lt("v", 5000)]), 800, "< 5000"); want(e.rows(one({ v: col([[1, 0.7], [9, 0.3]], 2) }), [lt("v", 5)]), 700, "không có histogram"); want(e.rows(one({ v: col([[1, 0.7], [9, 0.3]], 2) }), [lt("v", 9)]), 700, "MCV bằng đúng mốc không tính"); } },
+      { name: "Ít dòng thì nested, vừa thì hash", desc: "1.000 đơn: nested 16.000. 100.000 đơn: hash 626.250. 1 triệu đơn: hash tràn 4 MB nên merge rẻ hơn.",
+        run(e) { plan(e.join(O(1000), INNER, MB4), "nested", 16000, "1.000 đơn"); plan(e.join(O(100000), INNER, MB4), "hash", 626250, "100.000 đơn"); plan(e.join(O(1000000), INNER, MB4), "merge", 877158, "1 triệu đơn"); } },
+      { name: "Bộ nhớ, độ rộng và thứ tự sẵn", desc: "Thêm bộ nhớ thì hash hết tràn. Dòng rộng làm tràn sớm hơn. Phía ngoài đã sắp thì merge không trả công sắp.",
+        run(e) { plan(e.join(O(1000000), INNER, 67108864), "hash", 637500, "64 MB"); plan(e.join(O(100000, 100), INNER, MB4), "merge", 783555, "dòng rộng 100 byte"); plan(e.join(O(1000000, 32, true), INNER, MB4), "merge", 777500, "phía ngoài đã sắp"); plan(e.join(O(100000, 32), INNER, 3200000), "hash", 626250, "vừa đúng bộ nhớ"); } },
+      { name: "Thiếu index", desc: "Không có lookupCost thì mỗi dòng ngoài quét cả bảng trong. Không có sortedCost thì merge phải quét rồi sắp 30 triệu dòng.",
+        run(e) { const no = { ...INNER, lookupCost: null }; plan(e.join(O(1), no, MB4), "nested", 550000, "1 dòng, không index"); plan(e.join(O(10), no, MB4), "hash", 625000.1, "10 dòng, không index"); plan(e.join(O(1000000), { ...INNER, sortedCost: null }, MB4), "hash", 1145314, "không có thứ tự sẵn"); } },
+      { name: "Tìm nút sai đầu tiên", desc: "Kế hoạch đầu bài: nút orders lệch 100 lần. Nhánh có loops = 100.000 vẫn đúng vì so số mỗi lần chạy.",
+        run(e) { const p = N("join", 3000, 300000, 1, [N("orders", 1000, 100000), N("items", 3, 3, 100000)]); found(e.culprit(p), "orders", 100, 100000, "kế hoạch 48 s"); ok(e.culprit(N("join", 300000, 300000, 1, [N("items", 30000000, 30000000), N("orders", 100000, 100000)])) === null, "kế hoạch đã sửa: phải trả null"); } },
+      { name: "Sâu, thừa và nhiều chỗ sai", desc: "Ưu tiên nút thấp nhất; đoán thừa cũng là sai; đúng 10 lần chưa tính; hai nhánh sai thì lấy nhánh lệch hơn.",
+        run(e) { found(e.culprit(N("top", 1, 100000, 1, [N("mid", 1, 5000, 1, [N("leaf", 10, 500)])])), "leaf", 50, 500, "lỗi ở lá"); found(e.culprit(N("top", 1, 100000, 1, [N("mid", 5, 5, 1, [N("leaf", 10, 500)])])), "leaf", 50, 500, "cha đúng xen giữa"); found(e.culprit(N("j", 5000, 4, 1, [N("a", 100000, 5, 2), N("b", 10, 10)])), "a", 20000, 10, "đoán thừa"); ok(e.culprit(N("j", 100, 1000, 1, [N("a", 10, 1)])) === null, "lệch đúng 10 lần: null"); found(e.culprit(N("j", 1, 1, 1, [N("a", 1, 50), N("b", 1, 900, 3)])), "b", 900, 2700, "hai nhánh"); found(e.culprit(N("j", 1, 1, 1, [N("a", 1, 900), N("b", 1, 50)])), "a", 900, 900, "hai nhánh đảo"); } },
+      { name: "Join đoán sai, và số 0", desc: "Con đúng mà cha sai thì lỗi nằm ở cha. actualRows = 0 coi là 1.",
+        run(e) { found(e.culprit(N("join", 10, 2000, 1, [N("a", 100, 100), N("b", 5, 4, 100)])), "join", 200, 2000, "cha sai"); found(e.culprit(N("s", 500, 0, 3)), "s", 500, 0, "không ra dòng nào"); ok(e.culprit(N("s", 1, 0)) === null, "đoán 1, thật 0: null"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>
