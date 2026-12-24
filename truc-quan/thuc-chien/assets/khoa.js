@@ -828,8 +828,8 @@ window.KHOA = [
     "id": "14.3",
     "title": "Sở hữu dữ liệu: thay câu JOIN bằng lời gọi API và cái giá phải trả",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "14-3-so-huu-du-lieu.html",
+    "lab": true
    },
    {
     "id": "14.4",
@@ -842,8 +842,8 @@ window.KHOA = [
     "id": "14.5",
     "title": "Hướng sự kiện hay gọi đồng bộ: chọn theo tiêu chí nào",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "14-5-su-kien-hay-dong-bo.html",
+    "lab": true
    },
    {
     "id": "14.6",
@@ -856,8 +856,8 @@ window.KHOA = [
     "id": "14.7",
     "title": "Blast radius: cô lập lỗi là thiết kế, không phải tự nhiên mà có",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "14-7-blast-radius.html",
+    "lab": true
    },
    {
     "id": "14.8",
