@@ -975,8 +975,8 @@ window.KHOA = [
     "id": "17.1",
     "title": "Migration chờ autovacuum, ghi dồn sau hàng đợi khóa, autoscale làm cạn connection (Photoroom)",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "17-1-migration-cho-autovacuum.html",
+    "lab": true
    },
    {
     "id": "17.2",
@@ -989,29 +989,29 @@ window.KHOA = [
     "id": "17.3",
     "title": "Pool cạn vì truy vấn chậm không bị hủy (Mux)",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "17-3-pool-can-truy-van-khong-huy.html",
+    "lab": true
    },
    {
     "id": "17.4",
     "title": "Purge cache toàn cầu trong vài giây (Cloudflare)",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "17-4-purge-toan-cau-cloudflare.html",
+    "lab": true
    },
    {
     "id": "17.5",
     "title": "Retry không có jitter làm sập hệ thanh toán sau khi vừa hồi phục",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "17-5-retry-khong-jitter-thanh-toan.html",
+    "lab": true
    },
    {
     "id": "17.6",
     "title": "Bài tổng kết: tự viết postmortem cho một sự cố trong lab",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "17-6-viet-postmortem.html",
+    "lab": true
    }
   ]
  }
