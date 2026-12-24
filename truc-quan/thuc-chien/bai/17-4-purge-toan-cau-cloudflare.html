@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>17.4 Purge toàn cầu (Cloudflare) · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="17.4">
+<main>
+<div class="crumb">Phần 17 · Mổ xẻ sự cố thật · Bài 4</div>
+<h1>Purge cache toàn cầu trong vài giây: Cloudflare thay hệ cũ vì nó vỡ ở đâu</h1>
+<p class="lede">Gỡ một bản cache ở một máy là một dòng code. Gỡ nó ở hàng trăm trung tâm dữ liệu, khi máy nào cũng có thể đang bận, đang mất mạng hoặc đang tải đúng bản cũ đó về, là một hệ phân tán. Bài này đọc cách Cloudflare xây lại hệ đó.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<div class="callout">Đây <b>không phải postmortem</b>. Không có sự cố, không có giờ sập. Đây là loạt bài kể việc thiết kế lại một hệ thống. Ta đọc nó bằng cùng câu hỏi như đọc sự cố: hệ cũ vỡ ở đâu, vì sao phải thay.</div>
+<p><b>Nguồn:</b> blog Cloudflare, loạt “Coreless Purge”, ba bài. Ngày đăng lấy theo dữ liệu trang.</p>
+<ul>
+<li>Phần 1, 14/05/2022: <code>https://blog.cloudflare.com/part1-coreless-purge/</code></li>
+<li>Phần 2, 21/06/2023: <code>https://blog.cloudflare.com/rethinking-cache-purge-architecture/</code></li>
+<li>Phần 3, 24/09/2024: <code>https://blog.cloudflare.com/instant-purge/</code></li>
+</ul>
+<p>Câu, đoạn hay bảng có ghi “nguồn” hoặc “phần 1, 2, 3” là kể lại Cloudflare. Phần còn lại là suy luận của khóa, hoặc mô phỏng trên shop.example.</p>
+<p>Tình huống: shop.example tự chạy lớp cache biên ở 6 điểm (PoP). Mọi lệnh purge phải đi qua một trung tâm ở Frankfurt, trung tâm ghi được 50 lệnh mỗi giây. Một đợt đổi giá đẩy tải từ 20 lên 80 lệnh/giây trong 10 giây. Chương trình ở mục ⑥ mô phỏng đúng việc đó và in ra:</p>
+<pre>qua lõi   p50 783 ms   p99 6095 ms         ← trước
+đi thẳng  p50 165 ms   p99 170 ms          ← sau
+đọc lười  : giữ 1.728.000 lệnh/máy ≈ 172,8 MB
+dọn chủ động: giữ 600 lệnh/máy ≈ 0,06 MB</pre>
+<p>Đọc từng số. Độ trễ ở đây tính từ lúc PoP nhận lệnh tới lúc <b>PoP cuối cùng</b> có lệnh.</p>
+<ul>
+<li><b>p99 6095 ms:</b> trong đợt dồn, mỗi giây dư 80 − 50 = 30 lệnh. Sau 10 giây tồn 300 lệnh, lệnh cuối chờ 300 ÷ 50 = 6 giây. Phần còn lại là đường truyền.</li>
+<li><b>p50 783 ms:</b> hàng đợi cần thêm 10 giây mới rút hết (mỗi giây rút được 50 − 20 = 30). Hơn nửa số lệnh trong phút đó phải xếp hàng, nên cả trung vị cũng xấu.</li>
+<li><b>p99 170 ms:</b> đi thẳng thì chỉ còn đường truyền tới điểm xa nhất. Giả định: máy nào cũng ghi kịp 80 lệnh/giây.</li>
+<li><b>172,8 MB:</b> 20 lệnh/giây × 86.400 giây (giữ một ngày, bằng TTL tối đa) × 100 byte.</li>
+<li><b>0,06 MB:</b> 20 lệnh/giây × 30 giây × 100 byte, khi bản cũ được xóa ngay và lệnh chỉ cần giữ thêm 30 giây (mục ④ giải thích số 30).</li>
+</ul>
+<div class="callout">Hai số cuối chỉ tính chỗ chứa <b>lệnh</b> ở tải nền, giả định mỗi lệnh một khóa khác nhau, chưa tính chỉ mục. Đừng so tỉ lệ của chúng với con số “khoảng 10 lần” của nguồn ở mục ③.</div>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: qua lõi, rồi xóa lười</h2>
+<p>Purge theo URL, nhãn: bài 8.7. Ở đây chỉ xem việc <b>đưa lệnh đi</b> và <b>nhớ lệnh</b>.</p>
+<h3>Đường đi của lệnh</h3>
+<p>Nguồn viết (phần 1): lệnh purge vào một trung tâm dữ liệu bất kỳ, được chuyển về một trung tâm lõi, kiểm quyền và xử lý ở đó, rồi mới phát ra mọi nơi. Các dịch vụ lõi này đã thành nút cổ chai về quy mô và hiệu năng. Riêng hàng đợi tin còn chạy trên máy vật lý, khó mở rộng.</p>
+<h3>Cách áp lệnh: xóa lười</h3>
+<p>Purge theo nhãn, host hay tiền tố gọi chung là <b>flexible purge</b>: một lệnh trúng nhiều file. Cái khó, theo phần 3: nhãn nằm trong header của response, còn file nằm ở đâu chỉ tính được từ request. Muốn tìm mọi file mang một nhãn thì phải quét mọi đĩa cache của mọi máy.</p>
+<p>Hệ đầu tiên né việc quét đó. Nguồn viết (phần 3): lệnh được phát đi bằng <b>Quicksilver</b>, hệ phân phối cấu hình theo hình nan hoa từ lõi ra. Không xóa gì cả. Khi có cache HIT, so giờ của lệnh purge với giờ file được cất; lệnh mới hơn thì coi như không tìm thấy file. Đó là <b>xóa lười</b> (lazy purge). Cái giá: lịch sử lệnh phải giữ lâu hơn tuổi tối đa mà một file còn nằm trong cache.</p>
+<h3>Vỡ ở đâu</h3>
+<p>Nguồn nêu ba vấn đề khi lớn lên (phần 3):</p>
+<ul>
+<li>Khách càng xa điểm nhận tập trung thì purge càng chậm.</li>
+<li>Điểm nhận tập trung bị nghẽn về số lần ghi. Phía các trung tâm khác không ghi được vào Quicksilver.</li>
+<li>Dung lượng lưu lệnh ở <b>mọi</b> trung tâm tăng theo tốc độ gửi lệnh. Chỗ đó đáng lẽ chứa nội dung của khách.</li>
+</ul>
+<h3>Vì sao các biện pháp sẵn có không đủ</h3>
+<table>
+<tr><th>Biện pháp</th><th>Đỡ được</th><th>Không đỡ được</th></tr>
+<tr><td>Hàng đợi Kafka đặt trước Quicksilver (phần 3)</td><td>Đệm và hãm đỉnh tải</td><td>Phần 3: thêm độ trễ. Suy luận: số lệnh phải giữ không giảm</td></tr>
+<tr><td>Bỏ lệnh cũ hơn tuổi tối đa trong cache (phần 3)</td><td>Lịch sử không tăng mãi</td><td>Vẫn là cả một khoảng tuổi nhân với tốc độ lệnh, trên mọi máy</td></tr>
+<tr><td>TTL ngắn (suy luận của khóa)</td><td>Bản cũ tự hết</td><td>Đổi tải purge lấy tải origin, và vẫn phải chờ hết TTL</td></tr>
+</table>
+<h3>Chuỗi nhân quả</h3>
+<p>Purge nhiều hơn → lõi thành hàng đợi, đồng thời lịch sử lệnh trên mọi máy dài ra → purge chậm hơn và chỗ cho cache hẹp lại. Thêm đệm không đổi được chiều này.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: không qua lõi, có chỉ mục, xóa thật</h2>
+<h3>Dòng thời gian của việc thiết kế lại</h3>
+<table>
+<tr><th>Mốc</th><th>Việc (theo nguồn)</th></tr>
+<tr><td>Mùa hè trước phần 1 (tức 2021, suy từ ngày đăng)</td><td>Thử nghiệm phát lệnh phân tán bằng Workers và Durable Objects</td></tr>
+<tr><td>05/2022</td><td>Phần 1: công bố hướng đi và số đo của hệ qua lõi</td></tr>
+<tr><td>07/2022</td><td>Purge <b>theo URL</b> không qua lõi chạy production</td></tr>
+<tr><td>06/2023</td><td>Phần 2: hàng đợi theo vùng. Flexible purge lúc này vẫn về lõi</td></tr>
+<tr><td>08/2024</td><td>Số đo của hệ mới cho flexible purge</td></tr>
+<tr><td>09/2024</td><td>Phần 3: CacheDB, chỉ mục trên từng máy, xóa chủ động</td></tr>
+</table>
+<h3>a. Lệnh vào đâu cũng được</h3>
+<p>Nguồn viết: kiểm quyền và lọc chạy ngay tại trung tâm nhận lệnh, rồi phát đi mà không phải ghé lõi. Ở phần 2 (purge theo URL), mỗi vùng có hàng đợi bền bằng Durable Objects, giữ <b>con trỏ</b> xem từng trung tâm đã xử lý tới đâu. Trung tâm nào tụt lại thì được phát bù.</p>
+<h3>b. Chỉ mục trên từng máy</h3>
+<p>Nguồn viết (phần 3): mỗi máy cache chạy kèm <b>CacheDB</b>, một dịch vụ viết bằng Rust trên RocksDB (một LSM-tree nhúng, bài 6.8). Nó làm bốn việc:</p>
+<ul>
+<li>Cất file thì ghi chỉ mục theo host, nhãn, URL. File bị đẩy khỏi cache thì xóa mục.</li>
+<li>Nhận lệnh purge vào một hàng đợi trên máy.</li>
+<li>Tiến trình nền dùng chỉ mục tìm file khớp, xóa khỏi đĩa, rồi bỏ lệnh khỏi hàng đợi.</li>
+<li>Trước khi trả một cache HIT, kiểm xem còn lệnh đang chờ nào khớp file không. Có thì đi lấy bản mới.</li>
+</ul>
+<p>Điểm cần để ý: <b>phép so lúc đọc vẫn còn</b>. Nhờ nó, nội dung ngừng được trả ngay khi lệnh tới máy, dù đĩa chưa xóa xong. Khác biệt là giờ chỉ so với lệnh <b>chưa dọn xong</b>, không phải cả lịch sử.</p>
+<p>Vì sao chỉ mục theo máy mà không phải một kho chung mỗi trung tâm? Nguồn nêu: proxy gọi chỉ mục qua Unix socket, không phải vận hành database phân tán, và cỡ chỉ mục đoán trước được theo cỡ đĩa. Trong một trung tâm, CacheDB tự chuyển lệnh giữa các máy, dùng Consul để biết máy nào còn khỏe.</p>
+<h3>Số đo của nguồn</h3>
+<table>
+<tr><th>Loại, mốc</th><th>P50 toàn cầu</th><th>P99 toàn cầu</th></tr>
+<tr><td>Nhãn, host, tiền tố, purge tất cả · 05/2022</td><td>1,57 s</td><td>5,97 s</td></tr>
+<tr><td>Theo URL · 05/2022</td><td>1,31 s</td><td>6,35 s</td></tr>
+<tr><td>Nhãn, host, tiền tố · 08/2024</td><td>149 ms</td><td>bảng của nguồn không đưa</td></tr>
+<tr><td>Theo URL · “hiện tại” ở 09/2024</td><td>234 ms</td><td>bài gốc không nói</td></tr>
+</table>
+<p>Đọc cho đúng:</p>
+<ul>
+<li>“Vài giây” là chuyện của đuôi P99 ở hệ cũ. Con số 149 ms là P50: một nửa số lệnh <b>chậm hơn</b> thế. Đừng so P99 cũ với P50 mới (bài 10.2).</li>
+<li>Nguồn tính mức giảm khoảng 90,5% từ 1.570 xuống 149 ms, và tự ghi rằng số toàn cầu 2022 có thể bị các lần gửi lại và ca ngoại lệ kéo lên.</li>
+<li>Hai bài tả cách đo hơi khác nhau. Phần 1: tới khi file bị gỡ khỏi cache. Phần 3: từ lúc lệnh vào trung tâm đầu tiên tới lúc mọi trung tâm làm xong.</li>
+<li>Phần 3 viết cắt phần đuôi dài của xóa lười giúp tiết kiệm khoảng 10 lần dung lượng. Không có số tuyệt đối.</li>
+</ul>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<p>Phần 3 <b>không bàn</b> về tin mất, thứ tự, hay race với request đang tải dở. Mục này là thiết kế của khóa, đừng đọc nó như mô tả hệ của Cloudflare.</p>
+<h3>So với mốc nào</h3>
+<p>Mỗi lệnh mang mốc phát <code>at</code>. Mỗi bản cache mang <code>fetchedAt</code>, là lúc <b>bắt đầu</b> gọi origin, không phải lúc cất. Bản bị purge khi <code>fetchedAt &lt;= at</code>. Bằng nhau thì bỏ: thà tải lại một lần còn hơn trả nhầm. Bài dùng một đồng hồ chung. Ngoài thật, đồng hồ nơi nhận lệnh và máy cache lệch nhau, nên phải cộng khoảng an toàn hoặc dùng số thứ tự.</p>
+<h3>Request đang bay: bẫy của xóa chủ động</h3>
+<pre>t=10  cache trượt, gọi origin (giá cũ 250k)
+t=12  đổi giá, purge sp-42 tới máy. Dọn nền: chưa có file nào để xóa → bỏ luôn lệnh
+t=13  response 250k về, được cất            ← không còn gì ngăn nó</pre>
+<p>Xóa lười không mắc lỗi này vì lệnh còn đó. Xóa chủ động thì phải giữ lệnh thêm một lúc: đặt trần cho một lần gọi origin (30 giây trong bài), không cất response quá trần, và chỉ bỏ lệnh khi đã dọn xong <b>và</b> đã qua <code>at</code> + 30 giây. Đó là con số 30 ở mục ①.</p>
+<h3>Tin trễ, lặp, đảo thứ tự</h3>
+<p>Với mỗi khóa (<code>tag sp-42</code>), chỉ giữ <code>max(at)</code>. Tin lặp không đổi gì, tin cũ tới sau không kéo mốc lùi, nên không cần khử trùng riêng (bài 9.1). Giữ thứ tự toàn cầu thì đắt (bài 9.3), ở đây không cần.</p>
+<h3>Tin mất, máy mất liên lạc</h3>
+<p>Phép <code>max</code> không cứu được tin <b>không bao giờ tới</b>. Cần thêm hai thứ:</p>
+<ul>
+<li>Lệnh trong nhật ký có <code>seq</code>. Máy giữ con trỏ <b>liền mạch</b>: nhận #9 khi thiếu #8 thì con trỏ vẫn là #7.</li>
+<li>Nhật ký gửi nhịp “đầu đang là #9, lúc <code>at</code>”. Máy chỉ trả HIT khi con trỏ đã tới đầu và nhịp cuối chưa quá <code>maxSilence</code>.</li>
+</ul>
+<p>Nhờ vậy có một lời hứa rõ: lệnh đã vào nhật ký quá <code>maxSilence</code> giây thì không máy nào còn trả bản cũ. Cái giá: nhịp đứt thì cả cụm trượt cache và dồn về origin (bài 8.3). <code>maxSilence</code> là chỗ chọn giữa “cũ” và “sập”, và nơi phát nhịp là một phụ thuộc chung (bài 14.7).</p>
+<h3>Cắt nhật ký</h3>
+<p>Bản lấy trước <code>at</code> chỉ sống tối đa tới <code>at + MAX_TTL</code>. Nên lệnh cũ hơn MAX_TTL bỏ được: nó không còn gì để giết. Máy quay lại sau một tuần vẫn giữ được cache. Nhưng nếu nhật ký bị cắt <b>sớm</b> (hết chỗ), máy tụt quá chỗ cắt phải xóa sạch cache. MAX_TTL là trần cứng mà máy áp cho mọi bản. Cloudflare nói tới tuổi tối đa trước khi bị đẩy khỏi cache, khái niệm gần nhưng không trùng.</p>
+<h3>Đánh đổi</h3>
+<table>
+<tr><th></th><th>Xóa lười</th><th>Chủ động + kiểm hàng đợi</th></tr>
+<tr><td>Nhận lệnh</td><td>Ghi một dòng</td><td>Ghi một dòng, rồi tra chỉ mục và xóa</td></tr>
+<tr><td>Mỗi lần đọc</td><td>So với cả lịch sử (tra theo khóa)</td><td>So với lệnh chưa dọn xong</td></tr>
+<tr><td>Lệnh giữ lại</td><td>Một khoảng MAX_TTL</td><td>Tới khi dọn xong, và ít nhất <code>fillTimeout</code></td></tr>
+<tr><td>Thêm chi phí</td><td>Đĩa cho lệnh, file chết nằm chờ</td><td>Chỉ mục phải ghi mỗi lần cất file</td></tr>
+</table>
+<p>Lab tra theo khóa: đọc <code>/dm/giay/1</code> mang 2 nhãn là tra 1 URL + 2 nhãn + 4 tiền tố, dù đang giữ một triệu lệnh. Phần 3 chỉ nói CacheDB quét nhanh hàng đợi cục bộ.</p>
+<h3>Nối với cả khóa</h3>
+<table>
+<tr><th>Mắt xích</th><th>Bài</th></tr>
+<tr><td>Purge theo URL, nhãn; request đang bay ở một PoP</td><td>8.7</td></tr>
+<tr><td>Thứ tự xóa cache và ghi database, TTL làm lưới đỡ</td><td>8.2</td></tr>
+<tr><td>Chỉ mục ghi nhiều trên RocksDB, compaction</td><td>6.8</td></tr>
+<tr><td>Tin lặp, thao tác idempotent</td><td>9.1</td></tr>
+<tr><td>Thứ tự, con trỏ liền mạch</td><td>9.3</td></tr>
+<tr><td>Một thay đổi phải lan tới mọi bản sao, không xong tức thì</td><td>4.6</td></tr>
+<tr><td>Đường phát lệnh và nhịp là thứ dùng chung</td><td>14.7</td></tr>
+<tr><td>P50 và P99</td><td>10.2</td></tr>
+</table>
+
+<h2><span class="no">⑤</span>Lab: một máy cache nhận lệnh purge</h2>
+<p>Viết <code>makeNode(cfg)</code> và <code>trimLog(log, cfg)</code>. <code>cfg</code> có <code>now()</code> (đồng hồ ảo), <code>maxTtl</code>, <code>fillTimeout</code>, <code>maxSilence</code>. Lệnh purge có dạng <code>{ seq, kind, value, at }</code>, với <code>kind</code> là <code>"url"</code>, <code>"tag"</code> hoặc <code>"prefix"</code>.</p>
+<table class=api>
+<tr><th>Hàm</th><th>Phải làm gì</th></tr>
+<tr><td><code>put(url, e)</code></td><td><code>e = {body, tags, ttl, fetchedAt}</code>. Trả <code>true</code> nếu cất, <code>false</code> nếu từ chối</td></tr>
+<tr><td><code>get(url)</code></td><td>Trả <code>body</code>, hoặc <code>null</code> (trượt)</td></tr>
+<tr><td><code>apply(p)</code></td><td>Nhận một lệnh purge</td></tr>
+<tr><td><code>heartbeat(head, at)</code></td><td>Nhịp: lúc <code>at</code>, đầu nhật ký là <code>head</code></td></tr>
+<tr><td><code>sweep(n)</code></td><td>Dọn tối đa <code>n</code> mục chờ, trả số mục đã xét; rồi bỏ lệnh hết cần</td></tr>
+<tr><td><code>catchUp(log)</code></td><td><code>log = {head, at, cutSeq, cutAt, entries}</code></td></tr>
+<tr><td><code>stats()</code></td><td><code>{entries, rules, pending, mark}</code>: số bản, số lệnh đang giữ, số mục chờ dọn, con trỏ</td></tr>
+</table>
+<p><b>Quy tắc đọc và cất</b></p>
+<p><b>1.</b> Bản hết hạn khi <code>now() &gt;= fetchedAt + min(ttl, maxTtl)</code>.</p>
+<p><b>2.</b> Bản bị purge khi có lệnh khớp với <code>fetchedAt &lt;= at</code>. Tiền tố khớp theo ranh giới <code>/</code>: <code>/img</code> trúng <code>/img/a.png</code>, không trúng <code>/img-cu/b.png</code>.</p>
+<p><b>3.</b> <code>put</code> từ chối khi: bản đã hết hạn, đã bị purge, <code>now() - fetchedAt &gt; fillTimeout</code>, hoặc đang có bản lấy <b>muộn hơn</b> nó.</p>
+<p><b>4.</b> Với mỗi khóa chỉ giữ <code>at</code> lớn nhất.</p>
+<p><b>Quy tắc đồng bộ</b></p>
+<p><b>5.</b> <code>mark</code> là <code>seq</code> lớn nhất mà mọi lệnh từ 1 tới đó đã nhận. <code>get</code> chỉ trả bản khi <code>mark</code> >= đầu lớn nhất từng biết (qua nhịp hoặc qua lệnh) và <code>now() - beatAt &lt;= maxSilence</code>, với <code>beatAt</code> là <code>at</code> mới nhất từng nhận.</p>
+<p><b>Quy tắc dọn</b></p>
+<p><b>6.</b> <code>apply</code> xếp các URL đang khớp vào hàng chờ dọn. <code>sweep</code> chỉ xóa bản <b>vẫn còn</b> bị purge.</p>
+<p><b>7.</b> Bỏ một lệnh khi: đã dọn hết mục của nó và <code>now() &gt; at + fillTimeout</code>, hoặc <code>now() &gt;= at + maxTtl</code>. <code>stats().pending</code> là số mục còn trong hàng chờ.</p>
+<p><b>8.</b> <code>trimLog(log, {now, maxTtl})</code> (<code>now</code> là số) bỏ đoạn <b>đầu</b> liền nhau có <code>at + maxTtl &lt;= now</code>, trả log mới với <code>cutSeq</code>, <code>cutAt</code> là seq cuối và <code>at</code> lớn nhất đã bỏ.</p>
+<p><b>9.</b> <code>catchUp</code>: nếu <code>mark &lt; cutSeq</code> thì nhảy <code>mark</code> tới <code>cutSeq</code>. Nếu lúc đó <code>now() &lt; cutAt + maxTtl</code> (cắt sớm), xóa sạch cache và từ chối mọi <code>put</code> có <code>fetchedAt &lt;= cutAt</code>. Sau đó áp <code>entries</code> và nhận nhịp.</p>
+<p>Tra theo khóa và chỉ mục nhãn là yêu cầu thiết kế; bộ kiểm không đo được việc bạn có quét cả kho hay không.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: khóa của lệnh</summary>
+<p>Dùng một <code>Map</code> khóa <code>"tag sp-42"</code>, <code>"url /p/42"</code>, <code>"prefix /dm"</code>. Lúc đọc, tự sinh mọi khóa có thể trúng bản đó rồi tra từng khóa. Tiền tố của <code>/a/b</code> là <code>""</code>, <code>/a</code>, <code>/a/b</code>; tiền tố trong lệnh thì bỏ dấu <code>/</code> cuối.</p></details>
+<details class="hint"><summary>Gợi ý: tìm file để dọn</summary>
+<p>Giữ thêm <code>Map</code> từ nhãn sang tập URL, cập nhật khi cất, thay và xóa bản. Mỗi mục chờ dọn nhớ lệnh sinh ra nó, để biết lệnh nào còn mục chưa xét.</p></details>
+<details class="hint"><summary>Gợi ý: con trỏ liền mạch</summary>
+<p>Cất các <code>seq</code> nhận sớm vào một <code>Set</code>. Khi <code>Set</code> có <code>mark + 1</code> thì tăng <code>mark</code> và lặp.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 15 phút, chỉ cần Node)</h3>
+<div class="lab">
+<ol>
+<li>Lưu khối code ở mục ⑥ thành <code>sim.mjs</code>, chạy <code>node sim.mjs</code>. Bạn phải thấy bốn dòng như ở mục ①.</li>
+<li>Đổi <code>CAP</code> thành 100: đường qua lõi còn p99 313 ms. Hết hàng đợi, chỉ còn khoảng cách vòng qua lõi.</li>
+<li>Trả <code>CAP</code> về 50, đổi <code>s &lt; 30</code> thành <code>s &lt; 50</code>: p99 qua lõi lên 18015 ms (dư 900 lệnh ÷ 50), đi thẳng vẫn 170 ms.</li>
+<li>Với CDN bạn đang dùng: purge một URL, gọi lại từ vài vùng mỗi 100 ms cho tới khi hết bản cũ. Lặp 100 lần, ghi p50 và p99.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">sim.mjs · mô phỏng đưa lệnh đi và dung lượng lưu lệnh (số minh họa)</div>
+<pre><span class="kw">const</span> POPS = [<span class="s">"han"</span>, <span class="s">"sin"</span>, <span class="s">"syd"</span>, <span class="s">"fra"</span>, <span class="s">"iad"</span>, <span class="s">"gru"</span>];
+<span class="c">// độ trễ một chiều giữa hai PoP (ms), theo thứ tự POPS</span>
+<span class="kw">const</span> MS = [[<span class="s">0</span>, <span class="s">20</span>, <span class="s">70</span>, <span class="s">100</span>, <span class="s">115</span>, <span class="s">170</span>], [<span class="s">20</span>, <span class="s">0</span>, <span class="s">50</span>, <span class="s">85</span>, <span class="s">110</span>, <span class="s">165</span>], [<span class="s">70</span>, <span class="s">50</span>, <span class="s">0</span>, <span class="s">140</span>, <span class="s">105</span>, <span class="s">160</span>],
+            [<span class="s">100</span>, <span class="s">85</span>, <span class="s">140</span>, <span class="s">0</span>, <span class="s">45</span>, <span class="s">100</span>], [<span class="s">115</span>, <span class="s">110</span>, <span class="s">105</span>, <span class="s">45</span>, <span class="s">0</span>, <span class="s">60</span>], [<span class="s">170</span>, <span class="s">165</span>, <span class="s">160</span>, <span class="s">100</span>, <span class="s">60</span>, <span class="s">0</span>]];
+<span class="kw">const</span> CORE = POPS.<span class="f">indexOf</span>(<span class="s">"fra"</span>), CAP = <span class="s">50</span>;          <span class="c">// lõi ghi được 50 lệnh/giây, lần lượt từng lệnh</span>
+
+<span class="kw">let</span> seed = <span class="s">7</span>;                                        <span class="c">// ngẫu nhiên lặp lại được</span>
+<span class="kw">const</span> rnd = n =&gt; (seed = (seed * <span class="s">48271</span>) % <span class="s">2147483647</span>) % n;
+
+<span class="kw">const</span> purges = [];                                   <span class="c">// 60 giây: 20 lệnh/s, riêng giây 20–30 là 80 lệnh/s</span>
+<span class="kw">for</span> (<span class="kw">let</span> s = <span class="s">0</span>; s &lt; <span class="s">60</span>; s++) {
+  <span class="kw">const</span> rate = s &gt;= <span class="s">20</span> &amp;&amp; s &lt; <span class="s">30</span> ? <span class="s">80</span> : <span class="s">20</span>;
+  <span class="kw">for</span> (<span class="kw">let</span> i = <span class="s">0</span>; i &lt; rate; i++) purges.<span class="f">push</span>({ t: s * <span class="s">1000</span> + i * <span class="s">1000</span> / rate, from: <span class="f">rnd</span>(<span class="s">6</span>) });
+}
+
+<span class="kw">const</span> den = purges.<span class="f">map</span>(p =&gt; ({ ...p, toi: p.t + MS[p.from][CORE] })).<span class="f">sort</span>((a, b) =&gt; a.toi - b.toi);
+<span class="kw">let</span> free = <span class="s">0</span>;                                        <span class="c">// lõi xử lý theo thứ tự lệnh TỚI</span>
+<span class="kw">const</span> quaLoi = den.<span class="f">map</span>(p =&gt; {
+  free = Math.<span class="f">max</span>(p.toi, free) + <span class="s">1000</span> / CAP;         <span class="c">// xếp hàng rồi được ghi</span>
+  <span class="kw">return</span> free + Math.<span class="f">max</span>(...MS[CORE]) - p.t;          <span class="c">// tới PoP xa lõi nhất</span>
+});
+<span class="kw">const</span> diThang = purges.<span class="f">map</span>(p =&gt; Math.<span class="f">max</span>(...MS[p.from]));
+
+<span class="kw">const</span> pct = (a, q) =&gt; Math.<span class="f">round</span>([...a].<span class="f">sort</span>((x, y) =&gt; x - y)[Math.<span class="f">ceil</span>(q * a.length) - <span class="s">1</span>]);
+<span class="kw">for</span> (<span class="kw">const</span> [ten, a] <span class="kw">of</span> [[<span class="s">"qua lõi  "</span>, quaLoi], [<span class="s">"đi thẳng "</span>, diThang]])
+  console.<span class="f">log</span>(<span class="s">`${ten} p50 ${pct(a, .5)} ms   p99 ${pct(a, .99)} ms`</span>);
+
+<span class="c">// số lệnh mỗi máy còn phải giữ: tải nền × thời gian giữ, giả định mỗi lệnh một khóa riêng</span>
+<span class="kw">const</span> RATE = <span class="s">20</span>, MAX_TTL = <span class="s">86400</span>, FILL = <span class="s">30</span>, BYTE = <span class="s">100</span>;
+<span class="kw">for</span> (<span class="kw">const</span> [ten, giay] <span class="kw">of</span> [[<span class="s">"đọc lười  "</span>, MAX_TTL], [<span class="s">"dọn chủ động"</span>, FILL]])
+  console.<span class="f">log</span>(<span class="s">`${ten}: giữ ${(RATE * giay).toLocaleString("vi-VN")} lệnh/máy ≈ ${(RATE * giay * BYTE / 1e6).toLocaleString("vi-VN")} MB`</span>);</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="228" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Partitioning Secondary Indexes by Document</a><span class="why">Chỉ mục cục bộ theo từng phần dữ liệu: ghi rẻ, tìm thì phải hỏi mọi nơi.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="98" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · SSTables and LSM-Trees</a><span class="why">Nền của RocksDB, nơi giữ chỉ mục ghi liên tục.</span></li>
+<li><a class="book" data-file="Database Internals - A Deep Dive (Alex Petrov).pdf" data-page="162" data-vi="Database Internals - A Deep Dive (Alex Petrov).vi.mono.pdf">Database Internals · Maintenance in LSM Trees</a><span class="why">Compaction và tombstone: xóa nhiều thì phải trả gì.</span></li>
+<li><a class="book" data-file="Enterprise Integration Patterns (Hohpe, Woolf).pdf" data-page="469" data-vi="Enterprise Integration Patterns (Hohpe, Woolf).vi.mono.pdf">Enterprise Integration Patterns · Idempotent Receiver</a><span class="why">Nhận trùng một lệnh mà kết quả không đổi.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const L4 = t => [120, 340, 560, 780].map((x, i) => ({ x, t: t[i] }));
+const R = (label, ...b) => [label, b];
+const E = (t, s, st) => [t, s, st || ""];
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Đường đi của lệnh purge, xóa lười và xóa chủ động, request đang bay, tin mất",
+  legend: [["hl", "đang xét"], ["ok", "đúng"], ["warn", "bản cũ còn nằm đó"], ["fail", "chậm hoặc sai"]],
+  term: true,
+  modes: [
+    { name: "Qua lõi", sub: "hệ cũ", cols: ["PoP HAN", "lõi FRA", "PoP SYD", "PoP GRU"], steps: [
+      { msgs: [["purge sp-42", 0, 1, "", "0 ms"]], term: [T("POST /purge ở HAN → chuyển về lõi", "p")],
+        n: "Lệnh vào ở Hà Nội nhưng Hà Nội không tự phát đi được. Nó phải về trung tâm lõi để kiểm quyền và ghi trước. Độ trễ trong cảnh là số minh họa." },
+      { msgs: [["purge sp-42", 0, 1, "", "0 ms"], ["phát ra", 1, 2, "", "120 ms"], ["phát ra", 1, 3, "", "120 ms"]], v: "PoP cuối có lệnh sau 260 ms", good: 1,
+        term: [T("SYD nhận ở 260 ms · GRU ở 220 ms", "warn")],
+        n: "Lõi nhận sau 100 ms, ghi 20 ms, rồi phát ra. Sydney xa lõi nhất nên xong cuối. Một lệnh từ Hà Nội đi Sydney phải vòng qua châu Âu." },
+      { msgs: [["300 lệnh tồn", 0, 1, "bad", "đợt dồn"], null, ["sau 6 giây", 1, 2, "bad", "6,1 s"], ["sau 6 giây", 1, 3, "bad", "6,1 s"]], v: "Lõi ghi 50/s, lệnh tới 80/s",
+        term: [T("p99 6095 ms", "err")],
+        n: "Mọi lệnh của mọi nơi xếp chung một hàng. Tải vượt sức ghi trong 10 giây thì hàng dài 300 lệnh, và lệnh cuối chờ 6 giây, dù đường mạng vẫn tốt." },
+      { msgs: [["purge sp-7", 2, 1, "bad", "0 ms"]], st: { 1: "bad" }, v: "Lõi nghẽn hoặc đứt: không lệnh nào đi đâu cả",
+        term: [T("lõi là điểm chung của mọi lệnh", "err")],
+        n: "Cả lệnh cho máy ngay bên cạnh cũng phải qua lõi. Đặt Kafka trước kho lệnh giúp chịu đỉnh tải, nhưng lệnh vẫn đi đúng con đường này và còn chờ thêm." },
+    ] },
+    { name: "Đi thẳng", sub: "vào đâu cũng được", cols: ["PoP HAN", "PoP SIN", "PoP SYD", "PoP GRU"], steps: [
+      { msgs: [["purge sp-42", 0, 1, "", "0 ms"], ["purge sp-42", 0, 2, "", "0 ms"], ["purge sp-42", 0, 3, "", "0 ms"]], term: [T("HAN tự kiểm quyền rồi phát thẳng", "p")],
+        n: "Trung tâm nhận lệnh tự kiểm quyền và gửi cho mọi nơi. Không có chặng vòng. Đây là ý của hệ không qua lõi; đường phát thật của Cloudflare có thêm các tầng hàng đợi theo vùng." },
+      { msgs: [["xong", 1, 0, "ok", "40 ms"], ["xong", 2, 0, "ok", "140 ms"], ["xong", 3, 0, "ok", "340 ms"]], v: "Lệnh tới điểm xa nhất sau 170 ms", good: 1,
+        term: [T("p99 170 ms · xác nhận về HAN thêm một lượt", "ok")],
+        n: "Lệnh tới São Paulo sau 170 ms. Muốn biết chắc đã xong thì phải chờ xác nhận quay về, thêm một lượt nữa. Khi đọc số đo, hỏi xem đồng hồ dừng ở đâu." },
+      { msgs: [["purge sp-42", 0, 2, "", "0 ms"], ["purge sp-42", 3, 2, "", "1 ms"]], v: "Hai lệnh, hai nơi phát, không có thứ tự chung",
+        term: [T("SYD nhận: at=0 lúc 70 ms, at=1 lúc 161 ms", "warn")],
+        n: "Không còn một chỗ xếp thứ tự cho mọi lệnh. Vì vậy mỗi lệnh mang mốc riêng, và máy nhận chỉ giữ mốc lớn nhất cho mỗi khóa." },
+    ] },
+    { name: "Lười / chủ động", sub: "trên một máy", steps: [
+      { r: [R("file trên đĩa", E("/p/42", "nhãn sp-42"), E("/dm/giay", "nhãn sp-42"), E("/p/7", "nhãn sp-7")), R("lệnh đang giữ", E("trống", "", "ghost"))],
+        term: [T("3 file đã cất lúc t=10", "p")],
+        n: "Một máy giữ ba file. Hai file cùng mang nhãn của sản phẩm 42, vì trang sản phẩm và trang danh mục đều hiện giá của nó." },
+      { r: [R("file trên đĩa", E("/p/42", "nhãn sp-42", "warn"), E("/dm/giay", "nhãn sp-42", "warn"), E("/p/7", "nhãn sp-7")), R("lệnh đang giữ", E("tag sp-42", "mốc 12", "hl"))], v: "Xóa lười: chỉ ghi một dòng", good: 1,
+        term: [T("purge tag sp-42 at=12 → ghi lệnh", "warn")],
+        n: "Nhận lệnh rất rẻ: không tìm, không xóa. Hai file đã chết nhưng vẫn chiếm đĩa cho tới khi có người hỏi hoặc bị đẩy ra." },
+      { r: [R("file trên đĩa", E("/p/42", "10 <= 12: bỏ", "bad"), E("/dm/giay", "không ai đọc", "warn"), E("/p/7", "nhãn sp-7")), R("lệnh sau một ngày", E("tag sp-42", "mốc 12"), E("+ 1,7 triệu lệnh", "≈ 172,8 MB", "bad"))], v: "Lệnh phải ở lại bằng tuổi tối đa của file",
+        term: [T("GET /p/42: fetchedAt 10 <= at 12 → MISS", "ok")],
+        n: "Đọc thì so mốc và thấy phải lấy bản mới. Nhưng file không ai đọc vẫn nằm đó, nên chưa bỏ được lệnh. Danh sách dài ra theo tốc độ purge, trên mọi máy." },
+      { r: [R("file trên đĩa", E("/p/42", "chờ xóa", "warn"), E("/dm/giay", "chờ xóa", "warn"), E("/p/7", "nhãn sp-7")), R("hàng đợi trên máy", E("tag sp-42", "còn 2 file", "hl")), R("chỉ mục nhãn → URL", E("sp-42", "/p/42, /dm/giay", "hl"), E("sp-7", "/p/7"))],
+        term: [T("tra chỉ mục sp-42 → 2 file, không quét đĩa", "p")],
+        n: "Xóa chủ động cần chỉ mục: từ nhãn ra ngay danh sách file. Chỉ mục phải ghi mỗi lần cất file, nên nó trả giá lúc ghi để purge khỏi phải quét." },
+      { r: [R("file trên đĩa", E("đã xóa", "", "ghost"), E("đã xóa", "", "ghost"), E("/p/7", "nhãn sp-7")), R("hàng đợi trên máy", E("tag sp-42", "đã dọn xong", "ok")), R("chỉ mục nhãn → URL", E("sp-42", "trống", "ghost"), E("sp-7", "/p/7"))], v: "Đĩa trống sớm, hàng đợi gần như rỗng", good: 1,
+        term: [T("dọn nền xong · giữ lệnh thêm tới t=42", "ok")],
+        n: "Tiến trình nền xóa file rồi bỏ mục. Phép so lúc đọc vẫn còn, nhưng chỉ với lệnh chưa dọn xong. Khóa giữ lệnh thêm một trần tải origin; cảnh sau cho thấy vì sao." },
+    ] },
+    { name: "Đang bay", sub: "response về muộn", steps: [
+      { r: [R("máy cache", E("GET /p/42", "trượt, gọi origin", "hl")), R("origin", E("giá 250k", "đọc lúc t=10")), R("lệnh đang giữ", E("trống", "", "ghost"))],
+        term: [T("t=10 MISS /p/42 → origin", "p")],
+        n: "Request bắt đầu ở t=10 và đọc giá cũ. Response còn đang trên đường. Trên máy chưa có file nào." },
+      { r: [R("máy cache", E("/p/42", "chưa về", "ghost")), R("origin", E("giá 199k", "đổi lúc t=11", "ok")), R("lệnh đang giữ", E("tag sp-42", "mốc 12", "hl"))],
+        term: [T("t=12 purge tag sp-42", "warn")],
+        n: "Giá đổi và lệnh purge tới máy. Dọn nền không tìm thấy file nào để xóa, vì response chưa về." },
+      { r: [R("máy cache", E("/p/42 = 250k", "cất lúc t=13", "bad")), R("origin", E("giá 199k", "")), R("lệnh đang giữ", E("đã bỏ lệnh", "vì dọn xong", "bad"))], v: "Bản cũ sống tới hết TTL",
+        term: [T("t=13 put 250k → HIT giá cũ", "err")],
+        n: "Nếu bỏ lệnh ngay khi dọn xong thì không còn gì chặn response cũ. Lệnh purge đã chạy đúng mà khách vẫn thấy giá cũ." },
+      { r: [R("máy cache", E("/p/42", "từ chối cất", "ok")), R("origin", E("giá 199k", "")), R("lệnh đang giữ", E("tag sp-42", "giữ tới t=42", "hl"))], v: "10 <= 12: không cất", good: 1,
+        term: [T("t=13 put fetchedAt=10 → từ chối", "ok")],
+        n: "Giữ lệnh thêm đúng bằng trần cho một lần gọi origin. Response quá trần cũng bị từ chối, nên sau mốc đó không thể còn bản cũ nào đang bay." },
+      { r: [R("máy cache", E("/p/42 = 199k", "lấy lúc t=14", "ok")), R("origin", E("giá 199k", "")), R("lệnh đang giữ", E("tag sp-42", "giữ tới t=42"))], v: "14 > 12: bản mới được cất và trả", good: 1,
+        term: [T("t=14 put 199k → HIT", "ok")],
+        n: "Lệnh cũ không giết bản mới, vì so theo mốc bắt đầu tải. Cũng nhờ vậy một lệnh tới trễ hay tới hai lần không gây hại thêm." },
+    ] },
+    { name: "Tin mất", sub: "và bắt kịp", steps: [
+      { r: [R("nhật ký", E("#7", "sp-7", "ok"), E("#8", "sp-42"), E("#9", "sp-9")), R("máy", E("con trỏ #7", "liền mạch"), E("đầu #7", "theo nhịp"), E("HIT", "phục vụ", "ok"))],
+        term: [T("mark=7 head=7", "ok")],
+        n: "Nhật ký đánh số các lệnh. Máy nhớ đã nhận liền mạch tới số nào, và nhịp cho biết đầu nhật ký đang ở đâu." },
+      { r: [R("lệnh tới máy", E("#7", "sp-7", "ok"), E("#8", "thất lạc", "bad"), E("#9", "sp-9", "ok")), R("máy", E("con trỏ #7", "còn hở #8", "warn"), E("đầu #9", ""), E("MISS", "ngừng HIT", "warn"))],
+        term: [T("nhận #9, thiếu #8 → không HIT", "warn")],
+        n: "Nhận được #9 không có nghĩa đã có #8. Nếu ghi con trỏ là 9 thì lệnh purge sản phẩm 42 mất hẳn, không ai biết." },
+      { r: [R("nhật ký", E("#7", "sp-7", "ok"), E("#8", "gửi lại", "hl"), E("#9", "sp-9", "ok")), R("máy", E("con trỏ #9", "đã đủ", "ok"), E("đầu #9", ""), E("HIT", "phục vụ lại", "ok"))],
+        term: [T("catchUp → mark=9", "ok")],
+        n: "Máy xin lại từ con trỏ. Đủ rồi mới phục vụ. Lệnh #9 nhận hai lần cũng không sao, vì mỗi khóa chỉ giữ mốc lớn nhất." },
+      { r: [R("nhật ký", E("#10", "đã gửi"), E("#11", "đã gửi"), E("#12", "đã gửi")), R("máy", E("con trỏ #9", "đứt mạng", "bad"), E("nhịp cuối", "quá 5 giây", "bad"), E("MISS", "ngừng HIT", "warn"))], v: "Không nghe gì thì không được tự cho là mình đủ",
+        term: [T("now − beatAt > maxSilence → MISS", "err")],
+        n: "Máy đứt mạng không biết mình lỡ gì. Vì vậy im lặng quá lâu cũng phải coi là không an toàn. Origin chịu thêm tải trong lúc đó." },
+      { r: [R("nhật ký", E("#10–#12", "đã cắt, quá TTL", "ghost"), E("#13", "sp-13", "ok")), R("máy", E("con trỏ #13", "đã đủ", "ok"), E("giữ cache", "bản kia đã hết", "ok"), E("HIT", "phục vụ", "ok"))], v: "Cắt vì quá MAX_TTL: nhảy qua là an toàn", good: 1,
+        term: [T("cutSeq=12, lệnh cắt đã quá MAX_TTL", "ok")],
+        n: "Các lệnh bị cắt đã cũ hơn MAX_TTL, nên mọi bản chúng có thể giết đều đã hết hạn. Máy nhảy con trỏ qua và giữ cache." },
+      { r: [R("nhật ký", E("#10–#12", "cắt vì hết chỗ", "bad"), E("#13", "sp-13", "ok")), R("máy", E("con trỏ #13", ""), E("xóa sạch cache", "", "bad"), E("MISS", "tải lại hết", "warn"))], v: "Không biết đã lỡ gì: bỏ hết",
+        term: [T("cắt sớm → store.clear()", "err")],
+        n: "Nếu lệnh bị cắt khi còn mới, không cách nào biết file nào đã bị purge. Chỉ còn cách bỏ toàn bộ. Đây là lý do thời gian giữ nhật ký không được tùy tiện." },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (M.cols) return seq(g, S, L4(M.cols), { h: 440, dy: 46 });
+    S.r.forEach(([label, boxes], k) => {
+      const y = 40 + k * 112;
+      g.text(20, y - 12, label, { size: 15, weight: 700 });
+      boxes.forEach(([t, s, st], j) => g.box(20 + j * 293, y, 274, 66, { title: t, sub: s || undefined, state: st, center: true, key: m + "r" + k + j + t + s }));
+    });
+    if (S.v) g.text(450, 424, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Máy cache "ngây thơ": xóa ngay khi nhận lệnh và tin rằng lệnh nào cũng tới.
+function makeNode({ now, maxTtl, fillTimeout, maxSilence }) {
+  const store = new Map();
+  return {
+    put(url, { body, tags = [], ttl, fetchedAt }) { store.set(url, { body, tags, ttl, fetchedAt }); return true; },
+    get(url) { const e = store.get(url); return e ? e.body : null; },
+    apply(p) { for (const [url, e] of store) if (url === p.value || e.tags.includes(p.value)) store.delete(url); },
+    heartbeat(head, at) {},
+    catchUp(log) { log.entries.forEach(p => this.apply(p)); },
+    sweep(n) { return 0; },
+    stats() { return { entries: store.size, rules: 0, pending: 0, mark: 0 }; },
+  };
+}
+function trimLog(log, { now, maxTtl }) {
+  return log;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function makeNode({ now, maxTtl, fillTimeout, maxSilence }) {
+  const store = new Map();            // url → {body, tags, ttl, fetchedAt}
+  const byTag = new Map();            // nhãn → Set url
+  const rules = new Map();            // "tag sp-42" → {at, left}
+  let todo = [];                      // mục chờ dọn: {url, rule}
+  const early = new Set();            // seq tới sớm, phía trước còn hở
+  let mark = 0, head = 0, beatAt = -Infinity, floor = -Infinity;
+
+  const trimSlash = p => p.replace(/\\/+$/, "");
+  const keysOf = (url, e) => [
+    "url " + url,
+    ...e.tags.map(t => "tag " + t),
+    ...url.split("/").map((_, i, a) => "prefix " + a.slice(0, i + 1).join("/")),
+  ];
+  const expired = e => now() >= e.fetchedAt + Math.min(e.ttl, maxTtl);
+  const purged = (url, e) => keysOf(url, e).some(k => rules.has(k) && e.fetchedAt <= rules.get(k).at);
+
+  function drop(url) {
+    const e = store.get(url);
+    if (!e) return;
+    e.tags.forEach(t => byTag.get(t).delete(url));
+    store.delete(url);
+  }
+  function matches(kind, value) {
+    if (kind === "url") return store.has(value) ? [value] : [];
+    if (kind === "tag") return [...(byTag.get(value) || [])];
+    // hệ thật quét một khoảng khóa đã sắp; Map không sắp nên lab quét hết
+    return [...store.keys()].filter(u => u === value || u.startsWith(value + "/"));
+  }
+  function advance() {
+    while (early.delete(mark + 1)) mark++;
+  }
+  function apply(p) {
+    head = Math.max(head, p.seq);
+    if (p.seq > mark) { early.add(p.seq); advance(); }
+    const value = p.kind === "prefix" ? trimSlash(p.value) : p.value;
+    const key = p.kind + " " + value;
+    if (rules.has(key) && rules.get(key).at >= p.at) return;   // lặp hoặc cũ hơn
+    const urls = matches(p.kind, value);
+    const rule = { at: p.at, left: urls.length };
+    rules.set(key, rule);
+    urls.forEach(url => todo.push({ url, rule }));
+  }
+  function heartbeat(h, at) {
+    head = Math.max(head, h);
+    beatAt = Math.max(beatAt, at);
+  }
+
+  return {
+    apply, heartbeat,
+    put(url, { body, tags = [], ttl, fetchedAt }) {
+      const e = { body, tags: [...tags], ttl, fetchedAt };
+      if (expired(e) || now() - fetchedAt > fillTimeout || fetchedAt <= floor || purged(url, e)) return false;
+      if (store.has(url) && store.get(url).fetchedAt > fetchedAt) return false;
+      drop(url);
+      store.set(url, e);
+      e.tags.forEach(t => (byTag.get(t) || byTag.set(t, new Set()).get(t)).add(url));
+      return true;
+    },
+    get(url) {
+      if (mark < head || now() - beatAt > maxSilence) return null;
+      const e = store.get(url);
+      return e && !expired(e) && !purged(url, e) ? e.body : null;
+    },
+    sweep(n) {
+      const batch = todo.splice(0, n);
+      for (const { url, rule } of batch) {
+        rule.left--;
+        if (store.has(url) && purged(url, store.get(url))) drop(url);
+      }
+      for (const [key, r] of rules)
+        if ((r.left === 0 && now() > r.at + fillTimeout) || now() >= r.at + maxTtl) rules.delete(key);
+      return batch.length;
+    },
+    catchUp(log) {
+      if (mark < log.cutSeq) {
+        if (now() < log.cutAt + maxTtl) {             // cắt sớm: không biết đã lỡ gì
+          for (const url of [...store.keys()]) drop(url);
+          floor = Math.max(floor, log.cutAt);
+        }
+        mark = log.cutSeq;
+        for (const s of early) if (s <= mark) early.delete(s);
+        advance();
+      }
+      log.entries.forEach(apply);
+      heartbeat(log.head, log.at);
+    },
+    stats: () => ({ entries: store.size, rules: rules.size, pending: todo.length, mark }),
+  };
+}
+
+function trimLog(log, { now, maxTtl }) {
+  let n = 0;
+  while (n < log.entries.length && log.entries[n].at + maxTtl <= now) n++;
+  const cut = log.entries.slice(0, n);
+  return {
+    ...log,
+    entries: log.entries.slice(n),
+    cutSeq: n ? cut[n - 1].seq : log.cutSeq,
+    cutAt: cut.reduce((m, p) => Math.max(m, p.at), log.cutAt),
+  };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-17-4", file: "purge-node.js", ntests: 12, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let T = 0, node = null;
+    function makeEnv(code) {
+      const lib = load(code, ["makeNode", "trimLog"]);
+      T = 100;
+      node = lib.makeNode({ now: () => T, maxTtl: 1000, fillTimeout: 30, maxSilence: 5 });
+      let seq = 0;
+      const e = {
+        trimLog: lib.trimLog, n: node,
+        P: (kind, value, at, s) => ({ seq: s ?? ++seq, kind, value, at }),
+        put(url, o = {}) { return node.put(url, { body: o.body ?? url, tags: o.tags || [], ttl: o.ttl ?? 500, fetchedAt: o.at ?? T }); },
+        beat(head = seq) { node.heartbeat(head, T); },
+        purge(kind, value, at = T) { const p = e.P(kind, value, at); node.apply(p); node.heartbeat(p.seq, T); return p; },
+        hit(url, body, why) { const g = node.get(url); ok(g === (body ?? url), why + ": get(\"" + url + "\") phải trả bản đã cất, nhận " + JSON.stringify(g)); },
+        miss(url, why) { const g = node.get(url); ok(g === null, why + ": get(\"" + url + "\") phải trả null, nhận " + JSON.stringify(g)); },
+        log: (entries, o = {}) => ({ head: entries.length ? entries[entries.length - 1].seq : 0, at: T, cutSeq: 0, cutAt: 0, entries, ...o }),
+      };
+      return e;
+    }
+    const eq = (got, want, what) => ok(got === want, what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want));
+    const TESTS = [
+      { name: "Ba loại lệnh", desc: "url, tag, prefix chỉ giết đúng bản của nó. Bản lấy đúng lúc at bị giết, lấy sau thì sống.",
+        run(e) {
+          e.put("/p/1"); e.put("/p/2", { tags: ["sp-2", "km"] }); e.put("/p/3", { tags: ["sp-3"] }); e.put("/dm/giay/a"); e.beat();
+          e.hit("/p/1", null, "trước khi purge");
+          e.purge("url", "/p/1"); e.miss("/p/1", "purge url"); e.hit("/p/3", null, "url khác");
+          e.purge("tag", "km"); e.miss("/p/2", "purge nhãn thứ hai của bản"); e.hit("/p/3", null, "nhãn khác");
+          e.purge("prefix", "/dm"); e.miss("/dm/giay/a", "purge tiền tố");
+          T = 101; e.beat(); eq(e.put("/p/1", { body: "mới" }), true, "put bản lấy sau lệnh"); e.hit("/p/1", "mới", "bản mới");
+        } },
+      { name: "Tiền tố theo ranh giới", desc: "/img trúng /img và /img/a.png, không trúng /img-cu. Dấu / cuối không đổi nghĩa. Prefix / trúng tất cả.",
+        run(e) {
+          ["/img", "/img/a.png", "/img/x/y", "/img-cu/b.png"].forEach(u => e.put(u)); e.beat();
+          e.purge("prefix", "/img/x/"); e.miss("/img/x/y", "tiền tố hai tầng"); e.hit("/img/a.png", null, "ngoài tiền tố");
+          e.purge("prefix", "/img"); eq(e.n.stats().pending, 4, "mục chờ dọn: /img/x/y một lần cho /img/x, rồi 3 bản của /img"); e.miss("/img", "chính nó"); e.miss("/img/a.png", "bên trong"); e.hit("/img-cu/b.png", null, "chỉ giống chữ đầu");
+          e.purge("prefix", "/"); e.miss("/img-cu/b.png", "tiền tố gốc");
+        } },
+      { name: "Lặp và đảo thứ tự", desc: "Lệnh cũ tới sau không kéo mốc lùi; lệnh trễ không giết bản lấy sau mốc của nó.",
+        run(e) {
+          const cu = e.P("tag", "a", 90), moi = e.P("tag", "a", 100);
+          e.put("/x", { tags: ["a"], at: 95 }); e.n.apply(moi); e.n.apply(cu); e.beat(2);
+          e.miss("/x", "lệnh cũ tới sau lệnh mới");
+          eq(e.put("/x", { tags: ["a"], at: 95 }), false, "put bản lấy trước mốc mới nhất");
+          e.n.apply(moi); e.n.apply(moi); eq(e.n.stats().rules, 1, "số lệnh đang giữ sau khi nhận lặp");
+          T = 110; e.beat(2); e.put("/y", { tags: ["b"] });
+          e.n.apply(e.P("tag", "b", 105)); e.beat(); e.hit("/y", null, "lệnh trễ, bản lấy sau mốc");
+          e.n.sweep(9); e.hit("/y", null, "sau khi dọn");
+        } },
+      { name: "Request đang bay", desc: "Response của lần tải bắt đầu trước lệnh purge không được cất, kể cả khi đã dọn xong. Response quá fillTimeout cũng vậy.",
+        run(e) {
+          e.purge("tag", "a", 100); e.n.sweep(9);
+          T = 103; e.beat(); eq(e.put("/x", { tags: ["a"], at: 99 }), false, "bản tải từ trước lệnh");
+          e.miss("/x", "sau khi từ chối");
+          T = 130; e.n.sweep(9); e.beat(); eq(e.put("/x", { tags: ["a"], at: 100 }), false, "đúng mốc at + fillTimeout vẫn phải còn lệnh");
+          T = 200; e.beat(); eq(e.put("/z", { at: 169 }), false, "tải quá fillTimeout"); eq(e.put("/z", { at: 170 }), true, "tải đúng fillTimeout");
+          eq(e.put("/w", { at: 195, body: "mới" }), true, "put"); eq(e.put("/w", { at: 190, body: "cũ" }), false, "response chậm hơn đè bản mới hơn");
+          e.hit("/w", "mới", "bản lấy muộn hơn");
+        } },
+      { name: "Hở một số thì ngừng HIT", desc: "Nhận #1 và #3 mà thiếu #2: con trỏ là 1 và không HIT. Đủ #2 thì con trỏ là 3.",
+        run(e) {
+          e.put("/x"); e.beat(0); e.hit("/x", null, "chưa có lệnh");
+          e.n.apply(e.P("tag", "a", 90, 1)); e.n.apply(e.P("tag", "b", 90, 3));
+          eq(e.n.stats().mark, 1, "con trỏ khi thiếu #2"); e.miss("/x", "còn hở");
+          e.n.apply(e.P("tag", "c", 90, 2)); eq(e.n.stats().mark, 3, "con trỏ khi đã đủ"); e.hit("/x", null, "đã đủ");
+          e.n.heartbeat(4, T); e.miss("/x", "nhịp báo đầu là #4");
+          e.n.heartbeat(3, T - 1); e.miss("/x", "nhịp cũ tới trễ không hạ đầu nhật ký");
+        } },
+      { name: "Im lặng quá lâu", desc: "Máy mới chưa nghe nhịp thì không HIT. Quá maxSilence cũng vậy. Nhịp cũ tới trễ không được tính là mới, cũng không làm nhịp mới già đi.",
+        run(e) {
+          e.put("/x"); e.miss("/x", "chưa có nhịp nào");
+          e.beat(0); T = 105; e.hit("/x", null, "đúng maxSilence"); T = 106; e.miss("/x", "quá maxSilence");
+          e.n.heartbeat(0, 100); e.miss("/x", "nhịp gửi từ 6 giây trước");
+          e.n.heartbeat(0, 106); e.n.heartbeat(0, 100); e.hit("/x", null, "nhịp mới rồi nhịp cũ");
+        } },
+      { name: "Dọn nền đúng mục", desc: "Lệnh khớp 3 trong 300 bản: sweep xét đúng 3 mục, tôn trọng giới hạn, không xóa bản đã được thay bằng bản mới.",
+        run(e) {
+          for (let i = 0; i < 300; i++) e.put("/k/" + i, { tags: i % 100 === 7 ? ["a"] : ["b"] });
+          e.purge("tag", "a"); eq(e.n.stats().pending, 3, "số mục chờ dọn"); eq(e.n.stats().entries, 300, "số bản ngay sau apply (chưa dọn)");
+          e.miss("/k/7", "chưa dọn vẫn không được trả");
+          eq(e.n.sweep(2), 2, "sweep(2)"); eq(e.n.stats().entries, 298, "số bản sau sweep(2)"); eq(e.n.stats().pending, 1, "còn chờ");
+          T = 101; e.beat(); eq(e.put("/k/207", { tags: ["a"], body: "mới" }), true, "thay bản đang chờ dọn");
+          eq(e.n.sweep(10), 1, "sweep(10)"); e.hit("/k/207", "mới", "bản mới không bị dọn"); eq(e.n.stats().entries, 298, "số bản cuối");
+          e.purge("url", "/k/8"); eq(e.n.stats().pending, 1, "lệnh url xếp đúng 1 mục");
+        } },
+      { name: "Đổi nhãn khi thay bản", desc: "Bản được cất lại với nhãn khác thì lệnh theo nhãn cũ không còn liên quan.",
+        run(e) {
+          e.put("/x", { tags: ["cu"] }); T = 101; e.put("/x", { tags: ["moi"], body: "v2" }); e.beat();
+          e.purge("tag", "cu"); eq(e.n.stats().pending, 0, "chỉ mục của nhãn cũ"); e.hit("/x", "v2", "nhãn cũ");
+          e.purge("tag", "moi"); eq(e.n.stats().pending, 1, "chỉ mục của nhãn mới"); e.miss("/x", "nhãn mới");
+        } },
+      { name: "Bỏ lệnh đúng lúc", desc: "Đã dọn xong: giữ tới hết at + fillTimeout. Chưa dọn: giữ tới at + maxTtl, và vẫn chặn đọc.",
+        run(e) {
+          e.purge("tag", "a", 100); T = 130; e.n.sweep(9); eq(e.n.stats().rules, 1, "số lệnh đúng tại at + fillTimeout");
+          T = 131; e.n.sweep(9); eq(e.n.stats().rules, 0, "số lệnh sau at + fillTimeout");
+          T = 200; e.put("/x", { tags: ["b"], ttl: 5000 }); e.purge("tag", "b", 200);
+          T = 1199; e.n.sweep(0); eq(e.n.stats().rules, 1, "lệnh chưa dọn, ngay trước at + maxTtl"); e.beat(); e.miss("/x", "lệnh chưa dọn");
+          T = 1200; e.n.sweep(0); eq(e.n.stats().rules, 0, "lệnh chưa dọn, đúng at + maxTtl"); e.beat(); e.miss("/x", "bản cũng vừa hết trần TTL");
+        } },
+      { name: "Hết hạn và trần TTL", desc: "ttl dài hơn maxTtl bị cắt còn maxTtl; put một bản đã hết hạn bị từ chối.",
+        run(e) {
+          e.put("/a", { ttl: 10 }); e.put("/b", { ttl: 9999 });
+          T = 109; e.beat(); e.hit("/a", null, "trước hạn"); T = 110; e.miss("/a", "đúng hạn");
+          T = 1099; e.beat(); e.hit("/b", null, "trước maxTtl"); T = 1100; e.miss("/b", "đúng maxTtl");
+          eq(e.put("/c", { ttl: 5, at: T - 5 }), false, "put bản đã hết hạn");
+        } },
+      { name: "Cắt nhật ký", desc: "Chỉ bỏ đoạn đầu liền nhau đã quá maxTtl, đúng biên thì bỏ; cutSeq, cutAt đúng, kể cả khi mốc không tăng đều.",
+        run(e) {
+          const L = e.log([e.P("tag", "a", 50), e.P("tag", "b", 40), e.P("tag", "c", 200), e.P("tag", "d", 45)]);
+          const ids = l => l.entries.map(p => p.seq).join();
+          let r = e.trimLog(L, { now: 1039, maxTtl: 1000 }); eq(ids(r), "1,2,3,4", "chưa lệnh đầu nào đủ già"); eq(r.cutSeq, 0, "cutSeq");
+          r = e.trimLog(L, { now: 1050, maxTtl: 1000 }); eq(ids(r), "3,4", "đúng biên, dừng ở lệnh còn trẻ"); eq(r.cutSeq, 2, "cutSeq"); eq(r.cutAt, 50, "cutAt"); eq(r.head, 4, "head giữ nguyên");
+          r = e.trimLog(r, { now: 1050, maxTtl: 1000 }); eq(r.cutSeq, 2, "cắt lần hai"); eq(r.cutAt, 50, "cutAt lần hai");
+          eq(L.entries.length, 4, "không sửa log cũ");
+        } },
+      { name: "Bắt kịp", desc: "Áp lệnh còn thiếu. Cắt vì quá TTL thì giữ cache; cắt sớm thì xóa sạch và chặn response cũ đang bay.",
+        run(e) {
+          T = 2000; e.put("/x", { tags: ["a"] }); e.put("/y"); e.put("/z"); e.miss("/y", "chưa bắt kịp");
+          e.n.catchUp(e.log([e.P("tag", "a", 2000, 1)])); e.miss("/x", "lệnh phát bù"); e.hit("/y", null, "sau khi bắt kịp"); eq(e.n.stats().mark, 1, "con trỏ");
+          e.n.apply(e.P("url", "/khong", 2000, 7));
+          e.n.catchUp(e.log([e.P("url", "/z", 2000, 6)], { head: 7, cutSeq: 5, cutAt: 1000 }));
+          eq(e.n.stats().mark, 7, "con trỏ sau khi nhảy qua đoạn cắt"); e.hit("/y", null, "cắt đúng tuổi: giữ cache"); e.miss("/z", "lệnh sau đoạn cắt");
+          e.n.catchUp(e.log([], { head: 12, cutSeq: 12, cutAt: 1995 }));
+          eq(e.n.stats().entries, 0, "cắt sớm: số bản còn lại"); e.miss("/y", "cắt sớm"); eq(e.n.stats().mark, 12, "con trỏ");
+          eq(e.put("/y", { at: 1995 }), false, "response tải từ trước đoạn cắt"); eq(e.put("/y", { at: 1996 }), true, "response tải sau"); e.hit("/y", null, "bản mới");
+          e.n.catchUp(e.log([], { head: 12, cutSeq: 12, cutAt: 1995 })); e.hit("/y", null, "đã qua đoạn cắt thì không xóa lại");
+          e.n.apply(e.P("url", "/khong", 2000, 15)); e.n.catchUp(e.log([], { head: 15, cutSeq: 14, cutAt: 1000 })); eq(e.n.stats().mark, 15, "lệnh đã nhận sớm nối tiếp ngay sau đoạn cắt");
+        } },
+    ];
+    function metaOf() { return node && node.stats ? JSON.stringify(node.stats()) : ""; }
+  },
+});
+</script>
+</body>
+</html>
