@@ -779,8 +779,8 @@ window.KHOA = [
     "id": "13.3",
     "title": "Distributed tracing: context đi qua HTTP và hàng đợi thế nào",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "13-3-distributed-tracing.html",
+    "lab": true
    },
    {
     "id": "13.4",
