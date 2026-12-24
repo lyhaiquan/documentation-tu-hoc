@@ -884,8 +884,8 @@ window.KHOA = [
     "id": "15.2",
     "title": "Session và JWT: thu hồi token và những cái bẫy hay gặp",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "15-2-session-va-jwt.html",
+    "lab": true
    },
    {
     "id": "15.3",
@@ -905,15 +905,15 @@ window.KHOA = [
     "id": "15.5",
     "title": "SQL injection, SSRF, IDOR: ba lỗi backend hay mắc nhất",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "15-5-sqli-ssrf-idor.html",
+    "lab": true
    },
    {
     "id": "15.6",
     "title": "Rate limiting: token bucket, sliding window, rate limit phân tán",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "15-6-rate-limiting.html",
+    "lab": true
    },
    {
     "id": "15.7",
