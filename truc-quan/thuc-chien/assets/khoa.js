@@ -814,8 +814,8 @@ window.KHOA = [
     "id": "14.1",
     "title": "Monolith, modular monolith hay microservice: chi phí tính bằng CPU và bằng con người",
     "star": true,
-    "slug": null,
-    "lab": false
+    "slug": "14-1-monolith-hay-microservice.html",
+    "lab": true
    },
    {
     "id": "14.2",
