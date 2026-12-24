@@ -933,8 +933,8 @@ window.KHOA = [
     "id": "16.1",
     "title": "Gọi API LLM: streaming, timeout, retry, chi phí theo token",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "16-1-goi-api-llm.html",
+    "lab": true
    },
    {
     "id": "16.2",
@@ -947,8 +947,8 @@ window.KHOA = [
     "id": "16.3",
     "title": "Cache cho LLM: prompt caching và semantic cache",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "16-3-cache-cho-llm.html",
+    "lab": true
    },
    {
     "id": "16.4",
@@ -961,8 +961,8 @@ window.KHOA = [
     "id": "16.5",
     "title": "MCP: để AI agent gọi công cụ backend một cách an toàn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "16-5-mcp-goi-cong-cu.html",
+    "lab": true
    }
   ]
  },
