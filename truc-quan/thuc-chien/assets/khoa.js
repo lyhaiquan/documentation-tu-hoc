@@ -877,8 +877,8 @@ window.KHOA = [
     "id": "15.1",
     "title": "Lưu mật khẩu: bcrypt và argon2, vì sao không dùng SHA-256",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "15-1-luu-mat-khau.html",
+    "lab": true
    },
    {
     "id": "15.2",
@@ -898,8 +898,8 @@ window.KHOA = [
     "id": "15.4",
     "title": "TLS và mTLS: chứng chỉ, chuỗi tin cậy, cert hết hạn làm sập dịch vụ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "15-4-tls-va-mtls.html",
+    "lab": true
    },
    {
     "id": "15.5",
