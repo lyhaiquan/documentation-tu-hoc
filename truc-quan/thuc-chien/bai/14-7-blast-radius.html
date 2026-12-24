@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>14.7 Blast radius · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="14.7">
+<main>
+<div class="crumb">Phần 14 · Kiến trúc và đánh đổi · Bài 7</div>
+<h1>Blast radius: cô lập lỗi là thiết kế, không phải tự nhiên mà có</h1>
+<p class="lede">Hệ thống đã tách thành 12 dịch vụ. Một shop tải lên một file lỗi, và <b>2.000 shop</b> đều mất trang sản phẩm. Tách code không tách được nơi lỗi dừng lại. Muốn một lỗi chỉ trúng một phần khách thì phải thiết kế ranh giới đó, rồi cố ý làm hỏng để kiểm.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một nền tảng bán hàng phục vụ 2.000 shop bằng 12 dịch vụ. Dịch vụ <code>catalog</code> chạy 64 pod. Lúc 14:02, script của <code>shop-0444</code> gửi file nhập hàng có một dòng dị dạng. Pod đọc file đó cấp phát bộ nhớ đến khi bị giết. Script thấy lỗi thì gửi lại, 10 lần mỗi giây, mỗi lần rơi vào một pod còn sống. Số liệu minh họa:</p>
+<pre>$ kubectl get pods -l app=catalog --no-headers | awk '{print $3}' | sort | uniq -c
+     <b>59 CrashLoopBackOff</b>
+      5 OOMKilled
+$ kubectl describe pod catalog-7d9f-4xk2p | grep -A3 'Last State'
+    Last State:  Terminated
+      Reason:    <b>OOMKilled</b>
+      Exit Code: 137
+shop có lỗi 5xx trong 5 phút: <b>2000 / 2000</b></pre>
+<p><code>137</code> là bị giết bằng SIGKILL, ở đây do vượt giới hạn bộ nhớ. <code>CrashLoopBackOff</code> là Kubernetes giãn dần thời gian trước khi khởi động lại. Với 10 request độc mỗi giây, 64 pod chết hết sau khoảng 6,4 giây, trong khi một pod cần cỡ 30 giây mới sẵn sàng lại.</p>
+<p>Sau khi làm đúng những gì bài này nói (2.000 shop chia thành 8 ô, trong mỗi ô mỗi shop chỉ dùng 2 trong 8 pod), cùng file đó cho ra:</p>
+<pre>$ kubectl get pods -n cell-2 -l app=catalog --no-headers | awk '{print $3}' | sort | uniq -c
+      <b>2 CrashLoopBackOff</b>
+      6 Running
+$ kubectl get pods -n cell-3 -l app=catalog --no-headers | awk '{print $3}' | sort | uniq -c
+      8 Running
+shop mất hoàn toàn: <b>10 / 2000</b>   (0,50%)</pre>
+<p>Lỗi trong code còn nguyên. Thứ thay đổi là <b>blast radius</b>: phần khách hàng bị ảnh hưởng khi một thứ hỏng. Con số 10 gồm chính <code>shop-0444</code> và 9 shop tình cờ được gán đúng cùng cặp pod (tính bằng hàm gán ở mục ⑤).</p>
+<h3>Bản đồ những thứ dùng chung</h3>
+<p>Liệt kê mọi thứ mà hai shop bất kỳ cùng chạm tới, rồi hỏi: thứ này hỏng thì bao nhiêu phần trăm shop bị?</p>
+<table>
+<tr><th>Thứ hỏng</th><th>Dùng chung</th><th>8 ô tách hẳn</th></tr>
+<tr><td>Request độc làm chết pod</td><td>100%</td><td>0,5% (có thêm shuffle sharding)</td></tr>
+<tr><td>PostgreSQL primary chết, chờ failover</td><td>100%</td><td>12,5%</td></tr>
+<tr><td>Redis chết, và app không chịu được thiếu cache</td><td>100%</td><td>12,5%</td></tr>
+<tr><td>Cụm Kubernetes hỏng</td><td>100%</td><td>12,5% nếu mỗi ô một cụm; <b>100%</b> nếu 8 ô chỉ là 8 namespace</td></tr>
+<tr><td>Cấu hình sai đẩy một lần cho tất cả</td><td>100%</td><td>12,5% nếu đẩy theo đợt và phát hiện kịp ở đợt đầu</td></tr>
+<tr><td>Bản phát hành lỗi</td><td>100%</td><td>12,5% với cùng điều kiện</td></tr>
+<tr><td>Lớp định tuyến chết</td><td>chưa có lớp này</td><td>100%</td></tr>
+<tr><td>Đăng nhập, DNS, chứng chỉ</td><td>100%</td><td>100%</td></tr>
+</table>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: bảo vệ từng dịch vụ, thêm bản sao</h2>
+<p><b>Bulkhead và breaker</b> (bài 11.4, 11.3) ngăn một phụ thuộc chậm ăn hết chỗ xử lý. Chúng nằm <b>trong</b> tiến trình. Khi request làm cả tiến trình chết thì không còn gì để bảo vệ.</p>
+<p><b>Thêm bản sao</b> cứu được lỗi phần cứng, vì các máy hỏng độc lập với nhau. Nó không cứu được lỗi đi theo dữ liệu hay đầu vào: bản sao nào cũng chạy cùng code, và request độc đi lần lượt tới từng cái. Muốn còn pod sống thì số pod phải lớn hơn:</p>
+<pre>số pod nằm chết cùng lúc ≈ số pod bị giết mỗi giây × số giây để một pod sẵn sàng lại
+                        = 10 × 30 = <b>300 pod</b></pre>
+<p>Ta có 64. Tăng lên 128 chỉ kéo thời gian chết hết từ 6,4 giây lên 12,8 giây. Nếu client gửi lại thưa hơn nhiều, ví dụ 5 giây một lần, thì chỉ khoảng 6 pod chết cùng lúc và hệ sống được, cho tới khi backoff của Kubernetes (tối đa 5 phút) đẩy con số đó lên 60.</p>
+<p>Giới hạn kích thước file và dead letter queue (bài 9.4) chặn được <b>lỗi này</b>, và nên làm. Blast radius lo cho lỗi tiếp theo bạn chưa biết.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: chia ô, shuffle sharding, đổi theo đợt</h2>
+<h3>a. Chia ô (cell)</h3>
+<p>Một <b>ô</b> là một bản đầy đủ của hệ thống: cả 12 dịch vụ, database, cache riêng. Mỗi ô chỉ phục vụ một phần shop, ở đây 8 ô × 250 shop. Các ô không gọi nhau và không chung dữ liệu.</p>
+<p>Đứng trước là một <b>lớp định tuyến mỏng</b>: đọc mã shop, tra bảng <code>shop → ô</code>, chuyển tiếp. Nó là thứ dùng chung còn lại nên phải làm ít việc nhất có thể: không logic nghiệp vụ, không gọi database lúc xử lý request. Dùng bảng tra thay cho <code>hash(shop) % 8</code> để còn dời được một shop sang ô khác, và để thêm ô không xáo trộn mọi người.</p>
+<p>Cỡ ô và số ô:</p>
+<ul>
+<li><b>Cỡ tối đa của một ô</b> là mức bạn đã tải thử được. Hệ lớn lên bằng cách thêm ô, không phải phình ô.</li>
+<li><b>Nhiều ô nhỏ</b> thì mỗi lỗi trúng ít khách hơn, nhưng nhiều thứ phải vận hành hơn và khó chứa khách lớn.</li>
+<li><b>Chi phí dư</b> đến từ việc không chia sẻ được chỗ trống. Ví dụ: tổng tải 9.600 request/giây, một pod chịu 250, 64 pod chạy ở 60%. Một shop tăng đột biến 600 request/giây làm bể chung lên khoảng 64%, nhưng làm ô chứa nó từ 1.200 lên 1.800 trên sức chứa 2.000, tức 90%.</li>
+<li><b>Database</b>: một primary lớn kèm một standby thành 8 primary nhỏ kèm 8 standby.</li>
+</ul>
+<h3>b. Shuffle sharding trong một ô</h3>
+<p>Chia ô xong, <code>shop-0444</code> vẫn làm chết cả 8 pod của ô 2: 250 shop, 12,5%. Bài 11.4 đã giới thiệu ý tưởng: cấp cho mỗi shop <code>k</code> trên <code>n</code> pod, mỗi shop một tổ hợp khác nhau. Ở đây <code>n = 8</code>, <code>k = 2</code>, có C(8,2) = 28 cặp. Xác suất một shop khác trùng đúng <code>i</code> pod với shop độc:</p>
+<pre>P(trùng i) = C(k,i) × C(n−k, k−i) / C(n,k)
+
+trùng 0:  15/28 = 53,6%     không hề hấn
+trùng 1:  12/28 = 42,9%     còn 1 pod sống
+trùng 2:   1/28 =  3,6%     mất hoàn toàn</pre>
+<p>Với 249 shop còn lại trong ô, trung bình khoảng 8,9 shop mất hoàn toàn. Lần gán cụ thể bằng hàm ở lab ra 9 shop trùng cả hai, 107 shop trùng một.</p>
+<p>Chọn <code>k</code> không chỉ nhìn xác suất. Request độc làm chết <code>k</code> pod, phần còn lại phải gánh 1.200 request/giây:</p>
+<table>
+<tr><th>k</th><th>Số bộ</th><th>Trùng hoàn toàn</th><th>Sức chứa còn lại</th><th>Tải trên sức chứa</th></tr>
+<tr><td>2</td><td>28</td><td>1/28</td><td>6 × 250 = 1.500</td><td>80%</td></tr>
+<tr><td>3</td><td>56</td><td>1/56</td><td>5 × 250 = 1.250</td><td>96%</td></tr>
+<tr><td>4</td><td>70</td><td>1/70</td><td>4 × 250 = 1.000</td><td><b>120%, sập cả ô</b></td></tr>
+</table>
+<p>Ba điều kiện để con số 1/28 đúng:</p>
+<ol>
+<li><b>Client hoặc router thử lại sang pod khác trong bộ của shop</b> (bài 11.2). Không thử lại thì shop trùng một pod vẫn lỗi một nửa request.</li>
+<li><b>Router không thay pod chết bằng pod khác.</b> Bộ được tính trên danh sách pod cấu hình, không phải danh sách pod đang khỏe. Nếu "tự chữa" bằng cách cấp pod mới cho shop độc, nó đi giết cả ô.</li>
+<li>Lỗi chỉ nằm ở lớp chia được. Query độc làm chết database của ô thì cả 250 shop vẫn chịu. Shuffle sharding hợp với lớp không giữ trạng thái.</li>
+</ol>
+<h3>c. Phát hành và đổi cấu hình theo đợt</h3>
+<p>Ô vô dụng nếu một lần bấm nút đổi cả 8 ô. Code, cấu hình, feature flag (bài 12.2), schema đều đi theo đợt: <b>1 ô, 1 ô, 2 ô, 4 ô</b>. Giữa hai đợt chờ một khoảng đủ để cảnh báo kêu, ví dụ 30 phút, tổng 2 giờ. Đợt đầu lỗi thì dừng, 12,5% shop bị. Nhiều vùng địa lý thì thêm một chiều: hết vùng này mới sang vùng kia.</p>
+<p>Điều kiện: metric và cảnh báo phải tách theo ô (bài 13.6). Lỗi ở 250 shop chỉ là 12,5% của tỉ lệ lỗi chung, dễ lọt dưới ngưỡng cảnh báo toàn hệ thống. Lỗi lộ muộn (rò bộ nhớ, job hằng đêm) vẫn lọt.</p>
+<h3>d. Ổn định tĩnh</h3>
+<p>Tách <b>mặt phẳng điều khiển</b> (tạo shop, đổi bảng định tuyến, đẩy cấu hình) khỏi <b>mặt phẳng dữ liệu</b> (phục vụ request). <b>Ổn định tĩnh</b> nghĩa là mặt điều khiển chết thì mặt dữ liệu vẫn chạy bằng bản gần nhất nó có:</p>
+<ul>
+<li>Router giữ bảng trong RAM và ghi một bản xuống đĩa để khởi động lại vẫn đọc được.</li>
+<li>Làm mới thất bại thì <b>giữ bản cũ</b> và cảnh báo. Hạn dùng chỉ là lúc thử làm mới, không phải lúc xóa.</li>
+<li>Bản mới rỗng hoặc mất quá nhiều shop so với bản cũ thì từ chối.</li>
+</ul>
+<p>Cái giá: lúc mặt điều khiển chết, không đăng ký được shop mới và không thu hồi được gì. Dữ liệu thu hồi quyền truy cập cần cân nhắc riêng, vì bản cũ là bản còn cho phép.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Gán shop vào pod: rendezvous hashing</h3>
+<p>Cần một hàm mà router nào tính cũng ra cùng kết quả, không phải lưu bảng. <b>Rendezvous hashing</b>: với mỗi pod, tính <code>điểm = hash(shop + pod)</code>, lấy <code>k</code> pod điểm cao nhất.</p>
+<ul>
+<li><b>Tất định</b>: chỉ phụ thuộc tên shop và tập tên pod, không phụ thuộc thứ tự danh sách.</li>
+<li><b>Đều</b>: mỗi cặp pod có cơ hội gần bằng nhau, miễn hàm hash trộn bit tốt.</li>
+<li><b>Ít xáo trộn</b>: thêm pod thứ 9 thì một shop chỉ đổi bộ khi pod mới lọt vào top 2, xác suất 2/9 ≈ 22%, và chỉ đổi đúng một thành viên. Bỏ một pod thì chỉ shop có pod đó bị đổi.</li>
+</ul>
+<p>So với <code>hash(shop) % n</code> rồi lấy <code>k</code> pod liền nhau: chỉ có <code>n</code> bộ khác nhau thay vì 28, và đổi <code>n</code> là xáo gần hết. Giá của rendezvous là tính <code>n</code> hash mỗi lần, không đáng kể với vài chục pod.</p>
+<p>Danh sách pod chỉ đổi khi người vận hành đổi số pod. Pod chết vẫn nằm trong đó.</p>
+<h3>Phụ thuộc chung còn sót</h3>
+<table>
+<tr><th>Thứ còn chung</th><th>Hỏng kiểu gì</th><th>Giảm bằng cách</th></tr>
+<tr><td>Lớp định tuyến</td><td>Một lỗi ở router là 100%</td><td>Ít code, phát hành theo đợt, nhiều bản độc lập</td></tr>
+<tr><td>Đăng nhập, định danh</td><td>Không ai vào được</td><td>Dịch vụ xác minh token tại chỗ bằng khóa công khai đã lưu</td></tr>
+<tr><td>DNS, domain</td><td>Mọi ô cùng biến mất (bài 4.6)</td><td>Kiểm thay đổi DNS như phát hành, TTL có tính toán</td></tr>
+<tr><td>Hệ cấu hình</td><td>Một giá trị sai tới mọi ô trong vài giây</td><td>Đợt theo ô, kiểm giá trị trước khi nhận</td></tr>
+<tr><td>Chứng chỉ</td><td>Cấp cùng ngày thì hết hạn cùng ngày</td><td>Cấp lệch ngày theo ô, tự gia hạn, cảnh báo trước 30 ngày</td></tr>
+<tr><td>Registry, CI, hạn mức tài khoản cloud</td><td>Không kéo được image đúng lúc cần dựng lại</td><td>Bản sao registry, tài khoản riêng cho từng nhóm ô</td></tr>
+</table>
+<h3>Khách quá to và chuyển khách giữa các ô</h3>
+<p>Ô chịu 2.000 request/giây, bình thường dùng 1.200. Một shop cần 2.500 thì không ô nào chứa được. Hai lối: cho nó một ô riêng cỡ lớn hơn, hoặc chia chính dữ liệu của nó theo một khóa nhỏ hơn (chi nhánh, kho). Lối thứ hai đắt hơn nhiều.</p>
+<p>Chuyển một shop sang ô khác:</p>
+<ol>
+<li>Chép dữ liệu sang ô mới, giữ đồng bộ bằng CDC (bài 7.7).</li>
+<li>Chặn ghi của riêng shop đó, đợi độ trễ về 0.</li>
+<li>Đổi bảng định tuyến, tăng số phiên bản.</li>
+<li>Ô cũ <b>từ chối</b> request của shop đã đi. Cần bước này vì có router còn giữ bảng cũ (chính là ổn định tĩnh), và không được để nó ghi vào chỗ cũ.</li>
+</ol>
+<p>Truy vấn xuyên ô (báo cáo toàn sàn, tìm kiếm mọi shop) không được gọi lần lượt 8 ô trong đường phục vụ, vì như vậy một ô chết làm hỏng cả trang. Đẩy sự kiện từ các ô về một kho phân tích riêng và chấp nhận trễ.</p>
+<h3>Kiểm bằng cách cố ý làm hỏng</h3>
+<p>Ranh giới chưa thử là ranh giới trên giấy. Trên môi trường thử, rồi mới tới production khi đã có nút dừng (bài 11.9):</p>
+<ul>
+<li>Tắt database của ô 2. Đúng: 7 ô còn lại <b>0 lỗi</b>, router trả lỗi nhanh cho shop ô 2.</li>
+<li>Bắn request độc bằng một shop thử. Đếm pod chết: đúng 2.</li>
+<li>Tắt mặt điều khiển, khởi động lại router. Request vẫn chạy.</li>
+</ul>
+<p>Thử này hay lòi ra phụ thuộc chung không ai nhớ: một bảng cấu hình "tạm" ở ô 1, một cron gọi chéo ô.</p>
+<h3>Khi nào không đáng</h3>
+<p>Nếu một database và một bộ dịch vụ còn dư sức, đội chỉ vài người, và khách chấp nhận vài phút gián đoạn hiếm hoi, thì 8 bản hệ thống là 8 lần việc nâng cấp, migration và trực. Làm trước những thứ rẻ: trần tài nguyên theo khách (bài 11.4), giới hạn đầu vào, tách pod phục vụ request khỏi pod chạy job nhập file, đổi cấu hình từ từ. Nên nghĩ tới ô khi một lần sập toàn bộ tốn hơn chi phí vận hành thêm, hoặc khi database sắp hết chỗ lớn lên. Nên giữ <code>shop_id</code> trong mọi bảng từ đầu, để sau này chia được.</p>
+
+<h2><span class="no">⑤</span>Lab: gán pod và đo blast radius</h2>
+<p>Viết hai hàm trong <code>cell.js</code>. Hàm <code>hash32(chuỗi)</code> có sẵn, trả số nguyên 32 bit không dấu.</p>
+<p><code>pickWorkers(shop, workers, k)</code> trả về mảng tên của <code>k</code> pod cho shop, theo rendezvous hashing ở mục ④: điểm của mỗi pod là hash của chuỗi ghép shop và pod, lấy <code>k</code> điểm cao nhất. <code>k</code> lớn hơn số pod thì trả về tất cả. Không được sửa mảng <code>workers</code> đầu vào.</p>
+<p><code>blast(cells, k, poison, tries)</code> trả lời: shop <code>poison</code> giết mọi pod trong bộ của nó, chuyện gì xảy ra với từng shop?</p>
+<ul>
+<li><code>cells = [{ workers: [...], customers: [...] }]</code>. Tên pod có thể <b>trùng</b> giữa các ô, nhưng là pod khác nhau.</li>
+<li>Request độc chỉ tới được ô chứa shop đó. Pod chết vẫn nằm trong danh sách (router không thay).</li>
+<li>Mỗi request thử tối đa <code>tries</code> pod <b>khác nhau</b> trong bộ, theo thứ tự ngẫu nhiên. Nó lỗi khi mọi lần thử đều trúng pod chết.</li>
+<li>Trả <code>{ down, degraded, downPct, errorPct }</code>: <code>down</code> là shop chết hết pod (kể cả shop độc), <code>degraded</code> là shop chết một phần. <code>downPct</code> là phần trăm shop <code>down</code>. <code>errorPct</code> là phần trăm request lỗi nếu mọi shop gửi lượng bằng nhau.</li>
+</ul>
+<p>Ví dụ xác suất lỗi: bộ 4 pod, chết 2, <code>tries = 2</code>. Lần đầu trúng pod chết với 2/4, lần hai (pod khác) 1/3, request lỗi với xác suất 1/6.</p>
+<p>Cùng hàm này cho ra ba thiết kế trong bài: một ô với <code>k = 64</code> (100%), 8 ô với <code>k = 8</code> (12,5%), 8 ô với <code>k = 2</code> (0,5%).</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: điểm của một pod</summary>
+<p><code>hash32(shop + "|" + w)</code>. Tạo mảng mới bằng <code>[...workers]</code>, sắp giảm dần theo điểm, <code>slice(0, k)</code>.</p></details>
+<details class="hint"><summary>Gợi ý: xác suất một request lỗi</summary>
+<p>Nhân dần: với <code>j</code> từ 0 tới <code>min(tries, k) − 1</code>, <code>p *= (dead − j) / (k − j)</code>, trong đó <code>k</code> là số pod thật trong bộ. Khi <code>tries &gt; dead</code> thì tử số chạm 0 và <code>p</code> thành 0.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 10 phút, cần Docker)</h3>
+<p>Hai "ô", mỗi ô hai container. Request độc được giả lập bằng <code>process.exit</code>. Chạy trong shell Linux, macOS hoặc WSL:</p>
+<pre>cat &gt; app.js &lt;&lt;<span class="s">'END'</span>
+require(<span class="s">"http"</span>).createServer((q, r) =&gt; {
+  if (q.url === <span class="s">"/poison"</span>) process.exit(<span class="s">1</span>);
+  r.end(<span class="s">"ok\n"</span>);
+}).listen(<span class="s">3000</span>);
+END
+for c in <span class="s">1</span> <span class="s">2</span>; do for w in <span class="s">1</span> <span class="s">2</span>; do
+  docker run -d --name c$c-w$w --restart=always -p <span class="s">8</span>${c}<span class="s">0</span>$w:<span class="s">3000</span> \
+    -v <span class="s">"$PWD/app.js:/app.js:ro"</span> node:<span class="s">22</span>-alpine node /app.js
+done; done
+sleep <span class="s">5</span>
+<span class="c"># shop độc thuộc ô 1: bắn liên tục vào hai container của ô 1</span>
+( while true; do curl -s -m <span class="s">1</span> localhost:<span class="s">8101</span>/poison; curl -s -m <span class="s">1</span> localhost:<span class="s">8102</span>/poison; sleep <span class="s">0.1</span>; done ) <span class="s">2</span>&gt;/dev/null &amp;
+BAN=$!
+sleep <span class="s">20</span>
+for p in <span class="s">8101</span> <span class="s">8102</span> <span class="s">8201</span> <span class="s">8202</span>; do echo <span class="s">"$p $(curl -s -m 1 localhost:$p || echo CHET)"</span>; done
+docker inspect -f <span class="s">'{{.Name}} restart={{.RestartCount}}'</span> c1-w1 c2-w1
+kill $BAN
+docker rm -f c1-w1 c1-w2 c2-w1 c2-w2
+rm app.js</pre>
+<p>Ô 2 trả <code>ok</code> cả hai cổng, <code>restart=0</code>. Hai cổng ô 1 phần lớn là <code>CHET</code> và số restart tăng (thỉnh thoảng bắt trúng lúc container vừa sống lại). Sau đó thử cho vòng lặp bắn cả bốn cổng để thấy "dùng chung" trông ra sao.</p>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">router.js · định tuyến theo ô, ổn định tĩnh</div>
+<pre><span class="kw">const</span> fs = <span class="f">require</span>(<span class="s">"fs"</span>);
+<span class="kw">let</span> map = JSON.<span class="f">parse</span>(fs.<span class="f">readFileSync</span>(<span class="s">"map.json"</span>));   <span class="c">// bản gần nhất: { version, shops: { "shop-0444": "cell-2" } }</span>
+
+<span class="kw">async</span> <span class="kw">function</span> <span class="f">refresh</span>() {
+  <span class="kw">try</span> {
+    <span class="kw">const</span> res = <span class="kw">await</span> <span class="f">fetch</span>(<span class="s">"http://control.example/map"</span>, { signal: AbortSignal.<span class="f">timeout</span>(<span class="s">2000</span>) });
+    <span class="kw">if</span> (!res.ok) <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"HTTP "</span> + res.status);
+    <span class="kw">const</span> next = <span class="kw">await</span> res.<span class="f">json</span>();
+    <span class="kw">const</span> lost = Object.<span class="f">keys</span>(map.shops).<span class="f">filter</span>(s =&gt; !next.shops[s]).length;
+    <span class="kw">if</span> (lost &gt; Object.<span class="f">keys</span>(map.shops).length * <span class="s">0.01</span>) <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"bản mới mất "</span> + lost + <span class="s">" shop"</span>);
+    <span class="kw">if</span> (next.version &lt;= map.version) <span class="kw">return</span>;
+    fs.<span class="f">writeFileSync</span>(<span class="s">"map.json.tmp"</span>, JSON.<span class="f">stringify</span>(next));
+    fs.<span class="f">renameSync</span>(<span class="s">"map.json.tmp"</span>, <span class="s">"map.json"</span>);
+    map = next;
+  } <span class="kw">catch</span> (e) {
+    console.<span class="f">error</span>(<span class="s">"giữ bản"</span>, map.version, <span class="s">"vì"</span>, e.message);   <span class="c">// không xóa, không hết hạn</span>
+  }
+}
+<span class="f">setInterval</span>(refresh, <span class="s">10_000</span>);
+
+<span class="kw">const</span> cellOf = shop =&gt; map.shops[shop];              <span class="c">// không biết shop: trả lỗi, đừng đoán</span></pre>
+<p>Ngưỡng 1% là ví dụ; đặt theo số shop có thể bị xóa hợp lệ giữa hai lần làm mới.</p>
+<div class="file">worker-set.js · gọi một shop, thử trong bộ của nó</div>
+<pre><span class="kw">async</span> <span class="kw">function</span> <span class="f">call</span>(shop, pods, req, tries = <span class="s">2</span>) {
+  <span class="kw">const</span> set = <span class="f">pickWorkers</span>(shop, pods, <span class="s">2</span>);            <span class="c">// pods: danh sách cấu hình, KHÔNG lọc theo health</span>
+  <span class="kw">const</span> first = Math.<span class="f">random</span>() &lt; <span class="s">0.5</span> ? <span class="s">0</span> : <span class="s">1</span>;
+  <span class="kw">let</span> lastError;
+  <span class="kw">for</span> (<span class="kw">let</span> i = <span class="s">0</span>; i &lt; Math.<span class="f">min</span>(tries, set.length); i++) {
+    <span class="kw">try</span> { <span class="kw">return</span> <span class="kw">await</span> <span class="f">send</span>(set[(first + i) % set.length], req); }
+    <span class="kw">catch</span> (e) { lastError = e; }                     <span class="c">// chỉ thử lại request idempotent (bài 5.5)</span>
+  }
+  <span class="kw">throw</span> lastError;
+}</pre>
+<div class="file">rollout.yaml · thứ tự đợt, minh họa (không phải cú pháp của công cụ nào)</div>
+<pre><span class="kw">waves</span>:
+  - <span class="kw">cells</span>: [cell-<span class="s">1</span>]
+  - <span class="kw">cells</span>: [cell-<span class="s">2</span>]
+  - <span class="kw">cells</span>: [cell-<span class="s">3</span>, cell-<span class="s">4</span>]
+  - <span class="kw">cells</span>: [cell-<span class="s">5</span>, cell-<span class="s">6</span>, cell-<span class="s">7</span>, cell-<span class="s">8</span>]
+<span class="kw">bake</span>: 30m
+<span class="kw">abortIf</span>: error_ratio{cell} &gt; <span class="s">1</span>% trong 5m   <span class="c"># ngưỡng ví dụ, đặt theo SLO (bài 13.5)</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="232" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Strategies for Rebalancing</a><span class="why">Vì sao hash mod N xáo trộn gần hết khi đổi số node, và các cách tránh.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="236" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Request Routing</a><span class="why">Ai biết dữ liệu nào nằm ở đâu: cùng bài toán với lớp định tuyến của ô.</span></li>
+<li><a class="book" data-file="System Design Interview Vol 1 2nd Ed (Alex Xu).pdf" data-page="71" data-vi="System Design Interview Vol 1 2nd Ed (Alex Xu).vi.mono.pdf">System Design Interview · Design Consistent Hashing</a><span class="why">Một họ hàng của rendezvous hashing, giải cùng yêu cầu ít xáo trộn.</span></li>
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="34" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security · Limiting the blast radius</a><span class="why">Cùng khái niệm nhìn từ phía bảo mật: kẻ đã vào được một chỗ thì đi được tới đâu.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="291">Cloud Native Go · Cascading Failures</a><span class="why">Lỗi ở một nhóm máy lan sang dịch vụ phụ thuộc như thế nào.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const CX = c => 6 + c * 112;
+const say = (g, S) => S.v && g.text(450, 426, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+const PODS = (g, c, y, dead, key) => { for (let i = 0; i < 8; i++) g.box(CX(c) + 6 + (i % 2) * 50, y + Math.floor(i / 2) * 34, 44, 28, { r: 5, state: i < dead ? "bad" : "ok", key: key + c + "-" + i }); };
+const PAIR = { A: [3, 5], B: [5, 6], C: [4, 6], D: [3, 5] };
+const SHOPS = [["A", "shop-0444", "gửi file độc", 20], ["C", "shop-0251", "pod w5, w7", 240], ["B", "shop-0263", "pod w6, w7", 460], ["D", "shop-0301", "pod w4, w6", 680]];
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Request độc trong bể chung, trong ô, với shuffle sharding, phát hành theo đợt và ổn định tĩnh",
+  legend: [["ok", "đang phục vụ"], ["fail", "chết hoặc lỗi"], ["hl", "đang xét"]],
+  term: true,
+  modes: [
+    { name: "Bể chung", sub: "64 pod", steps: [
+      { dead: 0, v: "2.000 / 2.000 shop phục vụ được", good: 1, term: [T("catalog: 64/64 Running", "ok")],
+        n: "64 pod catalog, shop nào cũng có thể rơi vào pod nào. Database, Redis và cấu hình cũng chung. Lúc bình thường đây là cách dùng tài nguyên tiết kiệm nhất." },
+      { dead: 1, v: "1 pod chết, chưa ai để ý", good: 1, term: [T("14:02:00 shop-0444 POST /import → OOMKilled", "err")],
+        n: "File của shop-0444 làm một pod hết bộ nhớ. 63 pod còn lại đủ sức gánh, nên nhìn từ ngoài chỉ có vài request lỗi." },
+      { dead: 32, v: "3,2 giây sau: 32 pod chết", term: [T("14:02:03 retry 32 lần, 32 pod OOMKilled", "err")],
+        n: "Script thấy lỗi thì gửi lại, 10 lần mỗi giây. Mỗi lần gửi lại đi vào một pod còn sống và giết nó. Cân bằng tải đang làm đúng việc của nó." },
+      { dead: 64, v: "0 / 2.000 shop phục vụ được", term: [T("14:02:07 64/64 CrashLoopBackOff hoặc OOMKilled", "err")],
+        n: "Sau 6,4 giây không còn pod nào. Pod khởi động lại cần khoảng 30 giây, và vừa sẵn sàng là bị giết tiếp. 2.000 shop mất catalog vì một shop." },
+      { dead: 64, v: "Thêm bản sao: 128 pod, chết hết sau 12,8 giây", term: [T("$ kubectl scale deploy/catalog --replicas=128", "p"), T("14:05:13 128/128 không sẵn sàng", "err")],
+        n: "Muốn còn pod sống thì số pod phải vượt tốc độ giết nhân thời gian hồi: 10 × 30 = 300. Bản sao chống được máy hỏng ngẫu nhiên, không chống được thứ giết mọi bản sao như nhau." },
+    ] },
+    { name: "Chia 8 ô", sub: "250 shop/ô", steps: [
+      { dead: 0, v: "Router tra bảng shop → ô", good: 1, term: [T("shop-0444 → cell-2", "p")],
+        n: "Mỗi ô có đủ 12 dịch vụ, database và cache riêng, phục vụ 250 shop. Router chỉ tra bảng rồi chuyển tiếp. Các ô không gọi nhau." },
+      { dead: 3, v: "Request độc chỉ vào được ô 2", good: 1, hit: 1, term: [T("cell-2: shop-0444 đang giết pod", "err")],
+        n: "Router luôn gửi shop-0444 vào ô 2. Script gửi lại bao nhiêu lần cũng không tới được pod của ô khác, vì không có đường nào dẫn sang đó." },
+      { dead: 8, v: "250 / 2.000 shop mất catalog: 12,5%", hit: 1, term: [T("cell-2: 8/8 chết · 7 ô khác: 8/8 Running", "warn")],
+        n: "Cả ô 2 mất, gồm 249 shop vô can. Tốt hơn 100% nhiều, nhưng vẫn là 250 khách gọi lên hỗ trợ. Bước tiếp là chia nhỏ ngay bên trong ô." },
+      { dead: 0, db: 1, v: "Database ô 2 chết: cũng chỉ 12,5%", hit: 1, term: [T("cell-2: primary mất, chờ failover", "err")],
+        n: "Ranh giới ô chặn cả những lỗi không đến từ request: database, cache, đĩa đầy. Đổi lại phải vận hành 8 database thay vì 1." },
+    ] },
+    { name: "Shuffle sharding", sub: "trong ô 2", steps: [
+      { dead: [], hl: "", v: "Mỗi shop được 2 trong 8 pod: 28 cặp", good: 1, term: [T("pickWorkers(shop, pods, 2)", "p")],
+        n: "Nhìn vào trong ô 2. Mỗi shop chỉ được dùng 2 pod, chọn bằng hash nên router nào cũng tính ra như nhau. Hai shop hiếm khi trùng cả cặp." },
+      { dead: [3, 5], hl: "A", v: "shop-0444 giết w4 và w6, rồi hết đường", term: [T("w4, w6: OOMKilled", "err")],
+        n: "Request độc chỉ được gửi vào bộ của shop-0444. Hai pod chết, gửi lại thì vẫn vào hai pod đó. Sáu pod kia không nhận được file." },
+      { dead: [3, 5], hl: "C", v: "Không trùng pod nào: không hề hấn", good: 1, term: [T("shop-0251 → w5 : 200", "ok")],
+        n: "shop-0251 dùng w5 và w7. Theo xác suất, khoảng 54% số shop trong ô ở trường hợp này." },
+      { dead: [3, 5], hl: "B", v: "Trùng một pod: thử lại sang w7 là xong", good: 1, term: [T("shop-0263 → w6 : lỗi, thử w7 : 200", "warn")],
+        n: "shop-0263 mất w6 nhưng còn w7. Request trúng w6 thì thử lại sang w7. Không có thử lại thì shop này lỗi một nửa số request." },
+      { dead: [3, 5], hl: "D", v: "Trùng cả cặp: 10 / 2.000 shop, gồm cả shop độc", term: [T("shop-0301 → w4 : lỗi, w6 : lỗi", "err")],
+        n: "shop-0301 được đúng cặp w4, w6 nên mất hoàn toàn. Với 28 cặp, trung bình cứ 28 shop có một shop xui như vậy. Ở lần gán này có 9 shop, cộng shop độc là 10." },
+      { dead: [0, 1, 2, 3, 4, 5, 6, 7], hl: "A", v: "Router cấp pod mới thay pod chết: mất cả ô", term: [T("router: w4 chết, gán w1 cho shop-0444", "err"), T("8/8 OOMKilled", "err")],
+        n: "Một cải tiến nghe hợp lý: pod chết thì cấp pod khác cho shop. Khi đó shop độc được dắt đi giết lần lượt cả ô. Bộ pod phải tính trên danh sách cấu hình, không theo pod đang khỏe." },
+    ] },
+    { name: "Đổi theo đợt", sub: "cấu hình", steps: [
+      { st: "........", v: "Một thay đổi cấu hình đang chờ đẩy", good: 1, term: [T("config: max_import_rows = \"abc\"", "p")],
+        n: "Cấu hình sai nguy hiểm ngang code sai, mà thường đi nhanh hơn: không build, không review kỹ, tới mọi máy trong vài giây." },
+      { st: "xxxxxxxx", v: "Đẩy một lần cho tất cả: 100%", term: [T("push all → 8/8 ô lỗi", "err")],
+        n: "Tám ô tách hẳn về máy và database vẫn cùng sập, vì chúng nhận cùng một giá trị cùng một lúc. Hệ cấu hình là phụ thuộc chung." },
+      { st: "x.......", v: "Đợt 1: chỉ ô 1, dừng và quay lại: 12,5%", term: [T("wave 1: cell-1 error_ratio 37% → abort", "err")],
+        n: "Đẩy cho một ô trước rồi chờ. Cảnh báo của ô 1 kêu trong khoảng chờ thì dừng. Cần metric tách theo ô, nếu không lỗi của 250 shop dễ chìm trong số trung bình." },
+      { st: "vv......", v: "Bản đã sửa: đợt 2 xong", good: 1, term: [T("wave 1 ok (30m) · wave 2 ok (30m)", "ok")],
+        n: "Bản đúng đi lại từ đầu: ô 1, rồi ô 2, mỗi đợt chờ 30 phút. Đợt đầu nhỏ để giới hạn thiệt hại, đợt sau lớn hơn vì đã tin hơn." },
+      { st: "vvvvvvvv", v: "4 đợt × 30 phút = 2 giờ", good: 1, term: [T("wave 3: 2 ô · wave 4: 4 ô · xong", "ok")],
+        n: "Giá phải trả là chậm. Cần một đường khẩn cấp cho sửa lỗi gấp, nhưng đường đó cũng phải qua ít nhất một ô trước." },
+    ] },
+    { name: "Điều khiển chết", sub: "ổn định tĩnh", steps: [
+      { cp: "ok", r: "giữ bản v41", rs: "ok", v: "Router làm mới bản đồ mỗi 10 giây", good: 1, term: [T("router: map v41", "ok")],
+        n: "Mặt điều khiển giữ bảng shop → ô. Router không hỏi nó theo từng request mà giữ một bản sao trong RAM và trên đĩa." },
+      { cp: "bad", r: "giữ bản v41", rs: "ok", v: "Mặt điều khiển chết, request vẫn chạy", good: 1, term: [T("refresh timeout, giữ bản 41", "warn")],
+        n: "Làm mới thất bại thì giữ bản cũ và cảnh báo. Không đăng ký được shop mới trong lúc này, nhưng 2.000 shop đang có không nhận ra gì." },
+      { cp: "bad", r: "bảng rỗng", rs: "bad", v: "Thiết kế sai: hết TTL thì xóa bảng, 100% lỗi", term: [T("cache expired → map = {} → 404 mọi shop", "err")],
+        n: "Đây là cache có TTL thông thường. Nó biến sự cố của một thành phần không nằm trên đường request thành sự cố toàn bộ, đúng 30 giây hay 5 phút sau." },
+      { cp: "bad", r: "đọc từ đĩa", rs: "ok", v: "Router khởi động lại: đọc bản trên đĩa", good: 1, term: [T("boot: map.json v41", "ok")],
+        n: "Nếu bản sao chỉ nằm trong RAM thì một lần deploy hay một pod chết giữa sự cố là router mới không có gì để chạy. Ghi ra đĩa bằng cách ghi file tạm rồi đổi tên." },
+      { cp: "warn", r: "giữ bản v41", rs: "ok", v: "Bản mới bị mất shop: từ chối", good: 1, term: [T("v42 mất 2000 shop, bỏ qua", "warn")],
+        n: "Mặt điều khiển sống lại nhưng trả bảng rỗng vì đọc nhầm database. Router kiểm bản mới trước khi nhận. Dữ liệu sai nguy hiểm hơn không có dữ liệu." },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m === 0) {
+      g.text(450, 34, "catalog: một bể pod cho 2.000 shop", { anchor: "middle", size: 16, weight: 700 });
+      for (let c = 0; c < 8; c++) PODS(g, c, 72, Math.max(0, Math.min(8, S.dead - c * 8)), "s");
+      ["PostgreSQL", "Redis", "cấu hình"].forEach((t, k) => g.box(20 + k * 293, 290, 274, 60, { title: t, sub: "dùng chung", center: true }));
+    } else if (m === 1) {
+      g.box(250, 10, 400, 60, { title: "router", sub: "bảng shop → ô", center: true, state: "hl" });
+      if (S.hit) g.arrow([300, 72], [CX(1) + 53, 94], "", { bad: true, key: "hit" });
+      for (let c = 0; c < 8; c++) {
+        const bad = c === 1;
+        g.box(CX(c), 96, 106, 204, { fill: "none", state: bad && S.hit ? "hl" : "", key: "f" + c });
+        PODS(g, c, 106, bad ? S.dead : 0, "o");
+        g.box(CX(c) + 6, 248, 94, 42, { title: "db", center: true, state: bad && S.db ? "bad" : "ok", key: "d" + c });
+        g.text(CX(c) + 53, 328, "ô " + (c + 1), { anchor: "middle", size: 15, weight: 700, color: bad && S.hit ? "bad" : "mu" });
+      }
+    } else if (m === 2) {
+      g.text(450, 34, "8 pod catalog của ô 2", { anchor: "middle", size: 16, weight: 700 });
+      SHOPS.forEach(([id, , , x]) => { if (!S.hl || S.hl === id || id === "A") PAIR[id].forEach(p => g.line([x + 100, 276], [CX(p) + 53, 126], { color: S.hl === id ? "acc" : "line", width: S.hl === id ? 3 : 1.5, key: "ln" + id + p })); });
+      for (let p = 0; p < 8; p++) g.box(CX(p), 60, 106, 64, { title: "w" + (p + 1), sub: S.dead.includes(p) ? "chết" : "sống", center: true, state: S.dead.includes(p) ? "bad" : "ok", key: "w" + p });
+      SHOPS.forEach(([id, name, sub, x]) => g.box(x, 278, 200, 64, { title: name, sub: id === "A" ? "w4, w6 · độc" : sub, center: true, state: S.hl === id ? "hl" : "", key: "sh" + id }));
+    } else if (m === 3) {
+      g.box(250, 20, 400, 60, { title: "hệ cấu hình", sub: "một nơi đẩy cho mọi ô", center: true, state: "hl" });
+      for (let c = 0; c < 8; c++) {
+        const s = S.st[c];
+        if (s !== ".") g.arrow([450, 84], [CX(c) + 53, 176], "", { bad: s === "x", ok: s === "v", key: "a" + c + s });
+        g.box(CX(c), 180, 106, 64, { title: "ô " + (c + 1), sub: s === "x" ? "lỗi" : s === "v" ? "bản mới" : "bản cũ", center: true, state: s === "x" ? "bad" : s === "v" ? "ok" : "", key: "c" + c + s });
+      }
+      ["đợt 1", "đợt 2", "đợt 3", "đợt 4"].forEach((t, k) => {
+        const a = [0, 1, 2, 4][k], b = [0, 1, 3, 7][k];
+        g.line([CX(a) + 6, 270], [CX(b) + 100, 270], { color: "acc", width: 4 });
+        g.text((CX(a) + CX(b) + 106) / 2, 304, t, { anchor: "middle", size: 14, color: "mu" });
+      });
+    } else {
+      g.box(250, 14, 400, 64, { title: "mặt điều khiển", sub: S.cp === "bad" ? "không trả lời" : S.cp === "warn" ? "trả bảng rỗng" : "bảng shop → ô", center: true, state: S.cp === "ok" ? "ok" : S.cp });
+      for (let k = 0; k < 3; k++) {
+        const x = 40 + k * 290;
+        g.line([450, 80], [x + 120, 156], { color: S.cp === "bad" ? "bad" : "line", dash: "6 5" });
+        g.box(x, 158, 240, 64, { title: "router " + (k + 1), sub: S.r, center: true, state: S.rs, key: "r" + k + S.r });
+      }
+      for (let c = 0; c < 8; c++) {
+        g.line([160 + Math.min(2, Math.floor(c / 3)) * 290, 224], [CX(c) + 53, 308], { color: S.rs === "bad" ? "bad" : "line" });
+        g.box(CX(c), 310, 106, 60, { title: "ô " + (c + 1), sub: S.rs === "bad" ? "bỏ trống" : "chạy", center: true, state: S.rs === "bad" ? "warn" : "ok", key: "z" + c });
+      }
+    }
+    say(g, S);
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Gán pod cho shop, rồi đo blast radius của một shop độc.
+function hash32(s) {                       // có sẵn, đừng sửa
+  let x = 2166136261;
+  for (let i = 0; i < s.length; i++) x = Math.imul(x ^ s.charCodeAt(i), 16777619);
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b);
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
+  return (x ^ (x >>> 16)) >>> 0;
+}
+
+function pickWorkers(shop, workers, k) {
+  // cách quen tay: chọn điểm bắt đầu rồi lấy k pod liền nhau
+  const start = hash32(shop) % workers.length;
+  return Array.from({ length: k }, (_, i) => workers[(start + i) % workers.length]);
+}
+
+function blast(cells, k, poison, tries) {
+  const all = cells.flatMap(c => c.customers);
+  const down = [poison];
+  return { down, degraded: [], downPct: down.length / all.length * 100, errorPct: down.length / all.length * 100 };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function hash32(s) {
+  let x = 2166136261;
+  for (let i = 0; i < s.length; i++) x = Math.imul(x ^ s.charCodeAt(i), 16777619);
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b);
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
+  return (x ^ (x >>> 16)) >>> 0;
+}
+
+function pickWorkers(shop, workers, k) {
+  return workers
+    .map(w => ({ w, score: hash32(shop + "|" + w) }))        // map tạo mảng mới, không đụng đầu vào
+    .sort((a, b) => b.score - a.score || (a.w < b.w ? -1 : 1))
+    .slice(0, k)
+    .map(x => x.w);
+}
+
+function blast(cells, k, poison, tries) {
+  const down = [], degraded = [];
+  let total = 0, failed = 0;
+  for (const cell of cells) {
+    total += cell.customers.length;
+    if (!cell.customers.includes(poison)) continue;          // ô khác: request độc không tới được
+    const dead = new Set(pickWorkers(poison, cell.workers, k));
+    for (const shop of cell.customers) {
+      const set = pickWorkers(shop, cell.workers, k);
+      const hit = set.filter(w => dead.has(w)).length;
+      if (!hit) continue;
+      (hit === set.length ? down : degraded).push(shop);
+      let p = 1;                                             // mọi lần thử đều trúng pod chết
+      for (let j = 0; j < Math.min(tries, set.length); j++) p *= (hit - j) / (set.length - j);
+      failed += Math.max(0, p);
+    }
+  }
+  const pct = n => total ? n / total * 100 : 0;
+  return { down, degraded, downPct: pct(down.length), errorPct: pct(failed) };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-14-7", file: "cell.js", ntests: 10, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { return load(code, ["pickWorkers", "blast"]); }
+    const names = (p, n) => Array.from({ length: n }, (_, i) => p + (i + 1));
+    const shopIds = (from, n) => Array.from({ length: n }, (_, i) => "shop-" + String(from + i).padStart(4, "0"));
+    const setOf = a => JSON.stringify([...a].sort());
+    const pick = (e, s, w, k) => { const r = e.pickWorkers(s, w, k); ok(Array.isArray(r), "pickWorkers() phải trả về một mảng"); return r; };
+    const eight = () => Array.from({ length: 8 }, (_, c) => ({ workers: names("w", 8), customers: shopIds(c * 250 + 1, 250) }));
+    const run = (e, cells, k, poison, tries) => { const r = e.blast(cells, k, poison, tries); ok(r && Array.isArray(r.down) && Array.isArray(r.degraded), "blast() phải trả { down, degraded, downPct, errorPct }"); last = { down: r.down.length, degraded: r.degraded.length, downPct: r.downPct, errorPct: r.errorPct }; return r; };
+    const near = (got, want, what) => ok(typeof got === "number" && Math.abs(got - want) < 1e-6, what + ": nhận " + got + ", phải là " + Math.round(want * 1e6) / 1e6);
+    // kết quả đúng, tính từ chính pickWorkers của bạn
+    const expect = (e, cells, k, poison, tries) => {
+      const down = [], degraded = []; let total = 0, failed = 0;
+      for (const c of cells) {
+        total += c.customers.length;
+        if (!c.customers.includes(poison)) continue;
+        const dead = pick(e, poison, [...c.workers], k);
+        for (const s of c.customers) {
+          const set = pick(e, s, [...c.workers], k), d = set.filter(w => dead.includes(w)).length;
+          if (!d) continue;
+          (d === set.length ? down : degraded).push(s);
+          let p = 1; for (let j = 0; j < Math.min(tries, set.length); j++) p *= (d - j) / (set.length - j);
+          failed += Math.max(0, p);
+        }
+      }
+      return { down, degraded, downPct: down.length / total * 100, errorPct: failed / total * 100 };
+    };
+    const match = (e, cells, k, poison, tries, label) => {
+      const want = expect(e, cells, k, poison, tries), got = run(e, cells, k, poison, tries);
+      ok(setOf(got.down) === setOf(want.down), label + " · down: nhận " + got.down.length + " shop, phải là " + want.down.length + " (đúng từng tên)");
+      ok(setOf(got.degraded) === setOf(want.degraded), label + " · degraded: nhận " + got.degraded.length + " shop, phải là " + want.degraded.length);
+      near(got.downPct, want.downPct, label + " · downPct"); near(got.errorPct, want.errorPct, label + " · errorPct");
+      return got;
+    };
+    const TESTS = [
+      { name: "Tất định, k pod khác nhau", desc: "Cùng shop luôn ra cùng tập pod, dù danh sách pod bị đảo thứ tự. Không sửa mảng đầu vào.",
+        run(e) { const w = names("w", 8); for (const s of shopIds(1, 100)) { const a = pick(e, s, w, 3); ok(a.length === 3 && new Set(a).size === 3 && a.every(x => names("w", 8).includes(x)), s + ": phải là 3 pod khác nhau, nhận " + JSON.stringify(a)); ok(setOf(pick(e, s, w, 3)) === setOf(a), s + ": gọi lần hai ra tập khác"); ok(setOf(pick(e, s, [...w].reverse(), 3)) === setOf(a), s + ": đảo thứ tự danh sách làm đổi tập"); } ok(JSON.stringify(w) === JSON.stringify(names("w", 8)), "mảng workers đầu vào đã bị sửa"); } },
+      { name: "Biên", desc: "k lớn hơn số pod → trả tất cả, không lặp. Không có pod → mảng rỗng.",
+        run(e) { ok(setOf(pick(e, "shop-0001", names("w", 3), 5)) === setOf(names("w", 3)), "k = 5 trên 3 pod phải trả đúng 3 pod"); ok(pick(e, "shop-0001", [], 2).length === 0, "không có pod thì trả []"); } },
+      { name: "Các cặp chia đều", desc: "5.600 shop trên 8 pod, k = 2: đủ 28 cặp, mỗi cặp quanh 200 shop.",
+        run(e) { const w = names("w", 8), count = {}, per = {}; for (const s of shopIds(1, 5600)) { const a = pick(e, s, w, 2), key = [...a].sort().join("+"); count[key] = (count[key] || 0) + 1; a.forEach(x => per[x] = (per[x] || 0) + 1); } const v = Object.values(count); ok(v.length === 28, "phải xuất hiện đủ 28 cặp, chỉ thấy " + v.length); ok(Math.min(...v) > 130 && Math.max(...v) < 280, "cặp ít nhất " + Math.min(...v) + " shop, nhiều nhất " + Math.max(...v) + "; kỳ vọng quanh 200"); ok(w.every(x => per[x] > 1200 && per[x] < 1600), "tải mỗi pod lệch: " + JSON.stringify(per)); } },
+      { name: "Thêm pod ít xáo trộn", desc: "Từ 8 lên 9 pod: mỗi shop đổi tối đa một thành viên (và chỉ đổi sang pod mới), khoảng 22% số shop bị đổi.",
+        run(e) { let changed = 0; for (const s of shopIds(1, 2000)) { const a = pick(e, s, names("w", 8), 2), b = pick(e, s, names("w", 9), 2), added = b.filter(x => !a.includes(x)); ok(added.length <= 1 && added.every(x => x === "w9"), s + ": " + JSON.stringify(a) + " thành " + JSON.stringify(b)); changed += added.length; } ok(changed > 300 && changed < 600, "số shop đổi: " + changed + " / 2000, kỳ vọng khoảng 444"); } },
+      { name: "Bỏ pod chỉ đụng người dùng nó", desc: "Bỏ w3: shop không dùng w3 giữ nguyên, shop dùng w3 giữ pod còn lại.",
+        run(e) { const w = names("w", 8), less = w.filter(x => x !== "w3"); for (const s of shopIds(1, 1000)) { const a = pick(e, s, w, 2), b = pick(e, s, less, 2); ok(b.length === 2 && !b.includes("w3") && a.filter(x => x !== "w3").every(x => b.includes(x)), s + ": " + JSON.stringify(a) + " thành " + JSON.stringify(b)); } } },
+      { name: "Bể chung: mất tất cả", desc: "Một ô 64 pod, k = 64: mọi shop down.",
+        run(e) { const r = run(e, [{ workers: names("p", 64), customers: shopIds(1, 2000) }], 64, "shop-0444", 2); ok(r.down.length === 2000 && r.degraded.length === 0, "phải có 2000 shop down, nhận " + r.down.length); near(r.downPct, 100, "downPct"); near(r.errorPct, 100, "errorPct"); } },
+      { name: "Chia ô: chỉ ô chứa shop độc", desc: "8 ô, tên pod giống nhau giữa các ô, k = 8: đúng 250 shop của ô 2 down.",
+        run(e) { const r = run(e, eight(), 8, "shop-0444", 2); ok(setOf(r.down) === setOf(shopIds(251, 250)), "down phải đúng là 250 shop của ô 2, nhận " + r.down.length); near(r.downPct, 12.5, "downPct"); near(r.errorPct, 12.5, "errorPct"); const rev = run(e, eight().reverse(), 8, "shop-0444", 2); near(rev.downPct, 12.5, "đảo thứ tự ô"); } },
+      { name: "Shuffle sharding", desc: "8 ô, k = 2: down chỉ là shop trùng đúng cặp, degraded là shop trùng một pod.",
+        run(e) { const r = match(e, eight(), 2, "shop-0444", 2, "tries = 2"); ok(r.down.includes("shop-0444"), "shop độc cũng là shop down"); ok(r.down.length > 1 && r.down.length < 30 && r.degraded.length > 60, "số shop bất thường: down " + r.down.length + ", degraded " + r.degraded.length); near(r.errorPct, r.downPct, "bộ 2 pod, thử 2 lần thì chỉ shop down mới lỗi"); } },
+      { name: "Thử lại đổi số request lỗi", desc: "Bộ 4 trên 8 pod, thử 1, 2, 3, 4 và 10 lần, mỗi lần một pod khác nhau.",
+        run(e) { let prev = Infinity; for (const t of [1, 2, 3, 4, 10]) { const r = match(e, eight(), 4, "shop-0444", t, "tries = " + t); ok(r.errorPct <= prev + 1e-9, "thử nhiều hơn mà lỗi lại tăng"); prev = r.errorPct; } match(e, eight(), 2, "shop-0444", 1, "k = 2, không thử lại"); } },
+      { name: "k hơn số pod, và rỗng", desc: "Ô chỉ có 2 pod mà k = 4 → cả ô down. Shop độc không có trong ô nào, hoặc không có ô → toàn số 0.",
+        run(e) { const cells = [{ workers: ["a", "b"], customers: ["x", "y"] }, { workers: ["a", "b"], customers: ["z", "t"] }]; const r = run(e, cells, 4, "z", 3); ok(setOf(r.down) === setOf(["z", "t"]) && r.degraded.length === 0, "ô 2 down cả"); near(r.downPct, 50, "downPct"); near(r.errorPct, 50, "errorPct"); for (const c of [cells, []]) { const n = run(e, c, 2, "khong-co", 2); ok(n.down.length === 0 && n.degraded.length === 0, "không ai bị ảnh hưởng, nhận down " + JSON.stringify(n.down)); near(n.downPct, 0, "downPct"); near(n.errorPct, 0, "errorPct"); } } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last) : ""; }
+  },
+});
+</script>
+</body>
+</html>

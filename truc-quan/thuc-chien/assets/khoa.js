@@ -821,8 +821,8 @@ window.KHOA = [
     "id": "14.2",
     "title": "Distributed monolith: tách dịch vụ mà vẫn phải deploy cùng nhau",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "14-2-distributed-monolith.html",
+    "lab": true
    },
    {
     "id": "14.3",
@@ -849,8 +849,8 @@ window.KHOA = [
     "id": "14.6",
     "title": "Strangler fig: tách monolith từng mảnh khi hệ thống vẫn đang chạy",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "14-6-strangler-fig.html",
+    "lab": true
    },
    {
     "id": "14.7",
@@ -863,8 +863,8 @@ window.KHOA = [
     "id": "14.8",
     "title": "Đọc một hệ thống thật: Discord lưu hàng nghìn tỉ tin nhắn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "14-8-discord-nghin-ti-tin-nhan.html",
+    "lab": true
    }
   ]
  },
