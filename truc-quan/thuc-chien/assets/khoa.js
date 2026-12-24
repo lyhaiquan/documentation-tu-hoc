@@ -835,8 +835,8 @@ window.KHOA = [
     "id": "14.4",
     "title": "Định luật Conway: cấu trúc đội quyết định kiến trúc",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "14-4-dinh-luat-conway.html",
+    "lab": true
    },
    {
     "id": "14.5",
