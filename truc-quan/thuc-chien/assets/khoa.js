@@ -940,8 +940,8 @@ window.KHOA = [
     "id": "16.2",
     "title": "Rate limit và hàng đợi cho LLM: phục vụ nhiều người dùng với hạn mức có hạn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "16-2-hang-doi-cho-llm.html",
+    "lab": true
    },
    {
     "id": "16.3",
@@ -954,8 +954,8 @@ window.KHOA = [
     "id": "16.4",
     "title": "Tìm kiếm vector: embedding, ANN index, kết hợp với tìm kiếm từ khóa",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "16-4-tim-kiem-vector.html",
+    "lab": true
    },
    {
     "id": "16.5",
