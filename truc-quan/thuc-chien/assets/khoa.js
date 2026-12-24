@@ -982,8 +982,8 @@ window.KHOA = [
     "id": "17.2",
     "title": "Connection storm làm cache node lên 100% CPU (Uber/Valkey)",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "17-2-connection-storm-valkey.html",
+    "lab": true
    },
    {
     "id": "17.3",
