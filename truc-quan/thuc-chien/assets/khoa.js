@@ -765,15 +765,15 @@ window.KHOA = [
     "id": "13.1",
     "title": "Log, metric, trace: mỗi loại trả lời câu hỏi nào",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "13-1-log-metric-trace.html",
+    "lab": true
    },
    {
     "id": "13.2",
     "title": "Log có cấu trúc và correlation ID",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "13-2-log-co-cau-truc.html",
+    "lab": true
    },
    {
     "id": "13.3",
@@ -786,22 +786,22 @@ window.KHOA = [
     "id": "13.4",
     "title": "Cardinality: vì sao thêm nhãn `user_id` làm cháy hóa đơn monitoring",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "13-4-cardinality.html",
+    "lab": true
    },
    {
     "id": "13.5",
     "title": "SLO và error budget: đo \"đủ tốt\" bằng số",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "13-5-slo-error-budget.html",
+    "lab": true
    },
    {
     "id": "13.6",
     "title": "Cảnh báo theo triệu chứng thay vì nguyên nhân: bớt bị gọi dậy lúc nửa đêm",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "13-6-canh-bao-trieu-chung.html",
+    "lab": true
    }
   ]
  },

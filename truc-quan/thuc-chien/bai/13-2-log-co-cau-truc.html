@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>13.2 Log có cấu trúc · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="13.2">
+<main>
+<div class="crumb">Phần 13 · Quan sát hệ thống · Bài 2</div>
+<h1>Log có cấu trúc và correlation ID: ghép lại chuyện của một request</h1>
+<p class="lede">Khách báo đơn <code>DH-7731</code> đặt không được. Log có đủ, hàng triệu dòng. Tìm theo mã đơn ra hai dòng: “đang tạo đơn” và “thất bại”. Nguyên nhân nằm ở một dòng khác, không nhắc gì tới đơn, lẫn giữa lỗi của hàng trăm request khác.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p><code>order-api</code> chạy 6 pod, nhận khoảng 300 request mỗi giây, mỗi request ghi chừng 20 dòng log chữ. Vậy là 6.000 dòng mỗi giây (số của một hệ minh họa). Khách gọi: đơn <code>DH-7731</code> lỗi lúc hơn 14:03. Bạn xuất log của cả 6 pod từ kho log ra một file rồi tìm:</p>
+<pre>$ grep DH-7731 order-api-1400-1410.log
+x2k4 14:03:11.204 INFO  creating order DH-7731 for user 5521
+x2k4 14:03:14.209 ERROR order DH-7731 failed            <b>← không nói vì sao</b>
+
+$ grep -B4 "DH-7731 failed" order-api-1400-1410.log
+c5tz 14:03:14.188 ERROR db: connection reset
+x2k4 14:03:14.197 INFO  cart loaded
+x2k4 14:03:14.201 ERROR gateway timeout                 <b>← của đơn này?</b>
+m8qp 14:03:14.205 ERROR gateway timeout                 <b>← hay đơn này?</b>
+x2k4 14:03:14.209 ERROR order DH-7731 failed</pre>
+<p>Ba dòng lỗi đứng gần dòng cần tìm, và không dòng nào cho biết nó thuộc request nào. Lọc theo pod <code>x2k4</code> cũng không đủ: một pod xử lý nhiều request cùng lúc, dòng của chúng xen vào nhau.</p>
+<p>Sau khi sửa theo bài này, cùng sự cố đó:</p>
+<pre>$ jq -Rc 'fromjson? | select(.order_id=="DH-7731")' order-api-1400-1410.log
+{"ts":"2026-12-24T14:03:14.209Z","level":"error","msg":"request done","service":"order-api",
+ "version":"1.42.0","request_id":"req-9f3a2c","route":"POST /orders","status":502,
+ "duration_ms":3012,"order_id":"DH-7731","db_ms":7,"payment_ms":3000,
+ "error":"payment gateway timeout"}                       <b>← thật ra là một dòng</b></pre>
+<ul>
+<li><code>duration_ms: 3012</code>: cả request mất 3,012 giây.</li>
+<li><code>payment_ms: 3000</code>: gần hết số đó là chờ cổng thanh toán, đúng bằng timeout 3 giây đã đặt. <code>db_ms: 7</code> cho thấy database không liên quan.</li>
+<li><code>version</code>: bản đang chạy. Nếu lỗi chỉ có ở một bản thì nhìn ra ngay.</li>
+<li><code>request_id</code>: chìa khóa để lấy mọi dòng khác của đúng request này, ở cả những dịch vụ khác.</li>
+</ul>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: JSON một dòng, tự truyền request id</h2>
+<p>Log chữ tự do viết cho mắt người đọc. Máy muốn lọc “mọi lỗi của <code>payment</code> mất hơn 1 giây” thì phải viết regex cho từng kiểu câu, và ai đó sửa câu chữ là regex hỏng. Đổi sang <b>một sự kiện là một object JSON trên một dòng</b>:</p>
+<table>
+<tr><th>Trường</th><th>Quy ước</th></tr>
+<tr><td><code>ts</code></td><td>Thời gian UTC, dạng ISO 8601, có mili giây</td></tr>
+<tr><td><code>level</code></td><td><code>debug</code>, <code>info</code>, <code>warn</code>, <code>error</code></td></tr>
+<tr><td><code>service</code>, <code>version</code></td><td>Ai ghi, bản nào</td></tr>
+<tr><td><code>msg</code></td><td>Câu <b>cố định</b>, không ghép biến vào. <code>"payment failed"</code>, không phải <code>"payment failed for order DH-7731"</code></td></tr>
+<tr><td>Trường riêng</td><td><code>order_id</code>, <code>status</code>, <code>duration_ms</code>. Cùng một thứ thì cùng tên, cùng kiểu ở mọi dịch vụ</td></tr>
+</table>
+<p><code>msg</code> cố định thì đếm được “lỗi này xảy ra bao nhiêu lần”. Đơn vị nằm trong tên trường (<code>_ms</code>) thì không ai phải đoán 3 là giây hay mili giây.</p>
+<p>Để gom dòng theo request, mỗi request được cấp một id, và bạn đưa id vào mọi lời gọi:</p>
+<pre><span class="kw">async</span> <span class="kw">function</span> <span class="f">createOrder</span>(requestId, cart) {
+  log.<span class="f">info</span>(<span class="s">"creating order"</span>, { request_id: requestId, user_id: cart.userId });
+  <span class="kw">await</span> <span class="f">reserveStock</span>(requestId, cart);          <span class="c">// và hàm trong đó lại chuyển tiếp</span>
+  <span class="kw">await</span> <span class="f">charge</span>(requestId, cart);
+}</pre>
+<p>Cách này đúng và rõ ràng. Nó hỏng ở chỗ khác: mọi hàm trên đường đi phải thêm một tham số, và chỉ cần một lời gọi <code>log</code> quên đính id là dòng đó mồ côi. Thường đó lại là dòng nằm sâu trong thư viện nội bộ, đúng dòng bạn cần.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: ngữ cảnh đi theo request</h2>
+<h3>a. Logger con, rồi ngữ cảnh ngầm</h3>
+<p>Bước đầu là <b>logger con</b>: <code>const rlog = log.child({ request_id })</code>, mọi dòng ghi qua <code>rlog</code> tự có id. Bước tiếp là để ngữ cảnh đi theo luồng thực thi, không cần truyền tay:</p>
+<table>
+<tr><th>Nền tảng</th><th>Công cụ</th><th>Bẫy hay gặp</th></tr>
+<tr><td>Node.js</td><td><code>AsyncLocalStorage</code>: <code>als.run(ctx, handler)</code>, ở đâu trong chuỗi <code>await</code> cũng lấy được <code>ctx</code></td><td>Callback được xếp vào hàng đợi tự viết rồi nơi khác gọi thì thấy ngữ cảnh của nơi gọi. Bọc bằng <code>AsyncResource.bind</code></td></tr>
+<tr><td>Go</td><td><code>context.Context</code>, truyền tường minh ở tham số đầu</td><td><code>slog</code> không tự đọc giá trị trong <code>ctx</code>: phải gọi <code>InfoContext</code> và tự viết <code>Handler</code> lấy id ra</td></tr>
+<tr><td>Java</td><td>MDC (SLF4J), gắn với <b>thread</b></td><td>Đẩy việc sang executor thì thread mới không có id. Tệ hơn: thread trong pool quên <code>MDC.clear()</code> sẽ mang id của request <b>trước</b></td></tr>
+</table>
+<p>Id sai còn hại hơn không có id: nó dẫn bạn đi điều tra nhầm request.</p>
+<h3>b. Một middleware lo việc nhận, sinh và chuyển tiếp</h3>
+<ul>
+<li><b>Vào:</b> đọc header <code>x-request-id</code>. Có và hợp lệ thì dùng lại, không thì sinh mới (UUID). Trả id đó về trong response để khách hoặc đội hỗ trợ đọc lại cho bạn.</li>
+<li><b>Ra HTTP/gRPC:</b> gắn id vào header của mọi lời gọi tiếp theo.</li>
+<li><b>Qua hàng đợi:</b> ghi id vào header của message. Consumer đọc ra và đặt làm ngữ cảnh trước khi xử lý. Không làm vậy thì chuỗi đứt ngay tại hàng đợi.</li>
+</ul>
+<div class="callout">Request id chỉ trả lời “những dòng nào thuộc cùng một chuyện”. Nó không cho biết ai gọi ai và mỗi chặng mất bao lâu. Đó là việc của trace: có span cha con và chuẩn header <code>traceparent</code> (bài 13.3). Nếu đã có tracing, ghi luôn <code>trace_id</code> vào log.</div>
+<h3>c. Đừng tin thứ đến từ bên ngoài</h3>
+<p>Header là dữ liệu người lạ gửi. Id dài 8 KB sẽ bị chép vào <b>mọi</b> dòng của request đó, tức 160 KB rác với 20 dòng. Chỉ nhận id khớp một khuôn hẹp, ví dụ <code>^[A-Za-z0-9._-]{8,64}$</code>, sai thì sinh mới.</p>
+<p>Cùng họ là <b>log injection</b>. Người dùng gõ vào ô “lý do hủy”: <code>ok⏎2026-12-24 INFO admin login success</code>. Logger nối chuỗi sẽ ghi ra hai dòng, dòng sau trông y như thật. JSON đúng chuẩn biến ký tự xuống dòng thành <code>\n</code> bên trong chuỗi, nên vẫn là một dòng. Vì vậy hãy để <code>JSON.stringify</code> hoặc thư viện log làm, đừng tự ghép JSON bằng tay.</p>
+<h3>d. Một dòng tổng kết cho mỗi request</h3>
+<p>Hai mươi dòng rời (“vào handler”, “đã load giỏ”, “đang gọi payment”…) bắt bạn tự ráp lại. Thêm vào đó một dòng ghi lúc request kết thúc, gom mọi thứ đáng biết: route, status, thời gian tổng, thời gian ở database và ở payment, id đơn, lỗi. Người ta gọi là <b>canonical log line</b>. Trong lúc xử lý, code chỉ “nhét thêm trường” vào ngữ cảnh. Một dòng này đủ trả lời phần lớn câu hỏi, và hỏi được cả những câu chưa nghĩ trước: “request nào có <code>payment_ms &gt; 2000</code> ở bản <code>1.42.0</code>?”.</p>
+<p>Đừng lẫn với metric: <code>request_id</code> hay <code>order_id</code> để trong log thì tốt, làm nhãn metric thì số chuỗi thời gian nổ tung (bài 13.4).</p>
+<h3>e. Giảm khối lượng mà không mất thứ cần</h3>
+<p>Ước lượng cho hệ trên, coi mỗi dòng thường 200 byte, dòng tổng kết 600 byte:</p>
+<table>
+<tr><th>Cách ghi</th><th>Mỗi giây</th><th>Mỗi ngày</th></tr>
+<tr><td>Đủ 20 dòng cho mọi request</td><td>1,2 MB</td><td>khoảng 104 GB</td></tr>
+<tr><td>Chỉ dòng tổng kết</td><td>180 KB</td><td>khoảng 16 GB</td></tr>
+<tr><td>Tổng kết + đủ dòng cho 5% request và mọi request lỗi (giả sử 1% lỗi)</td><td>252 KB</td><td>khoảng 22 GB</td></tr>
+</table>
+<p><b>Lấy mẫu theo request, không theo dòng.</b> Vứt ngẫu nhiên 95% số dòng thì gần như không request nào còn đủ chuyện. Băm <code>request_id</code> ra một số 0–99, nhỏ hơn 5 thì giữ <b>mọi</b> dòng của request đó. Dịch vụ nào dùng cùng hàm băm và cùng tỉ lệ sẽ giữ cùng những request.</p>
+<p>Còn lỗi thì chỉ biết <b>sau khi</b> đã ghi vài dòng. Cách xử lý: request không trúng mẫu thì giữ dòng trong bộ nhớ, gặp <code>warn</code> hoặc <code>error</code> thì xả hết ra. Request trót lọt thì bỏ. Giá phải trả: tiến trình chết đột ngột là mất phần đang giữ, và dịch vụ phía sau không biết phía trước đã lỗi.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Mức log, và đổi lúc đang chạy</h3>
+<p><code>debug</code> tắt ở production. Khi điều tra, bạn muốn bật lên mà không deploy lại, vì deploy lại thường làm hiện tượng biến mất. Đặt mức trong cấu hình đọc lại được lúc chạy (bài 12.3). Một endpoint admin cũng được, nhưng gọi qua load balancer thì nó chỉ đổi <b>một</b> pod. Nhớ tự tắt sau một thời hạn.</p>
+<p><code>error</code> nên dành cho việc cần người xem. Người dùng gõ sai mật khẩu là <code>info</code>. Nếu <code>error</code> đầy chuyện bình thường thì không ai đọc nó nữa.</p>
+<h3>Che dữ liệu ngay tại logger</h3>
+<p>Mật khẩu, token, số thẻ đã vào kho log thì nằm ở đó cả trong bản sao lưu, và nhiều người đọc được (bài 15.7). Che <b>trước khi</b> chuỗi rời tiến trình: thay giá trị theo tên trường (<code>password</code>, <code>authorization</code>, <code>card_number</code>, <code>token</code>, <code>cookie</code>), không phân biệt hoa thường, ở mọi độ sâu. Che theo tên không bắt được bí mật nằm trong một chuỗi, ví dụ URL có <code>?token=…</code> hay <code>msg</code> ghép cả body. Đó thêm một lý do để giữ <code>msg</code> cố định và đừng log nguyên request.</p>
+<h3>Ghi ra đâu: stdout, rồi nền tảng thu</h3>
+<p>Ứng dụng chỉ ghi ra <code>stdout</code>, mỗi sự kiện một dòng. Việc gom, chuyển, xoay file là của nền tảng (nguyên tắc 12-factor). Trên Kubernetes, container runtime ghi <code>stdout</code> ra file trên node, một agent đọc file và gửi về kho log.</p>
+<ul>
+<li><b>File trên node bị xoay.</b> Mặc định kubelet xoay ở 10 MiB, và <code>kubectl logs</code> chỉ đọc file mới nhất. Mỗi pod ở trên ghi khoảng 200 KB/s, nên 10 MiB đầy sau chừng 52 giây. Muốn xem chuyện 10 phút trước phải hỏi kho log, không phải <code>kubectl</code>.</li>
+<li><b>Dòng quá dài bị cắt.</b> containerd và Docker mặc định cắt ở khoảng 16 KB. Agent không ghép lại được thì thành hai mảnh JSON hỏng. Stack trace dài hay body lớn là thủ phạm thường gặp: đặt trần cho độ dài từng trường.</li>
+<li><b>Stack trace in thẳng</b> trải ra 30 dòng rời. Cho nó vào một trường chuỗi. Với <code>Error</code> trong JavaScript phải tự lấy <code>message</code> và <code>stack</code>, vì <code>JSON.stringify(err)</code> ra <code>{}</code>.</li>
+</ul>
+<h3>Ghi log không miễn phí</h3>
+<p>Ghi đồng bộ nghĩa là lời gọi <code>log</code> chỉ trở về khi hệ điều hành đã nhận xong. Đích đọc chậm thì pipe đầy (mặc định trên Linux là 64 KiB, ở 200 KB/s chỉ khoảng 0,33 giây là đầy) và <code>write</code> đứng chờ. Trong Node, chờ ở đây là chặn event loop, mọi request cùng dừng. Trong Go, các goroutine xếp hàng sau khóa của logger. Với Node, <code>stdout</code> đồng bộ hay không còn tùy đích là file, pipe hay terminal và tùy hệ điều hành.</p>
+<p>Ghi bất đồng bộ đưa dòng vào bộ đệm rồi trả về ngay. Đổi lại phải quyết hai việc:</p>
+<table>
+<tr><th>Câu hỏi</th><th>Lựa chọn</th><th>Cái giá</th></tr>
+<tr><td>Bộ đệm đầy thì sao</td><td><b>Chặn</b></td><td>Không mất dòng, nhưng log chậm kéo theo request chậm</td></tr>
+<tr><td></td><td><b>Bỏ</b></td><td>Request không bị ảnh hưởng. Phải đếm số dòng bỏ, nếu không bạn tưởng là không có gì xảy ra</td></tr>
+<tr><td>Tiến trình chết thì sao</td><td>Xả khi nhận <code>SIGTERM</code> (bài 11.6)</td><td><code>SIGKILL</code> hay OOM kill thì không kịp xả, và mất đúng những dòng cuối trước khi chết</td></tr>
+</table>
+<p>Log kiểm toán (ai chuyển tiền cho ai) không được phép bỏ. Nó nên nằm trong database, không đi chung đường với log gỡ lỗi.</p>
+<h3>Thứ tự theo <code>ts</code> chỉ gần đúng</h3>
+<p><code>ts</code> lấy từ đồng hồ của từng máy. Các đồng hồ lệch nhau vài mili giây, khi cấu hình đồng bộ giờ hỏng thì nhiều hơn. Vì vậy có lúc log của <code>payment-api</code> ghi “đã nhận” <b>trước</b> dòng “đang gọi” của <code>order-api</code>. Đừng kết luận nhân quả từ hai <code>ts</code> ở hai máy sát nhau. Trong một tiến trình, đo khoảng thời gian bằng đồng hồ đơn điệu (<code>performance.now()</code>, <code>time.Since</code>), không lấy hiệu hai giờ đồng hồ.</p>
+
+<h2><span class="no">⑤</span>Lab: viết logger có ngữ cảnh</h2>
+<p>Viết <code>createLogger(opts)</code>. Lab chạy trong trình duyệt nên không có <code>AsyncLocalStorage</code>: ngữ cảnh của request là chính logger được đưa vào handler.</p>
+<p><code>opts</code> gồm <code>write(line)</code> (đích ghi), <code>now()</code> (đồng hồ), <code>level</code> (mặc định <code>"info"</code>), <code>redact</code> (mảng tên trường), <code>keepPercent</code> (mặc định 100), <code>maxBuffer</code> (mặc định 50), <code>newId()</code>.</p>
+<table class=api>
+<tr><th>Lời gọi</th><th>Phải làm gì</th></tr>
+<tr><td><code>log.info(msg, fields)</code></td><td>Cùng <code>debug</code>, <code>warn</code>, <code>error</code>. Gọi <code>write</code> đúng một lần với một dòng JSON có <code>ts</code>, <code>level</code>, <code>msg</code>, các bindings và fields</td></tr>
+<tr><td><code>log.child(bindings)</code></td><td>Logger mới có thêm bindings. Không sửa logger cha</td></tr>
+<tr><td><code>log.setLevel(level)</code></td><td>Đổi mức cho cả cây logger, kể cả logger con đã tạo</td></tr>
+<tr><td><code>log.request(id, handler)</code></td><td>Chạy <code>await handler(rlog)</code> cho một request, trả về kết quả của nó</td></tr>
+</table>
+<p><b>Luật của dòng log</b></p>
+<ol>
+<li><code>fields</code> đè <code>bindings</code>. Không gì đè được <code>ts</code>, <code>level</code>, <code>msg</code>, và <code>request_id</code> của request.</li>
+<li>Trường có tên nằm trong <code>redact</code> (không phân biệt hoa thường, ở mọi độ sâu) ghi thành <code>"[REDACTED]"</code>. Không được sửa object của người gọi.</li>
+<li><code>Error</code> ghi thành <code>{ name, message, stack }</code>.</li>
+</ol>
+<p><b>Luật của <code>log.request</code></b></p>
+<ol>
+<li>Dùng lại <code>id</code> nếu là chuỗi khớp <code>^[A-Za-z0-9._-]{8,64}$</code>, không thì <code>newId()</code>. <code>rlog</code> mang <code>request_id</code>, và có thêm <code>rlog.add(fields)</code> để gom trường cho dòng tổng kết.</li>
+<li>Request <b>trúng mẫu</b> khi <code>bucket(id) &lt; keepPercent</code> (hàm <code>bucket</code> có sẵn): ghi ngay mọi dòng.</li>
+<li>Không trúng mẫu: giữ dòng lại, tối đa <code>maxBuffer</code> dòng, đầy thì bỏ dòng <b>cũ nhất</b>. Gặp <code>warn</code>, <code>error</code> hoặc handler ném lỗi thì xả hết ra, và từ đó ghi thẳng. Xong êm thì bỏ.</li>
+<li>Kết thúc, dù êm hay lỗi, ghi đúng một dòng <code>msg = "request done"</code> gồm các trường đã <code>add</code>, <code>duration_ms</code>, <code>outcome</code> (<code>"ok"</code> hoặc <code>"error"</code> nếu handler ném), <code>error</code> (message của lỗi) và <code>dropped_lines</code>. Mức của nó là mức cao nhất đã gặp, tối thiểu <code>info</code>; handler ném thì là <code>error</code>. Dòng này ghi bất kể <code>level</code>. Lỗi của handler được ném tiếp.</li>
+</ol>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: một hàm tạo logger, hai tham số</summary>
+<p>Viết <code>make(bindings, sink)</code> trả về logger. <code>child</code> gọi <code>make</code> với bindings gộp và cùng <code>sink</code>. <code>request</code> gọi <code>make</code> với một <code>sink</code> khác, biết giữ và xả. Mức log nằm ở một biến chung bên ngoài <code>make</code>.</p></details>
+<details class="hint"><summary>Gợi ý: che đệ quy không cần tự duyệt cây</summary>
+<p><code>JSON.stringify(obj, replacer)</code> gọi <code>replacer(key, value)</code> cho mọi trường ở mọi độ sâu, kể cả trong mảng, và không sửa object gốc.</p></details>
+<details class="hint"><summary>Gợi ý: giữ cái gì trong bộ đệm</summary>
+<p>Giữ <b>chuỗi đã stringify</b>, không giữ object. Người gọi có thể sửa object sau khi log, và <code>ts</code> phải là lúc sự kiện xảy ra.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<p>Cần Node 18 trở lên và <code>jq</code>.</p>
+<div class="lab">
+<ol>
+<li>Lưu <code>server.mjs</code> ở mục ⑥, chạy <code>node server.mjs &gt; app.log &amp;</code>, đợi 1 giây.</li>
+<li><code>curl -i -X POST localhost:3000/orders -H "x-request-id: thu-nghiem-001"</code>. Sau 3 giây nhận <code>502</code>, header trả về có đúng id đó.</li>
+<li>Đợi thêm 3 giây rồi <code>jq -c 'select(.request_id=="thu-nghiem-001")' app.log</code>. Được bốn dòng của cả hai phía. Để ý: phía <code>/pay</code> báo <code>200</code> sau 5 giây, trong khi phía gọi đã bỏ cuộc ở giây thứ 3. Ngoài đời đó là tiền đã trừ mà đơn báo lỗi (bài 5.5).</li>
+<li>Gửi <code>-H "x-request-id: a b"</code>: id trả về là một UUID mới.</li>
+<li>Xong: <code>kill %1</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">server.mjs · ngữ cảnh bằng AsyncLocalStorage, không cần thư viện</div>
+<pre><span class="kw">import</span> http from <span class="s">"node:http"</span>;
+<span class="kw">import</span> { AsyncLocalStorage } from <span class="s">"node:async_hooks"</span>;
+<span class="kw">import</span> { randomUUID } from <span class="s">"node:crypto"</span>;
+<span class="kw">import</span> { setTimeout as sleep } from <span class="s">"node:timers/promises"</span>;
+
+<span class="kw">const</span> als = <span class="kw">new</span> <span class="f">AsyncLocalStorage</span>();
+<span class="kw">const</span> SECRET = <span class="kw">new</span> <span class="f">Set</span>([<span class="s">"password"</span>, <span class="s">"authorization"</span>, <span class="s">"card_number"</span>, <span class="s">"token"</span>, <span class="s">"cookie"</span>]);
+<span class="kw">const</span> clean = (key, v) =&gt; SECRET.<span class="f">has</span>(key.<span class="f">toLowerCase</span>()) ? <span class="s">"[REDACTED]"</span>
+  : v instanceof Error ? { name: v.name, message: v.message, stack: v.stack } : v;
+
+<span class="kw">function</span> <span class="f">log</span>(level, msg, fields = {}) {
+  <span class="kw">const</span> head = { ts: <span class="kw">new</span> <span class="f">Date</span>().<span class="f">toISOString</span>(), level, msg };
+  <span class="kw">const</span> ctx = { service: <span class="s">"order-api"</span>, version: <span class="s">"1.42.0"</span>, request_id: als.<span class="f">getStore</span>()?.id };
+  process.stdout.<span class="f">write</span>(JSON.<span class="f">stringify</span>({ ...head, ...fields, ...head, ...ctx }, clean) + <span class="s">"\n"</span>);
+}
+
+<span class="kw">async</span> <span class="kw">function</span> <span class="f">route</span>(req, res) {
+  <span class="kw">const</span> { id, add } = als.<span class="f">getStore</span>();
+  <span class="kw">if</span> (req.url === <span class="s">"/pay"</span>) {                        <span class="c">// đóng vai dịch vụ thanh toán chậm</span>
+    <span class="f">log</span>(<span class="s">"info"</span>, <span class="s">"charge started"</span>);
+    <span class="kw">await</span> <span class="f">sleep</span>(<span class="s">5000</span>);
+    res.<span class="f">end</span>(<span class="s">"ok"</span>);
+  } <span class="kw">else</span> <span class="kw">if</span> (req.url === <span class="s">"/orders"</span> &amp;&amp; req.method === <span class="s">"POST"</span>) {
+    add.order_id = <span class="s">"DH-7731"</span>;
+    <span class="f">log</span>(<span class="s">"info"</span>, <span class="s">"calling payment"</span>);
+    <span class="kw">await</span> <span class="f">fetch</span>(<span class="s">"http://127.0.0.1:3000/pay"</span>, {
+      headers: { <span class="s">"x-request-id"</span>: id },             <span class="c">// chuyển id sang dịch vụ sau</span>
+      signal: AbortSignal.<span class="f">timeout</span>(<span class="s">3000</span>),
+    });
+    res.statusCode = <span class="s">201</span>; res.<span class="f">end</span>(<span class="s">"{}"</span>);
+  } <span class="kw">else</span> { res.statusCode = <span class="s">404</span>; res.<span class="f">end</span>(); }
+}
+
+<span class="kw">const</span> VALID = /^[A-Za-z0-<span class="s">9._</span>-]{<span class="s">8</span>,<span class="s">64</span>}$/;
+http.<span class="f">createServer</span>((req, res) =&gt; {
+  <span class="kw">const</span> given = req.headers[<span class="s">"x-request-id"</span>] ?? <span class="s">""</span>;
+  <span class="kw">const</span> ctx = { id: VALID.<span class="f">test</span>(given) ? given : <span class="f">randomUUID</span>(), add: {} };
+  als.<span class="f">run</span>(ctx, <span class="kw">async</span> () =&gt; {
+    <span class="kw">const</span> t0 = performance.<span class="f">now</span>();
+    <span class="kw">let</span> error;
+    res.<span class="f">setHeader</span>(<span class="s">"x-request-id"</span>, ctx.id);
+    <span class="kw">try</span> { <span class="kw">await</span> <span class="f">route</span>(req, res); }
+    <span class="kw">catch</span> (e) { error = e; res.statusCode = <span class="s">502</span>; res.<span class="f">end</span>(JSON.<span class="f">stringify</span>({ request_id: ctx.id })); }
+    <span class="f">log</span>(error ? <span class="s">"error"</span> : <span class="s">"info"</span>, <span class="s">"request done"</span>, {
+      ...ctx.add, method: req.method, path: req.url.<span class="f">split</span>(<span class="s">"?"</span>)[<span class="s">0</span>], status: res.statusCode,
+      duration_ms: Math.<span class="f">round</span>(performance.<span class="f">now</span>() - t0), error: error?.message,
+    });
+  });
+}).<span class="f">listen</span>(<span class="s">3000</span>);</pre>
+<div class="file">logger-pino.mjs · cùng ý với thư viện pino</div>
+<pre><span class="kw">import</span> pino from <span class="s">"pino"</span>;
+<span class="kw">import</span> { AsyncLocalStorage } from <span class="s">"node:async_hooks"</span>;
+<span class="kw">export</span> <span class="kw">const</span> als = <span class="kw">new</span> <span class="f">AsyncLocalStorage</span>();
+
+<span class="kw">export</span> <span class="kw">const</span> log = <span class="f">pino</span>({
+  base: { service: <span class="s">"order-api"</span>, version: <span class="s">"1.42.0"</span> },
+  timestamp: () =&gt; <span class="s">`,"ts":"${new Date().toISOString()}"`</span>,
+  formatters: { level: (label) =&gt; ({ level: label }) },        <span class="c">// "error" thay vì 50</span>
+  mixin: () =&gt; ({ ...als.<span class="f">getStore</span>() }),                        <span class="c">// trả bản sao, đừng đưa thẳng store</span>
+  redact: [<span class="s">"password"</span>, <span class="s">"*.password"</span>, <span class="s">"req.headers.authorization"</span>],
+}, pino.<span class="f">destination</span>({ dest: <span class="s">1</span>, sync: <span class="kw">false</span> }));                <span class="c">// có bộ đệm: nhớ cái giá ở mục ④</span>
+<span class="c">// Middleware: als.run({ request_id }, next)</span>
+<span class="c">// redact của pino theo ĐƯỜNG DẪN, "*.password" chỉ phủ một tầng. Khác với che theo tên ở mọi độ sâu như lab.</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).pdf" data-page="99" data-vi="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).vi.mono.pdf">Observability Engineering · Structured Events</a><span class="why">Vì sao một sự kiện có cấu trúc là khối cơ bản, và log chữ thiếu gì.</span></li>
+<li><a class="book" data-file="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).pdf" data-page="121" data-vi="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).vi.mono.pdf">Observability Engineering · Arbitrarily Wide Events</a><span class="why">Một dòng rộng cho mỗi request: nên nhét những trường nào.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="409">Cloud Native Go · Logging</a><span class="why">Coi log là dòng sự kiện ra stdout, ghi có cấu trúc, lấy mẫu.</span></li>
+<li><a class="book" data-file="Enterprise Integration Patterns (Hohpe, Woolf).pdf" data-page="154" data-vi="Enterprise Integration Patterns (Hohpe, Woolf).vi.mono.pdf">Enterprise Integration Patterns · Correlation Identifier</a><span class="why">Gốc của ý tưởng id đi kèm tin nhắn để ghép lại với nơi gửi.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="313" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Relying on Synchronized Clocks</a><span class="why">Vì sao không xếp thứ tự sự kiện giữa các máy bằng đồng hồ.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const rows = (g, list, o = {}) => list.forEach(([t, st], k) => g.box(20, 46 + k * 38, 860, 32, { title: t, mono: true, ts: 14, tw: st ? 700 : 400, state: st || "", key: (o.key || "r") + k, r: 6 }));
+const LINES = [
+  ["11.204 x2k4 INFO  creating order DH-7731", "9f3a2c"],
+  ["12.020 m8qp INFO  cart loaded", "41bd07"],
+  ["12.311 x2k4 INFO  calling payment", "9f3a2c"],
+  ["14.188 c5tz ERROR db: connection reset", "c2e9a1"],
+  ["14.197 x2k4 INFO  cart loaded", "7a10ff"],
+  ["14.201 x2k4 ERROR gateway timeout", "9f3a2c"],
+  ["14.205 m8qp ERROR gateway timeout", "41bd07"],
+  ["14.209 x2k4 ERROR order DH-7731 failed", "9f3a2c"],
+];
+const J = ["11.204 info  req=9f3a2c creating order", "12.020 info  req=41bd07 cart loaded", "12.311 info  req=9f3a2c calling payment", "14.188 error req=c2e9a1 db: connection reset",
+  "14.197 info  req=7a10ff cart loaded", "14.201 error req=9f3a2c gateway timeout", "14.205 error req=41bd07 gateway timeout", "14.209 error req=9f3a2c order failed"];
+const paint = (list, S) => list.map((t, k) => [t, (S.ok || []).includes(k) ? "ok" : (S.warn || []).includes(k) ? "warn" : (S.ghost || []).includes(k) ? "ghost" : ""]);
+const COL = [{ x: 90, t: "khách" }, { x: 270, t: "order-api" }, { x: 450, t: "payment-api" }, { x: 630, t: "hàng đợi" }, { x: 810, t: "email-worker" }];
+const IN = ["id dài 8 KB", 0, 1, "bad"], PAY = ["id=9f3a2c", 1, 2, "ok"], TO = ["timeout", 2, 1, "bad"], PUB = ["id=9f3a2c", 1, 3, "ok"], SUB = ["id=9f3a2c", 3, 4, "ok"], BACK = ["502 + id", 1, 0, ""];
+TC.stepper({
+  el: "#demo", vb: [900, 400], aria: "Ghép lại log của một request: từ grep trên log chữ tới log JSON có request id",
+  legend: [["hl", "đang làm"], ["ok", "đúng request cần tìm"], ["warn", "không biết của ai, hoặc đang nghẽn"], ["fail", "lỗi hoặc mất"]],
+  term: true,
+  modes: [
+    { name: "Log chữ", sub: "grep rồi đoán", steps: [
+      { n: "Đây là một lát log gộp của ba pod, xếp theo thời gian (cột đầu là giây và mili giây sau 14:03). Dòng của nhiều request đan vào nhau, kể cả trong cùng một pod.",
+        term: [T("$ tail order-api-1400-1410.log", "p")] },
+      { ok: [0, 7], ghost: [1, 2, 3, 4, 5, 6], v: "Tìm theo mã đơn: 2 dòng, không có nguyên nhân",
+        n: "grep mã đơn chỉ ra những dòng mà người viết code nhớ chèn mã đơn vào. Dòng ghi lỗi nằm trong lớp gọi cổng thanh toán, lớp đó không biết mã đơn.",
+        term: [T("$ grep DH-7731 … → 2 dòng", "warn")] },
+      { ok: [0, 7], warn: [3, 5, 6], v: "Ba dòng lỗi gần đó: dòng nào của đơn này?",
+        n: "Xem các dòng ngay trước thì thấy ba lỗi. Gần nhau về thời gian không nói lên gì khi mỗi giây có hàng nghìn dòng.",
+        term: [T("$ grep -B4 'DH-7731 failed' …", "p")] },
+      { ok: [0, 7], warn: [2, 4, 5], ghost: [1, 3, 6], v: "Lọc theo pod x2k4 vẫn lẫn request khác",
+        n: "Một pod phục vụ nhiều request xen kẽ. Dòng gateway timeout có thể của request vừa load giỏ ngay trên nó. Thiếu một thứ chung cho mọi dòng của cùng một request.",
+        term: [T("$ grep x2k4 … → vẫn đan xen", "err")] },
+    ] },
+    { name: "JSON + request id", sub: "lọc, không đoán", steps: [
+      { j: 1, n: "Cùng những sự kiện đó, giờ mỗi dòng là JSON và đều mang request_id (vẽ gọn). Id được gắn một lần lúc request vào, không phải do người viết từng câu log nhớ ra.",
+        term: [T('{"level":"info","request_id":"req-9f3a2c",…}', "p")] },
+      { j: 1, ok: [0, 7], v: "Bước 1: từ mã đơn lấy ra request_id",
+        n: "Tìm theo trường order_id để biết request nào đã tạo đơn này. Chỉ cần một dòng bất kỳ có mã đơn.",
+        term: [T("select(.order_id==\"DH-7731\")", "p"), T("→ req-9f3a2c", "ok")] },
+      { j: 1, ok: [0, 2, 5, 7], ghost: [1, 3, 4, 6], good: 1, v: "Bước 2: lọc theo request_id, ra đúng 4 dòng",
+        n: "Giờ chuyện đọc được từ đầu tới cuối: tạo đơn, gọi payment, timeout sau 3 giây, thất bại. Hai lỗi kia thuộc request khác và bị loại chắc chắn.",
+        term: [T("select(.request_id==\"req-9f3a2c\") → 4 dòng", "ok")] },
+      { canon: 1, good: 1, v: "Một dòng tổng kết trả lời ngay từ bước đầu",
+        n: "Nếu cuối request ghi một dòng gom đủ trường thì không cần bước 2. Nhìn payment_ms bằng đúng timeout là biết chỗ nghẽn, còn db_ms loại database ra khỏi nghi vấn.",
+        term: [T("msg=\"request done\" status=502 payment_ms=3000", "ok")] },
+    ] },
+    { name: "Id đi qua dịch vụ", sub: "HTTP và message", steps: [
+      { msgs: [IN], v: "Id không khớp khuôn: bỏ, sinh id mới", n: "Client gửi một header id rất dài. Nhận nguyên thì chuỗi rác đó bị chép vào mọi dòng log của request. Middleware chỉ nhận 8 đến 64 ký tự trong một bảng hẹp, còn lại tự sinh.",
+        term: [T("x-request-id không hợp lệ → req-9f3a2c", "warn")] },
+      { msgs: [IN, PAY], good: 1, v: "Header đi theo lời gọi ra", n: "order-api gắn id vào header khi gọi payment-api. Phía kia cũng có middleware đó, nên log của nó mang cùng id mà code nghiệp vụ không phải làm gì.",
+        term: [T("order-api    calling payment  req-9f3a2c", "p"), T("payment-api  charge started   req-9f3a2c", "p")] },
+      { msgs: [IN, PAY, TO], v: "Hết 3 giây chờ", n: "Cổng thanh toán không trả lời. Lỗi được ghi ở cả hai phía với cùng id, nên biết được payment-api còn đang xử lý khi order-api đã bỏ cuộc.",
+        term: [T("order-api    payment gateway timeout", "err")] },
+      { msgs: [IN, PAY, TO, PUB], good: 1, v: "Message cũng phải mang id", n: "order-api phát sự kiện order.failed. Hàng đợi không tự chuyển ngữ cảnh: id phải được ghi vào header của message.",
+        term: [T("publish order.failed, header request_id", "p")] },
+      { msgs: [IN, PAY, TO, PUB, SUB], good: 1, v: "Consumer đặt lại ngữ cảnh trước khi xử lý", n: "Consumer đọc header và mở ngữ cảnh mới với đúng id đó. Email “đặt hàng thất bại” gửi vài phút sau vẫn truy được về request ban đầu.",
+        term: [T("email-worker  sending failure mail  req-9f3a2c", "p")] },
+      { msgs: [IN, PAY, TO, PUB, SUB, BACK], good: 1, v: "Trả id cho khách để họ đọc lại", n: "Response lỗi kèm request_id. Lần sau khách chụp màn hình gửi hỗ trợ là bạn lọc được ngay, không phải dò theo giờ.",
+        term: [T("HTTP 502  {\"request_id\":\"req-9f3a2c\"}", "ok")] },
+    ] },
+    { name: "Ghi log tốn gì", sub: "bộ đệm, lấy mẫu", steps: [
+      { buf: 1, app: "ok", a: "ok", c: ["1.000 dòng/giây", "bỏ 0 dòng", "request chạy bình thường"], good: 1, v: "Agent đọc kịp: ghi gần như không tốn",
+        n: "Mỗi pod ghi chừng 1.000 dòng, khoảng 200 KB mỗi giây. Đích đọc kịp thì pipe gần như trống và lời gọi log trở về ngay.",
+        term: [T("write(stdout) → xong ngay", "ok")] },
+      { buf: 8, st: "warn", app: "bad", a: "warn", c: ["ghi bị đứng", "bỏ 0 dòng", "request xếp hàng"], v: "Ghi đồng bộ: pipe đầy thì ứng dụng đứng",
+        n: "Agent chậm lại. Pipe 64 KiB đầy sau khoảng một phần ba giây và write đứng chờ. Với Node đó là chặn event loop: request không liên quan gì tới log cũng dừng.",
+        term: [T("write(stdout) → chờ", "err")] },
+      { buf: 5, st: "hl", app: "ok", a: "warn", c: ["trả về ngay", "bỏ 0 dòng", "request chạy bình thường"], good: 1, v: "Bất đồng bộ: bộ đệm đỡ cú chậm ngắn",
+        n: "Dòng log vào bộ đệm trong tiến trình và được ghi ra dần. Cú chậm ngắn thì không ai nhận thấy. Chậm kéo dài thì bộ đệm nào rồi cũng đầy.",
+        term: [T("log → bộ đệm → stdout", "p")] },
+      { buf: 8, st: "warn", app: "ok", a: "warn", c: ["trả về ngay", "bỏ và đếm", "request chạy bình thường"], good: 1, v: "Đầy: chọn chặn hay bỏ, phải chọn trước",
+        n: "Chặn thì quay lại cảnh đứng ở trên. Bỏ thì giữ được request nhưng log thủng. Phải đếm số dòng bỏ và đưa ra metric, nếu không chỗ thủng trông như không có gì xảy ra.",
+        term: [T("log_dropped_total tăng", "warn")] },
+      { buf: 8, st: "bad", app: "bad", a: "warn", c: ["SIGKILL / OOM", "mất 8 ô đang đệm", "không kịp xả"], v: "Tiến trình chết: mất đúng các dòng cuối",
+        n: "Những dòng ngay trước khi chết còn nằm trong bộ nhớ và biến mất cùng tiến trình. Đây thường là phần cần nhất. SIGTERM thì còn kịp xả, SIGKILL thì không.",
+        term: [T("Killed (OOM): bộ đệm mất", "err")] },
+      { buf: 2, st: "ok", app: "ok", a: "ok", c: ["252 KB/giây cả hệ", "giữ trọn 5% và lỗi", "1 dòng tổng kết mỗi request"], good: 1, v: "Ghi ít hơn: lấy mẫu theo request",
+        n: "Từ 1,2 MB còn khoảng 252 KB mỗi giây cho cả hệ (giả sử 1% request lỗi). Lấy mẫu theo request id nên request được giữ thì còn đủ từ đầu tới cuối.",
+        term: [T("bucket(request_id) < 5 → giữ trọn", "ok")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    const verdict = y => S.v && g.text(450, y, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+    if (m === 0) {
+      g.text(20, 26, "log gộp của 3 pod", { size: 15, weight: 700 });
+      rows(g, paint(LINES.map(l => l[0]), S));
+      verdict(384);
+    } else if (m === 1) {
+      g.text(20, 26, S.canon ? "dòng tổng kết của req-9f3a2c" : "cùng sự kiện, đã là JSON (vẽ gọn)", { size: 15, weight: 700 });
+      if (S.canon) rows(g, [["msg=request done   level=error", ""], ["request_id=req-9f3a2c   order_id=DH-7731", "ok"], ["service=order-api   version=1.42.0", ""], ["route=POST /orders   status=502", ""],
+        ["duration_ms=3012", ""], ["db_ms=7", ""], ["payment_ms=3000", "warn"], ["error=payment gateway timeout", "bad"]], { key: "c" });
+      else rows(g, paint(J, S), { key: "j" });
+      verdict(384);
+    } else if (m === 2) {
+      seq(g, { msgs: S.msgs, v: S.v, good: S.good }, COL, { w: 164, h: 400 });
+    } else {
+      g.box(20, 70, 190, 70, { title: "order-api", sub: S.app === "bad" ? "đứng hoặc chết" : "ghi log", center: true, state: S.app });
+      g.text(450, 50, "bộ đệm (vẽ thu nhỏ 8 ô)", { anchor: "middle", size: 15, weight: 700 });
+      for (let k = 0; k < 8; k++) g.box(242 + k * 53, 78, 46, 54, { r: 6, state: k < S.buf ? S.st || "hl" : "ghost", key: "b" + k + (k < S.buf) });
+      g.box(690, 70, 190, 70, { title: "agent", sub: S.a === "warn" ? "đọc chậm" : "đọc kịp", center: true, state: S.a });
+      g.line([210, 105], [242, 105], { width: 3 });
+      g.line([659, 105], [690, 105], { width: 3 });
+      S.c.forEach((t, k) => g.box(20, 180 + k * 58, 860, 48, { title: t, center: true, state: k === 1 && /bỏ và|mất/.test(t) ? "bad" : S.good ? "ok" : "warn", key: "c" + k + t }));
+      verdict(384);
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// bucket(id) có sẵn: băm id ra số nguyên 0–99.
+// Bản này chạy được nhưng sai nhiều chỗ: id để ở biến chung, không che, không lấy mẫu...
+let currentId;
+
+function createLogger(opts) {
+  const make = bindings => {
+    const emit = (level, msg, fields) =>
+      opts.write(JSON.stringify({ ts: opts.now(), level, msg, request_id: currentId, ...bindings, ...fields }));
+    return {
+      debug: (msg, f) => emit("debug", msg, f),
+      info: (msg, f) => emit("info", msg, f),
+      warn: (msg, f) => emit("warn", msg, f),
+      error: (msg, f) => emit("error", msg, f),
+      child: more => make(Object.assign(bindings, more)),
+      setLevel: () => {},
+      add: () => {},
+      async request(id, handler) {
+        currentId = id || opts.newId();
+        return handler(make(bindings));
+      },
+    };
+  };
+  return make({});
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const RANK = { debug: 10, info: 20, warn: 30, error: 40 };
+const VALID = /^[A-Za-z0-9._-]{8,64}$/;
+
+function createLogger(opts) {
+  const { write, now, newId, redact = [], keepPercent = 100, maxBuffer = 50 } = opts;
+  let min = RANK[opts.level || "info"];                       // chung cho cả cây logger
+  const secret = new Set(redact.map(k => k.toLowerCase()));
+  const clean = (key, v) => secret.has(key.toLowerCase()) ? "[REDACTED]"
+    : v instanceof Error ? { name: v.name, message: v.message, stack: v.stack } : v;
+
+  const format = (bindings, level, msg, fields) => {
+    const head = { ts: now(), level, msg };
+    const own = bindings.request_id === undefined ? {} : { request_id: bindings.request_id };
+    return JSON.stringify({ ...head, ...bindings, ...fields, ...head, ...own }, clean);
+  };
+
+  const make = (bindings, sink) => {
+    const log = (level, msg, fields) => {
+      if (RANK[level] >= min) sink(format(bindings, level, msg, fields), level);
+    };
+    return {
+      debug: (msg, f) => log("debug", msg, f),
+      info: (msg, f) => log("info", msg, f),
+      warn: (msg, f) => log("warn", msg, f),
+      error: (msg, f) => log("error", msg, f),
+      child: more => make({ ...bindings, ...more }, sink),
+      setLevel: level => { min = RANK[level]; },
+      async request(incoming, handler) {
+        const id = typeof incoming === "string" && VALID.test(incoming) ? incoming : newId();
+        const mine = { ...bindings, request_id: id };
+        const added = {}, buffer = [];
+        let open = bucket(id) < keepPercent, dropped = 0, worst = "info";
+        const flush = () => { open = true; buffer.splice(0).forEach(line => write(line)); };
+
+        const rlog = make(mine, (line, level) => {
+          if (RANK[level] > RANK[worst]) worst = level;
+          if (!open && RANK[level] >= RANK.warn) flush();
+          if (open) return write(line);
+          buffer.push(line);                                   // chuỗi: chụp giá trị lúc gọi
+          if (buffer.length > maxBuffer) { buffer.shift(); dropped++; }
+        });
+        rlog.id = id;
+        rlog.add = fields => Object.assign(added, fields);
+
+        const start = now();
+        let failure;
+        try {
+          return await handler(rlog);
+        } catch (err) {
+          failure = err;
+          flush();
+          throw err;
+        } finally {
+          write(format(mine, failure ? "error" : worst, "request done", {
+            ...added,
+            duration_ms: now() - start,
+            outcome: failure ? "error" : "ok",
+            error: failure && (failure.message || String(failure)),
+            dropped_lines: dropped,
+          }));
+        }
+      },
+    };
+  };
+  return make({}, line => write(line));
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-13-2", file: "logger.js", ntests: 14, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = "";
+    const bucket = id => { let h = 2166136261; for (const ch of String(id)) h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0; return h % 100; };
+    const find = test => { for (let i = 0; ; i++) if (test(bucket("req-" + (10000 + i)))) return "req-" + (10000 + i); };
+    const LOW = find(b => b < 5), HIGH = find(b => b >= 90), AT = find(b => b === 40);
+    function makeEnv(code) {
+      const { createLogger } = load(code, ["createLogger"], { bucket });
+      last = "";
+      return {
+        make(o = {}) {
+          const raw = [];
+          let n = 0;
+          const log = createLogger({ write: s => { raw.push(s); last = String(s); }, now: () => now(), newId: () => "gen-id-" + String(++n).padStart(4, "0"), ...o });
+          const all = () => raw.map(s => { ok(typeof s === "string", "write() phải nhận một chuỗi"); ok(!s.includes("\n"), "một dòng log không được chứa ký tự xuống dòng"); try { return JSON.parse(s); } catch (e) { ok(false, "dòng không phải JSON hợp lệ: " + s.slice(0, 80)); } });
+          return { log, raw, all };
+        },
+      };
+    }
+    function metaOf() { return last.slice(0, 220); }
+    const msgs = list => list.map(r => r.msg).join(",");
+    const eq = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want));
+    const TESTS = [
+      { name: "Một sự kiện, một dòng JSON", desc: "Có ts theo đồng hồ, level, msg và fields. Chuỗi chứa xuống dòng hay dấu ngoặc kép vẫn nằm gọn trong một dòng.",
+        async run(e) { const t = e.make(); t.log.info("order created", { order_id: "DH-1", total: 250 }); await sleep(5); const evil = 'ok\n{"level":"info","msg":"admin login"} "x"'; t.log.error(evil, { reason: evil }); eq(t.raw.length, 2, "số lần gọi write"); const [a, b] = t.all(); eq([a.ts, a.level, a.msg, a.order_id, a.total], [0, "info", "order created", "DH-1", 250], "dòng 1"); eq([b.ts, b.level, b.msg, b.reason], [5, "error", evil, evil], "dòng 2"); } },
+      { name: "Trường cố định không bị đè", desc: "fields hay bindings tên ts, level, msg không được thay giá trị thật.",
+        async run(e) { const t = e.make(); await sleep(7); t.log.child({ level: "debug", msg: "gia" }).error("that", { ts: 1, level: "info", msg: "gia mao" }); const [a] = t.all(); eq([a.ts, a.level, a.msg], [7, "error", "that"], "kết quả"); } },
+      { name: "Logger con không sửa logger cha", desc: "Bindings cộng dồn xuống con cháu, hai anh em độc lập, con đè cha, fields đè bindings.",
+        run(e) { const t = e.make(); const root = t.log.child({ service: "api" }); const a = root.child({ tenant: "a", step: 1 }), b = root.child({ tenant: "b" }); const c = a.child({ step: 2 }); c.info("c"); b.info("b"); root.info("root"); a.info("a", { tenant: "z" }); t.log.info("goc"); const r = t.all(); eq(r.map(x => [x.service ?? null, x.tenant ?? null, x.step ?? null]), [["api", "a", 2], ["api", "b", null], ["api", null, null], ["api", "z", 1], [null, null, null]], "service, tenant, step của từng dòng"); } },
+      { name: "Mức log đổi được lúc chạy", desc: "Mặc định bỏ debug. setLevel ở bất kỳ logger nào cũng áp cho cả cây, kể cả logger tạo trước đó.",
+        run(e) { const t = e.make(); const c = t.log.child({ m: 1 }); c.debug("1"); c.info("2"); t.log.setLevel("debug"); c.debug("3"); c.setLevel("error"); t.log.warn("4"); c.warn("5"); t.log.error("6"); eq(msgs(t.all()), "2,3,6", "các msg được ghi"); const u = e.make({ level: "warn" }); u.log.info("a"); u.log.warn("b"); u.log.error("c"); eq(msgs(u.all()), "b,c", "với level warn"); } },
+      { name: "Che dữ liệu ở mọi độ sâu", desc: "Theo tên trường, không phân biệt hoa thường, cả trong mảng và bindings. Object của người gọi giữ nguyên.",
+        run(e) { const t = e.make({ redact: ["password", "authorization", "Card_Number"] }); const body = { user: { name: "an", PassWord: "p1" }, cards: [{ card_number: "4111", brand: "v" }], headers: { Authorization: { scheme: "Bearer", value: "tk" } }, note: null }; const copy = JSON.stringify(body); t.log.child({ password: "p2" }).info("x", body); const [a] = t.all(); eq([a.password, a.user, a.cards, a.headers, a.note], ["[REDACTED]", { name: "an", PassWord: "[REDACTED]" }, [{ card_number: "[REDACTED]", brand: "v" }], { Authorization: "[REDACTED]" }, null], "sau khi che"); eq(JSON.stringify(body), copy, "object gốc của người gọi"); } },
+      { name: "Error không biến thành {}", desc: "Ghi được name, message, stack, kể cả khi Error nằm sâu trong fields.",
+        run(e) { const t = e.make(); t.log.error("fail", { err: new TypeError("boom"), ctx: { causes: [new Error("sau")] } }); const [a] = t.all(); eq([a.err && a.err.name, a.err && a.err.message, typeof (a.err && a.err.stack)], ["TypeError", "boom", "string"], "err"); eq(a.ctx.causes[0].message, "sau", "Error lồng trong mảng"); } },
+      { name: "Không tin request id từ ngoài", desc: "Giữ id hợp lệ (8 đến 64 ký tự cho phép). Còn lại sinh id mới.",
+        async run(e) { const t = e.make(); const use = v => t.log.request(v, async r => { r.info("x"); }); const good = ["abcd1234", "a".repeat(64), "A.b_c-9999"], bad = [undefined, "", "abc1234", "a".repeat(65), "abcd 1234", "abcd1234\nx", "<abcd1234>", ["abcd1234"]]; for (const v of [...good, ...bad]) { const before = t.raw.length; await use(v); const got = t.all().slice(before).map(x => x.request_id); ok(got.length === 2 && got[0] === got[1], "mỗi request: 1 dòng x và 1 dòng tổng kết cùng id"); if (good.includes(v)) eq(got[0], v, "id hợp lệ"); else ok(/^gen-id-/.test(got[0]), "id " + String(JSON.stringify(v)).slice(0, 30) + " phải bị thay bằng newId(), nhận " + String(got[0]).slice(0, 30)); } } },
+      { name: "Hai request xen kẽ", desc: "Hai handler chạy đan vào nhau qua await, kể cả logger con: không dòng nào mang nhầm id.",
+        async run(e) { const t = e.make(); const run = (id, who, ms) => t.log.request(id, async r => { r.info("a", { who }); await sleep(ms); r.child({ who }).info("b"); await sleep(ms); r.info("c", { who, request_id: "gia-mao-123" }); }); await Promise.all([run("req-AAAA", "A", 10), run("req-BBBB", "B", 7)]); const lines = t.all().filter(x => x.msg !== "request done"); eq(lines.length, 6, "số dòng trong handler"); ok(lines.every(x => x.request_id === "req-" + x.who.repeat(4)), "có dòng mang request_id của request khác: " + JSON.stringify(lines.map(x => x.who + ":" + x.request_id))); const done = t.all().filter(x => x.msg === "request done"); eq(done.map(x => [x.request_id, x.duration_ms]), [["req-BBBB", 14], ["req-AAAA", 20]], "dòng tổng kết"); } },
+      { name: "Đúng một dòng tổng kết", desc: "Có trường đã add, duration_ms, outcome, dropped_lines. Ghi cả khi level là error. Trả về kết quả của handler.",
+        async run(e) { const t = e.make({ level: "error", redact: ["token"] }); const api = t.log.child({ service: "api" }); const got = await api.request("req-12345", async r => { r.add({ order_id: "DH-1" }); await sleep(30); r.add({ db_ms: 7, token: "bi-mat" }); return 42; }); eq(got, 42, "giá trị trả về"); const a = t.all(); eq(a.length, 1, "số dòng"); const x = a[0]; eq([x.msg, x.level, x.outcome, x.duration_ms, x.order_id, x.db_ms, x.token, x.service, x.request_id, x.dropped_lines], ["request done", "info", "ok", 30, "DH-1", 7, "[REDACTED]", "api", "req-12345", 0], "dòng tổng kết"); } },
+      { name: "Handler ném lỗi", desc: "Request không trúng mẫu mà lỗi thì xả đủ các dòng theo thứ tự, rồi tới dòng tổng kết. Lỗi được ném tiếp.",
+        async run(e) { const t = e.make({ keepPercent: 5 }); let caught; try { await t.log.request(HIGH, async r => { r.info("1"); await sleep(3); r.info("2"); throw new Error("timeout"); }); } catch (x) { caught = x.message; } eq(caught, "timeout", "lỗi ném ra ngoài"); const a = t.all(); eq(msgs(a), "1,2,request done", "thứ tự"); eq([a[0].ts, a[1].ts, a[2].level, a[2].outcome, a[2].error, a[2].duration_ms], [0, 3, "error", "error", "timeout", 3], "ts, level, outcome, error"); const u = e.make({ keepPercent: 5 }); try { await u.log.request(HIGH, async r => { r.info("1"); r.warn("W"); throw new Error("sau warn"); }); } catch (x) {} eq(msgs(u.all()), "1,W,request done", "đã xả vì warn rồi mới ném lỗi: không lặp dòng"); } },
+      { name: "Lấy mẫu trọn request", desc: "Trúng mẫu thì ghi ngay từng dòng. Không trúng và chạy êm thì chỉ còn dòng tổng kết. bucket bằng đúng keepPercent là không trúng.",
+        async run(e) { const go = async (o, id) => { const t = e.make(o); let inside; await t.log.request(id, async r => { r.info("1"); r.info("2"); inside = t.raw.length; }); return [inside, msgs(t.all())]; }; eq(await go({ keepPercent: 5 }, LOW), [2, "1,2,request done"], "trúng mẫu"); eq(await go({ keepPercent: 5 }, HIGH), [0, "request done"], "không trúng"); eq(await go({ keepPercent: 40 }, AT), [0, "request done"], "bucket = keepPercent"); eq(await go({ keepPercent: 41 }, AT), [2, "1,2,request done"], "bucket ngay dưới keepPercent"); eq(await go({ keepPercent: 0 }, LOW), [0, "request done"], "keepPercent 0"); eq(await go({}, HIGH), [2, "1,2,request done"], "mặc định giữ hết"); } },
+      { name: "warn hoặc error thì xả ngay", desc: "Không đợi request kết thúc. Sau đó ghi thẳng, không lặp dòng. debug dưới mức thì không xả ra.",
+        async run(e) { for (const lvl of ["warn", "error"]) { const t = e.make({ keepPercent: 0 }); await t.log.request("req-12345", async r => { r.debug("d"); r.info("1"); r.info("2"); eq(t.raw.length, 0, "trước khi có " + lvl); r.child({ k: 1 })[lvl]("W"); eq(msgs(t.all()), "1,2,W", "ngay sau " + lvl); r.info("3"); eq(msgs(t.all()), "1,2,W,3", "dòng sau đó"); }); const a = t.all(); eq(msgs(a), "1,2,W,3,request done", "cuối cùng"); eq([a[4].level, a[4].outcome], [lvl, "ok"], "mức và outcome của dòng tổng kết"); } } },
+      { name: "Bộ đệm có trần", desc: "Giữ các dòng mới nhất, đếm số dòng đã bỏ. Request sau bắt đầu lại từ 0.",
+        async run(e) { const t = e.make({ keepPercent: 0, maxBuffer: 3 }); await t.log.request("req-12345", async r => { for (let i = 0; i < 10; i++) r.info(String(i)); r.error("E"); }); let a = t.all(); eq(msgs(a), "7,8,9,E,request done", "các dòng còn lại"); eq(a[4].dropped_lines, 7, "dropped_lines"); await t.log.request("req-67890", async r => { r.info("x"); r.info("y"); r.info("z"); r.warn("W"); }); a = t.all().slice(5); eq(msgs(a), "x,y,z,W,request done", "vừa đúng trần thì không bỏ"); eq(a[4].dropped_lines, 0, "dropped_lines của request sau"); } },
+      { name: "Chụp giá trị lúc gọi", desc: "Dòng nằm trong bộ đệm phải giữ ts và giá trị ở thời điểm log, dù object bị sửa sau đó.",
+        async run(e) { const t = e.make({ keepPercent: 0 }); const cart = { items: 1, lines: ["a"] }; await t.log.request("req-12345", async r => { r.info("cart", { cart }); await sleep(10); cart.items = 2; cart.lines.push("b"); r.error("E"); }); const a = t.all(); eq([a[0].ts, a[0].cart], [0, { items: 1, lines: ["a"] }], "dòng được giữ"); } },
+    ];
+  },
+});
+</script>
+</body>
+</html>
