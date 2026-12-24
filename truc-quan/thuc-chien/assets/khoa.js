@@ -891,8 +891,8 @@ window.KHOA = [
     "id": "15.3",
     "title": "OAuth 2.0 và OIDC: luồng authorization code + PKCE",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "15-3-oauth-oidc-pkce.html",
+    "lab": true
    },
    {
     "id": "15.4",
@@ -919,8 +919,8 @@ window.KHOA = [
     "id": "15.7",
     "title": "Lộ secret: key trong git, trong log, trong image; phát hiện và xoay vòng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "15-7-lo-secret.html",
+    "lab": true
    }
   ]
  },
