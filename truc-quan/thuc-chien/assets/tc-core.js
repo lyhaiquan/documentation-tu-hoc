@@ -54,7 +54,7 @@
     const done = TC.lessons().filter(l => l.slug);
     const i = done.findIndex(l => l.id === id);
     const cell = (l, cls, tag) => l
-      ? `<a class="${cls}" href="${root}bai/${l.slug}"><small>${tag} · Bài ${l.id}</small>${TC.esc(l.title)}</a>`
+      ? `<a class="${cls}" href="${root}bai/${l.slug}"><small>${tag} · Bài ${l.id}</small>${TC.esc(l.title).replace(/`([^`]+)`/g, "<code>$1</code>")}</a>`
       : `<span class="${cls}"><small>${tag}</small>${cls === "next" ? "Bài tiếp theo đang được viết" : "Đây là bài đầu tiên"}</span>`;
     const pager = document.createElement("nav");
     pager.className = "pager";
