@@ -9,43 +9,43 @@ window.KHOA = [
     "id": "1.1",
     "title": "Lệnh `syscall` làm gì với CPU: đổi quyền, đổi stack, tra bảng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-1-lenh-syscall.html",
+    "lab": true
    },
    {
     "id": "1.2",
     "title": "vDSO: vì sao `clock_gettime` không cần vào kernel",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-2-vdso.html",
+    "lab": true
    },
    {
     "id": "1.3",
     "title": "`copy_from_user`: vì sao kernel không được tin con trỏ của bạn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-3-copy-from-user.html",
+    "lab": true
    },
    {
     "id": "1.4",
     "title": "Ngắt phần cứng: card mạng gọi CPU thế nào, và vì sao handler không được ngủ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-4-ngat-phan-cung.html",
+    "lab": true
    },
    {
     "id": "1.5",
     "title": "Nửa trên và nửa dưới: vì sao `ksoftirqd` ăn hết một CPU",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-5-nua-tren-nua-duoi.html",
+    "lab": true
    },
    {
     "id": "1.6",
     "title": "Tick, jiffies, hrtimer: vì sao ngủ 1 ms lại dậy muộn hơn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-6-tick-jiffies-hrtimer.html",
+    "lab": true
    }
   ]
  },
