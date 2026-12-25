@@ -2,8 +2,9 @@
    Mở bài, rồi: const s=document.createElement('script'); s.src='../qa/qa-bai.js?'+Date.now(); document.body.append(s)
    await qaBai({ bad: [["đoạn trong lời giải", "đoạn sai thay vào"], …] })
    → { giay618, toi618, giay1024, toi1024: "ok" | [lỗi], lab: { start, sol, bad, errors } }                  */
+var QA_DIR = document.currentScript.src.replace(/[^/]*$/, "");      // khóa khác nạp chung bộ kiểm này
 window.qaBai = async function (opt = {}) {
-  const nap = (doc, f) => new Promise(r => { const s = doc.createElement("script"); s.src = "../qa/" + f + "?" + Date.now(); s.onload = r; doc.body.append(s); });
+  const nap = (doc, f) => new Promise(r => { const s = doc.createElement("script"); s.src = QA_DIR + "" + f + "?" + Date.now(); s.onload = r; doc.body.append(s); });
   const cu = localStorage.getItem("thuc-chien-theme"), res = {}, chay = [];
   for (const theme of ["giay", "toi"]) for (const [w, h] of [[618, 800], [1024, 768]]) {
     localStorage.setItem("thuc-chien-theme", theme);

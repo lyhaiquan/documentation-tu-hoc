@@ -1,6 +1,7 @@
 """Dựng trang bài MỚI từ một file nguồn gọn (markdown rút gọn + kịch bản animation + lab).
 
   python -X utf8 tao-bai.py nguon.txt     → bai/<phần>-<bài>-<file>.html, rồi chạy lap-khoa.py
+  Dòng đầu file "khoa: he-thong" thì bài được ghi vào ../he-thong/bai/ (khóa Lập trình hệ thống và kernel).
 
 Nguồn: vài dòng "khóa: giá trị" (id, phan, file, short, lab, title, lede), rồi các mục ===html, ===sach, ===anim,
 ===start, ===sol, ===worker. Trong ===html: "@1 " là mục ①…⑥, "@@ " là tiểu mục, "!! " là ô lưu ý, "?? a :: b" là gợi ý,
@@ -11,12 +12,16 @@ Trang đã dựng là bản chính: muốn sửa bài cũ thì sửa thẳng fil
 import sys,re,html,pathlib
 OUT=pathlib.Path(__file__).resolve().parent/"bai"
 SACH=OUT.parents[2]/"sach"
+# tên khóa, thuộc tính thêm trên <body>, thư mục assets dùng chung, tiền tố khóa lưu code lab
+KHOA={'thuc-chien':('Bên dưới lớp vỏ','','../assets/','lab-'),
+      'he-thong':('Lập trình hệ thống và kernel',' data-course="Lập trình hệ thống và kernel" data-seen="he-thong-da-doc"','../../thuc-chien/assets/','ht-lab-')}
 KW={'go':'func type struct return if else for range var const defer go nil error string int bool byte package import interface map chan select case switch break continue true false err',
 'js':'const let var function return if else for while of in new async await try catch throw class export import true false null undefined',
 'py':'def return if else elif for while in import from as with try except raise class async await None True False not and or yield lambda',
 'sql':'SELECT FROM WHERE ORDER BY LIMIT OFFSET INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE INDEX UNIQUE ON CONFLICT DO NOTHING AND OR DESC ASC PRIMARY KEY NOT NULL DEFAULT RETURNING BEGIN COMMIT ROLLBACK FOR EXPLAIN ANALYZE JOIN AS IN ANY ALTER ADD COLUMN IS DISTINCT GROUP HAVING WITH LEFT REFERENCES CHECK USING',
-'proto':'syntax message service rpc returns repeated optional reserved enum import package stream','yaml':'','sh':'','conf':'','graphql':'query type fragment on','java':'public private static final void class new return if else for int long String import'}
-CM={'go':'//','js':'//','proto':'//','java':'//','py':'#','sql':'--','yaml':'#','sh':'#','conf':'#','graphql':'#'}
+'proto':'syntax message service rpc returns repeated optional reserved enum import package stream','yaml':'','sh':'','conf':'','graphql':'query type fragment on','c':'int char long short unsigned signed void struct union enum const static inline extern volatile return if else for while do switch case break continue goto sizeof typedef NULL size_t ssize_t pid_t include define ifdef ifndef endif',
+'java':'public private static final void class new return if else for int long String import'}
+CM={'go':'//','c':'//','js':'//','proto':'//','java':'//','py':'#','sql':'--','yaml':'#','sh':'#','conf':'#','graphql':'#'}
 e=lambda s:html.escape(s,quote=False)
 def hl(code,lang):
     if lang not in KW:
@@ -99,6 +104,7 @@ bt=lambda s:s.strip('\n').replace('\\','\\\\').replace('`','\\`').replace('${','
 def build(p):
     src=pathlib.Path(p).read_text(encoding='utf8')
     head,*rest=re.split(r'^===(\w+)\n',src,flags=re.M); M=dict(l.split(': ',1) for l in head.strip().split('\n')); X=dict(zip(rest[::2],rest[1::2]))
+    khoa=M.get('khoa','thuc-chien'); TEN,ATTR,AS,LK=KHOA[khoa]; out_dir=OUT.parents[1]/khoa/'bai'
     pn,bn=M['id'].split('.'); body=md(X['html'])
     bk=[]
     for l in X['sach'].strip().split('\n'):
@@ -113,10 +119,10 @@ def build(p):
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{M['id']} {e(M['short'])} · Bên dưới lớp vỏ</title>
-<link rel="stylesheet" href="../assets/tc.css">
+<title>{M['id']} {e(M['short'])} · {TEN}</title>
+<link rel="stylesheet" href="{AS}tc.css">
 </head>
-<body data-theme="toi" data-root="../" data-lesson="{M['id']}">
+<body data-theme="toi" data-root="../" data-lesson="{M['id']}"{ATTR}>
 <main>
 <div class="crumb">Phần {pn} · {M['phan']} · Bài {bn}</div>
 <h1>{inl(M['title'])}</h1>
@@ -131,9 +137,9 @@ def build(p):
 </main>
 
 <script src="../assets/khoa.js"></script>
-<script src="../assets/tc-core.js"></script>
-<script src="../assets/tc-steps.js"></script>
-<script src="../assets/tc-lab.js"></script>
+<script src="{AS}tc-core.js"></script>
+<script src="{AS}tc-steps.js"></script>
+<script src="{AS}tc-lab.js"></script>
 <script>
 /* ---------- animation ---------- */
 {SEQ if 'seq(' in anim else 'const T = (t, c) => [t, c];'+chr(10)}{CELLS if 'cells(' in anim and 'function cells' not in anim else ''}{anim.strip(chr(10))}
@@ -144,7 +150,7 @@ def build(p):
 const LAB_START = `{bt(X['start'])}`;
 const LAB_SOL = `{bt(X['sol'])}`;
 TC.mountLab({{
-  el: "#ide", key: "lab-{pn}-{bn}", file: "{M['lab']}", ntests: {nt}, start: LAB_START, solution: LAB_SOL,
+  el: "#ide", key: "{LK}{pn}-{bn}", file: "{M['lab']}", ntests: {nt}, start: LAB_START, solution: LAB_SOL,
   worker: function () {{
 {X['worker'].strip(chr(10))}
   }},
@@ -154,5 +160,5 @@ TC.mountLab({{
 </html>
 '''
     assert '<div id="demo"></div>' in out and '<div id="ide"></div>' in out
-    (OUT/f'{pn}-{bn}-{slug}.html').write_text(out,encoding='utf8'); print(f'{pn}-{bn}-{slug}.html',nt,'bài kiểm',len(out)//1024,'KB')
+    (out_dir/f'{pn}-{bn}-{slug}.html').write_text(out,encoding='utf8'); print(f'{pn}-{bn}-{slug}.html',nt,'bài kiểm',len(out)//1024,'KB')
 for p in sys.argv[1:]: build(p)

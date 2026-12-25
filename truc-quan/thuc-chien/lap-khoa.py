@@ -1,11 +1,14 @@
 """Sinh assets/khoa.js (dữ liệu mục lục) từ DAN-KHOA.md.
 
-Chạy: python -X utf8 truc-quan/thuc-chien/lap-khoa.py
+Chạy: python -X utf8 truc-quan/thuc-chien/lap-khoa.py            (khóa thuc-chien)
+      python -X utf8 truc-quan/thuc-chien/lap-khoa.py he-thong   (khóa truc-quan/he-thong)
 Bài đã viết được tự nhận từ thư mục bai/ (tên file: <phần>-<bài>-<tên>.html).
 """
-import json, re, pathlib
+import json, re, pathlib, sys
 
-HERE = pathlib.Path(__file__).parent
+HERE = pathlib.Path(__file__).resolve().parent
+if len(sys.argv) > 1:
+    HERE = HERE.parent / sys.argv[1]
 # Bài đã viết: tự nhận từ tên file bai/<phần>-<bài>-<tên>.html; bài có lab: file có gọi TC.mountLab
 DONE, LAB = {}, set()
 for f in sorted((HERE / "bai").glob("*.html")):

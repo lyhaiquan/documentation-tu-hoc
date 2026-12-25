@@ -1,8 +1,9 @@
 /* Bên dưới lớp vỏ: phần dùng chung (chế độ sáng/tối, thanh trên, điều hướng bài, link sách, bộ vẽ SVG).
-   Mỗi trang đặt trên <body>: data-root (đường dẫn tới thư mục khóa, ví dụ "../") và data-lesson (ví dụ "1.1"). */
+   Mỗi trang đặt trên <body>: data-root (đường dẫn tới thư mục khóa, ví dụ "../") và data-lesson (ví dụ "1.1").
+   Khóa khác dùng chung bộ này đặt thêm data-course (tên khóa) và data-seen (khóa localStorage lưu bài đã đọc). */
 (function () {
-  const KEY = "thuc-chien-theme", SEEN = "thuc-chien-da-doc";
-  const body = document.body, root = body.dataset.root || "";
+  const body = document.body, KEY = "thuc-chien-theme", SEEN = body.dataset.seen || "thuc-chien-da-doc";
+  const root = body.dataset.root || "";
   const TC = (window.TC = { root, themeHooks: [] });
 
   TC.css = v => getComputedStyle(body).getPropertyValue(v).trim();
@@ -22,7 +23,7 @@
   const top = document.createElement("div");
   top.className = "top";
   top.innerHTML = `<div class="in">
-    <a class="brand" href="${root}index.html"><b>Bên dưới lớp vỏ</b> · Backend thực chiến</a>
+    <a class="brand" href="${root}index.html">${body.dataset.course ? `<b>${TC.esc(body.dataset.course)}</b>` : "<b>Bên dưới lớp vỏ</b> · Backend thực chiến"}</a>
     ${body.dataset.lesson ? `<a class="nav" href="${root}index.html">☰ Mục lục</a>` : ""}
     <button class="tbtn" id="themeBtn" aria-label="Đổi chế độ sáng/tối"></button></div>`;
   body.prepend(top);
