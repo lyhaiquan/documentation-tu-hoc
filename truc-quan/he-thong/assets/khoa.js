@@ -65,43 +65,43 @@ window.KHOA = [
     "id": "2.2",
     "title": "`task_struct` và `clone`: thread khác tiến trình ở vài lá cờ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-2-task-struct-clone.html",
+    "lab": true
    },
    {
     "id": "2.3",
     "title": "`execve` bên trong: thay ruột tiến trình, thứ gì được giữ lại",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-3-execve.html",
+    "lab": true
    },
    {
     "id": "2.4",
     "title": "Tự viết `ls | wc -l`: ống, `dup2`, và vì sao quên đóng một đầu là treo mãi",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-4-ong-dup2.html",
+    "lab": true
    },
    {
     "id": "2.5",
     "title": "Tín hiệu được giao lúc nào: vì sao `printf` trong handler có thể treo chương trình",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-5-giao-tin-hieu.html",
+    "lab": true
    },
    {
     "id": "2.6",
     "title": "`EINTR`, self-pipe và `signalfd`: đưa tín hiệu vào vòng lặp sự kiện",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-6-eintr-signalfd.html",
+    "lab": true
    },
    {
     "id": "2.7",
     "title": "Nhóm tiến trình và phiên: vì sao Ctrl+C dừng cả ống lệnh",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-7-nhom-tien-trinh-phien.html",
+    "lab": true
    }
   ]
  },
