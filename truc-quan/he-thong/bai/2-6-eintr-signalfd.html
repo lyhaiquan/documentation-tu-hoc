@@ -1,0 +1,989 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.6 EINTR, self-pipe, signalfd · Lập trình hệ thống và kernel</title>
+<link rel="stylesheet" href="../../thuc-chien/assets/tc.css">
+<link rel="stylesheet" href="../assets/ht.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="2.6" data-course="Lập trình hệ thống và kernel" data-seen="he-thong-da-doc" data-ten-sang="Nền bơ" data-ten-toi="Nền sô cô la">
+<main>
+<div class="crumb">Phần 2 · Tiến trình và tín hiệu · Bài 6</div>
+<h1><code>EINTR</code>, self-pipe và <code>signalfd</code>: đưa tín hiệu vào vòng lặp sự kiện</h1>
+<p class="lede">Server bắt <code>SIGTERM</code>, đặt cờ, vòng lặp kiểm cờ rồi ngủ trong <code>poll</code>. Thỉnh thoảng nó nhận tín hiệu mà không tắt, cho tới khi có kết nối mới. Lỗi nằm ở vài lệnh giữa "kiểm cờ" và "đi ngủ".</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Server viết theo cách quen thuộc: handler chỉ đặt cờ (handler được phép làm gì: bài 2.5).</p>
+<pre><span class="kw">static</span> <span class="kw">volatile</span> sig_atomic_t dung;
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">on_term</span>(<span class="kw">int</span> s) { dung = <span class="s">1</span>; }
+...
+<span class="kw">while</span> (!dung) {
+  <span class="kw">int</span> n = <span class="f">poll</span>(&amp;p, <span class="s">1</span>, -<span class="s">1</span>);      <span class="c">// ngủ tới khi có kết nối</span>
+  <span class="kw">if</span> (n &gt; <span class="s">0</span>) <span class="f">close</span>(<span class="f">accept</span>(s, <span class="kw">NULL</span>, <span class="kw">NULL</span>));
+}</pre>
+<p>Deploy gửi <code>SIGTERM</code>, hầu hết các lần server thoát ngay. Có lần nó đứng yên tới khi bị <code>SIGKILL</code>. Tái hiện được bằng cách <b>nới</b> khe giữa kiểm cờ và <code>poll</code> thành 500 ms bận việc (<code>./server 500</code>, mục ⑥) rồi gửi tín hiệu vào đúng khe đó:</p>
+<pre>$ ps -ww -o pid,stat,wchan:24,cmd -p 21707
+  PID STAT WCHAN                    CMD
+21707 S+   do_sys_poll              /tmp/ht26server 500
+$ grep -E '^(State|SigPnd|ShdPnd)' /proc/21707/status
+State:  S (sleeping)
+SigPnd: 0000000000000000
+ShdPnd: 0000000000000000
+$ cat ht26.st                        ← strace của chính lần chạy đó
+listen(3, 8)                            = 0
+--- SIGTERM {si_signo=SIGTERM, si_code=SI_USER, ...} ---
+rt_sigreturn({mask=[]})                 = ...
+poll([{fd=3, events=POLLIN}], 1, -1          ← <b>vẫn đang ngủ</b></pre>
+<p>Không còn tín hiệu nào chờ (<code>SigPnd</code>, <code>ShdPnd</code> bằng 0): <code>SIGTERM</code> <b>đã được giao</b>, handler đã chạy, cờ đã là 1. Sau đó chương trình mới gọi <code>poll</code>, mà <code>poll</code> không biết gì về biến <code>dung</code>.</p>
+<p>Không nới thì có xảy ra không? Chương trình <code>khe.c</code> cho tiến trình cha bắn <code>SIGTERM</code> vào một thời điểm ngẫu nhiên trong 0–5 µs sau khi con bắt đầu vòng lặp, rồi đếm số lần con vẫn ngủ hết 20 ms. Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo.</p>
+<pre>khe tự nhiên, 100.000 vòng, ba lượt:   ngủ quên  2, 15, 11 lần
+nới khe 1 µs,  20.000 vòng, ba lượt:   ngủ quên 71, 66, 80 lần</pre>
+<p>Cửa sổ chỉ rộng vài lệnh, nhưng đủ số lần thì trúng. Khe 1 µs trong khoảng bắn 5 µs mà chỉ trúng chưa tới 1%, <b>suy ra</b> là vì <code>kill</code> còn mất thời gian mới tới CPU bên kia, nên ít tín hiệu đáp được vào micro giây đầu. Máy ảo và máy thật cho tỉ lệ khác nhau.</p>
+<p>Chuyện thứ hai cùng gốc: log hiện <code>read: Interrupted system call</code> khi đang đọc ống hay socket. Không có gì hỏng. Một tín hiệu tới lúc <code>read</code> đang ngủ, và <code>read</code> trả <code>-1</code> với <code>errno = EINTR</code>. File trên đĩa cục bộ thì không bị cắt kiểu này.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: SA_RESTART và thử lại</h2>
+<p>Cách một: cài handler với cờ <code>SA_RESTART</code>, kernel tự chạy lại lời gọi bị cắt. Cách hai: tự bọc vòng lặp.</p>
+<pre><span class="kw">do</span> n = <span class="f">read</span>(fd, buf, len); <span class="kw">while</span> (n &lt; <span class="s">0</span> &amp;&amp; errno == EINTR);</pre>
+<p><code>SA_RESTART</code> không phủ hết. Đo với <code>eintr.c</code> (mục ⑥): một tiến trình con gửi <code>SIGUSR1</code> lúc cha đang ngủ.</p>
+<table>
+<tr><th>Cha đang ngủ trong</th><th>Không SA_RESTART</th><th>Có SA_RESTART</th></tr>
+<tr><td><code>read</code> socket</td><td><code>EINTR</code></td><td>chạy lại, trả 1 byte</td></tr>
+<tr><td><code>read</code> socket có <code>SO_RCVTIMEO</code></td><td><code>EINTR</code></td><td>[[vẫn]] <code>EINTR</code></td></tr>
+<tr><td><code>poll</code>, <code>ppoll</code>, <code>epoll_wait</code></td><td><code>EINTR</code></td><td>[[vẫn]] <code>EINTR</code></td></tr>
+<tr><td><code>nanosleep</code></td><td><code>EINTR</code></td><td>[[vẫn]] <code>EINTR</code></td></tr>
+</table>
+<p>(<code>epoll</code>: bài 3.5 khóa Bên dưới lớp vỏ.) <code>man 7 signal</code> liệt kê nhóm không bao giờ tự chạy lại: các hàm chờ nhiều fd, chờ tín hiệu, ngủ, IPC System V, và socket đã đặt timeout. Vậy vòng lặp sự kiện vẫn phải xử lý <code>EINTR</code>.</p>
+<p>Cả hai cách <b>không vá được khe đua</b>: ở đó chưa có lời gọi nào đang ngủ để mà cắt. <code>SA_RESTART</code> còn có thể làm tệ hơn: nếu vòng lặp là <code>while (!dung) accept(...)</code> thì <code>accept</code> tự chạy lại và cờ không được kiểm cho tới kết nối kế tiếp. Hàm <code>signal()</code> của glibc bật <code>SA_RESTART</code> sẵn, nên dùng <code>sigaction</code> và chọn rõ.</p>
+<p>Đặt timeout cho <code>poll</code> (ví dụ 1 giây) thì server tắt chậm tối đa 1 giây thay vì treo, đổi lại thức dậy mỗi giây kể cả khi rảnh. Đó là che lỗi.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<p>Muốn hết khe, tín hiệu phải trở thành thứ mà chính lời gọi ngủ <b>nhìn thấy được</b>, hoặc việc "cho phép tín hiệu" và "đi ngủ" phải là một bước.</p>
+<h3>Self-pipe: biến tín hiệu thành byte</h3>
+<p>Tạo một ống, đưa đầu đọc vào <code>poll</code>, handler ghi một byte vào đầu ghi. Byte nằm trong ống tới khi được đọc, nên tín hiệu tới trong khe thì <code>poll</code> thấy ống đọc được và trả về ngay.</p>
+<pre><span class="kw">static</span> <span class="kw">void</span> <span class="f">on_sig</span>(<span class="kw">int</span> s) {
+  <span class="kw">int</span> luu = errno;
+  <span class="kw">if</span> (s == SIGTERM) co_dung = <span class="s">1</span>; <span class="kw">else</span> co_nap = <span class="s">1</span>;     <span class="c">// thông tin ở cờ</span>
+  <span class="kw">if</span> (<span class="f">write</span>(ong[<span class="s">1</span>], <span class="s">""</span>, <span class="s">1</span>) &lt; <span class="s">0</span>) { /* EAGAIN: ống đầy, đã có byte chờ */ }
+  errno = luu;
+}</pre>
+<p>Bốn điều bắt buộc, thiếu một là có lỗi:</p>
+<ul>
+<li><b>Đầu ghi <code>O_NONBLOCK</code>.</b> Ống đầy mà <code>write</code> chặn thì handler treo, và người duy nhất rút được ống là chính thread đang kẹt trong handler. Đo: ống chứa 65.536 byte thì đầy; handler ghi vào ống chặn đã đầy làm chương trình đứng tới khi <code>timeout</code> giết.</li>
+<li><b>Đầu đọc <code>O_NONBLOCK</code></b>, rồi đọc cho tới <code>EAGAIN</code>.</li>
+<li><b>Giữ <code>errno</code>.</b> <code>errno.c</code>: <code>open</code> một file không tồn tại, tín hiệu chen vào, handler gặp <code>EAGAIN</code>. Không giữ thì <code>perror</code> báo "Resource temporarily unavailable" thay vì "No such file or directory".</li>
+<li><b>Thứ tự:</b> rút ống, rồi với từng cờ: xóa, rồi mới làm. Làm xong mới xóa thì tín hiệu tới giữa chừng bị xóa mất.</li>
+</ul>
+<p>Vì thông tin nằm ở cờ, byte chỉ để đánh thức, nên bỏ qua <code>EAGAIN</code> là an toàn. Nếu gửi số hiệu tín hiệu trong byte thì ống đầy là mất tín hiệu.</p>
+<h3>ppoll và epoll_pwait: mở mặt nạ và ngủ trong một bước</h3>
+<p>Chặn tín hiệu suốt, chỉ mở trong lúc ngủ. Kernel đổi mặt nạ và ngủ trong cùng một lời gọi, nên không còn khe.</p>
+<pre><span class="f">sigprocmask</span>(SIG_BLOCK, &amp;chan, &amp;cu);       <span class="c">// ngoài lúc ngủ: tín hiệu nằm chờ</span>
+<span class="kw">while</span> (!dung) <span class="f">ppoll</span>(p, n, <span class="kw">NULL</span>, &amp;cu);     <span class="c">// trong lúc ngủ: mask cũ (không chặn)</span></pre>
+<p><code>epoll_wait</code> thì dùng <code>epoll_pwait</code> (bài 7.5). Có một bẫy: nếu lúc gọi đã có fd sẵn sàng, kernel trả kết quả mà không xét tín hiệu, rồi lắp lại mặt nạ chặn. Đo bằng <code>doi.c</code>, gửi <code>SIGTERM</code> rồi gọi với một fd luôn đọc được:</p>
+<pre>ppoll       100000 lan, fd luon san sang: dung = 0
+epoll_pwait 100000 lan, fd luon san sang: dung = 0</pre>
+<p>Server bận liên tục có thể không bao giờ thấy lệnh tắt. Self-pipe và <code>signalfd</code> không bị, vì tín hiệu là một fd xếp hàng cùng các fd khác.</p>
+<h3>signalfd: đọc tín hiệu như đọc file</h3>
+<p>Chặn tín hiệu, rồi xin kernel một fd trả về các tín hiệu đang chờ. Không cần handler, nên không có ràng buộc async-signal-safe.</p>
+<pre><span class="f">sigprocmask</span>(SIG_BLOCK, &amp;chan, <span class="kw">NULL</span>);      <span class="c">// bắt buộc, TRƯỚC khi tạo thread</span>
+<span class="kw">int</span> sfd = <span class="f">signalfd</span>(-<span class="s">1</span>, &amp;chan, SFD_NONBLOCK | SFD_CLOEXEC);
+...
+<span class="kw">struct</span> signalfd_siginfo si;               <span class="c">// 128 byte mỗi tín hiệu</span>
+<span class="kw">while</span> (<span class="f">read</span>(sfd, &amp;si, <span class="kw">sizeof</span> si) == <span class="kw">sizeof</span> si) <span class="f">xu_ly</span>(si.ssi_signo, si.ssi_pid);</pre>
+<p>Không chặn thì tín hiệu vẫn đi theo đường cũ, và với <code>SIGTERM</code> mặc định là chết. Đo bằng <code>sfd.c</code>:</p>
+<pre>doc 1: signo 15, pid gui 21980, 128 byte
+gui 5 SIGTERM, doc duoc 1 (roi Resource temporarily unavailable)
+khong bo chan: con lo SIGTERM, tu thoat sau 0,5 s
+bo chan truoc exec: con chet vi tin hieu 15</pre>
+<ul>
+<li>Tín hiệu chuẩn <b>vẫn gộp</b>: năm lần gửi khi đang chờ chỉ còn một. Với <code>SIGCHLD</code>, một lần đọc phải kèm vòng <code>waitpid(-1, ..., WNOHANG)</code>.</li>
+<li>Mặt nạ chặn được giữ qua <code>fork</code> và <code>execve</code> (bài 2.3). Con không bỏ chặn thì <code>/bin/sleep</code> lờ luôn <code>SIGTERM</code>. Gọi <code>sigprocmask</code> trả mặt nạ cũ trước <code>exec</code>.</li>
+</ul>
+<h3>Chọn cái nào</h3>
+<table>
+<tr><th>Cách</th><th>Được</th><th>Giá phải trả</th></tr>
+<tr><td>self-pipe</td><td>chạy trên mọi Unix</td><td>handler, hai fd, phải giữ đủ bốn điều</td></tr>
+<tr><td><code>signalfd</code></td><td>không handler, biết pid gửi</td><td>chỉ Linux, phải quản mặt nạ</td></tr>
+<tr><td><code>ppoll</code>, <code>epoll_pwait</code></td><td>không thêm fd</td><td>bỏ đói khi fd luôn sẵn sàng</td></tr>
+</table>
+<p>Chạy <code>khe.c</code> cho cả bốn, ba lượt mỗi kiểu (cả khe tự nhiên lẫn nới 1 µs): chỉ cờ trần ngủ quên, còn self-pipe, <code>ppoll</code> và <code>signalfd</code> đều 0.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Ngủ và bị đánh thức</h3>
+<p><code>read</code> trên ống rỗng ngủ ở trạng thái <code>TASK_INTERRUPTIBLE</code>. Gửi tín hiệu tới tiến trình thì <code>signal_wake_up_state</code> bật cờ <code>TIF_SIGPENDING</code> và đánh thức nó. Vòng chờ trong kernel thấy <code>signal_pending(current)</code> thì bỏ cuộc và trả một <b>mã nội bộ</b>. Chương trình không bao giờ thấy các mã này, nhưng <code>strace</code> thấy:</p>
+<pre>read(3, 0x..., 1)            = ? ERESTARTSYS (To be restarted if SA_RESTART is set)
+poll([{fd=3, ...}], 1, -1)   = ? ERESTART_RESTARTBLOCK (Interrupted by signal)
+ppoll([{fd=3, ...}], ...)    = ? ERESTARTNOHAND (To be restarted if no handler)
+epoll_wait(5, 0x..., 1, -1)  = -1 EINTR (Interrupted system call)</pre>
+<h3>Lúc giao tín hiệu, kernel quyết định</h3>
+<p>Trước khi về user space, <code>handle_signal</code> (<code>arch/x86/kernel/signal.c</code>, bản 6.6) nhìn mã đó và sửa thanh ghi đã lưu. Rút gọn:</p>
+<pre><span class="kw">switch</span> (<span class="f">syscall_get_error</span>(current, regs)) {
+<span class="kw">case</span> -ERESTART_RESTARTBLOCK:
+<span class="kw">case</span> -ERESTARTNOHAND:
+  regs-&gt;ax = -EINTR; <span class="kw">break</span>;
+<span class="kw">case</span> -ERESTARTSYS:
+  <span class="kw">if</span> (!(sa_flags &amp; SA_RESTART)) { regs-&gt;ax = -EINTR; <span class="kw">break</span>; }
+  fallthrough;
+<span class="kw">case</span> -ERESTARTNOINTR:
+  regs-&gt;ax = regs-&gt;orig_ax;      <span class="c">// số hiệu syscall</span>
+  regs-&gt;ip -= <span class="s">2</span>;                 <span class="c">// lùi về đúng lệnh syscall (2 byte)</span>
+}</pre>
+<p>Sau đó kernel mới dựng khung handler. Thứ tự là: handler chạy, <code>rt_sigreturn</code> trả thanh ghi đã sửa, CPU chạy lại lệnh <code>syscall</code> (bài 1.1) như chưa có gì. Chương trình không có dòng code nào làm việc đó.</p>
+<h3>Khi không có handler</h3>
+<p>Tiến trình bị <code>SIGSTOP</code> rồi <code>SIGCONT</code> cũng bị cắt giấc ngủ. Không có handler thì kernel chạy lại mọi mã <code>ERESTART…</code>. <code>poll</code> và <code>nanosleep</code> cần thời gian còn lại, nên kernel cất sẵn vào *restart block* và gọi <code>restart_syscall</code>:</p>
+<pre>poll([{fd=3, events=POLLIN}], 1, -1)  = ? ERESTART_RESTARTBLOCK
+--- stopped by SIGSTOP ---
+restart_syscall(&lt;... resuming interrupted poll ...&gt;) = 1</pre>
+<p><code>epoll_wait</code> trả thẳng <code>-EINTR</code> nên <b>không</b> được chạy lại: dừng và cho chạy tiếp một server dùng epoll là nó nhận <code>EINTR</code> dù không cài handler nào. Đo được đúng vậy. Đừng coi <code>EINTR</code> từ <code>epoll_wait</code> là lỗi chết.</p>
+<h3>Vì sao ppoll không có khe</h3>
+<p><code>set_user_sigmask</code> cất mặt nạ cũ vào <code>saved_sigmask</code> rồi lắp mặt nạ mới, tất cả trong kernel. Tín hiệu đang chờ làm vòng ngủ trả về ngay. Bị tín hiệu cắt thì kernel giữ mặt nạ mới tới lúc giao, để handler chạy được; <code>rt_sigreturn</code> lắp lại mặt nạ cũ. Không bị cắt thì lắp lại ngay, và tín hiệu còn chờ tiếp: đó là gốc của cái bẫy ở mục ③.</p>
+<h3>close và EINTR</h3>
+<p>Đừng gọi lại <code>close</code> khi nó trả <code>EINTR</code>. Linux gỡ fd khỏi bảng <b>trước</b> phần có thể bị cắt; mã 6.6 đổi mọi mã restart của <code>close</code> thành <code>-EINTR</code> vì không chạy lại được. Số fd có thể đã được thread khác nhận, gọi lại là đóng nhầm file của nó. POSIX để ngỏ điểm này, hệ khác có thể cư xử khác.</p>
+<div class="callout">Sách *Linux Kernel Development* (2.6.34) minh họa vòng chờ bằng <code>inotify_read</code> trả <code>-EINTR</code>. Khuôn chờ vẫn đúng, nhưng theo <code>man 7 signal</code>, từ Linux 3.8 <code>read</code> trên inotify đã tự chạy lại được với <code>SA_RESTART</code>.</div>
+
+<h2><span class="no">⑤</span>Lab: vòng lặp sự kiện không mất tín hiệu</h2>
+<p>Bạn viết vòng lặp trên một kernel mô phỏng. Bộ kiểm chạy code của bạn hàng nghìn lượt, mỗi lượt bắn tín hiệu vào một <b>điểm</b> khác: trước và sau mỗi lời gọi <code>k.*</code>, mỗi lần đọc ghi cờ, lúc đang ngủ, trong callback, trong chính handler.</p>
+<table class=api>
+<tr><th>Có sẵn</th><th>Ý nghĩa</th></tr>
+<tr><td><code>k.pipe2(k.O_NONBLOCK)</code></td><td>Trả <code>[đầu_đọc, đầu_ghi]</code>. Ống nhỏ: 8 byte</td></tr>
+<tr><td><code>k.sigaction(sig, fn)</code></td><td>Cài handler, không <code>SA_RESTART</code></td></tr>
+<tr><td><code>k.read(fd, n)</code></td><td>Mảng tối đa n byte, <code>[]</code> là EOF, <code>-1</code> là lỗi</td></tr>
+<tr><td><code>k.write(fd, byte)</code></td><td><code>1</code>, hoặc <code>-1</code> là lỗi</td></tr>
+<tr><td><code>k.poll([fd, ...])</code></td><td>Mảng fd đọc được, hoặc <code>-1</code></td></tr>
+<tr><td><code>k.errno</code></td><td><code>"EINTR"</code>, <code>"EAGAIN"</code>, <code>"ECONNRESET"</code>…</td></tr>
+<tr><td><code>k.flags[sig]</code></td><td>Cờ dùng chung giữa handler và vòng lặp. Để cờ ở đây</td></tr>
+<tr><td><code>k.SIGHUP</code>, <code>k.SIGTERM</code></td><td>1 và 15</td></tr>
+</table>
+<p>Bốn hàm phải viết:</p>
+<ol>
+<li><code>setup(k)</code>: tạo thứ cần dùng, cài handler cho <code>SIGHUP</code> và <code>SIGTERM</code>, trả object trạng thái.</li>
+<li><code>handler(k, s, sig)</code>: chạy chen vào bất cứ đâu.</li>
+<li><code>serve(k, s, client, on)</code>: vòng lặp. Fd <code>client</code> có dữ liệu thì <code>k.read</code> rồi <code>on.request(data)</code>. <code>SIGHUP</code> thì <code>on.reload()</code>. <code>SIGTERM</code> thì <code>on.stop()</code> và <code>return 0</code>.</li>
+<li><code>readRecord(k, fd, n)</code>: đọc đủ <code>n</code> byte từ fd <b>chặn</b>. Trả mảng, <code>null</code> nếu EOF trước khi đủ, <code>-1</code> nếu lỗi thật.</li>
+</ol>
+<p>Code ban đầu là cách ở mục ①.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: cài handler trước hay tạo ống trước</summary>
+<p>Tín hiệu có thể tới giữa hai việc. Handler chạy khi chưa có ống thì byte đánh thức bị mất.</p></details>
+<details class="hint"><summary>Gợi ý: poll trả EINTR dù ống đã có byte</summary>
+<p>Đúng như Linux: poll không tự chạy lại. <code>continue</code> là xong, lần gọi sau thấy ống đọc được.</p></details>
+<details class="hint"><summary>Gợi ý: vì sao phải giữ errno khi handler chỉ gọi write</summary>
+<p>Ống đầy thì write đặt errno = EAGAIN. Nếu code đang chạy dở vừa nhận EINTR và chưa kịp đọc errno, nó sẽ đọc nhầm EAGAIN.</p></details>
+<h3>Làm lại trên Linux thật (tùy chọn, 20 phút)</h3>
+<p>Cần <code>gcc</code>, <code>strace</code>; không cần root. Trên Windows dùng WSL2.</p>
+<div class="lab">
+<ol>
+<li>Lưu các file ở mục ⑥, biên dịch từng file: <code>gcc -O1 -Wall khe.c -o khe</code>.</li>
+<li><code>for k in co ong ppoll sfd; do ./khe $k 20000 1000; done</code>, rồi <code>./khe co 100000</code> để xem khe tự nhiên.</li>
+<li>Treo thật: <code>strace -o st.txt ./server 500 &amp; sleep 0.2; pkill -TERM -x server; sleep 1; cat st.txt</code>. Dọn: <code>pkill -KILL -x server</code>.</li>
+<li><code>./eintr read 1; ./eintr poll 1</code>, rồi <code>strace -e trace=read,rt_sigreturn ./eintr read 1</code>.</li>
+<li><code>./sfd</code>, <code>./doi</code>, <code>./errno</code>, và <code>timeout 2 ./errno chan; echo $?</code> (ra 124 là đã treo).</li>
+<li><code>./vong</code>, ở terminal khác <code>pkill -HUP -x vong</code> rồi <code>pkill -TERM -x vong</code>.</li>
+<li>Dừng rồi chạy tiếp: trong <code>eintr.c</code> thay dòng <code>kill(getppid(), SIGUSR1);</code> bằng <code>kill(getppid(), SIGSTOP); usleep(50000); kill(getppid(), SIGCONT);</code>, rồi so <code>./eintr poll 0</code> với <code>./eintr epoll 0</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">vong.c · vòng lặp self-pipe hoàn chỉnh</div>
+<pre>#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;poll.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">int</span> ong[<span class="s">2</span>];
+<span class="kw">static</span> <span class="kw">volatile</span> sig_atomic_t co_dung, co_nap;
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">on_sig</span>(<span class="kw">int</span> s) {
+  <span class="kw">int</span> luu = errno;                       /* handler chen vào đâu cũng được */
+  <span class="kw">if</span> (s == SIGTERM) co_dung = <span class="s">1</span>;         /* thông tin nằm ở cờ */
+  <span class="kw">else</span> co_nap = <span class="s">1</span>;
+  <span class="kw">if</span> (<span class="f">write</span>(ong[<span class="s">1</span>], <span class="s">""</span>, <span class="s">1</span>) &lt; <span class="s">0</span>) { /* EAGAIN: ống đầy, đã có byte chờ đọc */ }
+  errno = luu;
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="kw">if</span> (<span class="f">pipe2</span>(ong, O_NONBLOCK | O_CLOEXEC)) { <span class="f">perror</span>(<span class="s">"pipe2"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="kw">struct</span> sigaction sa = { .sa_handler = on_sig, .sa_flags = SA_RESTART };
+  <span class="f">sigaction</span>(SIGTERM, &amp;sa, <span class="kw">NULL</span>);         /* cài SAU khi đã có ống */
+  <span class="f">sigaction</span>(SIGHUP, &amp;sa, <span class="kw">NULL</span>);
+
+  <span class="kw">struct</span> pollfd p[<span class="s">2</span>] = { { ong[<span class="s">0</span>], POLLIN, <span class="s">0</span> }, { STDIN_FILENO, POLLIN, <span class="s">0</span> } };
+  <span class="kw">for</span> (;;) {
+    <span class="kw">if</span> (<span class="f">poll</span>(p, <span class="s">2</span>, -<span class="s">1</span>) &lt; <span class="s">0</span>) {
+      <span class="kw">if</span> (errno == EINTR) <span class="kw">continue</span>;      /* poll không tự chạy lại */
+      <span class="f">perror</span>(<span class="s">"poll"</span>);
+      <span class="kw">return</span> <span class="s">1</span>;
+    }
+    <span class="kw">if</span> (p[<span class="s">0</span>].revents &amp; POLLIN) {
+      <span class="kw">char</span> b[<span class="s">64</span>];
+      <span class="kw">while</span> (<span class="f">read</span>(ong[<span class="s">0</span>], b, <span class="kw">sizeof</span> b) &gt; <span class="s">0</span>) ;          /* <span class="s">1</span>. rút cạn ống */
+    }
+    <span class="kw">if</span> (co_nap) { co_nap = <span class="s">0</span>; <span class="f">puts</span>(<span class="s">"nap lai cau hinh"</span>); }   /* <span class="s">2</span>. xóa cờ rồi mới làm */
+    <span class="kw">if</span> (co_dung) <span class="kw">break</span>;
+    <span class="kw">if</span> (p[<span class="s">1</span>].revents &amp; (POLLIN | POLLHUP)) {
+      <span class="kw">char</span> b[<span class="s">256</span>];
+      <span class="kw">ssize_t</span> n = <span class="f">read</span>(STDIN_FILENO, b, <span class="kw">sizeof</span> b);
+      <span class="kw">if</span> (n == <span class="s">0</span>) p[<span class="s">1</span>].fd = -<span class="s">1</span>;                        /* hết dữ liệu: thôi theo dõi */
+      <span class="kw">else</span> <span class="kw">if</span> (n &gt; <span class="s">0</span>) <span class="f">printf</span>(<span class="s">"nhan %zd byte\n"</span>, n);
+    }
+    <span class="f">fflush</span>(stdout);
+  }
+  <span class="f">puts</span>(<span class="s">"tat gon gang"</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">khe.c · đếm số lần ngủ quên: co, ong (self-pipe), ppoll, sfd</div>
+<pre>#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;poll.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/mman.h&gt;
+#<span class="kw">include</span> &lt;sys/signalfd.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">volatile</span> sig_atomic_t dung;
+<span class="kw">static</span> <span class="kw">int</span> ong[<span class="s">2</span>] = { -<span class="s">1</span>, -<span class="s">1</span> };
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">on_term</span>(<span class="kw">int</span> s) {
+  (<span class="kw">void</span>)s;
+  <span class="kw">int</span> luu = errno;
+  dung = <span class="s">1</span>;
+  <span class="kw">if</span> (ong[<span class="s">1</span>] &gt;= <span class="s">0</span> &amp;&amp; <span class="f">write</span>(ong[<span class="s">1</span>], <span class="s">"x"</span>, <span class="s">1</span>) &lt; <span class="s">0</span>) { /* ống đầy: đã có byte chờ đọc */ }
+  errno = luu;
+}
+
+<span class="kw">static</span> <span class="kw">long</span> <span class="kw">long</span> <span class="f">ns</span>(<span class="kw">void</span>) {
+  <span class="kw">struct</span> timespec t;
+  <span class="f">clock_gettime</span>(CLOCK_MONOTONIC, &amp;t);
+  <span class="kw">return</span> t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">quay</span>(<span class="kw">long</span> <span class="kw">long</span> d) { <span class="kw">long</span> <span class="kw">long</span> e = <span class="f">ns</span>() + d; <span class="kw">while</span> (<span class="f">ns</span>() &lt; e) ; }
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">const</span> <span class="kw">char</span> *kieu = argc &gt; <span class="s">1</span> ? argv[<span class="s">1</span>] : <span class="s">"co"</span>;      /* co | ong | ppoll | sfd */
+  <span class="kw">int</span> vong = argc &gt; <span class="s">2</span> ? <span class="f">atoi</span>(argv[<span class="s">2</span>]) : <span class="s">100000</span>;
+  <span class="kw">long</span> noi_ns = argc &gt; <span class="s">3</span> ? <span class="f">atol</span>(argv[<span class="s">3</span>]) : <span class="s">0</span>;            /* ns chèn giữa kiểm cờ và đi ngủ */
+  <span class="kw">volatile</span> <span class="kw">int</span> *san = <span class="f">mmap</span>(<span class="kw">NULL</span>, <span class="s">4096</span>, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -<span class="s">1</span>, <span class="s">0</span>);
+  <span class="kw">pid_t</span> con = <span class="f">fork</span>();
+  <span class="kw">if</span> (con == <span class="s">0</span>) {
+    <span class="kw">int</span> ket_noi[<span class="s">2</span>];                                   /* đóng vai socket nghe: chẳng ai ghi */
+    <span class="kw">if</span> (<span class="f">pipe</span>(ket_noi)) <span class="f">_exit</span>(<span class="s">1</span>);
+    <span class="kw">struct</span> sigaction sa = { .sa_handler = on_term };
+    <span class="f">sigaction</span>(SIGTERM, &amp;sa, <span class="kw">NULL</span>);
+    sigset_t chan, cu;
+    <span class="f">sigemptyset</span>(&amp;chan);
+    <span class="f">sigaddset</span>(&amp;chan, SIGTERM);
+    <span class="kw">struct</span> pollfd p[<span class="s">2</span>] = { { ket_noi[<span class="s">0</span>], POLLIN, <span class="s">0</span> }, { -<span class="s">1</span>, POLLIN, <span class="s">0</span> } };
+    <span class="kw">if</span> (!<span class="f">strcmp</span>(kieu, <span class="s">"ong"</span>)) { <span class="kw">if</span> (<span class="f">pipe2</span>(ong, O_NONBLOCK | O_CLOEXEC)) <span class="f">_exit</span>(<span class="s">1</span>); p[<span class="s">1</span>].fd = ong[<span class="s">0</span>]; }
+    <span class="f">sigprocmask</span>(<span class="s">0</span>, <span class="kw">NULL</span>, &amp;cu);
+    <span class="kw">if</span> (!<span class="f">strcmp</span>(kieu, <span class="s">"ppoll"</span>)) <span class="f">sigprocmask</span>(SIG_BLOCK, &amp;chan, <span class="kw">NULL</span>);
+    <span class="kw">if</span> (!<span class="f">strcmp</span>(kieu, <span class="s">"sfd"</span>)) { <span class="f">sigprocmask</span>(SIG_BLOCK, &amp;chan, <span class="kw">NULL</span>); p[<span class="s">1</span>].fd = <span class="f">signalfd</span>(-<span class="s">1</span>, &amp;chan, SFD_NONBLOCK | SFD_CLOEXEC); }
+    <span class="kw">struct</span> timespec han = { <span class="s">0</span>, <span class="s">20000000</span> };            /* <span class="s">20</span> ms: chỉ để phát hiện ngủ quên */
+    <span class="kw">long</span> mat = <span class="s">0</span>;
+    <span class="kw">for</span> (<span class="kw">int</span> v = <span class="s">1</span>; v &lt;= vong; v++) {
+      dung = <span class="s">0</span>;
+      san[<span class="s">0</span>] = v;                                     /* báo cha: bắn được rồi */
+      <span class="kw">while</span> (!dung) {
+        <span class="kw">if</span> (noi_ns) <span class="f">quay</span>(noi_ns);
+        <span class="kw">int</span> n = !<span class="f">strcmp</span>(kieu, <span class="s">"ppoll"</span>) ? <span class="f">ppoll</span>(p, <span class="s">2</span>, &amp;han, &amp;cu) : <span class="f">poll</span>(p, <span class="s">2</span>, <span class="s">20</span>);
+        <span class="kw">if</span> (n == <span class="s">0</span>) mat++;                            /* cha bắn sau vài µs: ngủ đủ <span class="s">20</span> ms là ngủ quên */
+        <span class="kw">if</span> (n &gt; <span class="s">0</span> &amp;&amp; (p[<span class="s">1</span>].revents &amp; POLLIN)) {
+          <span class="kw">struct</span> signalfd_siginfo si;
+          <span class="kw">char</span> b[<span class="s">64</span>];
+          <span class="kw">if</span> (!<span class="f">strcmp</span>(kieu, <span class="s">"sfd"</span>)) { <span class="kw">if</span> (<span class="f">read</span>(p[<span class="s">1</span>].fd, &amp;si, <span class="kw">sizeof</span> si) == <span class="kw">sizeof</span> si) dung = <span class="s">1</span>; }
+          <span class="kw">else</span> <span class="kw">while</span> (<span class="f">read</span>(p[<span class="s">1</span>].fd, b, <span class="kw">sizeof</span> b) &gt; <span class="s">0</span>) ;
+        }
+      }
+      san[<span class="s">1</span>] = v;                                     /* báo cha: đã thấy tín hiệu */
+    }
+    <span class="f">printf</span>(<span class="s">"%-6s noi %5ld ns: %d vong, ngu quen %ld lan\n"</span>, kieu, noi_ns, vong, mat);
+    <span class="f">fflush</span>(stdout);
+    <span class="f">_exit</span>(<span class="s">0</span>);
+  }
+  <span class="kw">unsigned</span> r = <span class="s">12345</span>;
+  <span class="kw">for</span> (<span class="kw">int</span> v = <span class="s">1</span>; v &lt;= vong; v++) {
+    <span class="kw">while</span> (san[<span class="s">0</span>] != v) ;
+    <span class="f">quay</span>(<span class="f">rand_r</span>(&amp;r) % <span class="s">5000</span>);                          /* bắn vào lúc ngẫu nhiên, <span class="s">0..5</span> us */
+    <span class="f">kill</span>(con, SIGTERM);
+    <span class="kw">while</span> (san[<span class="s">1</span>] != v) ;
+  }
+  <span class="f">waitpid</span>(con, <span class="kw">NULL</span>, <span class="s">0</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">server.c · server dùng cờ, có nới khe</div>
+<pre>#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;netinet/in.h&gt;
+#<span class="kw">include</span> &lt;poll.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;sys/socket.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">volatile</span> sig_atomic_t dung;
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">on_term</span>(<span class="kw">int</span> s) { (<span class="kw">void</span>)s; dung = <span class="s">1</span>; }
+
+<span class="kw">static</span> <span class="kw">long</span> <span class="kw">long</span> <span class="f">ms</span>(<span class="kw">void</span>) {
+  <span class="kw">struct</span> timespec t;
+  <span class="f">clock_gettime</span>(CLOCK_MONOTONIC, &amp;t);
+  <span class="kw">return</span> t.tv_sec * 1000LL + t.tv_nsec / <span class="s">1000000</span>;
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">long</span> noi = argc &gt; <span class="s">1</span> ? <span class="f">atol</span>(argv[<span class="s">1</span>]) : <span class="s">0</span>;          /* ms: nới khe để tái hiện */
+  <span class="kw">struct</span> sigaction sa = { .sa_handler = on_term };
+  <span class="f">sigaction</span>(SIGTERM, &amp;sa, <span class="kw">NULL</span>);
+  <span class="kw">int</span> s = <span class="f">socket</span>(AF_INET, SOCK_STREAM, <span class="s">0</span>);
+  <span class="kw">struct</span> sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = <span class="f">htonl</span>(INADDR_LOOPBACK) };
+  <span class="kw">if</span> (<span class="f">bind</span>(s, (<span class="kw">struct</span> sockaddr *)&amp;a, <span class="kw">sizeof</span> a) || <span class="f">listen</span>(s, <span class="s">8</span>)) { <span class="f">perror</span>(<span class="s">"listen"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="kw">struct</span> pollfd p = { s, POLLIN, <span class="s">0</span> };
+
+  <span class="kw">while</span> (!dung) {
+    <span class="kw">for</span> (<span class="kw">long</span> <span class="kw">long</span> e = <span class="f">ms</span>() + noi; <span class="f">ms</span>() &lt; e; ) ;    /* <span class="s">"việc khác"</span> nằm giữa kiểm cờ và ngủ */
+    <span class="kw">int</span> n = <span class="f">poll</span>(&amp;p, <span class="s">1</span>, -<span class="s">1</span>);
+    <span class="kw">if</span> (n &lt; <span class="s">0</span> &amp;&amp; errno != EINTR) { <span class="f">perror</span>(<span class="s">"poll"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+    <span class="kw">if</span> (n &gt; <span class="s">0</span>) <span class="f">close</span>(<span class="f">accept</span>(s, <span class="kw">NULL</span>, <span class="kw">NULL</span>));
+  }
+  <span class="f">puts</span>(<span class="s">"tat gon gang"</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">eintr.c · lời gọi nào chạy lại, lời gọi nào trả EINTR</div>
+<pre>#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;poll.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/epoll.h&gt;
+#<span class="kw">include</span> &lt;sys/socket.h&gt;
+#<span class="kw">include</span> &lt;sys/time.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">on_usr1</span>(<span class="kw">int</span> s) { (<span class="kw">void</span>)s; }
+
+/* eintr &lt;read|recvto|poll|ppoll|epoll|nanosleep&gt; &lt;<span class="s">0</span>|<span class="s">1</span>: SA_RESTART&gt; */
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">if</span> (argc &lt; <span class="s">3</span>) <span class="kw">return</span> <span class="s">2</span>;
+  <span class="kw">struct</span> sigaction sa = { .sa_handler = on_usr1, .sa_flags = <span class="f">atoi</span>(argv[<span class="s">2</span>]) ? SA_RESTART : <span class="s">0</span> };
+  <span class="f">sigaction</span>(SIGUSR1, &amp;sa, <span class="kw">NULL</span>);
+  <span class="kw">int</span> fd[<span class="s">2</span>];
+  <span class="kw">if</span> (<span class="f">socketpair</span>(AF_UNIX, SOCK_STREAM, <span class="s">0</span>, fd)) <span class="kw">return</span> <span class="s">1</span>;
+
+  <span class="kw">if</span> (<span class="f">fork</span>() == <span class="s">0</span>) {                       /* con: bắn tín hiệu lúc <span class="s">0</span>,<span class="s">2</span> s, gửi dữ liệu lúc <span class="s">0</span>,<span class="s">4</span> s */
+    <span class="f">usleep</span>(<span class="s">200000</span>);
+    <span class="f">kill</span>(<span class="f">getppid</span>(), SIGUSR1);
+    <span class="f">usleep</span>(<span class="s">200000</span>);
+    <span class="kw">if</span> (<span class="f">write</span>(fd[<span class="s">1</span>], <span class="s">"x"</span>, <span class="s">1</span>) != <span class="s">1</span>) <span class="f">_exit</span>(<span class="s">1</span>);
+    <span class="f">_exit</span>(<span class="s">0</span>);
+  }
+  <span class="kw">char</span> c;
+  <span class="kw">long</span> r = <span class="s">0</span>;
+  <span class="kw">struct</span> pollfd p = { fd[<span class="s">0</span>], POLLIN, <span class="s">0</span> };
+  <span class="kw">struct</span> timespec t = { <span class="s">0</span>, <span class="s">600000000</span> }, con = { <span class="s">0</span>, <span class="s">0</span> };
+  <span class="kw">if</span> (!<span class="f">strcmp</span>(argv[<span class="s">1</span>], <span class="s">"recvto"</span>)) {
+    <span class="kw">struct</span> timeval tv = { <span class="s">2</span>, <span class="s">0</span> };
+    <span class="f">setsockopt</span>(fd[<span class="s">0</span>], SOL_SOCKET, SO_RCVTIMEO, &amp;tv, <span class="kw">sizeof</span> tv);
+  }
+  <span class="kw">if</span> (!<span class="f">strcmp</span>(argv[<span class="s">1</span>], <span class="s">"read"</span>) || !<span class="f">strcmp</span>(argv[<span class="s">1</span>], <span class="s">"recvto"</span>)) r = <span class="f">read</span>(fd[<span class="s">0</span>], &amp;c, <span class="s">1</span>);
+  <span class="kw">else</span> <span class="kw">if</span> (!<span class="f">strcmp</span>(argv[<span class="s">1</span>], <span class="s">"poll"</span>)) r = <span class="f">poll</span>(&amp;p, <span class="s">1</span>, -<span class="s">1</span>);
+  <span class="kw">else</span> <span class="kw">if</span> (!<span class="f">strcmp</span>(argv[<span class="s">1</span>], <span class="s">"ppoll"</span>)) r = <span class="f">ppoll</span>(&amp;p, <span class="s">1</span>, <span class="kw">NULL</span>, <span class="kw">NULL</span>);
+  <span class="kw">else</span> <span class="kw">if</span> (!<span class="f">strcmp</span>(argv[<span class="s">1</span>], <span class="s">"nanosleep"</span>)) r = <span class="f">nanosleep</span>(&amp;t, &amp;con);
+  <span class="kw">else</span> {
+    <span class="kw">int</span> ep = <span class="f">epoll_create1</span>(<span class="s">0</span>);
+    <span class="kw">struct</span> epoll_event e = { .events = EPOLLIN };
+    <span class="f">epoll_ctl</span>(ep, EPOLL_CTL_ADD, fd[<span class="s">0</span>], &amp;e);
+    r = <span class="f">epoll_wait</span>(ep, &amp;e, <span class="s">1</span>, -<span class="s">1</span>);
+  }
+  <span class="kw">if</span> (r &lt; <span class="s">0</span>) <span class="f">printf</span>(<span class="s">"%-9s SA_RESTART=%s -&gt; -1 %s\n"</span>, argv[<span class="s">1</span>], argv[<span class="s">2</span>], <span class="f">strerror</span>(errno));
+  <span class="kw">else</span> <span class="f">printf</span>(<span class="s">"%-9s SA_RESTART=%s -&gt; %ld (chay tiep)\n"</span>, argv[<span class="s">1</span>], argv[<span class="s">2</span>], r);
+  <span class="f">wait</span>(<span class="kw">NULL</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">sfd.c · gộp tín hiệu và mask qua exec</div>
+<pre>#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/signalfd.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+/* con chạy /bin/sleep rồi bị gửi SIGTERM: có chết không? */
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">thu_con</span>(<span class="kw">const</span> <span class="kw">char</span> *ten, <span class="kw">const</span> sigset_t *mask_cho_con) {
+  <span class="kw">int</span> san[<span class="s">2</span>];
+  <span class="kw">if</span> (<span class="f">pipe2</span>(san, <span class="s">02000000</span> /* O_CLOEXEC */)) <span class="kw">return</span>;
+  <span class="kw">pid_t</span> p = <span class="f">fork</span>();
+  <span class="kw">if</span> (p == <span class="s">0</span>) {
+    <span class="kw">if</span> (mask_cho_con) <span class="f">sigprocmask</span>(SIG_SETMASK, mask_cho_con, <span class="kw">NULL</span>);
+    <span class="f">execl</span>(<span class="s">"/bin/sleep"</span>, <span class="s">"sleep"</span>, <span class="s">"0.5"</span>, (<span class="kw">char</span> *)<span class="kw">NULL</span>);
+    <span class="f">_exit</span>(<span class="s">127</span>);
+  }
+  <span class="f">close</span>(san[<span class="s">1</span>]);
+  <span class="kw">char</span> c;
+  <span class="kw">if</span> (<span class="f">read</span>(san[<span class="s">0</span>], &amp;c, <span class="s">1</span>) != <span class="s">0</span>) <span class="kw">return</span>;          /* EOF: con đã exec xong */
+  <span class="f">close</span>(san[<span class="s">0</span>]);
+  <span class="f">kill</span>(p, SIGTERM);
+  <span class="kw">int</span> st;
+  <span class="f">waitpid</span>(p, &amp;st, <span class="s">0</span>);
+  <span class="kw">if</span> (<span class="f">WIFSIGNALED</span>(st)) <span class="f">printf</span>(<span class="s">"%s: con chet vi tin hieu %d\n"</span>, ten, <span class="f">WTERMSIG</span>(st));
+  <span class="kw">else</span> <span class="f">printf</span>(<span class="s">"%s: con lo SIGTERM, tu thoat sau 0,5 s\n"</span>, ten);
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  sigset_t chan, cu;
+  <span class="f">sigemptyset</span>(&amp;chan);
+  <span class="f">sigaddset</span>(&amp;chan, SIGTERM);
+  <span class="f">sigprocmask</span>(SIG_BLOCK, &amp;chan, &amp;cu);            /* chặn TRƯỚC */
+  <span class="kw">int</span> sfd = <span class="f">signalfd</span>(-<span class="s">1</span>, &amp;chan, SFD_NONBLOCK | SFD_CLOEXEC);
+  <span class="kw">if</span> (sfd &lt; <span class="s">0</span>) { <span class="f">perror</span>(<span class="s">"signalfd"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">5</span>; i++) <span class="f">kill</span>(<span class="f">getpid</span>(), SIGTERM);
+  <span class="kw">struct</span> signalfd_siginfo si;
+  <span class="kw">int</span> lan = <span class="s">0</span>;
+  <span class="kw">while</span> (<span class="f">read</span>(sfd, &amp;si, <span class="kw">sizeof</span> si) == <span class="kw">sizeof</span> si)
+    <span class="f">printf</span>(<span class="s">"doc %d: signo %u, pid gui %u, %zu byte\n"</span>, ++lan, si.ssi_signo, si.ssi_pid, <span class="kw">sizeof</span> si);
+  <span class="f">printf</span>(<span class="s">"gui 5 SIGTERM, doc duoc %d (roi %s)\n"</span>, lan, <span class="f">strerror</span>(errno));
+
+  <span class="f">fflush</span>(stdout);
+  <span class="f">thu_con</span>(<span class="s">"khong bo chan"</span>, <span class="kw">NULL</span>);
+  <span class="f">thu_con</span>(<span class="s">"bo chan truoc exec"</span>, &amp;cu);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">errno.c · ống đầy và errno</div>
+<pre>#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">int</span> ong[<span class="s">2</span>];
+<span class="kw">static</span> <span class="kw">int</span> luu_errno;
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">h</span>(<span class="kw">int</span> s) {
+  (<span class="kw">void</span>)s;
+  <span class="kw">int</span> cu = errno;
+  <span class="kw">if</span> (<span class="f">write</span>(ong[<span class="s">1</span>], <span class="s">"x"</span>, <span class="s">1</span>) &lt; <span class="s">0</span>) { /* EAGAIN: ống đầy */ }
+  <span class="kw">if</span> (luu_errno) errno = cu;
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">if</span> (<span class="f">pipe2</span>(ong, O_NONBLOCK)) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="kw">long</span> n = <span class="s">0</span>;
+  <span class="kw">while</span> (<span class="f">write</span>(ong[<span class="s">1</span>], <span class="s">"x"</span>, <span class="s">1</span>) == <span class="s">1</span>) n++;
+  <span class="f">printf</span>(<span class="s">"ong chua duoc %ld byte, byte tiep theo: %s\n"</span>, n, <span class="f">strerror</span>(errno));
+  <span class="f">signal</span>(SIGUSR1, h);
+  <span class="kw">for</span> (luu_errno = <span class="s">0</span>; luu_errno &lt;= <span class="s">1</span>; luu_errno++) {
+    <span class="kw">if</span> (<span class="f">open</span>(<span class="s">"/khong/co"</span>, O_RDONLY) &lt; <span class="s">0</span>) {
+      <span class="f">raise</span>(SIGUSR1);                                  /* tín hiệu chen giữa lời gọi lỗi và perror */
+      <span class="f">printf</span>(<span class="s">"handler %s errno: open bao \"%s\"\n"</span>, luu_errno ? <span class="s">"giu"</span> : <span class="s">"khong giu"</span>, <span class="f">strerror</span>(errno));
+    }
+  }
+  <span class="kw">if</span> (argc &gt; <span class="s">1</span>) {                                      /* đầu ghi để CHẶN */
+    <span class="f">fcntl</span>(ong[<span class="s">1</span>], F_SETFL, <span class="s">0</span>);
+    <span class="f">puts</span>(<span class="s">"dau ghi chan, ong day, goi handler..."</span>);
+    <span class="f">fflush</span>(stdout);
+    <span class="f">raise</span>(SIGUSR1);
+    <span class="f">puts</span>(<span class="s">"khong bao gio in dong nay"</span>);
+  }
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">doi.c · ppoll, epoll_pwait bỏ đói tín hiệu</div>
+<pre>#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;poll.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;sys/epoll.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">volatile</span> sig_atomic_t dung;
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">h</span>(<span class="kw">int</span> s) { (<span class="kw">void</span>)s; dung = <span class="s">1</span>; }
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="kw">struct</span> sigaction sa = { .sa_handler = h };
+  <span class="f">sigaction</span>(SIGTERM, &amp;sa, <span class="kw">NULL</span>);
+  sigset_t chan, cu;
+  <span class="f">sigemptyset</span>(&amp;chan);
+  <span class="f">sigaddset</span>(&amp;chan, SIGTERM);
+  <span class="f">sigprocmask</span>(SIG_BLOCK, &amp;chan, &amp;cu);
+  <span class="kw">int</span> fd[<span class="s">2</span>];
+  <span class="kw">if</span> (<span class="f">pipe</span>(fd) || <span class="f">write</span>(fd[<span class="s">1</span>], <span class="s">"x"</span>, <span class="s">1</span>) != <span class="s">1</span>) <span class="kw">return</span> <span class="s">1</span>;   /* không ai đọc: luôn sẵn sàng */
+  <span class="kw">struct</span> pollfd p = { fd[<span class="s">0</span>], POLLIN, <span class="s">0</span> };
+  <span class="kw">int</span> ep = <span class="f">epoll_create1</span>(<span class="s">0</span>);
+  <span class="kw">struct</span> epoll_event e = { .events = EPOLLIN };
+  <span class="f">epoll_ctl</span>(ep, EPOLL_CTL_ADD, fd[<span class="s">0</span>], &amp;e);
+
+  <span class="f">kill</span>(<span class="f">getpid</span>(), SIGTERM);
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">100000</span>; i++) <span class="f">ppoll</span>(&amp;p, <span class="s">1</span>, <span class="kw">NULL</span>, &amp;cu);
+  <span class="f">printf</span>(<span class="s">"ppoll       100000 lan, fd luon san sang: dung = %d\n"</span>, (<span class="kw">int</span>)dung);
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">100000</span>; i++) <span class="f">epoll_pwait</span>(ep, &amp;e, <span class="s">1</span>, -<span class="s">1</span>, &amp;cu);
+  <span class="f">printf</span>(<span class="s">"epoll_pwait 100000 lan, fd luon san sang: dung = %d\n"</span>, (<span class="kw">int</span>)dung);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="callout">Trên production: tắt server bằng một trong ba cách ở mục ③, đừng dựa vào cờ trần hay timeout. Khi một tiến trình không chịu dừng, <code>grep -E 'Sig(Blk|Ign|Cgt)|ShdPnd' /proc/PID/status</code> cho biết nó đang chặn, lờ hay còn để tín hiệu chờ.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="486" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · Interruption and Restarting of System Calls</a><span class="why">EINTR, SA_RESTART và danh sách lời gọi được chạy lại.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="1414" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · The Self-Pipe Trick</a><span class="why">Đúng khe đua của bài này, giải bằng ống không chặn.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="515" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · Fetching Signals via a File Descriptor</a><span class="why">signalfd và vì sao phải chặn tín hiệu trước.</span></li>
+<li><a class="book" data-file="CSAPP_2016.pdf" data-page="801" data-vi="CSAPP_2016.vi.mono.pdf">CSAPP · Portable Signal Handling</a><span class="why">Một lớp bọc sigaction bật SA_RESTART, và vì sao cần đặt cờ rõ ràng.</span></li>
+<li><a class="book" data-file="Linux Kernel Development 3rd Ed (Robert Love).pdf" data-page="87" data-vi="Linux Kernel Development 3rd Ed (Robert Love).vi.mono.pdf">Linux Kernel Development · Wait queues</a><span class="why">Vòng chờ trong kernel kiểm signal_pending. Sách viết cho 2.6.34.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../../thuc-chien/assets/tc-core.js"></script>
+<script src="../assets/ht-3d.js"></script>
+<script src="../../thuc-chien/assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* một hàng ô: arr = [[chữ, trạng thái, số ô gộp]]; ô thứ i nằm ở cột i */
+const BX = i => 24 + i * 85.4, BW = 80;
+function cells(g, y, title, arr, key) {
+  if (title) g.text(24, y - 12, title, { size: 14, weight: 700 });
+  (arr || []).forEach((c, i) => c && g.box(BX(i), y, BW * (c[2] || 1) + 5.4 * ((c[2] || 1) - 1), 46, { title: c[0], state: c[1], mono: true, center: true, ts: 14, key: key + i + c[0] }));
+}
+/* mode 1, 3: đường ray của vòng lặp; mode 2: ba lệnh máy quanh syscall; mode 4: mặt nạ chặn và signalfd */
+const P = { K: [170, 300], G: [480, 200], Z: [790, 300], W: [480, 450] };
+const ray = (at, flag, k) => ({ kieu: 1, at, flag, ...k });
+const lenh = (rip, rax, k) => ({ kieu: 2, rip, rax, ...k });
+const sfd = (pd, k) => ({ kieu: 4, pd, ...k });
+const O = n => Array.from({ length: 8 }, (_, i) => (i < n ? "bo" : "mo"));
+HT.scene({
+  el: "#demo", vb: [960, 600], aria: "Tín hiệu rơi vào khe giữa kiểm cờ và đi ngủ, syscall được chạy lại, self-pipe và signalfd",
+  legend: [["kem", "luồng chính"], ["coban", "đang ngủ"], ["bo", "tín hiệu, cờ, byte"], ["loi", "lỗi"], ["ok", "đúng"]],
+  term: true, chong: [["r", "p"], ["ch", "p"]],
+  modes: [
+    { name: "Khe đua", sub: "kiểm cờ rồi mới ngủ", steps: [
+      ray("K", 0, { n: "Vòng lặp đi một vòng: kiểm cờ, ngủ trong poll, xử lý, rồi lại kiểm. Lúc này cờ bằng 0 nên nó quyết định đi ngủ.",
+        v: "while (!dung): cờ = 0, đi tiếp", term: [T("while (!dung) poll(...)", "p")] }),
+      ray("G", 0, { n: "Quyết định ngủ đã xong nhưng lệnh syscall chưa chạy. Khoảng này chỉ vài lệnh máy, và trong đó chương trình vẫn đang ở user space.",
+        v: "Khe: đã kiểm cờ, chưa ngủ", term: [T("chưa vào poll", "p")] }),
+      ray("G", 1, { sig: 1, orb: 1, d: 3.4, v: "SIGTERM rơi đúng khe: handler đặt cờ = 1",
+        n: "Kernel giao tín hiệu ngay. Handler chạy, đặt dung = 1, rồi trả về đúng chỗ cũ: sau phép kiểm cờ. Phép kiểm đó sẽ không chạy lại trước khi ngủ.",
+        term: [T("--- SIGTERM --- rt_sigreturn()", "warn")] }),
+      ray("Z", 1, { bad: 1, ngu: 1, v: "poll không biết gì về cờ: vẫn ngủ",
+        n: "Luồng chính làm đúng việc đã quyết: gọi poll. Kernel không còn tín hiệu nào chờ, chỉ còn một fd không có dữ liệu, nên cho nó ngủ.",
+        term: [T("poll([{fd=3}], 1, -1", "err")] }),
+      ray("Z", 1, { bad: 1, ngu: 1, lap: 1, v: "Cờ = 1, SigPnd = 0, tiến trình ở trạng thái S",
+        n: "Server đã nhận lệnh tắt nhưng nằm yên. Gửi thêm SIGTERM thì poll trả EINTR và nó thoát, còn hệ thống triển khai thường chỉ chờ rồi SIGKILL.",
+        term: [T("wchan: do_sys_poll", "err")] }),
+      ray("W", 1, { conn: 1, v: "Kết nối tới: poll trả về, lúc này mới kiểm cờ",
+        n: "Có kết nối, poll trả về, server nhận nó rồi quay lại kiểm cờ và lúc này mới thoát. Server càng rảnh thì lỗi càng lộ.",
+        term: [T("accept() rồi mới: tat gon gang", "warn")] }),
+    ] },
+    { name: "EINTR và SA_RESTART", sub: "kernel sửa thanh ghi", steps: [
+      lenh(1, ["rax = 0", "số hiệu read", "kem"], { orb: 1, goi: 1, v: "Lệnh syscall: vào kernel, ống rỗng, ngủ",
+        n: "rax chứa số hiệu lời gọi. CPU chạy lệnh syscall, kernel thấy không có dữ liệu nên cho luồng ngủ ở TASK_INTERRUPTIBLE.",
+        term: [T("read(3, ...", "p")] }),
+      lenh(2, ["rax = -512", "ERESTARTSYS", "cam"], { sig: 1, orb: 1, v: "Tín hiệu đánh thức: kernel trả mã nội bộ",
+        n: "Tín hiệu bật cờ TIF_SIGPENDING và đánh thức luồng. read bỏ cuộc với mã -ERESTARTSYS, chưa về user space: địa chỉ quay về đã lưu là lệnh sau syscall.",
+        term: [T("= ? ERESTARTSYS (To be restarted if SA_RESTART is set)", "warn")] }),
+      lenh(1, ["rax = 0", "trả lại orig_ax", "ok"], { sa: 1, lui: 1, orb: 1, v: "SA_RESTART: RIP lùi 2 byte, rax như cũ",
+        n: "Trước khi dựng khung handler, kernel sửa thanh ghi đã lưu: nạp lại số hiệu vào rax và trừ RIP đi 2, đúng độ dài lệnh syscall.",
+        term: [T("regs->ax = orig_ax; regs->ip -= 2;", "p")] }),
+      lenh(1, ["rax = 0", "đang cất chờ", "kem"], { sa: 1, h: 1, v: "Bây giờ handler mới chạy",
+        n: "Handler chạy trên khung riêng ở stack user. Thanh ghi đã sửa nằm chờ trong khung đó, và rt_sigreturn sẽ trả chúng lại cho CPU.",
+        term: [T("--- SIGUSR1 --- rồi rt_sigreturn()", "p")] }),
+      lenh(2, ["rax = 1", "đọc được 1 byte", "ok"], { sa: 1, orb: 1, goi: 1, good: 1, v: "syscall chạy lần nữa, chương trình không hay biết",
+        n: "CPU quay về đúng lệnh syscall và chạy lại nó. Lần này dữ liệu tới, read trả 1. Trong mã nguồn chỉ có một lần gọi read.",
+        term: [T("read(3, \"x\", 1) = 1", "ok")] }),
+      lenh(2, ["rax = -4", "-EINTR", "loi"], { sa: 0, bad: 1, orb: 1, v: "Không SA_RESTART: RIP giữ nguyên, nhận EINTR",
+        n: "Kernel chỉ đổi rax thành -EINTR. Handler chạy xong, chương trình tiếp tục ở lệnh sau syscall và thấy lỗi. Muốn đọc tiếp thì tự gọi lại.",
+        term: [T("rt_sigreturn() = -1 EINTR", "err")] }),
+      lenh(2, ["rax = -4", "-EINTR", "loi"], { sa: 1, poll: 1, bad: 1, orb: 1, v: "poll: có SA_RESTART vẫn EINTR",
+        n: "poll trả mã khác, ERESTART_RESTARTBLOCK, và khi có handler thì mã đó luôn thành EINTR. Vòng lặp sự kiện vì thế phải tự xử lý EINTR.",
+        term: [T("poll(...) = ? ERESTART_RESTARTBLOCK", "warn"), T("rt_sigreturn() = -1 EINTR", "err")] }),
+    ] },
+    { name: "Self-pipe", sub: "tín hiệu thành byte", steps: [
+      ray("K", 0, { q: 0, n: "Thêm một ống không chặn. poll theo dõi cả socket lẫn đầu đọc của ống. Handler được cài sau khi ống đã tồn tại.",
+        v: "poll theo dõi socket và đầu đọc của ống", term: [T("pipe2(ong, O_NONBLOCK | O_CLOEXEC)", "p")] }),
+      ray("G", 1, { q: 1, sig: 3, d: 3.4, v: "Vẫn rơi vào khe, nhưng để lại một byte",
+        n: "Handler đặt cờ rồi ghi một byte. Khác với biến cờ, byte này nằm trong kernel, ở nơi mà poll nhìn thấy.",
+        term: [T("write(ong[1], \"\", 1) = 1", "warn")] }),
+      ray("Z", 1, { q: 1, wake: 1, good: 1, v: "poll thấy ống đọc được: trả về ngay",
+        n: "Luồng chính vẫn gọi poll như đã quyết. Ống có sẵn một byte nên poll không ngủ. Tín hiệu tới trước hay trong lúc ngủ đều cho cùng kết quả.",
+        term: [T("poll(...) = 1  (ống)", "ok")] }),
+      ray("W", 0, { q: 0, doc: 1, good: 1, v: "Rút cạn ống, xóa cờ, rồi mới làm việc",
+        n: "Đọc tới EAGAIN để byte cũ không đánh thức lần sau. Sau đó xóa cờ rồi mới làm, để tín hiệu tới giữa chừng vẫn còn cờ và còn byte.",
+        term: [T("read = -1 EAGAIN; dung = 1 → tắt", "ok")] }),
+      ray("G", 1, { q: 8, sig: 3, full: 1, good: 1, v: "Ống đầy: EAGAIN, bỏ qua là đúng",
+        n: "Một loạt tín hiệu làm đầy ống. Byte mới không vào được, nhưng ống đã có byte để đánh thức và thông tin đã nằm ở cờ, nên không mất gì.",
+        term: [T("write = -1 EAGAIN (giữ lại errno)", "warn")] }),
+      ray("G", 1, { q: 8, sig: 3, full: 1, block: 1, bad: 1, v: "Đầu ghi chặn: handler đứng mãi",
+        n: "Nếu quên O_NONBLOCK, write chờ ống có chỗ. Người rút ống là luồng chính, mà luồng chính đang bị handler này chen ngang.",
+        term: [T("timeout 2 ./errno chan → mã thoát 124", "err")] }),
+    ] },
+    { name: "signalfd", sub: "không cần handler", steps: [
+      sfd("đang chờ: —", { n: "Chặn SIGTERM trước, rồi tạo signalfd. Tín hiệu bị chặn không chạy handler và không giết tiến trình, nó nằm chờ trong kernel.",
+        v: "Chặn trước, rồi mới tạo signalfd", term: [T("sigprocmask(SIG_BLOCK); signalfd()", "p")] }),
+      sfd("đang chờ: TERM", { gui: 1, ngu: 1, v: "Tín hiệu bị chặn: chỉ bật một bit chờ",
+        n: "Kill đánh dấu SIGTERM là đang chờ. Luồng đang ngủ trong poll có theo dõi signalfd, nên fd này thành đọc được.",
+        term: [T("kill(pid, SIGTERM)", "warn")] }),
+      sfd("đang chờ: TERM", { gui: 4, v: "Gửi thêm 4 lần: vẫn một bit",
+        n: "Tín hiệu chuẩn không xếp hàng. Năm lần gửi khi chưa ai đọc chỉ còn một. Với SIGCHLD, một lần đọc phải kèm vòng waitpid để gom hết con đã chết.",
+        term: [T("gửi 5 lần", "warn")] }),
+      sfd("đang chờ: —", { doc: 1, good: 1, v: "read trả 128 byte: số hiệu và pid người gửi",
+        n: "Đọc là lấy tín hiệu ra khỏi hàng chờ. Vòng lặp xử lý nó như mọi sự kiện khác, không có handler và không có khe.",
+        term: [T("doc 1: signo 15, 128 byte", "ok")] }),
+      sfd("đang chờ: —", { con: "chan", bad: 1, v: "exec giữ mặt nạ: con lờ SIGTERM",
+        n: "fork chép mặt nạ chặn và execve giữ nguyên. Chương trình con không biết gì về signalfd, chỉ thấy SIGTERM của mình nằm chờ mãi.",
+        term: [T("khong bo chan: con lo SIGTERM", "err")] }),
+      sfd("đang chờ: —", { con: "mo", good: 1, d: 3.4, v: "Trả mặt nạ cũ trước exec: con chết đúng cách",
+        n: "Giữa fork và execve, gọi sigprocmask trả lại mặt nạ ban đầu. SIGTERM gửi tới con lại có tác dụng mặc định.",
+        term: [T("bo chan truoc exec: con chet vi tin hieu 15", "ok")] }),
+    ] },
+  ],
+  draw(g, S, M, i) {
+    if (S.kieu === 1) {
+      const ten = { K: "KIỂM CỜ", G: "KHE", Z: "NGỦ · poll", W: "XỬ LÝ" };
+      for (const k in P) g.plate("p" + k, P[k][0], P[k][1], 78, { label: ten[k], mau: (k === "G" && S.at === "G") ? (S.bad ? "loi" : "bo") : undefined });
+      [["a", [228, 270], [412, 222]], ["b", [548, 222], [732, 270]], ["c", [736, 322], [550, 438]], ["d", [410, 438], [224, 322]]]
+        .forEach(([k, a, b]) => g.wire("ray" + k, a, b, { tone: "mo", thang: 1, muiten: 1, flow: 0 }));
+      g.block("r", P[S.at][0], P[S.at][1] - 12, { r: 38, h: 22, text: "main", ts: 15, tone: S.block ? "loi" : S.ngu ? "coban" : "kem", lift: 54 });
+      g.slab("co", 40, 66, 200, 54, { text: "dung = " + S.flag, mono: 1, tone: S.flag ? "bo" : "kem" });
+      g.text("ct", 140, 40, "biến cờ", { size: 17 });
+      g.orb("ker", 850, 100, { label: "KERNEL", on: S.orb || S.wake, r: 26 });
+      if (S.q !== undefined) {
+        g.cells("tr", 612, 440, 8, 1, { size: 34, tones: S.block ? O(8).map(() => "loi") : O(S.q) });
+        g.text("trt", 748, 502, S.q === 8 ? "ống: đầy" : "ống: " + S.q + " byte", { size: 17 });
+        g.wire("wk", [760, 434], [790, 350], { tone: S.q ? "bo" : "mo", thang: 1, muiten: 1, flow: S.q ? 1 : 0 });
+      }
+      if (S.sig) {
+        const x = S.sig === 3 ? 500 : 480;
+        g.pill("sig", x, 54, "SIGTERM", { tone: "bo" });
+        g.wire("ws", "sig:l", "co:r", { tone: "bo" });
+        g.bolt("sig", "r", { at: [.05, .4] });
+        g.pulse("ws", { text: "15", at: [.35, .65] });
+        g.shock("co", { tone: "bo", at: [.62, .9] });
+        if (S.sig === 3) {
+          g.wire("wb", [660, 66], [676, 436], { tone: S.block ? "loi" : "bo", thang: 1, flow: 0, dash: 1 });
+          g.wire("wsb", "sig:r", [660, 66], { tone: S.block ? "loi" : "bo", thang: 1, flow: 0, dash: 1 });
+          g.pulse("wb", { text: "1", tone: S.block ? "loi" : "bo", at: [.45, .9], stop: S.full ? .82 : 0 });
+          if (S.block) g.shock("r", { at: [.55, .95] });
+        }
+      }
+      if (S.ngu && S.q === undefined) g.clock("dh", 876, 440, 34, S.lap ? .92 : .2, { name: "chờ mãi" });
+      if (i === 0) { g.wire("wk0", [62, 126], [98, 284], { tone: "mo", flow: 0, thang: 1 }); g.pulse("wk0", { text: "0", tone: "kem", at: [.2, .7] }); }
+      if (S.ngu) g.shock("pZ", { tone: S.bad ? "loi" : "coban", at: [.55, .95] });
+      if (S.lap) g.text("zz", 790, 376, "ngủ, dù dung = 1", { size: 18, tone: "loi" });
+      if (S.wake) g.pulse("wk", { text: "1", tone: "ok", at: [.45, .85] });
+      if (S.doc) { g.wire("wd", [606, 458], [552, 456], { tone: "ok", thang: 1 }); g.pulse("wd", { text: "1", tone: "ok", at: [.3, .75] }); }
+      if (S.conn) { g.pill("cn", 850, 420, "kết nối mới", { tone: "coban" }); g.wire("wc", "cn:t", [810, 350], { tone: "coban" }); g.pulse("wc", { tone: "coban", at: [.05, .4] }); }
+    } else if (S.kieu === 2) {
+      const X = [60, 365, 670];
+      [["mov eax, …", "nạp số hiệu"], ["syscall", "0f 05 · 2 byte"], ["cmp rax, …", "xem kết quả"]]
+        .forEach(([a, b], k) => g.slab("i" + k, X[k], 420, 230, 62, { text: a, sub: b, mono: 1, tone: S.rip === k ? "bo" : "kem" }));
+      g.text("day", 480, 522, "code của " + (S.poll ? "poll" : "read") + " trong user space", { size: 17 });
+      g.pill("rip", X[S.rip] + 115, 374, S.lui ? "RIP −2 byte" : "RIP", { tone: S.lui ? "ok" : "bo" });
+      g.wire("wr", "rip:b", "i" + S.rip + ":t", { tone: "bo", flow: 0 });
+      g.slab("rax", 60, 80, 260, 66, { text: S.rax[0], sub: S.rax[1], tone: S.rax[2], mono: 1 });
+      g.pill("sa", 190, 212, S.sa === 0 ? "SA_RESTART: tắt" : S.sa ? "SA_RESTART: bật" : "SA_RESTART: ?", { tone: S.sa ? "ok" : S.sa === 0 ? "loi" : "mo" });
+      g.orb("ker", 490, 160, { label: "KERNEL", on: S.orb, r: 34 });
+      g.plate("ph", 810, 230, 80);
+      g.text("hn", 810, 306, "HANDLER", { size: 18, weight: 800 });
+      g.block("hd", 810, 218, { r: 38, h: S.h ? 42 : 14, text: "h()", ts: 18, tone: S.h ? "bo" : "socola" });
+      if (S.goi) { g.wire("wg", "i1:t", "ker:b", { tone: "coban" }); g.pulse("wg", { tone: "coban", text: S.good ? "1" : "", rev: S.good, at: [.15, .7] }); }
+      if (S.sig) { g.pill("sg", 650, 80, "SIGUSR1", { tone: "bo" }); g.bolt("sg", "ker", { at: [.15, .5] }); g.shock("ker", { tone: "bo", at: [.45, .8] }); }
+      if (S.lui) { g.shock("rip", { tone: "ok", at: [.35, .75] }); g.shock("rax", { tone: "ok", at: [.5, .9] }); }
+      if (S.h) g.shock("hd", { tone: "bo", at: [.2, .65] });
+      if (S.bad) g.shock("rax", { at: [.35, .8] });
+    } else {
+      g.slab("mk", 340, 70, 270, 56, { text: "chặn: SIGTERM", tone: "bo", icon: "khoa" });
+      g.text("mkt", 475, 40, "mặt nạ của server", { size: 17 });
+      g.slab("pd", 340, 166, 270, 56, { text: S.pd, tone: S.pd.endsWith("TERM") ? "bo" : "kem", mono: 1 });
+      g.plate("pa", 180, 370, 90, { label: "SERVER" });
+      g.block("r", 180, 358, { r: 40, h: 28, text: "main", ts: 15, tone: S.ngu ? "coban" : "kem" });
+      g.slab("fd", 370, 330, 210, 54, { text: "fd: signalfd", tone: "kem", mono: 1 });
+      const co = S.pd.endsWith("TERM");
+      g.wire("wf", "pd:b", "fd:t", { tone: co || S.doc ? "bo" : "mo", thang: 1, flow: co ? 1 : 0 });
+      g.wire("wm", [366, 357], [232, 348], { tone: co || S.doc ? "bo" : "mo", thang: 1, flow: 0 });
+      g.orb("ker", 850, 100, { label: "KERNEL", on: S.gui || S.doc, r: 26 });
+      for (let k = 0; k < (S.gui || 0); k++) {
+        g.pill("s" + k, 720, S.gui > 1 ? 112 + k * 44 : 180, "TERM", { tone: "bo" });
+        g.wire("ws" + k, "s" + k + ":l", "pd:r", { tone: "bo", flow: 0 });
+        g.pulse("ws" + k, { text: "15", at: [.05 + k * .12, .5 + k * .12] });
+      }
+      if (S.gui) g.shock("pd", { tone: "bo", at: [.55, .95] });
+      if (S.doc) { g.pulse("wf", { text: "15", tone: "ok", at: [.05, .4] }); g.pulse("wm", { text: "15", tone: "ok", at: [.4, .75] }); g.shock("r", { tone: "ok", at: [.7, .97] }); }
+      if (S.con) {
+        const chan = S.con === "chan";
+        g.plate("pc", 770, 390, 90, { label: "CON · sleep", mau: chan ? "loi" : "ok" });
+        g.block("ch", 770, 378, { r: 40, h: chan ? 28 : 10, text: "con", ts: 18, tone: chan ? "coban" : "mo" });
+        g.pill("cm", 770, 470, chan ? "chặn: SIGTERM" : "mặt nạ trống", { tone: chan ? "loi" : "ok", icon: chan ? "khoa" : "mo" });
+        g.pill("kt", 640, 280, "kill TERM", { tone: "bo" });
+        g.wire("wk2", "kt:b", [722, 366], { tone: chan ? "loi" : "bo", thang: 1, flow: 0 });
+        g.pulse("wk2", { text: "15", tone: chan ? "loi" : "bo", at: [.15, .65], stop: chan ? .7 : 0 });
+        if (!chan) g.shock("ch", { at: [.6, .95] });
+      }
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Cách ngây thơ: handler đặt cờ, vòng lặp kiểm cờ rồi poll. Hãy vá nó.
+function setup(k) {
+  const s = {};
+  k.sigaction(k.SIGHUP, sig => handler(k, s, sig));
+  k.sigaction(k.SIGTERM, sig => handler(k, s, sig));
+  return s;
+}
+
+function handler(k, s, sig) {
+  k.flags[sig] = 1;
+}
+
+function serve(k, s, client, on) {
+  while (true) {
+    if (k.flags[k.SIGHUP]) { on.reload(); k.flags[k.SIGHUP] = 0; }
+    if (k.flags[k.SIGTERM]) { on.stop(); return 0; }
+    const ready = k.poll([client]);
+    if (ready === -1) continue;
+    const data = k.read(client, 64);
+    if (data !== -1) on.request(data);
+  }
+}
+
+// Đọc đủ n byte từ fd CHẶN. Trả mảng n byte, null nếu hết dữ liệu (EOF), -1 nếu lỗi.
+function readRecord(k, fd, n) {
+  return k.read(fd, n);
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function setup(k) {
+  const [r, w] = k.pipe2(k.O_NONBLOCK);            // ống có trước handler
+  const s = { r, w };
+  k.sigaction(k.SIGHUP, sig => handler(k, s, sig));
+  k.sigaction(k.SIGTERM, sig => handler(k, s, sig));
+  return s;
+}
+
+function handler(k, s, sig) {
+  const saved = k.errno;
+  k.flags[sig] = 1;                                // thông tin ở cờ
+  k.write(s.w, 0);                                 // byte chỉ để đánh thức; EAGAIN thì thôi
+  k.errno = saved;
+}
+
+function serve(k, s, client, on) {
+  while (true) {
+    const ready = k.poll([s.r, client]);
+    if (ready === -1) {
+      if (k.errno === "EINTR") continue;
+      return -1;
+    }
+    if (ready.includes(s.r)) {
+      while (k.read(s.r, 64) !== -1) ;             // rút cạn
+    }
+    if (k.flags[k.SIGHUP]) { k.flags[k.SIGHUP] = 0; on.reload(); }
+    if (k.flags[k.SIGTERM]) { k.flags[k.SIGTERM] = 0; on.stop(); return 0; }
+    if (ready.includes(client)) {
+      const data = k.read(client, 64);
+      if (data !== -1) on.request(data);
+    }
+  }
+}
+
+function readRecord(k, fd, n) {
+  const out = [];
+  while (out.length < n) {
+    const d = k.read(fd, n - out.length);
+    if (d === -1) {
+      if (k.errno === "EINTR") continue;
+      return -1;
+    }
+    if (d.length === 0) return null;
+    out.push(...d);
+  }
+  return out;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "ht-lab-2-6", file: "vong-su-kien.js", ntests: 9, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const HUP = 1, TERM = 15, NB = 2048, CLIENT = 3, REC = 4;
+    let runs = 0;
+    function makeEnv(code) {
+      const fns = load(code, ["setup", "handler", "serve", "readRecord"]);
+      /* một máy mô phỏng cho một lần chạy. inject: { số thứ tự điểm: số hiệu tín hiệu } */
+      function world(opt = {}) {
+        runs++;
+        const inject = opt.inject || {}, fds = {}, handlers = {}, inH = {}, pend = {}, flags = {};
+        const log = { points: [], reload: 0, stop: 0, req: [], seq: 0, del: {}, act: {}, hit: [] };
+        const msgs = (opt.msgs || [[1], [2]]).slice();
+        let errno = 0, nfd = 10, calls = 0, termSent = false;
+        fds[CLIENT] = { buf: [], nb: true };
+        fds[REC] = { buf: [], nb: false, chunks: (opt.chunks || []).slice(), err: opt.err || null };
+        const where = () => log.hit.length ? " (tín hiệu " + log.hit.join(", ") + ")" : "";
+        const bad = m => { throw { fail: m + where() }; };
+        const deliver = sig => {
+          const h = handlers[sig];
+          if (!h) return false;                       // chưa cài handler: bỏ qua trong mô hình này
+          if (inH[sig]) { pend[sig] = true; return false; }   // cùng tín hiệu bị chặn trong handler
+          inH[sig] = true; log.del[sig] = ++log.seq; h(sig); inH[sig] = false;
+          if (pend[sig]) { pend[sig] = false; deliver(sig); }
+          return true;
+        };
+        const point = name => {
+          if (++calls > 1500) bad("chạy quá lâu: có vòng lặp không dừng (ở " + name + ")");
+          const i = log.points.push(name) - 1, sig = inject[i];
+          if (!sig) return false;
+          log.hit.push((sig === HUP ? "SIGHUP " : "SIGTERM ") + name);
+          return deliver(sig);
+        };
+        const sys = (name, f) => { point("trước " + name); const r = f(); point("sau " + name); return r; };
+        const fail = e => { errno = e; return -1; };
+        const get = fd => fds[fd] || null;
+        const flagProxy = new Proxy(flags, {
+          get(t, p) { point("trước khi đọc cờ"); const v = t[p] || 0; point("sau khi đọc cờ"); return v; },
+          set(t, p, v) { point("trước khi ghi cờ"); t[p] = v; point("sau khi ghi cờ"); return true; },
+        });
+        const sleepCheck = () => {
+          if (log.stop) bad("đã gọi on.stop() mà vẫn đi ngủ: serve() phải return");
+          for (const [sig, fn, key] of [[HUP, "on.reload()", "reload"], [TERM, "on.stop()", "stop"]])
+            if (log.del[sig] && !(log.act[key] > log.del[sig]))
+              bad("ngủ quên: " + (sig === HUP ? "SIGHUP" : "SIGTERM") + " đã tới mà chương trình đi ngủ khi chưa gọi " + fn);
+        };
+        const k = {
+          SIGHUP: HUP, SIGTERM: TERM, O_NONBLOCK: NB, flags: flagProxy,
+          get errno() { point("trước khi đọc errno"); return errno; },
+          set errno(v) { errno = v; point("sau khi ghi errno"); },
+          sigaction(sig, h) { sys("k.sigaction", () => { handlers[sig] = h; }); },
+          pipe2(fl = 0) {
+            return sys("k.pipe2", () => {
+              const p = { buf: [], cap: opt.cap || 8 }, r = nfd++, w = nfd++;
+              fds[r] = { pipe: p, buf: p.buf, rd: true, nb: !!(fl & NB) }; fds[w] = { pipe: p, wr: true, nb: !!(fl & NB) };
+              return [r, w];
+            });
+          },
+          setNonblock(fd) { sys("k.setNonblock", () => { if (get(fd)) fds[fd].nb = true; }); },
+          write(fd, byte) {
+            return sys("k.write", () => {
+              const f = get(fd);
+              if (!f || !f.wr) return fail("EBADF");
+              if (f.pipe.buf.length >= f.pipe.cap) {
+                if (f.nb) return fail("EAGAIN");
+                bad("treo: write() chặn trên ống đầy. Handler chạy chen vào chính thread đọc ống, nên không ai rút ống cho nó");
+              }
+              f.pipe.buf.push(byte); return 1;
+            });
+          },
+          read(fd, n = 64) {
+            return sys("k.read", () => {
+              const f = get(fd);
+              if (!f || f.wr) return fail("EBADF");
+              if (!f.buf.length) {
+                if (f.nb) return fail("EAGAIN");
+                if (f.rd) {                                   // ống chặn đang rỗng
+                  sleepCheck();
+                  if (point("trong lúc read() đang ngủ")) return fail("EINTR");
+                  bad("treo: read() chặn trên ống rỗng. Đầu đọc phải là O_NONBLOCK");
+                }
+                if (point("trong lúc read() đang ngủ")) return fail("EINTR");
+                if (f.chunks.length) f.buf.push(...f.chunks.shift());
+                else if (f.err) return fail(f.err);
+                else return [];                               // EOF
+              }
+              return f.buf.splice(0, n);
+            });
+          },
+          poll(list) {
+            ok(Array.isArray(list), "k.poll() nhận một mảng fd");
+            point("trước k.poll");
+            const s = list.map(get).find(f => f && f.rd);
+            if (s && s.mustDrain > 0) bad("chưa rút cạn ống: poll() trước báo ống có " + s.mustDrain + " byte chưa đọc hết, poll() sẽ dậy lại ngay vì những byte cũ");
+            for (;;) {
+              const ready = list.filter(fd => get(fd) && get(fd).buf.length);
+              if (ready.length) {
+                if (s && s.buf.length) s.mustDrain = s.buf.length;
+                point("sau k.poll");
+                return ready;
+              }
+              sleepCheck();
+              if (point("trong lúc poll() đang ngủ")) return fail("EINTR");
+              if (list.includes(CLIENT) && msgs.length) { fds[CLIENT].buf.push(...msgs.shift()); continue; }
+              if (!termSent && handlers[TERM]) { termSent = true; log.hit.push("SIGTERM lúc đang ngủ, cuối bài"); deliver(TERM); return fail("EINTR"); }
+              bad("treo: poll() ngủ mà không còn gì đánh thức được");
+            }
+          },
+        };
+        /* đọc ống làm giảm số byte phải rút */
+        const rawRead = k.read;
+        k.read = function (fd, n) { const f = get(fd), before = f && f.rd ? f.buf.length : 0; const r = rawRead.call(k, fd, n); if (f && f.rd && Array.isArray(r)) f.mustDrain = Math.max(0, (f.mustDrain || 0) - r.length); return r; };
+        const on = {
+          request(d) { point("trong on.request()"); log.req.push(...d); },
+          reload() { const at = ++log.seq; point("trong on.reload()"); log.reload++; log.act.reload = at; },
+          stop() { const at = ++log.seq; point("trong on.stop()"); log.stop++; log.act.stop = at; },
+        };
+        const W = { k, on, log, fds, deliver, raw: () => errno, setRaw: v => { errno = v; } };
+        W.boot = () => (W.s = fns.setup(k));
+        W.fill = () => { const f = Object.values(fds).find(x => x.wr); ok(f, "setup() chưa tạo ống bằng k.pipe2()"); while (f.pipe.buf.length < f.pipe.cap) f.pipe.buf.push(0); };
+        W.serve = () => fns.serve(k, W.s, CLIENT, on);
+        W.record = n => fns.readRecord(k, REC, n);
+        return W;
+      }
+      /* chạy trọn một lượt: setup rồi serve, kiểm kết quả chung */
+      function full(opt) {
+        const W = world(opt);
+        W.boot();
+        if (opt && opt.full) W.fill();
+        const r = W.serve(), L = W.log, at = L.hit.length ? " (tín hiệu " + L.hit.join(", ") + ")" : "";
+        ok(L.stop === 1 && r !== -1, "serve() return " + JSON.stringify(r) + " mà on.stop() được gọi " + L.stop + " lần, phải đúng 1 lần" + at);
+        return W;
+      }
+      /* bắn một tín hiệu vào từng điểm */
+      function sweep(sig, opt = {}) {
+        const n = full(opt).log.points.length;
+        for (let i = 0; i < n + 3; i++) {
+          const W = full({ ...opt, inject: { [i]: sig } }), L = W.log;
+          if (L.del[TERM] === undefined || sig !== TERM) ok(L.req.join() === (opt.msgs || [[1], [2]]).flat().join(), "mất yêu cầu của client: xử lý [" + L.req + "] (tín hiệu " + L.hit.join(", ") + ")");
+        }
+      }
+      return { world, full, sweep };
+    }
+    const TESTS = [
+      { name: "Chạy không có tín hiệu lạ", desc: "Hai yêu cầu của client được xử lý, SIGTERM lúc đang ngủ làm serve() thoát, không gọi reload().",
+        run(e) { const W = e.full(), L = W.log; ok(L.req.join() === "1,2", "phải xử lý yêu cầu [1,2], được [" + L.req + "]"); ok(L.reload === 0, "không có SIGHUP mà reload() được gọi"); } },
+      { name: "SIGTERM ở BẤT KỲ điểm nào", desc: "Bắn SIGTERM vào từng điểm: trước, sau mỗi lời gọi, khi đang ngủ, trong callback. Lần nào serve() cũng phải thoát.",
+        run(e) { e.sweep(TERM); } },
+      { name: "SIGHUP ở BẤT KỲ điểm nào", desc: "Mỗi SIGHUP phải được theo sau bởi một lần reload() bắt đầu sau nó, trước khi chương trình đi ngủ. Không mất yêu cầu.",
+        run(e) { e.sweep(HUP); } },
+      { name: "Hai tín hiệu bất kỳ", desc: "Mọi cặp điểm, gồm cả tín hiệu thứ hai rơi vào giữa handler của tín hiệu thứ nhất.",
+        run(e) { const n = e.full().log.points.length + 6; for (const [a, b] of [[HUP, HUP], [HUP, TERM], [TERM, HUP]]) for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) e.full({ inject: { [i]: a, [j]: b } }); } },
+      { name: "Ống đầy sẵn", desc: "Ống tự báo đã đầy (một loạt tín hiệu trước đó). Handler không được treo, không được coi EAGAIN là lỗi, tín hiệu không mất.",
+        run(e) { e.sweep(HUP, { full: true }); e.sweep(TERM, { full: true }); const W = e.world(); W.boot(); W.fill(); W.deliver(1); W.deliver(15); W.serve(); ok(W.log.reload === 1 && W.log.stop === 1, "ống đầy mà tín hiệu vẫn phải được xử lý: reload " + W.log.reload + ", stop " + W.log.stop); } },
+      { name: "Handler giữ nguyên errno", desc: "Đặt errno = ENOENT, ống đầy, chạy handler: errno phải còn ENOENT.",
+        run(e) { for (const sig of [1, 15]) { const W = e.world(); W.boot(); W.fill(); W.setRaw("ENOENT"); W.deliver(sig); ok(W.raw() === "ENOENT", "handler làm errno đổi từ ENOENT thành " + W.raw() + ": write() của bạn gặp EAGAIN và ghi đè errno của code đang chạy dở"); } } },
+      { name: "readRecord ghép đủ mảnh", desc: "Dữ liệu tới thành ba mảnh. Phải đọc đủ n byte, không đọc lấn sang bản ghi sau.",
+        run(e) { const W = e.world({ chunks: [[7, 8], [9], [10, 11, 12]] }); W.boot(); const r = W.record(4); ok(Array.isArray(r) && r.join() === "7,8,9,10", "phải trả [7,8,9,10], nhận " + JSON.stringify(r)); const r2 = W.record(2); ok(Array.isArray(r2) && r2.join() === "11,12", "bản ghi sau phải là [11,12], nhận " + JSON.stringify(r2)); } },
+      { name: "readRecord bị tín hiệu cắt ngang", desc: "Bắn SIGHUP ở mọi điểm khi đang đọc, ống tự báo đầy. EINTR thì đọc tiếp, không mất byte đã đọc.",
+        run(e) { const go = inject => { const W = e.world({ chunks: [[1, 2], [3], [4]], inject }); W.boot(); W.fill(); const r = W.record(4); ok(Array.isArray(r) && r.join() === "1,2,3,4", "phải trả [1,2,3,4], nhận " + JSON.stringify(r) + (W.log.hit.length ? " (tín hiệu " + W.log.hit.join(", ") + ")" : "")); return W.log.points.length; }; const n = go({}); for (let i = 0; i < n + 8; i++) { go({ [i]: 1 }); for (let j = i + 1; j < n + 8; j++) go({ [i]: 1, [j]: 1 }); } } },
+      { name: "readRecord gặp EOF và lỗi thật", desc: "Hết dữ liệu giữa chừng trả null. ECONNRESET trả -1, không thử lại.",
+        run(e) { const W = e.world({ chunks: [[1, 2]] }); W.boot(); const r = W.record(4); ok(r === null, "EOF giữa chừng phải trả null, nhận " + JSON.stringify(r)); const X = e.world({ chunks: [[1]], err: "ECONNRESET" }); X.boot(); const r2 = X.record(4); ok(r2 === -1, "ECONNRESET phải trả -1, nhận " + JSON.stringify(r2)); } },
+    ];
+    function metaOf() { return "số lượt chạy mô phỏng: " + runs; }
+  },
+});
+</script>
+</body>
+</html>
