@@ -9,6 +9,11 @@
     "Distributed Services with Go (Travis Jeffery).pdf": {
       mono: "sach/Distributed Services with Go (Travis Jeffery).vi.mono.pdf",
       dual: "sach/Distributed Services with Go (Travis Jeffery).vi.dual.pdf" },
+    // Chỉ dịch tới hết ch.5 (tr.313); các chương sau không có bản dịch.
+    "Linux Kernel Programming Part 2 (Kaiwan Billimoria).pdf": {
+      mono: "sach/Linux Kernel Programming Part 2 (Kaiwan Billimoria).vi.mono.pdf",
+      dual: "sach/Linux Kernel Programming Part 2 (Kaiwan Billimoria).vi.dual.pdf",
+      max: 313 },
     "Systems Performance 2nd Ed (Brendan Gregg).pdf": {
       mono: "sach/Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf",
       dual: "sach/Systems Performance 2nd Ed (Brendan Gregg).vi.dual.pdf" },

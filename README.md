@@ -9,6 +9,7 @@ Mọi thứ nằm ở cấp ngoài cùng: các trang HTML mở thẳng bằng tr
 | Tệp | Nội dung |
 |---|---|
 | [giao-an-theo-mon.html](giao-an-theo-mon.html) | **Giáo án chính**: 185 ngày, 10 môn, 31 tuần; mỗi ngày ghi sách, chương, trang, bài thực hành |
+| [khoa-hoc-linux.html](khoa-hoc-linux.html) | **Khoá học Linux** riêng: 101 bài, 5 phần (dùng → vận hành → lập trình hệ thống → kernel → hiệu năng), 8 sách Linux; mỗi bài có mục tiêu, kiến thức trích trang, bài tập có hướng dẫn, lab có tiêu chí đạt, câu hỏi có đáp án. Nguồn sinh: `nguon-khoa-linux/` |
 | [lo-trinh-tong-52-tuan.html](lo-trinh-tong-52-tuan.html) | Lộ trình tổng 52 tuần |
 | [lo-trinh-c.html](lo-trinh-c.html) | 55 đơn vị lập trình C |
 | [lo-trinh-aws.html](lo-trinh-aws.html) | Lộ trình AWS |
