@@ -1,0 +1,24 @@
+/* Kiểm một bài bằng trình duyệt chạy ngầm (Edge hoặc Chrome có sẵn trên máy), không đụng tới trình duyệt đang mở.
+   node kiem-trang.mjs <tên-file-bài.html> [thư_mục_lưu_ảnh] [bước=1,0.5]
+   In kết quả qaHT() (6 khung hình + lab), rồi lưu ảnh: mỗi chế độ một tấm ghép các bước (lúc xong và giữa chừng). */
+import { spawn } from "node:child_process"; import { createServer } from "node:http"; import { readFile, mkdtemp, writeFile, mkdir, rm } from "node:fs/promises"; import { existsSync } from "node:fs"; import path from "node:path"; import os from "node:os"; import { fileURLToPath } from "node:url";
+const [bai, out, ps = "1,0.45"] = process.argv.slice(2), goc = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+const exe = ["C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe", "C:/Program Files/Google/Chrome/Application/chrome.exe"].find(existsSync);
+const T = { ".html": "text/html;charset=utf-8", ".js": "text/javascript;charset=utf-8", ".css": "text/css;charset=utf-8" };
+const sv = createServer(async (q, r) => { try { const f = path.join(goc, decodeURIComponent(q.url.split("?")[0])); if (!f.startsWith(goc)) throw 0; const b = await readFile(f); r.writeHead(200, { "content-type": T[path.extname(f)] || "application/octet-stream" }); r.end(b); } catch { r.writeHead(404); r.end(); } }).listen(0, "127.0.0.1"); await new Promise(r => sv.once("listening", r));
+const tam = await mkdtemp(path.join(os.tmpdir(), "kiem-ht-")), tr = spawn(exe, ["--headless=new", "--remote-debugging-port=0", "--user-data-dir=" + tam, "--no-first-run", "--window-size=1100,900", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+const han = setTimeout(() => { console.log("QUÁ 100 GIÂY, dừng"); tr.kill(); process.exit(2); }, 100000); let ma = 0;
+try {
+  const cong = await new Promise((ok, no) => { let b = ""; tr.stderr.on("data", d => { b += d; const m = b.match(/ws:\/\/127\.0\.0\.1:(\d+)/); if (m) ok(m[1]); }); tr.once("exit", () => no(new Error("trình duyệt thoát sớm"))); });
+  const tab = (await (await fetch(`http://127.0.0.1:${cong}/json/list`)).json()).find(x => x.type === "page"), ws = new WebSocket(tab.webSocketDebuggerUrl); await new Promise(r => (ws.onopen = r));
+  let n = 0; const cho = new Map(), loi = []; ws.onmessage = e => { const d = JSON.parse(e.data); if (d.id) { cho.get(d.id)?.(d); cho.delete(d.id); } if (d.method === "Runtime.exceptionThrown") loi.push(d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text); };
+  const goi = (method, params = {}) => new Promise(r => { cho.set(++n, r); ws.send(JSON.stringify({ id: n, method, params })); });
+  const chay = async js => { const r = (await goi("Runtime.evaluate", { expression: `(async()=>{${js}})()`, awaitPromise: true, returnByValue: true })).result; if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; };
+  await goi("Runtime.enable"); await goi("Page.enable"); await goi("Page.navigate", { url: `http://127.0.0.1:${sv.address().port}/truc-quan/he-thong/bai/${bai}` }); await new Promise(r => setTimeout(r, 2500));
+  const kq = await chay(`await new Promise((r,j)=>{const s=document.createElement("script");s.src="../qa/qa-ht.js";s.onload=r;s.onerror=()=>j(new Error("không nạp được qa-ht.js"));document.body.append(s)}); return await qaHT();`);
+  console.log(JSON.stringify(kq, null, 1)); if (loi.length) { console.log("LỖI JS:", [...new Set(loi)].join("\n")); ma = 1; } if (kq.lab.errors.length || Object.entries(kq).some(([k, v]) => k !== "lab" && v !== "ok")) ma = 1;
+  if (out) { await mkdir(out, { recursive: true }); const so = await chay(`return HT.scenes[0].opt.modes.length`);
+    for (let m = 0; m < so; m++) { const u = await chay(`await document.fonts.ready; const S=HT.scenes[0],ds=[],ps=[${ps}]; S.opt.modes[${m}].steps.forEach((_,i)=>ps.forEach(p=>ds.push([i,p]))); const w=640,h=Math.round(w*S.H/S.W),cot=2,cv=document.createElement("canvas"); cv.width=w*cot; cv.height=(h+4)*Math.ceil(ds.length/cot); const c=cv.getContext("2d"); ds.forEach(([i,p],k)=>{S.dat(${m},i,p,3); c.drawImage(S.cv,(k%cot)*w,Math.floor(k/cot)*(h+4),w-4,h)}); return cv.toDataURL("image/jpeg",.86)`); const f = path.join(out, `${bai.replace(".html", "")}-che-do-${m + 1}.jpg`); await writeFile(f, Buffer.from(u.split(",")[1], "base64")); console.log("ảnh:", f); } }
+  goi("Browser.close"); await new Promise(r => { tr.once("exit", r); setTimeout(r, 4000); }); ws.close();
+} catch (e) { console.log("LỖI:", e.message); ma = 1; } finally { clearTimeout(han); if (tr.exitCode === null) tr.kill(); await Promise.race([rm(tam, { recursive: true, force: true, maxRetries: 1 }).catch(() => {}), new Promise(r => setTimeout(r, 4000))]); }
+process.exit(ma);

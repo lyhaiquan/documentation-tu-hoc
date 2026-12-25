@@ -77,3 +77,11 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Lỗi gốc: các vạch »» / «« trang trí trôi lơ lửng, không rõ luồng nào đi đâu.
 - Không dùng mũi tên trang trí. Mỗi mũi tên nối **từ nguồn tới đích** của một luồng có thật (ví dụ: đầu inactive → đĩa),
   và có chữ nói luồng đó là gì.
+
+## Khóa `he-thong/` (Lập trình hệ thống và kernel)
+
+- Người dùng chê kiểu "ô hộp nối dây" là xấu (2026-12-25) và chọn **khối 3D**. Animation của khóa này vẽ bằng `HT.scene`
+  (`he-thong/assets/ht-3d.js`), không dùng `TC.stepper`. Mỗi bước phải có thứ chuyển động có nghĩa: khối bay, hạt chạy trên dây, tia ngắt, đồng hồ quay.
+- Màu chủ đạo: nâu sô cô la, vàng bơ, xanh coban (`he-thong/assets/ht.css`). Đỏ chỉ cho lỗi, xanh lá chỉ cho "đã đúng".
+- Kiểm: `node truc-quan/he-thong/qa/kiem-trang.mjs <file bài> <thư mục ảnh>`: mọi mục phải `ok`, rồi mở ảnh ghép nhìn bằng mắt.
+- Khối bay (`from`) phải đi trong khe trống: chọn `lift` để không xuyên qua khối đang đứng. Lỗi gốc: bản chép ở bài 2.1 bay lẩn sau khối bên cạnh.

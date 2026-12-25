@@ -28,7 +28,7 @@
     <button class="tbtn" id="themeBtn" aria-label="Đổi chế độ sáng/tối"></button></div>`;
   body.prepend(top);
   const btn = top.querySelector("#themeBtn");
-  const label = () => (btn.textContent = body.dataset.theme === "toi" ? "☀ Chế độ Sổ tay" : "☾ Chế độ Phòng tối");
+  const label = () => (btn.textContent = body.dataset.theme === "toi" ? "☀ " + (body.dataset.tenSang || "Chế độ Sổ tay") : "☾ " + (body.dataset.tenToi || "Chế độ Phòng tối"));
   btn.onclick = () => { TC.toggleTheme(); label(); };
   label();
 
