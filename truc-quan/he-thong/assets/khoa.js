@@ -58,8 +58,8 @@ window.KHOA = [
     "id": "2.1",
     "title": "`fork()` và copy-on-write: tiến trình 10 GB nhân đôi mà không cần thêm 10 GB",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-1-fork-copy-on-write.html",
+    "lab": true
    },
    {
     "id": "2.2",
