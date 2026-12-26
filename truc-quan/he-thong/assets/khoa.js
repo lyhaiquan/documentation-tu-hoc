@@ -114,43 +114,43 @@ window.KHOA = [
     "id": "3.1",
     "title": "Chuyển ngữ cảnh: kernel cất gì, nạp gì, và cái giá không thấy được",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "3-1-chuyen-ngu-canh.html",
+    "lab": true
    },
    {
     "id": "3.2",
     "title": "Từ CFS tới EEVDF: chia một CPU cho công bằng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "3-2-cfs-eevdf.html",
+    "lab": true
    },
    {
     "id": "3.3",
     "title": "`nice` và trọng số: vì sao nice +5 chỉ còn một phần tư CPU",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "3-3-nice-trong-so.html",
+    "lab": true
    },
    {
     "id": "3.4",
     "title": "Ngủ và đánh thức: vì sao tiến trình ở trạng thái D không chết với `kill -9`",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "3-4-ngu-danh-thuc.html",
+    "lab": true
    },
    {
     "id": "3.5",
     "title": "Nhiều CPU: mỗi CPU một hàng đợi, cân bằng tải và ghim CPU",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "3-5-nhieu-cpu.html",
+    "lab": true
    },
    {
     "id": "3.6",
     "title": "Realtime và đảo ngược ưu tiên: việc gấp phải chờ việc rảnh",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "3-6-dao-nguoc-uu-tien.html",
+    "lab": true
    }
   ]
  },
