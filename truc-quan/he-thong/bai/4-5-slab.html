@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.5 Slab · Lập trình hệ thống và kernel</title>
+<link rel="stylesheet" href="../../thuc-chien/assets/tc.css">
+<link rel="stylesheet" href="../assets/ht.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="4.5" data-course="Lập trình hệ thống và kernel" data-seen="he-thong-da-doc" data-ten-sang="Nền bơ" data-ten-toi="Nền sô cô la">
+<main>
+<div class="crumb">Phần 4 · Bộ nhớ · Bài 5</div>
+<h1>Slab: cấp phát object nhỏ mà không vỡ vụn bộ nhớ</h1>
+<p class="lede">Kernel cần hàng trăm nghìn object vài trăm byte, mà bộ cấp phát trang chỉ phát từ 4 KB. Lớp đứng giữa hai thứ đó cũng là chỗ RAM của bạn "biến mất" mà không thuộc tiến trình nào.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Buddy (bài 4.4) chỉ phát theo khối trang, nhỏ nhất 4 KB. Kernel thì sống bằng những thứ nhỏ hơn thế: mỗi tên file đã tra là một <code>dentry</code>, mỗi file đang dùng là một <code>inode</code>, mỗi tiến trình là một <code>task_struct</code>. Một <code>dentry</code> trên x86-64 là 192 byte (theo chú thích trong <code>include/linux/dcache.h</code>). Nếu mỗi cái chiếm riêng một trang thì hơn 95% trang bỏ không.</p>
+<p>Triệu chứng nhìn từ ngoài: RAM trống giảm, mà cộng bộ nhớ các tiến trình lại không thấy ai lấy. Chương trình <code>vatthe.c</code> (mục ⑥) tạo cảnh đó mà không cần root: <code>stat</code> 100.000 tên <b>không tồn tại</b>, rồi tạo 100.000 file <b>rỗng</b>. Bản thân nó gần như không xin bộ nhớ.</p>
+<pre>$ FREE=1 ./vatthe          (đã lược và sắp lại)
+[0] Slab  72644  SReclaimable  18288  SUnreclaim 54356  Cached 251988  MemAvailable 7525408 kB
+[1] Slab  91736  SReclaimable  37380  SUnreclaim 54356  Cached 251876  MemAvailable 7514352 kB
+[2] Slab 236780  SReclaimable 170404  SUnreclaim 66376  Cached 251656  MemAvailable 7464148 kB
+             free    buff/cache
+ lúc [0]  7331008        344660
+ lúc [2]  <b>7165708</b>        496776</pre>
+<p><code>[1]</code> là sau các lệnh <code>stat</code>, <code>[2]</code> là sau khi tạo file. <code>free</code> mất 165 MB. <code>Cached</code> (page cache) đứng yên: file rỗng không có dữ liệu. Phần tăng trong <code>buff/cache</code> là <b>slab</b>: <code>Slab</code> thêm 164 MB, trong đó <code>SReclaimable</code> thêm 152 MB. Bộ nhớ này không nằm trong RSS của tiến trình nào. <code>MemAvailable</code> chỉ giảm 61 MB vì kernel tính phần lớn <code>SReclaimable</code> là lấy lại được.</p>
+<div id="demo"></div>
+<h3>Đo tiếp: xóa file rồi thì sao</h3>
+<p>Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo. <code>meminfo</code> là số cả hệ thống, nên có nhiễu vài MB; ba lượt chạy cho cùng hình dạng. Cột "dentry" lấy từ <code>/proc/sys/fs/dentry-state</code> (tổng số, và số dentry <b>âm</b>).</p>
+<table>
+<tr><th>mốc</th><th>Thu hồi được, kB</th><th>dentry</th><th>âm</th></tr>
+<tr><td>[0] đầu</td><td>18288</td><td>7403</td><td>997</td></tr>
+<tr><td>[1] stat tên ma</td><td>37380</td><td>107407</td><td>101000</td></tr>
+<tr><td>[2] tạo file</td><td>170404</td><td>207407</td><td>101000</td></tr>
+<tr><td>[3] xóa file</td><td>58372</td><td>207407</td><td>201000</td></tr>
+<tr><td>[4] xóa thư mục</td><td>18436</td><td>7407</td><td>1001</td></tr>
+</table>
+<p>"Thu hồi được" là <code>SReclaimable</code>. Mốc [4] đo sau khi chờ 2 giây.</p>
+<p>Đọc từ bảng (các số trên một object là <b>suy ra</b>):</p>
+<ul>
+<li>Hỏi một tên không tồn tại cũng tốn bộ nhớ: kernel nhớ câu trả lời "không có" bằng một <b>dentry âm</b> (bài 6.4). 19.092 kB cho 100.000 cái là khoảng 195 byte mỗi cái, khớp cỡ 192.</li>
+<li>Mỗi file rỗng thêm khoảng 1,36 KB phần thu hồi được: dentry cộng inode của ext4.</li>
+<li>Xóa file: inode được trả, còn dentry <b>ở lại</b> và đổi thành âm. Phần còn dư so với đầu (40 MB) gần bằng 200.000 × 192 byte.</li>
+<li>Xóa luôn thư mục cha thì các dentry con bị bỏ theo, số về như cũ.</li>
+</ul>
+<p><code>SUnreclaim</code> cũng tăng 12 MB ở mốc [2]. Muốn biết cache nào phải đọc bảng theo từng cache, mà người thường không đọc được:</p>
+<pre>$ head -1 /proc/slabinfo
+head: cannot open '/proc/slabinfo' for reading: <b>Permission denied</b>
+$ cat /sys/kernel/slab/dentry/object_size
+cat: /sys/kernel/slab/dentry/object_size: <b>Permission denied</b></pre>
+<p><code>ls /sys/kernel/slab</code> thì xem được: máy đo có 277 mục. Các file số liệu bên trong có quyền <code>0400</code> (<code>mm/slub.c</code>). Trên máy có root, <code>slabtop -o</code> là chỗ xem đầu tiên; bài không chạy bằng root nên không dán đầu ra.</p>
+
+<h2><span class="no">②</span>Giải pháp ban đầu</h2>
+<p><b>Mỗi object một trang.</b> Gọn, nhưng 100.000 dentry thành 100.000 trang, khoảng 390 MB cho 19 MB dữ liệu (suy ra).</p>
+<p><b>Mỗi chỗ tự giữ một danh sách ô trống.</b> Code cần object nào thì xin trang, cắt ra, rồi tự quản. Đây là cách LKD mô tả là tiền thân của slab. Vấn đề: cùng một đoạn logic viết lại khắp nơi, và khi máy thiếu RAM không ai bảo được các danh sách đó nhả bớt.</p>
+<p><b>Một bộ cấp phát chung theo byte</b> (kiểu <code>malloc</code>). Object nhiều cỡ và nhiều tuổi thọ nằm xen nhau thì để lại những khe không vừa cái gì.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: một kho cho mỗi loại object</h2>
+<p>Ý của <b>slab allocator</b> (Bonwick, SunOS 5.4):</p>
+<ol>
+<li>Mỗi loại object có một <b>cache</b> riêng (<code>struct kmem_cache</code>): biết cỡ, căn lề, hàm khởi tạo.</li>
+<li>Cache xin buddy từng <b>slab</b>: 2^order trang liền nhau, cắt thành ô bằng nhau.</li>
+<li>Trả object là trả ô về slab, không trả trang. Lần xin sau cùng loại dùng lại đúng ô đó.</li>
+</ol>
+<p>Mọi ô cùng cỡ nên ô nào trống cũng vừa. Vỡ vụn chỉ còn ở mức slab: một slab còn một object sống thì cả slab chưa trả được.</p>
+<p>Trong module, dùng như sau (đoạn code kernel để đọc; <b>chưa biên dịch</b>, nếu thử thì chạy trong máy ảo riêng, không nạp trên máy thật):</p>
+<pre><span class="kw">static</span> <span class="kw">struct</span> kmem_cache *phien_cache;
+
+phien_cache = <span class="f">kmem_cache_create</span>(<span class="s">"phien"</span>, <span class="kw">sizeof</span>(<span class="kw">struct</span> phien), <span class="s">0</span>, <span class="s">0</span>, <span class="kw">NULL</span>);
+<span class="kw">if</span> (!phien_cache)
+        <span class="kw">return</span> -ENOMEM;
+
+<span class="kw">struct</span> phien *p = <span class="f">kmem_cache_alloc</span>(phien_cache, GFP_KERNEL);
+/* ... */
+<span class="f">kmem_cache_free</span>(phien_cache, p);    /* trả ĐÚNG cache đã xin */
+<span class="f">kmem_cache_destroy</span>(phien_cache);    /* sau khi đã trả hết object */</pre>
+<p><code>kmalloc</code> không phải bộ máy khác: nó chọn một cache chung theo cỡ, từ <code>kmalloc-8</code> tới <code>kmalloc-8k</code> (cờ GFP và đường đi cho cỡ lớn ở bài 4.8).</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<p>Mục này đọc theo <code>mm/slub.c</code> của <b>kernel 6.6</b>, đúng bản của máy đo. Phần cuối nói bản mới hơn đã đổi gì.</p>
+<h3>Một slab to bao nhiêu</h3>
+<p><code>calculate_order</code> chọn order sao cho slab chứa được một số object tối thiểu mà phần thừa không quá lớn. Số tối thiểu tính theo số CPU: 4 × (fls(số CPU) + 1). Máy 16 CPU ra 24. Với object 192 byte:</p>
+<pre>24 × 192 = 4608 byte  →  không vừa 1 trang  →  order 1 = 8192 byte
+8192 / 192 = 42 object, thừa 128 byte (1,6%)          (suy ra)</pre>
+<p>Con số 192 là cỡ object. Cỡ ô thật (<code>slab_size</code>) có thể lớn hơn khi bật debug hoặc cần căn lề, và người thường không đọc được nó. Mặc định order tối đa là 3.</p>
+<h3>Freelist nằm ngay trong ô trống</h3>
+<p>SLUB không giữ bảng riêng liệt kê ô nào trống. Ô trống không ai dùng, nên chính nó chứa <b>con trỏ tới ô trống kế tiếp</b>. Slab chỉ cần nhớ ô đầu.</p>
+<p>Con trỏ đặt ở <b>giữa</b> object (<code>ALIGN_DOWN(object_size / 2, 8)</code>), để tràn nhẹ từ ô bên cạnh khó chạm tới. Cache có hàm khởi tạo, dùng RCU hoặc bật poison thì không được ghi đè lên nội dung, nên con trỏ được dời ra sau object.</p>
+<p>Máy đo bật hai cờ chống khai thác, khác nhau:</p>
+<ul>
+<li><code>CONFIG_SLAB_FREELIST_HARDENED</code>: giá trị lưu là <code>ptr XOR số ngẫu nhiên của cache XOR địa chỉ nơi cất con trỏ (đảo byte)</code>. Ghi đè bừa sẽ giải mã ra rác.</li>
+<li><code>CONFIG_SLAB_FREELIST_RANDOM</code>: lúc tạo slab, thứ tự nối các ô được xáo. Animation và lab nối theo thứ tự cho dễ nhìn.</li>
+</ul>
+<h3>Đường nhanh: không khóa</h3>
+<p>Mỗi cache có cho mỗi CPU một <code>struct kmem_cache_cpu</code>, trong đó có <code>slab</code> (slab đang dùng), <code>freelist</code> (ô trống CPU này đang giữ), <code>tid</code> (số giao dịch) và <code>partial</code>. Xin một object:</p>
+<pre>đọc tid, rồi đọc freelist và slab của CPU này
+obj  = freelist
+next = con trỏ nằm trong obj
+cmpxchg đôi trên CPU này:  (freelist, tid) == (obj, tid_cũ) ?
+     đúng → ghi (next, tid mới), xong
+     sai  → làm lại</pre>
+<p>Lệnh so-sánh-và-đổi ở đây chỉ cần đúng trong <b>một CPU</b>, nên không có khóa và không khóa bus. <code>tid</code> bắt hai trường hợp: task bị chiếm CPU giữa chừng và người khác đã xin/trả, hoặc task đã chuyển sang CPU khác.</p>
+<p>Chú ý <b>hai</b> freelist cho một slab đang dùng: <code>c-&gt;freelist</code> chỉ CPU chủ đụng tới, còn <code>slab-&gt;freelist</code> là nơi CPU khác trả vào.</p>
+<h3>Đường chậm: hết ô thì lấy ở đâu</h3>
+<p><code>___slab_alloc</code> thử lần lượt:</p>
+<table>
+<tr><th>thứ tự</th><th>nguồn</th><th>giá</th></tr>
+<tr><td>1</td><td><code>slab-&gt;freelist</code> của slab đang dùng (ô CPU khác đã trả)</td><td>một cmpxchg</td></tr>
+<tr><td>2</td><td>danh sách partial của CPU này</td><td>khóa cục bộ</td></tr>
+<tr><td>3</td><td>danh sách partial của node</td><td><code>spin_lock</code> của node</td></tr>
+<tr><td>4</td><td>xin slab mới từ buddy</td><td>đắt nhất, có thể phải thu hồi trang</td></tr>
+</table>
+<p>Slab đã đầy (hết ô ở cả hai danh sách) thì CPU bỏ nó, và nó <b>không nằm trên danh sách nào</b>. Chỉ tới khi có người trả vào, nó mới được thấy lại.</p>
+<h3>Trả object</h3>
+<p>Từ địa chỉ object, kernel tìm ra slab chứa nó (qua <code>struct page</code> của trang), rồi:</p>
+<table>
+<tr><th>slab của object</th><th>chuyện xảy ra</th></tr>
+<tr><td>đang là slab của chính CPU này</td><td>đẩy vào đầu <code>c-&gt;freelist</code>, không khóa</td></tr>
+<tr><td>đang là slab của CPU khác</td><td>đẩy vào đầu <code>slab-&gt;freelist</code>; CPU chủ nhặt khi hết ô của mình</td></tr>
+<tr><td>đã đầy, không ở đâu</td><td>vào partial của <b>CPU đang trả</b></td></tr>
+<tr><td>trên partial, vẫn còn object sống</td><td>chỉ thêm một ô trống</td></tr>
+<tr><td>trên partial của CPU, vừa rỗng</td><td>chưa làm gì; xét như dòng dưới khi danh sách dồn sang node</td></tr>
+<tr><td>trên partial của node, vừa rỗng</td><td>trả buddy nếu node đã có từ <code>min_partial</code> slab partial trở lên</td></tr>
+</table>
+<p><code>min_partial</code> bằng log₂(cỡ ô)/2, kẹp trong 5 tới 10: giữ lại vài slab rỗng để khỏi vừa trả trang đã phải xin lại. Partial của CPU cũng có trần, đầy thì dồn sang node.</p>
+<p>Object trả xong được phát lại <b>ngay</b> ở lần xin kế (vào sau ra trước), vì ô đó còn nóng trong cache của CPU.</p>
+<h3>Gộp cache</h3>
+<p>Hai cache cùng cỡ, cùng loại cờ, không có hàm khởi tạo có thể dùng chung slab (<b>slab merging</b>): đỡ phí, đổi lại lỗi của cache này lan sang object cache kia và số liệu bị trộn. Mã nguồn mặc định cho gộp (<code>CONFIG_SLAB_MERGE_DEFAULT</code> là y); kernel của máy đo <b>tắt</b>.</p>
+<h3>SLAB, SLOB, SLUB</h3>
+<p>Linux từng có ba bản. <code>SLOB</code> cho máy rất nhỏ bị bỏ ở 6.4. <code>SLAB</code> bị bỏ ở 6.8, chỉ còn <code>SLUB</code>. LKD (kernel 2.6.34) mô tả <code>SLAB</code>: mỗi cache có ba danh sách <code>full</code>, <code>partial</code>, <code>empty</code>, và <b>coloring</b> (xê dịch ô đầu giữa các slab để đỡ đụng dòng cache). <code>SLUB</code> đường thường không giữ danh sách <code>full</code> và không coloring.</p>
+<p>Lớp per-CPU còn đổi tiếp: 6.18 đưa vào <b>sheaf</b> (mảng con trỏ object cho mỗi CPU) cho cache nào chọn dùng, và mã nguồn 7.0 không còn <code>kmem_cache_cpu</code>. Slab, freelist trong ô trống, partial của node và buddy vẫn còn; đường nhanh mô tả ở trên là của 6.6.</p>
+<h3>Thu hồi được hay không</h3>
+<p>Cache tạo với cờ <code>SLAB_RECLAIM_ACCOUNT</code> (dentry là một) được tính vào <code>SReclaimable</code>. Khi thiếu RAM, các <b>shrinker</b> bỏ bớt dentry, inode không ai dùng (bài 4.7). "Reclaimable" không bảo đảm lấy lại hết: object đang bị giữ thì ở lại, và một object sống đủ giữ cả slab. <code>SUnreclaim</code> phình mãi trên một máy thường là dấu hiệu rò trong kernel hoặc driver.</p>
+<h3>Dùng sau khi giải phóng</h3>
+<p>Vì ô vừa trả được phát lại ngay, code còn giữ con trỏ cũ sẽ đọc và ghi vào <b>object của người khác</b>, không có lỗi nào hiện ra. Bản thu nhỏ <code>slabnho.c</code> (mục ⑥) chạy ở user space:</p>
+<pre>20 ô 200 byte trên một trang, thừa 96 byte, next ở byte 96 của ô
+-- 1. dùng sau khi giải phóng
+a = ô 0, b = ô 0
+đọc b: "<b>An: quyền admin</b>"
+-- 2. trả hai lần, xen một ô khác (A, B, A)
+ba lần xin: ô 1, ô 2, <b>ô 1</b></pre>
+<p>Phần 2: trả hai lần làm hai người xin nhận cùng một ô. Kernel bật HARDENED chỉ so object với <b>đầu</b> danh sách đang đẩy vào (<code>BUG_ON(object == fp)</code>), nên kiểu A, B, A lọt. Công cụ bắt tử tế:</p>
+<ul>
+<li><code>slub_debug=P</code> (tham số khởi động): đổ byte <code>0x6b</code> vào object khi trả. Thấy <code>6b6b6b6b</code> trong Oops là dấu hiệu đọc từ ô đã trả.</li>
+<li><b>KASAN</b>: ghi trạng thái từng vùng nhớ vào shadow memory và giữ ô đã trả trong vùng cách ly một lúc trước khi phát lại (bài 8.7).</li>
+</ul>
+<p>Có một ngoại lệ cố ý: cache tạo với <code>SLAB_TYPESAFE_BY_RCU</code> cho phép ô được dùng lại ngay, chỉ hứa rằng <b>trang</b> chưa về buddy trong lúc còn người đọc RCU (bài 5.7), nên người đọc phải tự kiểm lại object.</p>
+
+<h2><span class="no">⑤</span>Lab: viết <code>kmemAlloc</code> và <code>kmemFree</code></h2>
+<p>Mô hình theo đường đi của 6.6, <b>bỏ</b> partial riêng của CPU (như khi tắt <code>CONFIG_SLUB_CPU_PARTIAL</code>): slab đầy được trả vào sẽ xếp <b>cuối</b> partial của node. Một slab là 8192 byte (order 1) chia 4 object 2048 byte.</p>
+<table class=api>
+<tr><th>Có sẵn</th><th>Ý nghĩa</th></tr>
+<tr><td><code>cache.cpus[i]</code></td><td><code>{ slab, free }</code>: slab đang dùng và đầu freelist riêng của CPU</td></tr>
+<tr><td><code>cache.partial</code></td><td>mảng slab trên partial của node, đầu mảng được lấy trước</td></tr>
+<tr><td><code>cache.slabs</code></td><td><code>Map</code> địa chỉ đầu slab → <code>{ base, free, inuse, frozen }</code></td></tr>
+<tr><td><code>cache.mem.get/set</code></td><td>đọc, ghi con trỏ next trong ô nhớ</td></tr>
+<tr><td><code>cache.off</code></td><td>next của ô nằm ở địa chỉ <code>obj + off</code></td></tr>
+<tr><td><code>cache.objSize</code>, <code>perSlab</code>, <code>bytes</code></td><td>2048, 4, 8192</td></tr>
+<tr><td><code>cache.minPartial</code></td><td>ngưỡng giữ slab rỗng</td></tr>
+<tr><td><code>cache.buddy.alloc()</code></td><td>địa chỉ slab mới, hoặc <code>null</code></td></tr>
+<tr><td><code>cache.buddy.free(base)</code></td><td>trả slab</td></tr>
+</table>
+<p><code>slab.inuse</code> theo nghĩa của kernel: số ô <b>không</b> nằm trên <code>slab.free</code>. Slab đang là của một CPU có <code>frozen = true</code>; ô trên <code>c.free</code> vẫn tính là đang dùng.</p>
+<ol>
+<li><code>kmemAlloc(cache, cpu)</code>: lấy đầu <code>c.free</code>. Hết thì lấy <b>cả</b> <code>slab.free</code> của slab đang dùng. Vẫn hết thì bỏ slab đó, lấy đầu <code>partial</code>, không có thì xin buddy (nối ô theo địa chỉ tăng dần). Trả địa chỉ hoặc <code>null</code>.</li>
+<li><code>kmemFree(cache, cpu, obj)</code>: trả <code>"con-tro-sai"</code> nếu <code>obj</code> không phải đầu một ô của cache này; <code>"tra-hai-lan"</code> nếu <code>obj</code> đang là đầu danh sách mà bạn định đẩy vào; còn lại đẩy đúng danh sách, chuyển slab giữa các chỗ, rồi trả <code>"ok"</code>. Bị từ chối thì không được đổi gì.</li>
+</ol>
+<p>Slab không frozen vừa rỗng được trả buddy khi <code>cache.partial.length &gt;= cache.minPartial</code> (đếm cả chính nó nếu đang ở trên đó). Kiểm trả hai lần ở đầu danh sách là kiểm có thật của kernel; kiểm lệch ô là lab thêm vào.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: nạp lại freelist</summary>
+<p>Khi <code>c.free</code> là <code>null</code> mà <code>c.slab.free</code> còn: <code>c.free = c.slab.free; c.slab.free = null; c.slab.inuse = cache.perSlab</code>.</p></details>
+<details class="hint"><summary>Gợi ý: trả vào đâu</summary>
+<p>So slab của object với <code>cache.cpus[cpu].slab</code>. Trùng: đẩy vào <code>c.free</code>, không đụng <code>inuse</code>. Khác (kể cả đang là của CPU khác): đẩy vào <code>slab.free</code>, giảm <code>inuse</code>.</p></details>
+<details class="hint"><summary>Gợi ý: ba số phận của slab</summary>
+<p>Sau khi đẩy vào <code>slab.free</code>: nếu <code>frozen</code> thì dừng. Nếu rỗng và đủ partial: gỡ khỏi <code>partial</code> (nếu đang ở đó), xóa khỏi <code>slabs</code>, trả buddy. Nếu trước đó <code>slab.free</code> là <code>null</code>: thêm vào cuối <code>partial</code>.</p></details>
+<h3>Làm lại trên Linux thật (tùy chọn, 10 phút)</h3>
+<p>Cần <code>gcc</code>, không cần root.</p>
+<div class="lab">
+<ol>
+<li><code>gcc -O1 -Wall vatthe.c -o vatthe &amp;&amp; FREE=1 ./vatthe</code></li>
+<li>Trong một cửa sổ khác, chạy <code>grep -E "^(Slab|SReclaim)" /proc/meminfo</code> trước và sau.</li>
+<li>Đổi tên ma thành dài hơn 32 ký tự. Tên không còn nằm vừa trong dentry nên kernel phải xin thêm chỗ cho nó; đoán cột nào tăng thêm rồi đo.</li>
+<li><code>gcc -O1 -Wall slabnho.c -o slabnho &amp;&amp; ./slabnho</code></li>
+<li>Máy ảo riêng có root: <code>sudo slabtop -o | head -20</code>, so cache <code>dentry</code> trước và sau bước 1.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">vatthe.c · Slab phình khi tạo dentry và inode</div>
+<pre>#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/stat.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+#<span class="kw">define</span> SO <span class="s">100000</span>
+
+<span class="kw">static</span> <span class="kw">long</span> <span class="f">meminfo</span>(<span class="kw">const</span> <span class="kw">char</span> *khoa) {
+  FILE *f = <span class="f">fopen</span>(<span class="s">"/proc/meminfo"</span>, <span class="s">"r"</span>);
+  <span class="kw">char</span> d[<span class="s">256</span>]; <span class="kw">long</span> v = -<span class="s">1</span>;
+  <span class="kw">while</span> (<span class="f">fgets</span>(d, <span class="kw">sizeof</span> d, f))
+    <span class="kw">if</span> (!<span class="f">strncmp</span>(d, khoa, <span class="f">strlen</span>(khoa))) v = <span class="f">atol</span>(d + <span class="f">strlen</span>(khoa));
+  <span class="f">fclose</span>(f);
+  <span class="kw">return</span> v;
+}
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">moc</span>(<span class="kw">const</span> <span class="kw">char</span> *ten) {
+  <span class="kw">long</span> dentry[<span class="s">6</span>] = {<span class="s">0</span>};
+  FILE *f = <span class="f">fopen</span>(<span class="s">"/proc/sys/fs/dentry-state"</span>, <span class="s">"r"</span>);
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">6</span>; i++) <span class="kw">if</span> (<span class="f">fscanf</span>(f, <span class="s">"%ld"</span>, &amp;dentry[i]) != <span class="s">1</span>) <span class="kw">break</span>;
+  <span class="f">fclose</span>(f);
+  <span class="f">printf</span>(<span class="s">"%-3s Slab %6ld  SReclaimable %6ld  SUnreclaim %5ld  Cached %6ld  MemAvailable %7ld | dentry %6ld, âm %6ld\n"</span>, ten,
+         <span class="f">meminfo</span>(<span class="s">"Slab:"</span>), <span class="f">meminfo</span>(<span class="s">"SReclaimable:"</span>), <span class="f">meminfo</span>(<span class="s">"SUnreclaim:"</span>), <span class="f">meminfo</span>(<span class="s">"Cached:"</span>),
+         <span class="f">meminfo</span>(<span class="s">"MemAvailable:"</span>), dentry[<span class="s">0</span>], dentry[<span class="s">4</span>]);
+  <span class="f">fflush</span>(stdout);
+  <span class="kw">if</span> (<span class="f">getenv</span>(<span class="s">"FREE"</span>)) { <span class="kw">if</span> (<span class="f">system</span>(<span class="s">"free -k | head -2"</span>)) <span class="f">perror</span>(<span class="s">"free"</span>); }
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="kw">char</span> dir[] = <span class="s">"/tmp/vatthe-XXXXXX"</span>, p[<span class="s">64</span>];
+  <span class="kw">struct</span> stat st;
+  <span class="kw">if</span> (!<span class="f">mkdtemp</span>(dir) || <span class="f">chdir</span>(dir)) { <span class="f">perror</span>(<span class="s">"mkdtemp"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="f">moc</span>(<span class="s">"[0]"</span>);
+
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; SO; i++) {          /* tên không tồn tại */
+    <span class="f">snprintf</span>(p, <span class="kw">sizeof</span> p, <span class="s">"khong-co-%d"</span>, i);
+    <span class="f">stat</span>(p, &amp;st);
+  }
+  <span class="f">moc</span>(<span class="s">"[1]"</span>);
+
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; SO; i++) {          /* file rỗng */
+    <span class="f">snprintf</span>(p, <span class="kw">sizeof</span> p, <span class="s">"f%d"</span>, i);
+    <span class="kw">int</span> fd = <span class="f">open</span>(p, O_CREAT | O_WRONLY, <span class="s">0600</span>);
+    <span class="kw">if</span> (fd &lt; <span class="s">0</span>) { <span class="f">perror</span>(<span class="s">"open"</span>); <span class="kw">break</span>; }
+    <span class="f">close</span>(fd);
+  }
+  <span class="f">moc</span>(<span class="s">"[2]"</span>);
+
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; SO; i++) {
+    <span class="f">snprintf</span>(p, <span class="kw">sizeof</span> p, <span class="s">"f%d"</span>, i);
+    <span class="f">unlink</span>(p);
+  }
+  <span class="f">moc</span>(<span class="s">"[3]"</span>);
+
+  <span class="kw">if</span> (<span class="f">chdir</span>(<span class="s">"/tmp"</span>) || <span class="f">rmdir</span>(dir)) { <span class="f">perror</span>(<span class="s">"rmdir"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="f">sleep</span>(<span class="s">2</span>);
+  <span class="f">moc</span>(<span class="s">"[4]"</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">slabnho.c · một trang, freelist trong ô trống</div>
+<pre>/* slabnho.c: một trang <span class="s">4</span> KB cắt thành ô <span class="s">200</span> byte, freelist nằm ngay trong ô trống.
+   Đồ chơi ở user space để thấy lỗi dùng sau khi giải phóng. */
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+
+#<span class="kw">define</span> TRANG <span class="s">4096</span>
+#<span class="kw">define</span> CO    <span class="s">200</span>                                   /* cỡ object */
+#<span class="kw">define</span> SO_O  (TRANG / CO)                          /* <span class="s">20</span> ô, thừa <span class="s">96</span> byte */
+#<span class="kw">define</span> LECH  ((CO / <span class="s">2</span>) / <span class="kw">sizeof</span>(<span class="kw">void</span> *) * <span class="kw">sizeof</span>(<span class="kw">void</span> *))  /* next nằm giữa ô */
+
+<span class="kw">static</span> <span class="f">_Alignas</span>(TRANG) <span class="kw">unsigned</span> <span class="kw">char</span> trang[TRANG];
+<span class="kw">static</span> <span class="kw">unsigned</span> <span class="kw">char</span> *dau;                          /* đầu freelist */
+
+<span class="kw">static</span> <span class="kw">unsigned</span> <span class="kw">char</span> *<span class="f">next_cua</span>(<span class="kw">unsigned</span> <span class="kw">char</span> *o) {
+  <span class="kw">unsigned</span> <span class="kw">char</span> *n; <span class="f">memcpy</span>(&amp;n, o + LECH, <span class="kw">sizeof</span> n); <span class="kw">return</span> n;
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">tra</span>(<span class="kw">unsigned</span> <span class="kw">char</span> *o) {                 /* đẩy vào ĐẦU danh sách */
+  <span class="f">memcpy</span>(o + LECH, &amp;dau, <span class="kw">sizeof</span> dau);
+  dau = o;
+}
+<span class="kw">static</span> <span class="kw">unsigned</span> <span class="kw">char</span> *<span class="f">xin</span>(<span class="kw">void</span>) {                   /* lấy từ ĐẦU danh sách */
+  <span class="kw">unsigned</span> <span class="kw">char</span> *o = dau;
+  <span class="kw">if</span> (o) dau = <span class="f">next_cua</span>(o);
+  <span class="kw">return</span> o;
+}
+<span class="kw">static</span> <span class="kw">int</span> <span class="f">so</span>(<span class="kw">const</span> <span class="kw">unsigned</span> <span class="kw">char</span> *o) { <span class="kw">return</span> (<span class="kw">int</span>)((o - trang) / CO); }
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="kw">for</span> (<span class="kw">int</span> i = SO_O - <span class="s">1</span>; i &gt;= <span class="s">0</span>; i--) <span class="f">tra</span>(trang + i * CO);
+  <span class="f">printf</span>(<span class="s">"%d ô %d byte trên một trang, thừa %d byte, next ở byte %zu của ô\n"</span>,
+         SO_O, CO, TRANG - SO_O * CO, (<span class="kw">size_t</span>)LECH);
+
+  <span class="f">puts</span>(<span class="s">"-- 1. dùng sau khi giải phóng"</span>);
+  <span class="kw">unsigned</span> <span class="kw">char</span> *a = <span class="f">xin</span>();
+  <span class="f">strcpy</span>((<span class="kw">char</span> *)a, <span class="s">"phiên của An"</span>);
+  <span class="f">tra</span>(a);                                           /* trả, nhưng vẫn giữ a */
+  <span class="kw">unsigned</span> <span class="kw">char</span> *b = <span class="f">xin</span>();
+  <span class="f">strcpy</span>((<span class="kw">char</span> *)b, <span class="s">"phiên của Bình"</span>);
+  <span class="f">printf</span>(<span class="s">"a = ô %d, b = ô %d\n"</span>, <span class="f">so</span>(a), <span class="f">so</span>(b));
+  <span class="f">strcpy</span>((<span class="kw">char</span> *)a, <span class="s">"An: quyền admin"</span>);             /* ghi qua con trỏ cũ */
+  <span class="f">printf</span>(<span class="s">"đọc b: \"%s\"\n"</span>, (<span class="kw">char</span> *)b);
+
+  <span class="f">puts</span>(<span class="s">"-- 2. trả hai lần, xen một ô khác (A, B, A)"</span>);
+  <span class="kw">unsigned</span> <span class="kw">char</span> *x = <span class="f">xin</span>(), *y = <span class="f">xin</span>();
+  <span class="f">tra</span>(x); <span class="f">tra</span>(y); <span class="f">tra</span>(x);
+  <span class="kw">unsigned</span> <span class="kw">char</span> *p = <span class="f">xin</span>(), *q = <span class="f">xin</span>(), *r = <span class="f">xin</span>();
+  <span class="f">printf</span>(<span class="s">"ba lần xin: ô %d, ô %d, ô %d\n"</span>, <span class="f">so</span>(p), <span class="f">so</span>(q), <span class="f">so</span>(r));
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="callout">Thấy RAM "mất" mà không tiến trình nào nhận: xem <code>Slab</code> trong <code>/proc/meminfo</code> trước khi nghi rò bộ nhớ. <code>SReclaimable</code> lớn sau một đợt quét nhiều file là bình thường; <code>SUnreclaim</code> tăng đều nhiều ngày mới đáng lo.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Linux Kernel Development 3rd Ed (Robert Love).pdf" data-page="273" data-vi="Linux Kernel Development 3rd Ed (Robert Love).vi.mono.pdf">Linux Kernel Development · Design of the Slab Layer</a><span class="why">Lý do có slab: tái dùng object, tránh vỡ vụn, phần riêng cho mỗi CPU. Sách viết cho 2.6.34.</span></li>
+<li><a class="book" data-file="Linux Kernel Development 3rd Ed (Robert Love).pdf" data-page="274" data-vi="Linux Kernel Development 3rd Ed (Robert Love).vi.mono.pdf">Linux Kernel Development · cache, slab, object</a><span class="why">Ba danh sách full, partial, empty và struct slab của bản SLAB (đã bị bỏ ở 6.8).</span></li>
+<li><a class="book" data-file="Operating Systems - Three Easy Pieces.pdf" data-page="190" data-vi="Operating Systems - Three Easy Pieces.vi.mono.pdf">OSTEP · Segregated Lists và slab</a><span class="why">Vì sao tách kho theo cỡ thì đỡ vỡ vụn, dẫn tới slab của Bonwick.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="361" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · Slab và SLUB</a><span class="why">Gốc gác của slab, bộ đệm per-CPU, và SLUB khác ở đâu.</span></li>
+<li><a class="book" data-file="Linux Kernel Programming 2nd Ed (Kaiwan Billimoria).pdf" data-page="651">Linux Kernel Programming · the slab allocator</a><span class="why">Hai lý do có slab: giữ sẵn object hay dùng, và đỡ phí so với cấp trang (kernel 6.1).</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../../thuc-chien/assets/tc-core.js"></script>
+<script src="../assets/ht-3d.js"></script>
+<script src="../../thuc-chien/assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* Sân khấu: mỗi slab là một dãy 8 bệ (thu nhỏ), mỗi bệ một ô. Ô trống là khối kem ghi số ô kế tiếp, dây là freelist.
+   Đĩa là CPU. Object được xin thì bay ra khỏi ô, để lại bóng. */
+const SX = i => 102 + i * 108, HANG = [340, 520], R = 34;
+/* ô: "." đã lấy ra; "f3" trống, trỏ ô 3; "fx" trống, cuối dây; "b:chữ" đang dùng (bơ), "c:…" (coban), "l:…" (lỗi), "o:…" (đúng), "h:…" (trống, ghi chữ khác) */
+const TN = { b: "bo", c: "coban", l: "loi", o: "ok", h: "kem" };
+const day = s => s.split(" ");
+const TU = day("f1 f2 f3 f4 f5 f6 f7 fx");
+const DOI = (a, m) => a.map((v, i) => (i in m ? m[i] : v));
+const DUNG = day("b:A b:B b:C b:D b:E b:F b:G b:H"), KIN = day("b: b: b: b: b: b: b: b:");
+/* mảng cấp: [khóa ô, vị trí trong hàng người dùng, chữ, màu] */
+const RA = (k, v, t, m) => [k, v, t, m || "bo"];
+const AB = ["A", "B", "C", "D", "E", "F", "G", "H"], ra = n => AB.slice(0, n).map((t, i) => RA("A" + i, i, t));
+const LAY = n => TU.map((v, i) => (i < n ? "." : v));
+/* chế độ 1: trang 4 KB là một bệ lớn, 20 ô 200 byte */
+const O20 = i => { const h = i % 5, c = Math.floor(i / 5), s = 36; return [(h - c - .5) * s, (h + c - 3.5) * s * .577]; };
+HT.scene({
+  el: "#demo", vb: [960, 620], aria: "Trang nhớ, slab chia ô, freelist nối các ô trống và hai CPU xin, trả object",
+  legend: [["kem", "ô trống (ghi số ô kế tiếp)"], ["bo", "object, hoặc CPU 0"], ["coban", "CPU 1, người thứ hai"], ["loi", "phí hoặc hỏng"], ["ok", "xong đúng"]],
+  term: true, chong: [["ob", "ob"], ["pg", "bud"]],
+  modes: [
+    { name: "Trang và slab", sub: "200 byte trên 4 KB", steps: [
+      { w: 1, pages: 0, v: "Ba chỗ trong kernel cần 200 byte mỗi chỗ", n: "Object nhỏ hơn trang hơn hai mươi lần. Buddy chỉ biết phát khối trang, nhỏ nhất 4 KB.", term: [T("xin 200 byte × 3", "p")] },
+      { w: 1, pages: 3, v: "Xin thẳng buddy: mỗi object một trang", n: "Ba object chiếm ba trang. Mỗi trang 4096 byte mà chỉ 200 byte có người dùng.", term: [T("alloc_pages(order 0) × 3 = 12 KB", "warn")] },
+      { w: 1, pages: 3, phi: 1, bad: 1, v: "Phí 3896 byte mỗi trang: hơn 95%", n: "Phần thừa này không ai khác dùng được, vì cả trang đã có chủ. Nhân lên 100.000 object là gần 390 MB bỏ không (suy ra).", term: [T("600 byte dữ liệu trong 12288 byte", "err")] },
+      { w: 1, pages: 1, v: "Slab: một trang cắt thành 20 ô bằng nhau", n: "Giả sử slab order 0 cho dễ nhìn. Cả ba dọn vào chung một trang đã cắt sẵn, hai trang thừa quay về buddy.", term: [T("cache 200 byte: 1 trang = 20 ô", "p")] },
+      { w: 1, pages: 1, day: 20, good: 1, v: "20 object, một trang, thừa 96 byte", n: "Vì mọi ô cùng cỡ, ô nào trống cũng vừa cho object kế tiếp. Không sinh ra khe lẻ.", term: [T("20 × 200 = 4000 byte / 4096", "ok")] },
+      { w: 1, pages: 2, day: 21, v: "Object thứ 21: cache xin thêm một slab", n: "Buddy chỉ bị gọi khi hết ô. Phần lớn các lần xin và trả không chạm tới nó.", term: [T("hết ô → alloc_pages → slab thứ hai", "p")] },
+    ] },
+    { name: "Đường nhanh, đường chậm", sub: "CPU 0 xin", steps: [
+      { tr: [["A", 0, TU]], h: [["cpu0", "A0"]], z: ["ô 0 phóng to: con trỏ next nằm giữa ô", "next → ô 1", "kem"], v: "freelist: ô trống tự nối nhau", n: "CPU 0 đang dùng slab A. Nó chỉ nhớ ô đầu, mỗi ô trống ghi ô kế tiếp ngay trong lòng nó. Máy thật còn xáo thứ tự nối.", term: [T("c->freelist → ô 0", "p")] },
+      { tr: [["A", 0, LAY(1)]], h: [["cpu0", "A1"]], ra: ra(1), pl: "cpu0", z: ["ô 0 phóng to: đã giao, A ghi đè cả ô", "dữ liệu của A", "bo"], v: "Đường nhanh: lấy đầu, dời đầu sang ô 1", n: "Đọc next trong ô 0 rồi đổi cặp (freelist, tid) bằng một lệnh cmpxchg trên CPU này. Không khóa, không quét.", term: [T("kmem_cache_alloc → ô 0", "ok")] },
+      { tr: [["A", 0, LAY(4)]], h: [["cpu0", "A4"]], ra: ra(4), z: ["ô 4 phóng to: đầu freelist mới", "next → ô 5", "kem"], v: "Ba lần nữa: đầu dây ở ô 4", n: "Mỗi lần xin tốn như nhau, dù slab còn nhiều hay ít ô trống.", term: [T("thêm 3 object: ô 1, 2, 3", "p")] },
+      { tr: [["A", 0, LAY(8)]], h: [], ra: ra(8), k: 1, z: ["ô 7 phóng to: không còn next nào", "dữ liệu của H", "bo"], v: "Hết ô: c->freelist = NULL", n: "Slab A đầy. Chưa ai trả vào nên slab->freelist của nó cũng rỗng. Một slab đầy không nằm trên danh sách nào.", term: [T("c->freelist = NULL, slab->freelist = NULL", "warn")] },
+      { tr: [["B", 0, TU], ["A", 1, LAY(8)]], h: [["cpu0", "B0"]], ra: ra(8), bud: 1, d: 3.8, v: "Đường chậm: không có partial, xin buddy", n: "Kernel thử partial của CPU, rồi partial của node, cuối cùng mới xin trang mới. Slab B được cắt ô và nối freelist trước khi dùng.", term: [T("___slab_alloc → new_slab → alloc_pages", "warn")] },
+      { tr: [["B", 0, LAY(1)], ["A", 1, LAY(8)]], h: [["cpu0", "B1"]], ra: [...ra(8), RA("B0", 8, "I")], good: 1, v: "Object thứ 9 lại đi đường nhanh", n: "Cái giá của đường chậm được chia cho cả slab: một lần gọi buddy nuôi nhiều lần xin không khóa.", term: [T("→ slab B, ô 0", "ok")] },
+    ] },
+    { name: "Trả từ CPU khác", sub: "và slab rỗng", steps: [
+      { tr: [["A", 0, DOI(DUNG, { 6: "f7", 7: "fx" })], ["B", 1, KIN]], h: [["cpu0", "A6"]], c1: 1, v: "A là slab của CPU 0, B đã đầy", n: "Lần này object đang dùng được vẽ nằm tại ô. CPU 0 còn hai ô trong c->freelist. CPU 1 đang giữ con trỏ tới vài object trong A.", term: [T("CPU 0: slab A · B đầy, không danh sách", "p")] },
+      { tr: [["A", 0, DOI(DUNG, { 2: "fx", 6: "f7", 7: "fx" })], ["B", 1, KIN]], h: [["cpu0", "A6"], ["cpu1", "A2", "coban"]], c1: 1, tra: "A2", v: "CPU 1 trả ô 2 vào slab->freelist", n: "CPU 1 không đụng vào c->freelist của CPU 0, vì danh sách đó được sửa không khóa. Nó đẩy vào freelist của chính slab bằng cmpxchg.", term: [T("CPU1 kfree(C): slab->freelist → ô 2", "p")] },
+      { tr: [["A", 0, DOI(DUNG, { 2: "fx", 4: "f2", 6: "f7", 7: "fx" })], ["B", 1, KIN]], h: [["cpu0", "A6"], ["cpu1", "A4", "coban"]], c1: 1, tra: "A4", v: "Một slab, hai danh sách riêng nhau", n: "Ô 4 chen vào đầu danh sách của slab. Hai CPU không giẫm lên nhau dù cùng làm việc trên một slab.", term: [T("CPU1 kfree(E): slab->freelist → 4 → 2", "p")] },
+      { tr: [["A", 0, DOI(DUNG, { 2: "fx", 4: "f2", 6: "b:I", 7: "b:J" })], ["B", 1, KIN]], h: [["cpu0", "A4"]], c1: 1, good: 1, v: "CPU 0 hết ô riêng, nhặt cả dây CPU 1 trả", n: "Khi c->freelist rỗng, CPU 0 đổi slab->freelist thành NULL và nhận nguyên chuỗi đó làm freelist mới. Chưa cần slab khác.", term: [T("get_freelist: c->freelist → 4 → 2", "ok")] },
+      { tr: [["A", 0, DOI(DUNG, { 2: "fx", 4: "f2", 6: "b:I", 7: "b:J" })], ["B", 1, DOI(KIN, { 6: "fx" })]], h: [["cpu0", "A4"], ["cpu1", "B6", "coban"]], c1: 1, tra: "B6", part: "B: partial", v: "Trả vào slab đầy: nó hiện ra ở partial", n: "B không nằm ở đâu, lần trả đầu tiên đưa nó lên một danh sách partial. Kernel máy đo đặt vào partial của CPU vừa trả, đầy thì dồn sang node.", term: [T("CPU1 kfree: B → partial", "p")] },
+      { tr: [["A", 0, DOI(DUNG, { 2: "fx", 4: "f2", 6: "b:I", 7: "b:J" })], ["B", 1, day("f1 f2 f3 f4 f5 f6 f7 fx")]], h: [["cpu0", "A4"]], c1: 1, part: "B: rỗng", v: "Mọi object của B đã trả: slab rỗng", n: "Rỗng chưa chắc đã trả trang. Nếu node còn ít slab partial hơn min_partial (5 tới 10), B được giữ lại cho lần xin sau.", term: [T("B: inuse = 0", "warn")] },
+      { tr: [["A", 0, DOI(DUNG, { 2: "fx", 4: "f2", 6: "b:I", 7: "b:J" })]], h: [["cpu0", "A4"]], c1: 1, bud: 1, ve: "B", good: 1, d: 3.6, v: "Đủ partial rồi: trả trang của B cho buddy", n: "Trên kernel máy đo, việc xét này xảy ra khi partial của CPU dồn sang node; giả sử node đã đủ min_partial. Slab đang dùng của CPU như A thì không bao giờ bị trả, kể cả khi rỗng.", term: [T("discard_slab(B) → __free_pages", "ok")] },
+    ] },
+    { name: "Dùng sau khi trả", sub: "lỗi âm thầm", steps: [
+      { tr: [["A", 0, DOI(TU, { 0: "b:x", 1: "b:y", 2: "b:An", 3: "f4" })]], h: [["cpu0", "A3"]], a: 1, z: ["ô 2 phóng to", "phiên của An", "bo"], v: "Code giữ con trỏ a tới object của An", n: "Object phiên đăng nhập nằm ở ô 2. Con trỏ a trỏ thẳng vào đó.", term: [T("a = kmem_cache_alloc(...)", "p")] },
+      { tr: [["A", 0, DOI(TU, { 0: "b:x", 1: "b:y", 2: "f3", 3: "f4" })]], h: [["cpu0", "A2"]], a: 2, k: 1, z: ["ô 2 phóng to: next ghi vào giữa ô", "next → ô 3", "kem"], v: "kfree(a): ô 2 thành đầu freelist", n: "Ô được đánh dấu trống bằng cách ghi next vào giữa nó. Biến a vẫn giữ nguyên địa chỉ: C không xóa con trỏ giúp bạn.", term: [T("kmem_cache_free(a)  // a không đổi", "warn")] },
+      { tr: [["A", 0, DOI(TU, { 0: "b:x", 1: "b:y", 2: "c:Bình", 3: "f4" })]], h: [["cpu0", "A3"]], a: 2, b: 1, z: ["ô 2 phóng to: giờ thuộc về Bình", "phiên của Bình", "coban"], v: "Người xin kế tiếp nhận đúng ô đó", n: "Vào sau ra trước: ô vừa trả được phát lại trước tiên. Giờ a và b cùng trỏ vào một ô.", term: [T("b = kmem_cache_alloc(...)  // == a", "warn")] },
+      { tr: [["A", 0, DOI(TU, { 0: "b:x", 1: "b:y", 2: "l:sửa", 3: "f4" })]], h: [["cpu0", "A3"]], a: 2, b: 1, ghi: 1, z: ["ô 2 phóng to: Bình đọc ra", "An: quyền admin", "loi"], bad: 1, v: "Ghi qua a: phiên của Bình bị sửa", n: "Không trang nào bị gỡ ánh xạ, địa chỉ vẫn hợp lệ, nên CPU không báo gì. Lỗi chỉ lộ ra ở một chỗ khác, muộn hơn nhiều.", term: [T("a->quyen = admin  // đọc b: admin", "err")] },
+      { tr: [["A", 0, DOI(TU, { 0: "b:x", 1: "b:y", 2: "h:trả", 3: "c:Bình", 4: "f5" })]], h: [["cpu0", "A4"]], a: 2, b: 3, z: ["ô 2 phóng to: chưa phát lại", "đã trả, đang cách ly", "mo"], v: "KASAN: ô vừa trả bị cách ly", n: "Cùng kịch bản trên kernel gỡ lỗi. KASAN chưa phát lại ô 2 ngay, Bình nhận ô 3. slub_debug còn đổ 0x6b vào ô đã trả để dễ nhận ra.", term: [T("quarantine: ô 2 · b = ô 3", "p")] },
+      { tr: [["A", 0, DOI(TU, { 0: "b:x", 1: "b:y", 2: "l:trả", 3: "c:Bình", 4: "f5" })]], h: [["cpu0", "A4"]], a: 2, b: 3, ghi: 1, z: ["ô 2 phóng to: lệnh ghi bị phát hiện", "KASAN báo lỗi", "ok"], good: 1, v: "Ghi qua a bị báo ngay tại dòng gây lỗi", n: "Shadow memory ghi rằng ô 2 đã trả, nên KASAN phát hiện lệnh ghi và báo, kèm nơi xin và nơi trả. Bản vá đúng là bỏ con trỏ cũ sau khi trả.", term: [T("BUG: KASAN: slab-use-after-free", "ok")] },
+    ] },
+  ],
+  draw(g, S, M) {
+    if (S.w) return trang(g, S);
+    const tr = S.tr, cd = new Map();
+    tr.forEach(([id, hang, o]) => {
+      const y = HANG[hang];
+      o.forEach((v, i) => {
+        const k = id + i, x = SX(i), bud = S.bud && id === "B" && hang === 0;
+        g.plate("p" + k, x, y, 50);
+        if (v === ".") { g.block("obg" + k, x, y - 12, { r: R, h: 30, ghost: 1, tone: "mo" }); return; }
+        const free = v[0] === "f", t = free ? (v[1] === "x" ? "∅" : "→" + v.slice(1)) : v.slice(2);
+        g.block("ob" + k, x, y - 12, { r: R, h: 30, text: t, ts: 17, tone: free ? "kem" : TN[v[0]], from: bud ? "bud" : null, lift: 20, at: bud ? [.35, .85] : [0, .45] });
+        cd.set(k, v);
+      });
+      const nhan = S.ve ? "slab A" : tr.length > 1 ? (hang === 0 ? "slab " + id + " (CPU 0 đang dùng)" : "slab " + id) : "slab A (thu nhỏ: 8 ô)";
+      g.text("tn" + id, SX(0) - 40, y + 52, S.part && id === "B" ? S.part.replace("B:", "slab B:") : nhan, { size: 17, weight: 800, align: "left" });
+    });
+    /* dây freelist: ô trống → ô kế */
+    tr.forEach(([id, , o]) => o.forEach((v, i) => { if (v[0] === "f" && v[1] !== "x") g.wire("w" + id + i, "ob" + id + i + ":t", "ob" + id + v.slice(1) + ":t", { tone: "kem", muiten: 1, flow: 0, width: 2.4 }); }));
+    (S.ra || []).forEach(([k, v, t, m]) => g.block("ob" + k, 196 + v * 74, 168, { r: 30, h: 28, text: t, ts: 17, tone: m, lift: 30 }));
+    g.disk("cpu0", 82, 150, { r: 40, h: 34, tone: "bo" });
+    g.text("tc0", 82, 68, "CPU 0", { size: 19, weight: 800, tone: "bo" });
+    if (S.c1) { g.disk("cpu1", 878, 150, { r: 40, h: 34, tone: "coban" }); g.text("tc1", 878, 68, "CPU 1", { size: 19, weight: 800, tone: "coban" }); }
+    if (S.bud && !S.ve) { g.disk("bud", 900, 160, { r: 44, h: 40, tone: "socola" }); g.text("tbud", 900, 68, "BUDDY", { size: 19, weight: 800 }); }
+    if (S.ve) { g.disk("bud", 480, 548, { r: 56, h: 36, tone: "socola" }); g.text("tbud", 350, 525, "BUDDY", { size: 19, weight: 800 }); g.block("pg", 480, 462, { r: 36, h: 24, text: "slab", ts: 17, tone: "kem", from: "obB3", lift: 30, thu: 0, at: [.15, .8] }); }
+    S.h.forEach(([c, k, t]) => g.wire("h" + c, c + ":b", "ob" + k + ":t", { tone: t || "bo", muiten: 1, at: S.bud && !S.ve && tr.length > 1 && k === "B0" ? [.85, 1] : [0, .4] }));
+    if (S.pl && S.h.length) g.pulse("h" + S.pl, { tone: "bo" });
+    if (S.tra) g.pulse("hcpu1", { tone: "coban", text: "trả", at: [.1, .75] });
+    if (S.k) g.shock("cpu0", { at: [.45, .9] });
+    if (S.z) {                                             // phóng to một ô: next nằm ở giữa
+      const [ten, chu, tn] = S.z, giua = chu.startsWith("next");
+      g.text("zt", 480, 448, ten, { size: 19, weight: 800 });
+      g.slab("zl", 180, 476, giua ? 196 : 0, 54, { text: giua ? "để trống" : "", tone: "mo" });
+      g.slab("zm", giua ? 382 : 180, 476, giua ? 196 : 600, 54, { text: chu, tone: tn, ts: 19 });
+      g.slab("zr", giua ? 584 : 780, 476, giua ? 196 : 0, 54, { text: giua ? "để trống" : "", tone: "mo" });
+    }
+    if (S.a) {
+      g.pill("pa", 400, 120, "con trỏ a", { tone: S.a === 2 ? "loi" : "bo" });
+      g.wire("la", "pa:b", "obA2:t", { tone: S.a === 2 ? "loi" : "bo", dash: S.a === 2, muiten: 1 });
+      if (S.b) { g.pill("pb", 640, 120, "con trỏ b", { tone: "coban" }); g.wire("lb", "pb:b", "obA" + (S.b === 3 ? 3 : 2) + ":t", { tone: "coban", muiten: 1 }); }
+      if (S.ghi) { g.pulse("la", { tone: "loi", text: "ghi", at: [.1, .65] }); g.shock(S.good ? "pa" : "obA2", { tone: S.good ? "ok" : "loi", at: [.6, .95] }); }
+    }
+  },
+});
+function trang(g, S) {
+  const CX = [180, 480, 780], Y = 330, gop = S.pages === 1 || S.day;
+  const lon = S.pages === 1 || (S.pages === 2 && S.day);
+  const cho = lon ? [[S.day === 21 ? 330 : 480, Y, 215]] : S.pages === 3 ? CX.map(x => [x, Y, 135]) : [];
+  cho.forEach(([x, y, r], i) => { g.plate("tg" + i, x, y, r); g.text("tt" + i, x, lon ? 172 : 230, "trang 4 KB", { size: 19, weight: 800 }); });
+  if (S.day === 21) { g.plate("tg1", 780, Y, 115); g.text("tt1", 780, 230, "slab thứ hai", { size: 19, weight: 800 }); }
+  const n = S.day || 3;
+  if (lon) for (let i = n; i < 20; i++) { const [dx, dy] = O20(i); g.block("ob_bong" + i, cho[0][0] + dx, cho[0][1] + dy - 4, { r: 17, h: 13, ghost: 1, tone: "kem" }); }
+  for (let i = 0; i < n; i++) {
+    let x, y;
+    if (S.pages === 0) { x = CX[i]; y = 300; } else if (S.pages === 3) { x = CX[i]; y = Y; } else if (i === 20) { x = 780; y = Y; } else { const [dx, dy] = O20(i); x = cho[0][0] + dx; y = cho[0][1] + dy - 4; }
+    const to = !lon;
+    g.block("ob" + i, x, y, { r: to ? 34 : 17, h: to ? 30 : 13, text: to ? "200" : "", ts: 18, tone: S.day === 21 && i === 20 ? "coban" : "bo", lift: 30, at: S.day !== 20 || i < 3 ? [0, .5] : [.1 + (i % 9) * .03, .5 + (i % 9) * .03] });
+  }
+  if (S.phi) CX.forEach((x, i) => { g.pill("phi" + i, x, 450, "phí 3896 byte", { tone: "loi" }); g.shock("tg" + i, { at: [.3, .8] }); });
+  if (S.pages === 3 || S.pages === 0) g.text("chu", 480, 525, S.pages ? "mỗi trang chỉ một object" : "ba object, mỗi cái 200 byte", { size: 19, tone: "mo" });
+}
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// cache = { cpus: [{slab, free}], partial: [], slabs: Map, mem: {get, set}, off, objSize, perSlab, bytes, minPartial, buddy: {alloc, free} }
+// slab = { base, free, inuse, frozen }
+// Bản này chỉ dùng một danh sách, ghi next ở đầu ô, và không bao giờ trả trang.
+function kmemAlloc(cache, cpu) {
+  const c = cache.cpus[cpu];
+  if (c.free === null) {
+    const base = cache.buddy.alloc();
+    if (base === null) return null;
+    for (let i = 0; i < cache.perSlab; i++) {
+      const o = base + i * cache.objSize;
+      cache.mem.set(o, i + 1 < cache.perSlab ? o + cache.objSize : null);
+    }
+    c.slab = { base, free: null, inuse: cache.perSlab, frozen: true };
+    cache.slabs.set(base, c.slab);
+    c.free = base;
+  }
+  const obj = c.free;
+  c.free = cache.mem.get(obj);
+  return obj;
+}
+
+function kmemFree(cache, cpu, obj) {
+  const c = cache.cpus[cpu];
+  cache.mem.set(obj, c.free);
+  c.free = obj;
+  return "ok";
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function kmemAlloc(cache, cpu) {
+  const c = cache.cpus[cpu];
+  if (c.free === null) {
+    let s = c.slab;
+    if (s && s.free === null) {          // đầy thật: bỏ, không để trên danh sách nào
+      s.frozen = false;
+      s = c.slab = null;
+    }
+    if (!s) {
+      s = cache.partial.shift();
+      if (!s) {
+        const base = cache.buddy.alloc();
+        if (base === null) return null;
+        for (let i = 0; i < cache.perSlab; i++) {
+          const o = base + i * cache.objSize;
+          cache.mem.set(o + cache.off, i + 1 < cache.perSlab ? o + cache.objSize : null);
+        }
+        s = { base, free: base, inuse: 0, frozen: false };
+        cache.slabs.set(base, s);
+      }
+      s.frozen = true;
+      c.slab = s;
+    }
+    c.free = s.free;                     // nhận cả chuỗi của slab
+    s.free = null;
+    s.inuse = cache.perSlab;
+  }
+  const obj = c.free;
+  c.free = cache.mem.get(obj + cache.off);
+  return obj;
+}
+
+function kmemFree(cache, cpu, obj) {
+  const s = cache.slabs.get(obj - (obj % cache.bytes));
+  if (!s) return "con-tro-sai";
+  const lech = obj - s.base;
+  if (lech % cache.objSize !== 0 || lech / cache.objSize >= cache.perSlab) return "con-tro-sai";
+  const c = cache.cpus[cpu];
+  if (s === c.slab) {                    // đường nhanh: slab của chính CPU này
+    if (obj === c.free) return "tra-hai-lan";
+    cache.mem.set(obj + cache.off, c.free);
+    c.free = obj;
+    return "ok";
+  }
+  if (obj === s.free) return "tra-hai-lan";
+  const truocDay = s.free === null;
+  cache.mem.set(obj + cache.off, s.free);
+  s.free = obj;
+  s.inuse--;
+  if (s.frozen) return "ok";             // của CPU khác: chủ nó lo
+  if (s.inuse === 0 && cache.partial.length >= cache.minPartial) {
+    const i = cache.partial.indexOf(s);
+    if (i >= 0) cache.partial.splice(i, 1);
+    cache.slabs.delete(s.base);
+    cache.buddy.free(s.base);
+  } else if (truocDay) {
+    cache.partial.push(s);
+  }
+  return "ok";
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "ht-lab-4-5", file: "slab.js", ntests: 10, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const stat = { ops: 0 };
+    let last = null;
+    const BYTES = 8192, OBJ = 2048, PER = 4, OFF = 1024, BASE = 0x10000;
+    const hex = v => (v === null || v === undefined ? String(v) : typeof v === "number" ? "0x" + v.toString(16) : JSON.stringify(v));
+    const ten = o => (o === null ? "∅" : typeof o === "number" ? "S" + Math.floor((o - BASE) / BYTES) + "." + (((o - BASE) % BYTES) / OBJ) : String(o));
+    function makeEnv(code) {
+      const fns = load(code, ["kmemAlloc", "kmemFree"]);
+      return (cfg) => {
+        const toiDa = (cfg && cfg.slabs) || 64, minPartial = cfg && cfg.minPartial !== undefined ? cfg.minPartial : 1;
+        const raw = new Map(), giu = new Set(), ngoai = new Set();   // ngoai: slab buddy đã phát
+        const trongO = a => { const b = a - (a % BYTES); return ngoai.has(b) ? b + Math.floor((a - b) / OBJ) * OBJ : null; };
+        const mem = {
+          get(a) { return raw.has(a) ? raw.get(a) : "rác"; },
+          set(a, v) {
+            const o = trongO(a); ok(o !== null, "ghi vào địa chỉ " + hex(a) + " không thuộc slab nào đang giữ");
+            ok(a - o === OFF, "con trỏ next phải nằm ở byte off = " + OFF + " của ô, đang ghi ở byte " + (a - o));
+            ok(!giu.has(o), "ghi đè lên object đang dùng " + ten(o));
+            raw.set(a, v);
+          },
+        };
+        const buddy = {
+          alloc() { for (let i = 0; i < toiDa; i++) { const b = BASE + i * BYTES; if (!ngoai.has(b)) { ngoai.add(b); for (let k = 0; k < PER; k++) raw.set(b + k * OBJ + OFF, "rác"); return b; } } return null; },
+          free(b) { ok(ngoai.has(b), "buddy.free(" + hex(b) + "): slab này không đang được giữ"); for (let k = 0; k < PER; k++) ok(!giu.has(b + k * OBJ), "trả cho buddy một slab còn object đang dùng"); ngoai.delete(b); },
+        };
+        const cache = { cpus: [{ slab: null, free: null }, { slab: null, free: null }], partial: [], slabs: new Map(), mem, off: OFF, objSize: OBJ, perSlab: PER, bytes: BYTES, minPartial, buddy };
+
+        /* mô hình đối chiếu: cùng luật, lưu freelist bằng mảng (phần tử đầu là đầu danh sách) */
+        const M = { cpus: [{ slab: null, free: [] }, { slab: null, free: [] }], partial: [], slabs: new Map() };
+        const mAlloc = cpu => {
+          const c = M.cpus[cpu];
+          if (!c.free.length) {
+            let s = c.slab;
+            if (s && !s.free.length) { s.frozen = false; s = c.slab = null; }
+            if (!s) {
+              s = M.partial.shift();
+              if (!s) { let b = null; for (let i = 0; i < toiDa; i++) if (!M.slabs.has(BASE + i * BYTES)) { b = BASE + i * BYTES; break; } if (b === null) return null; s = { base: b, free: [0, 1, 2, 3].map(k => b + k * OBJ), inuse: 0, frozen: false }; M.slabs.set(b, s); }
+              s.frozen = true; c.slab = s;
+            }
+            c.free = s.free; s.free = []; s.inuse = PER;
+          }
+          return c.free.shift();
+        };
+        const mFree = (cpu, obj) => {
+          const s = typeof obj === "number" && M.slabs.get(obj - (obj % BYTES));
+          if (!s || (obj - s.base) % OBJ) return "con-tro-sai";
+          const c = M.cpus[cpu];
+          if (s === c.slab) { if (c.free[0] === obj) return "tra-hai-lan"; c.free.unshift(obj); return "ok"; }
+          if (s.free[0] === obj) return "tra-hai-lan";
+          const day = !s.free.length; s.free.unshift(obj); s.inuse--;
+          if (s.frozen) return "ok";
+          if (!s.inuse && M.partial.length >= minPartial) { const i = M.partial.indexOf(s); if (i >= 0) M.partial.splice(i, 1); M.slabs.delete(s.base); }
+          else if (day) M.partial.push(s);
+          return "ok";
+        };
+
+        const chuoi = (dau, khi, noi) => { const ds = []; let p = dau; while (p !== null) { ok(typeof p === "number" && trongO(p) === p, khi + ": " + noi + " trỏ tới " + hex(p) + ", không phải đầu một ô"); ds.push(p); ok(ds.length <= PER, khi + ": " + noi + " dài hơn " + PER + " ô hoặc bị vòng"); p = mem.get(p + OFF); } return ds; };
+        const so = ds => "[" + ds.map(ten).join(" ") + "]";
+        const sten = s => (s ? "S" + (s.base - BASE) / BYTES : "không");
+        const kiem = khi => {
+          const can = [...M.slabs.keys()].sort((a, b) => a - b), co = [...cache.slabs.keys()].sort((a, b) => a - b), bd = [...ngoai].sort((a, b) => a - b);
+          const lietKe = ds => ds.map(b => "S" + (b - BASE) / BYTES).join(" ") || "(không)";
+          ok(lietKe(co) === lietKe(can), khi + ": cache.slabs phải gồm " + lietKe(can) + ", đang là " + lietKe(co));
+          ok(lietKe(bd) === lietKe(can), khi + ": slab đang lấy của buddy phải là " + lietKe(can) + ", đang là " + lietKe(bd));
+          const thay = new Set(giu);
+          const rieng = (ds, noi) => ds.forEach(o => { ok(!thay.has(o), khi + ": ô " + ten(o) + " vừa ở " + noi + " vừa đang dùng hoặc ở danh sách khác"); thay.add(o); });
+          M.cpus.forEach((m, i) => {
+            const c = cache.cpus[i];
+            ok(sten(c.slab) === sten(m.slab), khi + ": slab của CPU " + i + " phải là " + sten(m.slab) + ", đang là " + sten(c.slab));
+            const ds = chuoi(c.free, khi, "c.free của CPU " + i);
+            ok(so(ds) === so(m.free), khi + ": c.free của CPU " + i + " phải là " + so(m.free) + ", đang là " + so(ds));
+            rieng(ds, "c.free");
+          });
+          for (const [b, m] of M.slabs) {
+            const s = cache.slabs.get(b), ds = chuoi(s.free, khi, "slab.free của " + sten(m));
+            ok(so(ds) === so(m.free), khi + ": slab.free của " + sten(m) + " phải là " + so(m.free) + ", đang là " + so(ds));
+            rieng(ds, "slab.free");
+            ok(s.frozen === m.frozen, khi + ": " + sten(m) + ".frozen phải là " + m.frozen + ", đang là " + s.frozen);
+            ok(s.inuse === m.inuse, khi + ": " + sten(m) + ".inuse phải là " + m.inuse + " (số ô không nằm trên slab.free), đang là " + s.inuse);
+          }
+          const pm = M.partial.map(sten).join(" ") || "(rỗng)", pc = cache.partial.map(sten).join(" ") || "(rỗng)";
+          ok(pm === pc, khi + ": partial phải là " + pm + ", đang là " + pc);
+          ok(cache.partial.every(s => cache.slabs.get(s.base) === s), khi + ": partial chứa object slab không còn trong cache.slabs");
+        };
+        const xin = cpu => {
+          stat.ops++; const muon = mAlloc(cpu), r = fns.kmemAlloc(cache, cpu), khi = "sau kmemAlloc(cpu " + cpu + ")";
+          ok(r === muon, "kmemAlloc(cpu " + cpu + ") phải trả " + ten(muon) + " (" + hex(muon) + "), nhận " + (typeof r === "number" ? ten(r) + " (" + hex(r) + ")" : hex(r)));
+          if (r !== null) { giu.add(r); raw.set(r + OFF, "dữ liệu"); }          // người dùng ghi đè cả chỗ từng chứa next
+          kiem(khi); return r;
+        };
+        const tra = (cpu, obj, mong) => {
+          stat.ops++; const muon = mFree(cpu, obj); ok(mong === undefined || muon === mong, "bài kiểm sai");
+          if (muon === "ok") giu.delete(obj);
+          const truoc = muon === "ok" ? null : JSON.stringify([...raw]);
+          const r = fns.kmemFree(cache, cpu, obj), khi = "sau kmemFree(cpu " + cpu + ", " + ten(obj) + ")";
+          ok(r === muon, "kmemFree(cpu " + cpu + ", " + ten(obj) + ") phải trả \"" + muon + "\", nhận " + JSON.stringify(r));
+          if (truoc !== null) ok(JSON.stringify([...raw]) === truoc, khi + ": bị từ chối mà vẫn ghi vào bộ nhớ");
+          kiem(khi); return r;
+        };
+        const nhieu = (cpu, n) => Array.from({ length: n }, () => xin(cpu));
+        return { cache, xin, tra, nhieu, BASE, OBJ, BYTES };
+      };
+    }
+    const rand = seed => () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8;
+    const TESTS = [
+      { name: "Slab mới, freelist trong ô", desc: "Lần đầu xin buddy, nối 4 ô theo địa chỉ tăng dần, con trỏ ở byte off; 4 lần xin ra 4 ô liền nhau.",
+        run(mk) { const e = mk(); e.nhieu(0, 4); } },
+      { name: "Trả rồi xin lại: vào sau ra trước", desc: "Trả vào slab của chính mình thì đẩy đầu c.free; inuse không đổi.",
+        run(mk) { const e = mk(); const [a, b, c] = e.nhieu(0, 3); e.tra(0, a); e.tra(0, c); e.nhieu(0, 3); e.tra(0, b); e.xin(0); } },
+      { name: "CPU khác trả vào slab->freelist", desc: "Không được đụng c.free của CPU chủ, cũng không được nhận vào c.free của CPU trả. Chủ hết ô riêng thì nhặt cả chuỗi.",
+        run(mk) { const e = mk(); const [a, b] = e.nhieu(0, 2); e.tra(1, a); e.tra(1, b); e.nhieu(0, 2); e.nhieu(0, 2); e.xin(0); } },
+      { name: "Slab đầy vào partial khi được trả", desc: "Slab đầy không ở đâu cả. Lần trả đầu đưa nó vào CUỐI partial, lần sau không thêm nữa. Hết slab riêng thì lấy đầu partial trước khi xin buddy.",
+        run(mk) { const e = mk({ minPartial: 9 }); const ds = e.nhieu(0, 12); e.tra(0, ds[5]); e.tra(0, ds[1]); e.tra(0, ds[6]); e.tra(1, ds[2]); e.nhieu(0, 4); e.nhieu(0, 3); } },
+      { name: "Rỗng thì trả buddy, nhưng giữ lại minPartial", desc: "So bằng >=, đếm cả chính slab đó. Slab rời partial phải được gỡ sạch.",
+        run(mk) { for (const minPartial of [0, 1, 2]) { const e = mk({ minPartial }); const ds = e.nhieu(0, 16); for (const i of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) e.tra(0, ds[i]); e.nhieu(0, 6); } } },
+      { name: "Slab đang dùng không bao giờ bị trả", desc: "Kể cả khi rỗng và minPartial = 0, kể cả khi CPU khác là người trả.",
+        run(mk) { const e = mk({ minPartial: 0 }); const ds = e.nhieu(0, 4); for (const o of ds) e.tra(1, o); e.nhieu(0, 4); const ds2 = e.nhieu(1, 2); e.tra(0, ds2[0]); e.tra(0, ds2[1]); e.nhieu(1, 3); } },
+      { name: "Trả hai lần (ở đầu danh sách)", desc: "Kiểm đầu đúng danh sách sắp đẩy vào: c.free với slab của mình, slab.free với slab khác.",
+        run(mk) { const e = mk({ minPartial: 9 }); const [a, b] = e.nhieu(0, 2); e.tra(0, a); e.tra(0, a, "tra-hai-lan"); e.tra(1, b); e.tra(1, b, "tra-hai-lan"); const ds = e.nhieu(1, 4); e.xin(1); e.tra(1, ds[0]); e.tra(0, ds[0], "tra-hai-lan"); e.tra(1, ds[0], "tra-hai-lan"); } },
+      { name: "Con trỏ không thuộc cache", desc: "Giữa ô, địa chỉ lạ, hoặc slab đã về buddy: từ chối, không đổi gì. Slab 8192 byte, đừng làm tròn theo trang 4 KB.",
+        run(mk) { const e = mk({ minPartial: 0 }); const ds = e.nhieu(0, 5); e.tra(0, ds[0] + 8, "con-tro-sai"); e.tra(0, ds[0] + e.OBJ / 2, "con-tro-sai"); e.tra(0, 0x900000, "con-tro-sai"); e.tra(0, e.BASE + 3 * e.BYTES, "con-tro-sai"); e.tra(0, ds[3]); e.tra(0, ds[2]); e.tra(0, ds[1]); e.tra(0, ds[0]); e.tra(0, ds[0], "con-tro-sai"); } },
+      { name: "Buddy hết trang", desc: "Trả null và giữ trạng thái đúng; trả một object rồi xin lại được.",
+        run(mk) { const e = mk({ slabs: 2 }); const ds = e.nhieu(0, 8); ok(e.xin(0) === null, "hết trang phải null"); ok(e.xin(1) === null, "CPU 1 cũng null"); e.tra(1, ds[2]); ok(e.xin(0) === ds[2], "trả xong phải xin lại được đúng ô đó"); e.tra(0, ds[1]); e.xin(1); e.xin(0); } },
+      { name: "Ngẫu nhiên 6000 thao tác", desc: "Có hạt giống. Sau mỗi thao tác: mỗi ô ở đúng một chỗ, partial và các freelist khớp mô hình.",
+        run(mk) { let truot = 0, tuChoi = 0; for (let s = 1; s <= 3; s++) { const R = rand(s * 91), e = mk({ minPartial: s - 1, slabs: 6 }), giu = []; for (let i = 0; i < 2000; i++) { const cpu = R() % 2, nhieu = (i >> 6) % 2 ? 35 : 70; if (!giu.length || R() % 100 < nhieu) { const p = e.xin(cpu); if (p === null) truot++; else giu.push(p); } else { const o = giu.splice(R() % giu.length, 1)[0]; e.tra(cpu, o); if (R() % 6 === 0) { const c = e.cache; const b = c.slabs.get(o - (o % e.BYTES)); if (!b || (b === c.cpus[cpu].slab ? c.cpus[cpu].free : b.free) === o) { e.tra(cpu, o); tuChoi++; } } } } while (giu.length) e.tra(R() % 2, giu.splice(R() % giu.length, 1)[0]); } ok(truot > 0 && tuChoi > 0, "kịch bản phải có lúc hết trang và lúc bị từ chối"); last = stat; } },
+    ];
+    function metaOf() { return last ? last.ops + " lần alloc/free" : ""; }
+  },
+});
+</script>
+</body>
+</html>
