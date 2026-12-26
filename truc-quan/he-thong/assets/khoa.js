@@ -163,57 +163,57 @@ window.KHOA = [
     "id": "4.1",
     "title": "Bảng trang nhiều tầng và TLB: một lần đọc RAM hóa thành năm",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-1-bang-trang-tlb.html",
+    "lab": true
    },
    {
     "id": "4.2",
     "title": "`mm_struct` và VMA: `mmap` thật ra chỉ ghi một dòng sổ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-2-mm-vma.html",
+    "lab": true
    },
    {
     "id": "4.3",
     "title": "Page fault: minor, major, và khi nào thành segfault",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-3-page-fault.html",
+    "lab": true
    },
    {
     "id": "4.4",
     "title": "Bộ cấp phát buddy: còn nhiều RAM trống mà xin không được khối lớn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-4-buddy.html",
+    "lab": true
    },
    {
     "id": "4.5",
     "title": "Slab: cấp phát object nhỏ mà không vỡ vụn bộ nhớ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-5-slab.html",
+    "lab": true
    },
    {
     "id": "4.6",
     "title": "`malloc` bên trong: vì sao đã `free` mà RSS không giảm",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-6-malloc.html",
+    "lab": true
    },
    {
     "id": "4.7",
     "title": "Thu hồi trang: LRU, `kswapd`, và lúc `malloc` của bạn phải tự dọn RAM",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-7-thu-hoi-trang.html",
+    "lab": true
    },
    {
     "id": "4.8",
     "title": "`kmalloc`, `vmalloc` và cờ GFP: xin bộ nhớ khi không được phép ngủ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-8-kmalloc-vmalloc-gfp.html",
+    "lab": true
    }
   ]
  },
