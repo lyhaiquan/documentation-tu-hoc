@@ -1,6 +1,6 @@
 # dbclient: DataGrip bản nhẹ (khung)
 
-Nhánh `khung-datagrip`. Khung dự án database client cho Postgres, làm theo cách của
+Khung dự án database client cho Postgres, làm theo cách của
 Ouroboros: code mỏng, hàm lõi để trống, mỗi hàm có chú thích Làm gì, Nhận/Trả, Luồng,
 Lỗi phải bắt, Hiệu năng, sách cần đọc (Đọc:) và câu hỏi từ dễ đến khó kèm chỗ “Đáp:” để
 tự trả lời. Test của hàm còn trống báo “CHƯA LÀM” và không làm đỏ nhánh.

@@ -1,11 +1,11 @@
 # Ouroboros — khung code Go
 
-Nhánh `khung-go-ouroboros`. Đây là **khung**: cấu trúc thư mục, kiểu dữ liệu,
+Đây là **khung**: cấu trúc thư mục, kiểu dữ liệu,
 interface và phần nối dây đã viết và biên dịch được. **Các hàm lõi để trống** — mỗi
 hàm chỉ có chữ ký, trả `todo.ErrNotImplemented`, và một khối chú thích nói rõ cần
 làm gì để Quân tự viết.
 
-Tài liệu thiết kế vẫn ở nhánh `main`, không sửa gì: `ouroboros-SPEC.md`,
+Tài liệu thiết kế ở thư mục gốc của repo: `ouroboros-SPEC.md`,
 `ouroboros-KIEN-TRUC.md`, `ouroboros-SACH.md`, `ouroboros-PROGRESS.md`.
 
 ## Cấu trúc

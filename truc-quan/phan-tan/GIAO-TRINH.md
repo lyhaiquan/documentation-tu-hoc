@@ -21,7 +21,7 @@
 | SLIDE | "Lập trình phân tán và giao tiếp bất đồng bộ" (108 slide: client-server, Java RMI, async, message broker, đảm bảo message, gRPC + broker) | như trên | Tiếng Việt |
 | DIS-xx | Ngày thứ xx trong giáo án môn Hệ phân tán (19 ngày) | `nguon-giao-an/s_dis.py` (main), trùng với `giao-an-tu-hoc-he-thong/_src-giao-an/s_dis.py` | Tiếng Việt |
 | OURO | Khung Ouroboros (code Go + test) | `documentation-tu-hoc`, nhánh `khung-go-ouroboros`, thư mục `ouroboros/` | Tiếng Việt |
-| LAB-xx | Bộ lab Ouroboros (38 bài) | nhánh `claude/great-franklin-3vtil2`, `ouroboros-LAB.md` | Tiếng Việt |
+| LAB-xx | Bộ lab Ouroboros (38 bài) | `ouroboros-LAB.md` (bản web `ouroboros-lab.html`) | Tiếng Việt |
 | **[THIẾU]** | Chưa có trong repo, cần thêm nguồn ngoài | xem mục "Chỗ nguồn còn mỏng" cuối file | |
 
 Số trang: DDIA, DBI, DSGO, KAFKA, MSP, SDI1 là **số trang PDF bản tiếng Anh** (khớp `toc.json` và thanh trang của trình xem). DS dẫn theo **số mục** (trang in + 19 = trang PDF).
