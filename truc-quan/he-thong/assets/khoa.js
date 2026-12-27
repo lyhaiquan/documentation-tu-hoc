@@ -338,43 +338,43 @@ window.KHOA = [
     "id": "7.1",
     "title": "Ống bên trong: vòng đệm, `PIPE_BUF`, và lúc `write` bị chặn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-1-ong-ben-trong.html",
+    "lab": true
    },
    {
     "id": "7.2",
     "title": "Bộ nhớ chia sẻ và semaphore: IPC nhanh nhất cũng dễ sai nhất",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-2-bo-nho-chia-se.html",
+    "lab": true
    },
    {
     "id": "7.3",
     "title": "Unix socket: gửi file descriptor sang tiến trình khác",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-3-unix-socket-gui-fd.html",
+    "lab": true
    },
    {
     "id": "7.4",
     "title": "Đường đi của một gói tin nhận: DMA, NAPI, `sk_buff`, tới `recv()`",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-4-goi-tin-nhan.html",
+    "lab": true
    },
    {
     "id": "7.5",
     "title": "`epoll` bên trong: danh sách sẵn sàng, level-triggered và edge-triggered",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-5-epoll-ben-trong.html",
+    "lab": true
    },
    {
     "id": "7.6",
     "title": "`sendfile` và `splice`: gửi file mà không chép qua user space",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-6-sendfile-splice.html",
+    "lab": true
    }
   ]
  },
