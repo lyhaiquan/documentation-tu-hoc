@@ -226,50 +226,50 @@ window.KHOA = [
     "id": "5.1",
     "title": "`counter++` là ba lệnh máy: race, atomic và CAS",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-1-race-atomic-cas.html",
+    "lab": true
    },
    {
     "id": "5.2",
     "title": "Spinlock: từ test-and-set tới ticket lock và khóa xếp hàng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-2-spinlock.html",
+    "lab": true
    },
    {
     "id": "5.3",
     "title": "Mutex và futex: không ai tranh thì không vào kernel",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-3-mutex-futex.html",
+    "lab": true
    },
    {
     "id": "5.4",
     "title": "Biến điều kiện: vì sao phải `while` chứ không `if`",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-4-bien-dieu-kien.html",
+    "lab": true
    },
    {
     "id": "5.5",
     "title": "Deadlock và lockdep: bắt lỗi khóa trước khi nó xảy ra",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-5-deadlock-lockdep.html",
+    "lab": true
    },
    {
     "id": "5.6",
     "title": "Rào bộ nhớ: hai CPU nhìn thấy hai thứ tự ghi khác nhau",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-6-rao-bo-nho.html",
+    "lab": true
    },
    {
     "id": "5.7",
     "title": "RCU: đọc không cần khóa, xóa phải đợi",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-7-rcu.html",
+    "lab": true
    }
   ]
  },
