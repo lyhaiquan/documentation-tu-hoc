@@ -387,50 +387,50 @@ window.KHOA = [
     "id": "8.1",
     "title": "Module kernel đầu tiên: nạp code vào kernel đang chạy, và vì sao gỡ không ra",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-1-module-dau-tien.html",
+    "lab": true
    },
    {
     "id": "8.2",
     "title": "Thiết bị ký tự: tự làm `/dev/kvstore`",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-2-thiet-bi-ky-tu.html",
+    "lab": true
    },
    {
     "id": "8.3",
     "title": "procfs, sysfs, `ioctl`: chọn cửa nào để nói chuyện với kernel",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-3-procfs-sysfs-ioctl.html",
+    "lab": true
    },
    {
     "id": "8.4",
     "title": "Namespace: tự dựng container từ `clone` và `pivot_root`",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-4-namespace-container.html",
+    "lab": true
    },
    {
     "id": "8.5",
     "title": "cgroup v2: vì sao còn CPU rảnh mà container vẫn bị kìm",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-5-cgroup-v2.html",
+    "lab": true
    },
    {
     "id": "8.6",
     "title": "kprobe, ftrace và eBPF: gắn code vào kernel mà không làm nó sập",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-6-kprobe-ftrace-ebpf.html",
+    "lab": true
    },
    {
     "id": "8.7",
     "title": "Đọc Oops và KASAN: tìm dòng code làm sập kernel",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-7-oops-kasan.html",
+    "lab": true
    }
   ]
  }
