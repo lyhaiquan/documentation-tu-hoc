@@ -282,50 +282,50 @@ window.KHOA = [
     "id": "6.1",
     "title": "VFS: vì sao `read()` đọc được cả file, socket và `/proc`",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-1-vfs.html",
+    "lab": true
    },
    {
     "id": "6.2",
     "title": "fd, file đang mở, inode: vì sao cha và con sau `fork` dùng chung vị trí đọc",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-2-fd-file-inode.html",
+    "lab": true
    },
    {
     "id": "6.3",
     "title": "Inode và liên kết: xóa file log rồi mà đĩa vẫn đầy",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-3-inode-lien-ket.html",
+    "lab": true
    },
    {
     "id": "6.4",
     "title": "Dentry cache: đi từ `/` tới file mà không đọc đĩa",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-4-dentry-cache.html",
+    "lab": true
    },
    {
     "id": "6.5",
     "title": "Journal: mất điện giữa chừng mà hệ thống file không hỏng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-5-journal.html",
+    "lab": true
    },
    {
     "id": "6.6",
     "title": "Block layer: từ `bio` tới đĩa, gộp và xếp lại yêu cầu",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-6-block-layer.html",
+    "lab": true
    },
    {
     "id": "6.7",
     "title": "Tự viết một hệ thống file nhỏ: superblock, bitmap, inode, thư mục",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-7-tu-viet-he-thong-file.html",
+    "lab": true
    }
   ]
  },
