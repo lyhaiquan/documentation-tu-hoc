@@ -1,0 +1,1313 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.2 Bộ nhớ chia sẻ · Lập trình hệ thống và kernel</title>
+<link rel="stylesheet" href="../../thuc-chien/assets/tc.css">
+<link rel="stylesheet" href="../assets/ht.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="7.2" data-course="Lập trình hệ thống và kernel" data-seen="he-thong-da-doc" data-ten-sang="Nền bơ" data-ten-toi="Nền sô cô la">
+<main>
+<div class="crumb">Phần 7 · IPC và mạng trong kernel · Bài 2</div>
+<h1>Bộ nhớ chia sẻ và semaphore: IPC nhanh nhất cũng dễ sai nhất</h1>
+<p class="lede">Đổi ống sang bộ nhớ chia sẻ, thông lượng tăng vài lần. Rồi một bên bị kill -9 khi đang giữ khóa: mọi tiến trình khác đứng im, khởi động lại dịch vụ vẫn đứng im.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Hai tiến trình trên một máy chuyển khối 64 KB cho nhau qua ống. Mỗi khối bị chép <b>hai lần</b>: từ bộ đệm bên gửi vào kernel, rồi từ kernel ra bộ đệm bên nhận. Đổi sang một vùng bộ nhớ chung thì kernel đứng ngoài đường đi của dữ liệu. <code>do.c</code> (mục ⑥) đo, lấy trung vị 5 lượt. Ring rộng 1 MB nên ống cũng được nới lên 1 MB (<code>F_SETPIPE_SZ</code>) cho ngang sức:</p>
+<pre>$ PIPESZ=1048576 ./do ong 65536 40000 luong    5.61 GB/s     ống mặc định 64 KB: 2.21
+$ ./do lai 65536 40000 luong                  11.01 GB/s     ring trong shm, vẫn chép vào, chép ra
+$ ./do tai-cho 65536 40000 luong              <b>19.54 GB/s</b>     dựng và đọc tin ngay trong shm</pre>
+<p>Máy đo cả bài: WSL2 Ubuntu 24.04, kernel 6.6.87, 16 CPU ảo, 7,6 GB RAM (máy ảo).</p>
+<p>Rồi một ngày bên ghi bị <code>kill -9</code> đúng lúc đang giữ khóa. <code>treo.c</code> dựng lại cảnh đó: <code>./treo ghi</code> cầm khóa trong vùng chung rồi đứng yên, <code>./treo doc</code> xin cùng khóa.</p>
+<pre>$ ./treo ghi &amp;
+ghi: TID 827 đang giữ khóa
+$ ./treo doc &amp;
+$ kill -9 827                      # doc vẫn đứng im
+$ strace -p $(pgrep -nx treo)
+futex(0x754560f89008, <b>FUTEX_WAIT, 2</b>, NULL
+$ gdb -batch -p $(pgrep -nx treo) -ex bt -ex 'frame function main' -ex 'p v-&gt;khoa.__data'
+#1  __GI___lll_lock_wait (futex=futex@entry=0x754560f89008, private=128) at ./nptl/lowlevellock.c:49
+#3  ___pthread_mutex_lock (mutex=mutex@entry=0x754560f89008) at ./nptl/pthread_mutex_lock.c:93
+#4  0x0000563aa350557e in main (argc=&lt;optimized out&gt;, argv=0x7ffdaa43e368) at treo.c:46
+$1 = {__lock = 2, __count = 0, <b>__owner = 827</b>, __nusers = 1, __kind = 128, ...}
+$ ls /proc/827
+ls: cannot access '/proc/827': No such file or directory</pre>
+<p>(Đã lược.) <code>__lock = 2</code> là "có người giữ, có người chờ" (bài 5.3). <code>__owner = 827</code> là một thread không còn tồn tại. Sẽ không ai mở khóa này nữa.</p>
+<p>Khởi động lại dịch vụ cũng không khỏi:</p>
+<pre>$ ls -l /dev/shm/ht72
+-rw------- 1 hocvien hocvien 64 ... <b>/dev/shm/ht72</b>
+$ strace -f ./treo doc
+openat(AT_FDCWD, "/dev/shm/ht72", O_RDWR|O_CREAT|O_EXCL|...) = -1 EEXIST (File exists)
+openat(AT_FDCWD, "/dev/shm/ht72", O_RDWR|...) = 3
+futex(0x7e73111bb008, FUTEX_WAIT, 2, NULL</pre>
+<p>Khóa nằm trong một <b>file</b> trên <code>/dev/shm</code>. File đó sống lâu hơn mọi tiến trình, tới khi có người xóa hoặc máy khởi động lại. Dịch vụ mới thấy vùng đã khởi tạo, dùng lại, và nhận luôn cái khóa đang kẹt.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu</h2>
+<p>Ví dụ thường thấy gồm bốn bước:</p>
+<ol>
+<li><code>shm_open("/ten", O_CREAT, …)</code> rồi <code>ftruncate</code> để đặt cỡ. Trên Linux, <code>shm_open</code> chỉ là <code>open</code> một file trong <code>/dev/shm</code>, một hệ thống file <b>tmpfs</b> nằm trong RAM (strace ở trên cho thấy).</li>
+<li><code>mmap</code> với <code>MAP_SHARED</code>.</li>
+<li>Đặt <code>pthread_mutex_t</code> hoặc <code>sem_t</code> vào trong vùng, khai là dùng giữa các tiến trình: <code>pthread_mutexattr_setpshared(…, PTHREAD_PROCESS_SHARED)</code>, hay <code>sem_init(s, 1, …)</code> với đối số thứ hai khác 0.</li>
+<li>Khóa, đọc ghi, mở.</li>
+</ol>
+<p>Nó chạy đúng rất lâu, nhưng dựa trên ba giả định ngầm: bên giữ khóa <b>luôn sống</b> tới lúc mở; vùng chung luôn đúng bố cục mà bản chương trình này hiểu; và dữ liệu trong đó do một người <b>đàng hoàng</b> viết.</p>
+<p><code>sem_t</code> dùng làm khóa còn tệ hơn: semaphore không có chủ, kernel không biết số 0 kia là do người đã chết để lại.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>Khóa bền vững (robust mutex)</h3>
+<p>Thêm một dòng khi khởi tạo: <code>pthread_mutexattr_setrobust(&amp;a, PTHREAD_MUTEX_ROBUST)</code>. Chủ chết thì người khóa kế tiếp <b>được khóa</b> kèm mã <code>EOWNERDEAD</code>:</p>
+<pre>$ ./treo ghi robust &amp;
+ghi: TID 428 đang giữ khóa
+$ kill -9 428 ; ./treo doc robust
+doc: <b>EOWNERDEAD</b>. so_ban_ghi = 1, tong = 0: dở dang
+doc: đã sửa, tong = 100
+doc: so_ban_ghi = 1, tong = 100</pre>
+<p>Bất biến của <code>treo</code> là <code>tong == 100 * so_ban_ghi</code>, bên chết mới tăng một vế. Kernel cứu được <b>khóa</b>, không cứu được <b>dữ liệu</b>. Thứ tự đúng: sửa dữ liệu, gọi <code>pthread_mutex_consistent</code>, rồi mới dùng tiếp. (Quên bước giữa: xem bài 5.3.)</p>
+<h3>Ring một ghi một đọc, không khóa</h3>
+<p>Chắc hơn nữa là không có khóa để mà giữ. Một <b>ring buffer</b> SPSC gồm mảng ô và hai số chỉ tăng: <code>tail</code> do bên ghi tăng, <code>head</code> do bên đọc tăng. Bên ghi chép xong <b>rồi mới</b> tăng <code>tail</code>; bên đọc chép ra xong rồi mới tăng <code>head</code>. Bên ghi chết giữa chừng thì ô dở dang nằm sau <code>tail</code>, không ai thấy. Khi không có việc, hai bên ngủ bằng futex (mục ④).</p>
+<p>Nhiều bên ghi thì họ vẫn cần một robust mutex với nhau (lab mục ⑤).</p>
+<h3>Bố cục có magic và phiên bản</h3>
+<p>Vùng chung là một định dạng file nằm trong RAM, bản cũ và bản mới của dịch vụ có thể cùng nhìn nó:</p>
+<div class="file">bocuc.h · phần đầu của vùng chung</div>
+<pre>#<span class="kw">define</span> VUNG_MAGIC 0x676E7556u          /* <span class="s">"Vung"</span> */
+#<span class="kw">define</span> VUNG_PHIEN_BAN <span class="s">2</span>                /* đổi bố cục thì PHẢI tăng */
+
+<span class="kw">struct</span> dau_vung {
+  uint32_t magic;                       /* ghi SAU CÙNG, sau mọi khởi tạo */
+  uint32_t phien_ban;
+  uint64_t co;                          /* cỡ cả vùng, tính bằng byte */
+  uint64_t off_khoa, off_ring, so_o;    /* offset tính từ đầu vùng, không con trỏ */
+};</pre>
+<ul>
+<li>Chỉ người tạo được file (<code>O_CREAT|O_EXCL</code>) mới khởi tạo, và ghi <code>magic</code> sau cùng bằng store kiểu release.</li>
+<li>Người gắn vào sau kiểm <b>cỡ file trước</b> (<code>fstat</code>), rồi mới chạm <code>magic</code>, <code>phien_ban</code>. Chạm vào file chưa <code>ftruncate</code> là <code>SIGBUS</code>.</li>
+<li>Người tạo có thể chết giữa chừng, để lại file không có <code>magic</code>. Đợi có hạn, quá hạn thì báo lỗi rõ ràng.</li>
+</ul>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Cùng trang vật lý, khác địa chỉ</h3>
+<p>Hai tiến trình <code>mmap</code> cùng một file tmpfs thì có hai VMA (bài 4.2) trỏ về cùng một <code>address_space</code> của inode, tức cùng một bộ trang trong page cache. <code>chung.c</code> chạy hai tiến trình riêng trên vùng 64 MB:</p>
+<pre>A: 7edfcce00000-7edfd0e00000 rw-s 00000000 00:3f 4    /dev/shm/ht72
+B: 78f5ca600000-78f5ce600000 rw-s 00000000 00:3f 4    /dev/shm/ht72
+                              (smaps)        A một mình     B, khi A còn ánh xạ
+                              Rss              65536 kB         65536 kB
+                              Pss              65536 kB         <b>32768 kB</b></pre>
+<p>Cùng thiết bị, cùng inode (<code>00:3f 4</code>). <code>Pss</code> của B bằng nửa <code>Rss</code>: 64 MB chia đôi cho hai người, không tốn thêm RAM.</p>
+<p>Địa chỉ đầu vùng ở hai bên <b>khác nhau</b>. Nên một con trỏ ghi vào vùng chung chỉ có nghĩa với người ghi:</p>
+<pre>B: theo offset 4096 -&gt; "xin chao"
+B: theo con trỏ 0x7edfcce01000 -&gt; Segmentation fault (core dumped)</pre>
+<p>May là nó chết ngay, chứ không đọc ra rác ở một ánh xạ khác. Trong vùng chung chỉ lưu <b>offset</b>.</p>
+<h3>Trang đến khi chạm, và SIGBUS</h3>
+<p><code>ftruncate</code> chỉ đặt cỡ, chưa cấp trang. Trang được cấp ở page fault đầu tiên (bài 4.3). <code>fault.c</code> chạm 64 MB theo bước 4 KB:</p>
+<pre>lần đầu (kernel phải cấp trang):  16384 page fault
+tiến trình khác, trang đã có:     16384 page fault
+mmap với MAP_POPULATE:                0 page fault</pre>
+<p>Dòng giữa đáng chú ý: trang đã ở trong RAM nhưng bảng trang của tiến trình này còn trống. Đường đi cần độ trễ ổn định thì <code>MAP_POPULATE</code> hoặc chạm trước khi nhận việc.</p>
+<p>Cấp trang muộn kéo theo hai cách chết, cả hai là <code>SIGBUS</code> chứ không phải mã lỗi:</p>
+<pre>$ ./cut
+byte 6000 (cùng trang cuối)      ghi được           file dài 5000 byte
+byte 9000 (trang sau cuối file)  SIGBUS
+byte 0 sau ftruncate(fd, 0)      SIGBUS             bên kia cắt file
+$ unshare -Urm sh -c 'mount -t tmpfs -o size=1M x /mnt &amp;&amp; ./day'
+ftruncate(4 MB) = 0
+<b>SIGBUS ở byte 1048576</b> (1024 KB)
+posix_fallocate(4 MB): No space left on device</pre>
+<p><code>posix_fallocate</code> cấp trang ngay nên hết chỗ thì báo lỗi lúc khởi động, khi còn xử lý được.</p>
+<p>Chống bị cắt file: dùng <code>memfd_create</code> (file tmpfs không tên, chia sẻ bằng cách chuyển fd, bài 7.3) rồi <b>niêm phong</b> <code>F_SEAL_SHRINK|F_SEAL_GROW</code>. Sau đó <code>ftruncate</code> trả <code>Operation not permitted</code>.</p>
+<h3>Cái đắt là ngủ và thức</h3>
+<p><code>do.c</code> cho bảy cách làm cùng một việc: bên gửi <code>memset</code> tin, bên nhận cộng mọi từ 8 byte. Hai tiến trình ghim trên hai lõi khác nhau. Ring rộng ít nhất 64 KB và ít nhất 16 ô; ống để mặc định 64 KB (cột 64 KB: ring 1 MB, ống nới 1 MB đạt 5,6 GB/s).</p>
+<p>Thông lượng một chiều:</p>
+<table>
+<tr><th>cách</th><th>64 B, triệu tin/s</th><th>4 KB, GB/s</th><th>64 KB, GB/s</th></tr>
+<tr><td>ống</td><td>3,0</td><td>3,0</td><td>2,2</td></tr>
+<tr><td><code>socketpair</code></td><td>1,7</td><td>3,3</td><td>5,7</td></tr>
+<tr><td>shm + semaphore</td><td>5,7</td><td>6,4</td><td>10,9</td></tr>
+<tr><td>ring, ngủ ngay</td><td>7,3</td><td>6,4</td><td>9,5</td></tr>
+<tr><td>ring, quay rồi ngủ</td><td>8,4</td><td>8,6</td><td>11,0</td></tr>
+<tr><td>ring, quay mãi</td><td>8,2</td><td>8,8</td><td>11,8</td></tr>
+<tr><td>quay rồi ngủ, tại chỗ</td><td>8,1</td><td>9,1</td><td>19,5</td></tr>
+</table>
+<p>Ping-pong, thời gian đi và về tính bằng µs:</p>
+<table>
+<tr><th>cách</th><th>64 B</th><th>4 KB</th><th>64 KB</th></tr>
+<tr><td>ống</td><td>42</td><td>49</td><td>73</td></tr>
+<tr><td><code>socketpair</code></td><td>46</td><td>46</td><td>65</td></tr>
+<tr><td>shm + semaphore</td><td>38</td><td>39</td><td>58</td></tr>
+<tr><td>ring, ngủ ngay</td><td>38</td><td>39</td><td>64</td></tr>
+<tr><td>ring, quay rồi ngủ</td><td>0,35</td><td>2,4</td><td>50</td></tr>
+<tr><td>ring, quay mãi</td><td>0,28</td><td>2,3</td><td>24</td></tr>
+<tr><td>quay rồi ngủ, tại chỗ</td><td>0,32</td><td>2,0</td><td>21</td></tr>
+</table>
+<p>"Quay rồi ngủ" là quay 200 vòng <code>pause</code> rồi mới gọi futex. Bài 7.3 đo ống ra số khác vì chương trình khác và ghim cùng một CPU. Trung vị 5 lượt, dao động tới ±40%. Máy đang bận việc khác thì các số "có ngủ" có lúc gần gấp đôi.</p>
+<ul>
+<li><b>Ping-pong có ngủ thì shm gần như ống</b>: 38 µs so với 42 µs. Phần lớn thời gian là đánh thức một CPU đang rỗi (suy ra; máy ảo làm khoản này đắt).</li>
+<li>0,3 µs chỉ có khi bên chờ <b>chưa kịp ngủ</b>, giá là một lõi quay không.</li>
+<li>Với tin 64 KB, 200 vòng quay không đủ che thời gian chép, nên bên chờ vẫn ngủ: 50 µs so với 24 µs khi quay mãi.</li>
+<li>Thông lượng khá hơn vì một lần thức lấy được nhiều tin. Với 20.000 tin 64 B, <code>strace -c</code> đếm 40.000 <code>read</code>/<code>write</code> cho ống, chỉ 800 <code>futex</code> cho ring quay rồi ngủ (số minh họa, <code>strace</code> làm đổi nhịp).</li>
+</ul>
+<p>Tách <code>head</code> và <code>tail</code> ra hai dòng cache không đổi kết quả ở đây (thử bằng <code>-DCHUNG_DONG</code>), suy ra vì mỗi tin mỗi bên vẫn đọc chỉ số của bên kia. False sharing: bài 5.1.</p>
+<h3>Ngủ mà không mất lời gọi</h3>
+<div class="file">do.c · chờ và báo</div>
+<pre><span class="kw">static</span> <span class="kw">void</span> <span class="f">cho</span>(atomic_uint *x, <span class="kw">unsigned</span> cu, atomic_uint *ngu) {   /* đợi *x khác cu */
+  <span class="kw">while</span> (<span class="f">atomic_load</span>(x) == cu) {
+    /* (lược: đoạn quay) */
+    <span class="f">atomic_store</span>(ngu, <span class="s">1</span>);                                  /* <span class="s">1</span>. dựng cờ */
+    <span class="kw">if</span> (<span class="f">atomic_load</span>(x) == cu) <span class="f">ftx</span>(x, FUTEX_WAIT, cu);      /* <span class="s">2</span>. xem lại, kernel xem thêm lần nữa */
+    <span class="f">atomic_store</span>(ngu, <span class="s">0</span>);
+  }
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">bao</span>(atomic_uint *x, <span class="kw">unsigned</span> moi, atomic_uint *ngu) {
+  <span class="f">atomic_store</span>(x, moi);                                    /* <span class="s">1</span>. công bố */
+  <span class="kw">if</span> (<span class="f">atomic_load</span>(ngu)) <span class="f">ftx</span>(x, FUTEX_WAKE, <span class="s">1</span>);             /* <span class="s">2</span>. rồi mới xem cờ */
+}</pre>
+<p>Hai bên đều "ghi của mình rồi đọc của bên kia" nên cần <code>seq_cst</code>: release/acquire cho phép lần đọc vượt lần ghi, và một bên ngủ mãi. Giữa hai tiến trình, rào bộ nhớ giống giữa hai thread (bài 5.6). <code>FUTEX_WAIT</code> chỉ cho ngủ nếu <code>*x</code> vẫn bằng <code>cu</code> (bài 5.3), nên truyền đúng giá trị <b>đã kiểm</b>, đừng nạp lại.</p>
+<h3>Futex trên vùng chung: bỏ chữ PRIVATE</h3>
+<p>Kernel tìm hàng chờ bằng một khóa băm (<code>get_futex_key</code> trong <code>kernel/futex/core.c</code>, 6.6):</p>
+<table>
+<tr><th>Lời gọi</th><th>Khóa băm</th></tr>
+<tr><td><code>FUTEX_…_PRIVATE</code></td><td>(<code>mm</code> của tiến trình, địa chỉ ảo)</td></tr>
+<tr><td>không PRIVATE, trên file hay tmpfs</td><td>(số thứ tự <code>i_sequence</code> của inode, chỉ số trang, offset trong trang)</td></tr>
+</table>
+<p>Hai tiến trình có hai <code>mm</code> khác nhau, nên với PRIVATE chúng xếp vào hai hàng khác nhau dù cùng nhìn một ô nhớ:</p>
+<pre>$ ./rieng private
+con: FUTEX_WAIT trả -1 Connection timed out
+cha: FUTEX_WAKE gọi dậy <b>0</b>
+$ ./rieng shared
+con: FUTEX_WAIT trả 0 (được gọi dậy)
+cha: FUTEX_WAKE gọi dậy 1</pre>
+<p>Không có lỗi nào được báo. Đây cũng là hậu quả khi quên <code>PTHREAD_PROCESS_SHARED</code>: glibc sẽ dùng futex riêng. Trong <code>gdb</code> ở mục ①, <code>private=128</code> là cách glibc ghi "dùng chung".</p>
+<h3>Kernel làm gì khi chủ khóa chết</h3>
+<p>Mỗi thread đăng ký với kernel một danh sách các robust mutex nó đang giữ (<code>set_robust_list</code>, glibc làm hộ). Danh sách nằm trong bộ nhớ user. Khi thread thoát hoặc <code>exec</code>, <code>exit_robust_list</code> đi dọc nó, tối đa 2048 phần tử. Với mỗi khóa, <code>handle_futex_death</code>:</p>
+<ul>
+<li>chỉ đụng vào nếu TID trong từ khóa đúng là thread đang chết;</li>
+<li>ghi <code>FUTEX_OWNER_DIED</code>, giữ bit "có người chờ", gọi một người dậy.</li>
+</ul>
+<p>Còn khe hở giữa lúc lấy hoặc nhả khóa và lúc cập nhật danh sách: glibc ghi khóa đang thao tác vào <code>list_op_pending</code>. Kernel thấy chủ chết ở đó mà từ khóa đã về 0 thì vẫn gọi một người chờ dậy, kẻo lời wake bị mất theo người chết.</p>
+<p>Kernel <b>không</b> biết việc bạn làm ngoài khóa: mở khóa rồi mới đánh thức bên đọc, chết ở khe đó thì không ai nhận <code>EOWNERDEAD</code>. Đánh thức <b>trong</b> khóa, khi phục hồi thì gọi bù.</p>
+<h3>Semaphore POSIX và System V</h3>
+<p><code>sem_t</code> của glibc là một bộ đếm trên futex: <code>sem_wait</code> thấy đếm dương thì trừ ngay ở user space. Một triệu cặp <code>sem_wait</code>/<code>sem_post</code> không tranh chấp dưới <code>strace -f -e trace=futex</code> không có dòng nào. System V thì mỗi <code>semop</code> là một syscall.</p>
+<table>
+<tr><th></th><th>POSIX</th><th>System V</th></tr>
+<tr><td>vùng nhớ</td><td><code>shm_open</code> + <code>mmap</code>, thấy trong <code>/dev/shm</code></td><td><code>shmget</code> + <code>shmat</code>, thấy bằng <code>ipcs</code></td></tr>
+<tr><td>mất khi</td><td><code>shm_unlink</code> và hết người ánh xạ, hoặc reboot</td><td><code>IPC_RMID</code> và hết người gắn, hoặc reboot</td></tr>
+<tr><td>semaphore</td><td>user space, vào kernel khi phải chờ hoặc gọi</td><td>luôn vào kernel</td></tr>
+<tr><td>chủ chết</td><td>không hoàn lại</td><td><code>SEM_UNDO</code> hoàn lại số đếm</td></tr>
+</table>
+<p><code>v.c</code> giết người đang giữ semaphore:</p>
+<pre>POSIX sem_wait, chủ bị kill -9:        giá trị còn 0
+System V semop           , chủ bị kill -9: giá trị còn 0
+System V semop + SEM_UNDO, chủ bị kill -9: giá trị còn <b>1</b></pre>
+<p><code>SEM_UNDO</code> (<code>exit_sem</code> trong <code>ipc/sem.c</code>) trả lại <b>lượt</b>, không báo dữ liệu đang dở.</p>
+<h3>Bên kia viết gì cũng phải ngờ</h3>
+<p>Không có kernel đứng giữa kiểm tra. Bên kia lỗi hay bị chiếm quyền thì viết gì cũng được, <b>bất cứ lúc nào</b>. Kiểm một giá trị rồi đọc lại nó để dùng là sai (double fetch, một dạng TOCTOU). <code>hailan.c</code> dùng semaphore ép đúng lịch xấu:</p>
+<pre>$ ./hailan hai
+đọc hai lần: kiểm thấy 16, chép 1000 byte vào buf[64], <b>936 byte tràn</b> ra ngoài
+$ ./hailan mot
+đọc một lần: kiểm thấy 16, chép 16 byte vào buf[64], 0 byte tràn ra ngoài</pre>
+<p>Luật: nạp độ dài <b>một lần</b> vào biến cục bộ bằng <code>__atomic_load_n</code> hoặc <code>volatile</code> (không thì trình biên dịch được phép tự nạp lại), kiểm và dùng biến đó. Kiểm độ dài với cả cỡ bộ đệm <b>và</b> phần bên kia đã công bố.</p>
+<div class="callout">Trên production: dịch vụ treo ở <code>futex</code> trên vùng chung thì xóa file trong <code>/dev/shm</code> chỉ là chữa cháy, và chỉ an toàn khi mọi tiến trình cũ đã dừng: ai còn ánh xạ vẫn dùng vùng cũ, ai mở mới nhận vùng khác. Cách sửa là robust mutex kèm đường phục hồi được test bằng cách giết tiến trình thật.</div>
+
+<h2><span class="no">⑤</span>Lab: ring trong vùng chung, có người bị giết</h2>
+<p>Nhiều bên ghi dùng chung một robust mutex, một bên đọc không khóa. Ring 8 ô (<code>CAP</code>), mỗi ô một số. Một bản ghi là một ô độ dài <code>n</code> rồi <code>n</code> ô dữ liệu, <code>n</code> từ 0 đến <code>TOI_DA</code> = 5. <code>head</code> và <code>tail</code> chỉ tăng; ô ở vị trí <code>p</code> là <code>m.o[p % CAP]</code>. Máy mô phỏng được đổi bên ở giữa hai <code>yield</code>, và được <code>kill -9</code> một bên ghi ở bất kỳ bước nào.</p>
+<table class=api>
+<tr><th>Có sẵn</th><th>Ý nghĩa</th></tr>
+<tr><td><code>yield load(x)</code>, <code>yield store(x, v)</code></td><td>đọc, ghi một ô của vùng chung</td></tr>
+<tr><td><code>yield cas(x, cu, moi)</code></td><td>nếu <code>x</code> bằng <code>cu</code> thì ghi <code>moi</code>; trả giá trị <b>cũ</b></td></tr>
+<tr><td><code>yield xchg(x, v)</code></td><td>ghi <code>v</code>, trả giá trị cũ</td></tr>
+<tr><td><code>yield futexWait(x, val)</code></td><td>ngủ nếu <code>x</code> vẫn bằng <code>val</code>, không thì trả <code>"EAGAIN"</code></td></tr>
+<tr><td><code>yield futexWake(x, n)</code></td><td>gọi dậy tối đa <code>n</code> bên đang ngủ trên <code>x</code></td></tr>
+<tr><td><code>m.khoa</code>, <code>m.ngu</code></td><td>từ khóa; cờ "bên đọc đang ngủ"</td></tr>
+<tr><td><code>m.head</code>, <code>m.tail</code>, <code>m.o[i]</code></td><td>chỉ số đọc, chỉ số ghi, 8 ô dữ liệu</td></tr>
+<tr><td><code>m.gui</code></td><td>sổ của bên ghi: lúc khóa rảnh phải bằng <code>tail</code></td></tr>
+<tr><td><code>TID</code>, <code>CHO</code>, <code>CHET</code></td><td>mặt nạ TID; bit có người chờ; bit chủ đã chết</td></tr>
+</table>
+<p>Bạn viết bốn hàm:</p>
+<ol>
+<li><code>lock(m, tid)</code>: trả <code>"EOWNERDEAD"</code> nếu giành được khóa của một bên đã chết, không thì trả 0. Không ai tranh thì không gọi futex.</li>
+<li><code>unlock(m)</code>.</li>
+<li><code>push(m, ghi, tid)</code>: gọi bằng <code>yield* lock(…)</code>. Hết chỗ thì trả <code>false</code>. Nhận <code>EOWNERDEAD</code> thì phục hồi trước khi làm việc của mình.</li>
+<li><code>pop(m)</code>: chưa có gì thì ngủ trên <code>m.tail</code>. Trả mảng <code>n</code> số; độ dài không hợp lệ thì trả <code>"hong"</code> và đặt <code>head = tail</code>.</li>
+</ol>
+<p>Kernel của lab: chủ khóa chết thì đặt <code>CHET</code>, giữ <code>CHO</code>, gọi một người; chết khi khóa đang rảnh cũng gọi một người (vai <code>list_op_pending</code>). Luật tiến triển: sau mỗi vụ chết <b>còn đúng một bên ghi tới sau</b>. Khi mọi thứ lắng xuống, mọi bản ghi đã công bố phải tới bên đọc, dù bên tới sau có còn chỗ để gửi hay không.</p>
+<p>"Vét cạn" là mọi lịch có tối đa 3 lần cắt ngang (bài có giết: 1), và chép các ô dữ liệu liền một mạch; bài kịch bản thì giết được giữa lúc chép. Mô hình nhất quán tuần tự, không bắt được thiếu rào.</p>
+<style>#ide .tc.bad .dt{white-space:pre-wrap;font-family:var(--mono);font-size:12.5px}</style>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: từ khóa mang tên chủ</summary>
+<p>Rảnh khi <code>(v &amp; TID) === 0</code>, kể cả lúc còn bit <code>CHET</code> hay <code>CHO</code>. Giành bằng <code>cas(m.khoa, v, tid | …)</code> và đừng làm rơi bit <code>CHO</code>. Đã từng ngủ thì không biết còn ai ngủ nữa không.</p></details>
+<details class="hint"><summary>Gợi ý: công bố là một lệnh ghi</summary>
+<p>Chép độ dài và dữ liệu trước, <code>store(m.tail, …)</code> sau. Đọc cờ <code>m.ngu</code> sau khi công bố, không phải trước.</p></details>
+<details class="hint"><summary>Gợi ý: ba việc khi phục hồi</summary>
+<p>Làm sổ <code>gui</code> khớp <code>tail</code>. Gọi bên đọc nếu nó đang ngủ. Làm cả hai <b>trước</b> khi kiểm còn chỗ, vì ring có thể đã đầy.</p></details>
+<details class="hint"><summary>Gợi ý: bên đọc ngủ</summary>
+<p>Dựng cờ, <code>futexWait(m.tail, h)</code> với đúng giá trị đã thấy rỗng, hạ cờ, rồi nạp lại trong vòng <code>while</code>.</p></details>
+<details class="hint"><summary>Gợi ý: số của người khác</summary>
+<p>Nạp độ dài một lần. Nó phải là số nguyên, từ 0 đến <code>TOI_DA</code>, và <code>1 + n</code> không vượt <code>tail - head</code>.</p></details>
+<h3>Làm lại trên Linux thật (tùy chọn, 20 phút)</h3>
+<p>Cần <code>gcc</code>, <code>strace</code>, <code>gdb</code>, không cần root.</p>
+<div class="lab">
+<ol>
+<li><code>for f in treo chung do rieng hailan cut day fault v; do gcc -g -O1 -Wall -pthread $f.c -o $f; done</code></li>
+<li><code>./treo ghi &amp;</code> rồi <code>./treo doc &amp;</code>, <code>kill -9</code> đúng TID mà <code>ghi</code> in ra, soi <code>doc</code> bằng <code>gdb -p</code> như mục ①. Xong thì <code>kill</code> nó và <code>rm /dev/shm/ht72</code>. Lặp lại với đối số thứ hai <code>robust</code>.</li>
+<li><code>./chung A &amp; sleep 1; ./chung B; wait; rm /dev/shm/ht72</code></li>
+<li><code>./rieng private; ./rieng shared; ./cut; ./fault; ./v posix; ./v sysv; ./v undo</code></li>
+<li><code>./do lai 64 30000 pp; ./do ngu 64 30000 pp</code>. Đoán trước khi chạy: hai số chênh nhau bao nhiêu lần?</li>
+<li>Kiểm không để sót gì: <code>ls /dev/shm; ipcs -m -s</code></li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<p><code>bocuc.h</code> ở mục ③ đã biên dịch và thử riêng. Các file dưới đây biên dịch bằng <code>gcc -g -O1 -Wall -pthread</code>.</p>
+<div class="file">treo.c · chuyện mở đầu</div>
+<pre>/* treo.c: hàng đợi trong /dev/shm/ht72, khóa bằng mutex PTHREAD_PROCESS_SHARED.
+   ./treo ghi [robust]   cầm khóa rồi đứng yên (chờ bị kill -<span class="s">9</span>)
+   ./treo doc [robust]   xin khóa rồi đọc số bản ghi
+   Bản rút gọn để dựng cảnh: chưa kiểm cỡ file và phiên bản (xem bocuc.h). */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;pthread.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/mman.h&gt;
+#<span class="kw">include</span> &lt;sys/prctl.h&gt;
+#<span class="kw">include</span> &lt;sys/syscall.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">struct</span> vung {
+  <span class="kw">unsigned</span> magic;              /* có magic = đã khởi tạo xong */
+  pthread_mutex_t khoa;
+  <span class="kw">long</span> so_ban_ghi, tong;       /* bất biến: tong == <span class="s">100</span> * so_ban_ghi */
+};
+#<span class="kw">define</span> MAGIC 0x48543732u
+
+<span class="kw">static</span> <span class="kw">struct</span> vung *<span class="f">mo</span>(<span class="kw">int</span> robust) {
+  <span class="kw">int</span> moi = <span class="s">1</span>, fd = <span class="f">shm_open</span>(<span class="s">"/ht72"</span>, O_RDWR | O_CREAT | O_EXCL, <span class="s">0600</span>);
+  <span class="kw">if</span> (fd &lt; <span class="s">0</span> &amp;&amp; errno == EEXIST) { moi = <span class="s">0</span>; fd = <span class="f">shm_open</span>(<span class="s">"/ht72"</span>, O_RDWR, <span class="s">0600</span>); }
+  <span class="kw">if</span> (fd &lt; <span class="s">0</span> || (moi &amp;&amp; <span class="f">ftruncate</span>(fd, <span class="kw">sizeof</span>(<span class="kw">struct</span> vung)))) { <span class="f">perror</span>(<span class="s">"shm"</span>); <span class="kw">return</span> <span class="kw">NULL</span>; }
+  <span class="kw">struct</span> vung *v = <span class="f">mmap</span>(<span class="kw">NULL</span>, <span class="kw">sizeof</span> *v, PROT_READ | PROT_WRITE, MAP_SHARED, fd, <span class="s">0</span>);
+  <span class="f">close</span>(fd);
+  <span class="kw">if</span> (v == MAP_FAILED) <span class="kw">return</span> <span class="kw">NULL</span>;
+  <span class="kw">if</span> (moi) {
+    pthread_mutexattr_t a;
+    <span class="f">pthread_mutexattr_init</span>(&amp;a);
+    <span class="f">pthread_mutexattr_setpshared</span>(&amp;a, PTHREAD_PROCESS_SHARED);
+    <span class="kw">if</span> (robust) <span class="f">pthread_mutexattr_setrobust</span>(&amp;a, PTHREAD_MUTEX_ROBUST);
+    <span class="f">pthread_mutex_init</span>(&amp;v-&gt;khoa, &amp;a);
+    <span class="f">__atomic_store_n</span>(&amp;v-&gt;magic, MAGIC, __ATOMIC_RELEASE);
+  }
+  <span class="kw">while</span> (<span class="f">__atomic_load_n</span>(&amp;v-&gt;magic, __ATOMIC_ACQUIRE) != MAGIC) <span class="f">usleep</span>(<span class="s">1000</span>);
+  <span class="kw">return</span> v;
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">if</span> (argc &lt; <span class="s">2</span>) <span class="kw">return</span> <span class="s">2</span>;
+  <span class="f">prctl</span>(PR_SET_PTRACER, PR_SET_PTRACER_ANY);   /* cho gdb/strace -p bám vào (Yama) */
+  <span class="kw">struct</span> vung *v = <span class="f">mo</span>(argc &gt; <span class="s">2</span>);
+  <span class="kw">if</span> (!v) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="kw">int</span> e = <span class="f">pthread_mutex_lock</span>(&amp;v-&gt;khoa);
+  <span class="kw">if</span> (e == EOWNERDEAD) {
+    <span class="f">printf</span>(<span class="s">"doc: EOWNERDEAD. so_ban_ghi = %ld, tong = %ld: dở dang\n"</span>, v-&gt;so_ban_ghi, v-&gt;tong);
+    v-&gt;tong = <span class="s">100</span> * v-&gt;so_ban_ghi;          /* sửa DỮ LIỆU trước */
+    <span class="f">pthread_mutex_consistent</span>(&amp;v-&gt;khoa);     /* rồi mới khai là khóa dùng tiếp được */
+    <span class="f">printf</span>(<span class="s">"doc: đã sửa, tong = %ld\n"</span>, v-&gt;tong);
+  } <span class="kw">else</span> <span class="kw">if</span> (e) { <span class="f">printf</span>(<span class="s">"lock: %s\n"</span>, <span class="f">strerror</span>(e)); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="kw">if</span> (!<span class="f">strcmp</span>(argv[<span class="s">1</span>], <span class="s">"ghi"</span>)) {
+    v-&gt;so_ban_ghi++;                        /* mới làm một nửa */
+    <span class="f">printf</span>(<span class="s">"ghi: TID %ld đang giữ khóa\n"</span>, <span class="f">syscall</span>(SYS_gettid));
+    <span class="f">fflush</span>(stdout);
+    <span class="f">pause</span>();
+    v-&gt;tong += <span class="s">100</span>;
+  }
+  <span class="f">printf</span>(<span class="s">"doc: so_ban_ghi = %ld, tong = %ld\n"</span>, v-&gt;so_ban_ghi, v-&gt;tong);
+  <span class="f">pthread_mutex_unlock</span>(&amp;v-&gt;khoa);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">chung.c · hai địa chỉ</div>
+<pre>/* chung.c: hai tiến trình exec riêng, cùng ánh xạ một vùng shm <span class="s">64</span> MB.
+   ./chung A   tạo vùng, ghi, lưu cả CON TRỎ lẫn OFFSET     ./chung B   đọc lại */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/mman.h&gt;
+#<span class="kw">include</span> &lt;sys/stat.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+#<span class="kw">define</span> CO (64L &lt;&lt; <span class="s">20</span>)
+<span class="kw">struct</span> dau { <span class="kw">char</span> *con_tro; <span class="kw">long</span> offset; };
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">in</span>(<span class="kw">const</span> <span class="kw">char</span> *ai, <span class="kw">void</span> *p) {
+  <span class="kw">char</span> l[<span class="s">300</span>], c[<span class="s">200</span>];
+  <span class="f">snprintf</span>(c, <span class="kw">sizeof</span> c, <span class="s">"grep ht72 /proc/%d/maps"</span>, <span class="f">getpid</span>());
+  <span class="f">printf</span>(<span class="s">"%s: PID %d, mmap ở %p\n"</span>, ai, <span class="f">getpid</span>(), p);
+  <span class="f">fflush</span>(stdout);
+  <span class="kw">if</span> (<span class="f">system</span>(c)) <span class="kw">return</span>;
+  FILE *f = <span class="f">fopen</span>(<span class="s">"/proc/self/smaps"</span>, <span class="s">"r"</span>);
+  <span class="kw">int</span> trong = <span class="s">0</span>;
+  <span class="kw">while</span> (f &amp;&amp; <span class="f">fgets</span>(l, <span class="kw">sizeof</span> l, f)) {
+    <span class="kw">if</span> (<span class="f">strchr</span>(l, <span class="s">'-'</span>) &amp;&amp; <span class="f">strchr</span>(l, <span class="s">'-'</span>) &lt; l + <span class="s">17</span>) trong = !!<span class="f">strstr</span>(l, <span class="s">"ht72"</span>);
+    <span class="kw">else</span> <span class="kw">if</span> (trong &amp;&amp; (!<span class="f">strncmp</span>(l, <span class="s">"Rss:"</span>, <span class="s">4</span>) || !<span class="f">strncmp</span>(l, <span class="s">"Pss:"</span>, <span class="s">4</span>) || !<span class="f">strncmp</span>(l, <span class="s">"Shared_Dirty:"</span>, <span class="s">13</span>) || !<span class="f">strncmp</span>(l, <span class="s">"Private_Dirty:"</span>, <span class="s">14</span>)))
+      <span class="f">printf</span>(<span class="s">"%s: %s"</span>, ai, l);
+  }
+  <span class="kw">if</span> (f) <span class="f">fclose</span>(f);
+}
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">int</span> a = argc &gt; <span class="s">1</span> &amp;&amp; argv[<span class="s">1</span>][<span class="s">0</span>] == <span class="s">'A'</span>;
+  <span class="kw">int</span> fd = <span class="f">shm_open</span>(<span class="s">"/ht72"</span>, O_RDWR | (a ? O_CREAT : <span class="s">0</span>), <span class="s">0600</span>);
+  <span class="kw">if</span> (fd &lt; <span class="s">0</span> || (a &amp;&amp; <span class="f">ftruncate</span>(fd, CO))) { <span class="f">perror</span>(<span class="s">"shm"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="kw">char</span> *g = <span class="f">mmap</span>(<span class="kw">NULL</span>, CO, PROT_READ | PROT_WRITE, MAP_SHARED, fd, <span class="s">0</span>);
+  <span class="kw">if</span> (g == MAP_FAILED) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="kw">struct</span> dau *d = (<span class="kw">struct</span> dau *)g;
+  <span class="kw">if</span> (a) {
+    <span class="f">memset</span>(g, <span class="s">1</span>, CO);
+    <span class="f">strcpy</span>(g + <span class="s">4096</span>, <span class="s">"xin chao"</span>);
+    d-&gt;con_tro = g + <span class="s">4096</span>;
+    d-&gt;offset = <span class="s">4096</span>;
+    <span class="f">in</span>(<span class="s">"A"</span>, g);
+    <span class="f">fflush</span>(stdout);
+    <span class="f">sleep</span>(<span class="s">3</span>);                     /* giữ ánh xạ trong lúc B chạy */
+  } <span class="kw">else</span> {
+    <span class="kw">long</span> s = <span class="s">0</span>;
+    <span class="kw">for</span> (<span class="kw">long</span> i = <span class="s">0</span>; i &lt; CO; i += <span class="s">4096</span>) s += g[i];      /* chạm mọi trang */
+    <span class="f">in</span>(<span class="s">"B"</span>, g);
+    <span class="f">printf</span>(<span class="s">"B: theo offset %ld -&gt; \"%s\"\n"</span>, d-&gt;offset, g + d-&gt;offset);
+    <span class="f">printf</span>(<span class="s">"B: theo con trỏ %p -&gt; "</span>, (<span class="kw">void</span> *)d-&gt;con_tro);
+    <span class="f">fflush</span>(stdout);
+    <span class="f">printf</span>(<span class="s">"\"%s\"\n"</span>, d-&gt;con_tro);
+    <span class="kw">return</span> s &lt; <span class="s">0</span>;
+  }
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">do.c · đo bảy cách</div>
+<pre>/* <span class="kw">do</span>.c: chuyển tin giữa hai tiến trình bằng <span class="s">7</span> cách. PIPESZ=số byte: nới bộ đệm ống.
+   ./<span class="kw">do</span> &lt;ong|sock|sem|ngu|lai|quay|tai-cho&gt; &lt;cỡ tin&gt; &lt;số tin&gt; &lt;luong|pp&gt; [cpu_a cpu_b]
+   Mọi cách làm cùng một việc: bên gửi dựng tin (memset), bên nhận cộng mọi từ <span class="s">8</span> byte.
+   sem, ngu, lai, quay: ring trong shm, chép buf -&gt; shm -&gt; buf (hai lần chép, như ống).
+   ngu: hết việc là ngủ bằng futex ngay. lai: quay <span class="s">200</span> vòng rồi mới ngủ. quay: không bao giờ ngủ.
+   tai-cho: như lai, nhưng dựng và đọc tin ngay trong shm. */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;linux/futex.h&gt;
+#<span class="kw">include</span> &lt;sched.h&gt;
+#<span class="kw">include</span> &lt;semaphore.h&gt;
+#<span class="kw">include</span> &lt;stdatomic.h&gt;
+#<span class="kw">include</span> &lt;stdint.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/mman.h&gt;
+#<span class="kw">include</span> &lt;sys/socket.h&gt;
+#<span class="kw">include</span> &lt;sys/syscall.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">unsigned</span> SLOT;              /* số ô: ring ít nhất <span class="s">64</span> KB như ống, và ít nhất <span class="s">16</span> ô */
+<span class="kw">struct</span> ring {
+  <span class="f">_Alignas</span>(<span class="s">64</span>) atomic_uint head;   /* bên nhận tăng */
+#<span class="kw">ifdef</span> CHUNG_DONG
+  atomic_uint tail;                /* cùng dòng cache với head */
+#<span class="kw">else</span>
+  <span class="f">_Alignas</span>(<span class="s">64</span>) atomic_uint tail;   /* bên gửi tăng  */
+#<span class="kw">endif</span>
+  <span class="f">_Alignas</span>(<span class="s">64</span>) atomic_uint ngu_nhan, ngu_gui;
+  sem_t day, trong;
+  <span class="f">_Alignas</span>(<span class="s">64</span>) <span class="kw">char</span> o[];
+};
+<span class="kw">static</span> <span class="kw">enum</span> { ONG, SOCK, SEM, NGU, LAI, QUAY, TAICHO } kieu;
+<span class="kw">static</span> <span class="kw">size_t</span> co;
+<span class="kw">static</span> <span class="kw">long</span> sotin;
+
+<span class="kw">static</span> double <span class="f">giay</span>(<span class="kw">void</span>) { <span class="kw">struct</span> timespec t; <span class="f">clock_gettime</span>(CLOCK_MONOTONIC, &amp;t); <span class="kw">return</span> t.tv_sec + t.tv_nsec / 1e9; }
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">ftx</span>(atomic_uint *u, <span class="kw">int</span> op, <span class="kw">unsigned</span> v) { <span class="f">syscall</span>(SYS_futex, u, op, v, <span class="kw">NULL</span>, <span class="kw">NULL</span>, <span class="s">0</span>); }
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">ghim</span>(<span class="kw">int</span> cpu) { cpu_set_t s; <span class="f">CPU_ZERO</span>(&amp;s); <span class="f">CPU_SET</span>(cpu, &amp;s); <span class="f">sched_setaffinity</span>(<span class="s">0</span>, <span class="kw">sizeof</span> s, &amp;s); }
+
+/* chờ tới khi *x khác giá trị cu. Cờ ngu: Dekker, cần seq_cst ở cả hai phía. */
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">cho</span>(atomic_uint *x, <span class="kw">unsigned</span> cu, atomic_uint *ngu) {
+  <span class="kw">while</span> (<span class="f">atomic_load</span>(x) == cu) {
+    <span class="kw">if</span> (kieu == QUAY) { <span class="f">__builtin_ia32_pause</span>(); <span class="kw">continue</span>; }
+    <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; kieu != NGU &amp;&amp; i &lt; <span class="s">200</span> &amp;&amp; <span class="f">atomic_load</span>(x) == cu; i++) <span class="f">__builtin_ia32_pause</span>();
+    <span class="f">atomic_store</span>(ngu, <span class="s">1</span>);
+    <span class="kw">if</span> (<span class="f">atomic_load</span>(x) == cu) <span class="f">ftx</span>(x, FUTEX_WAIT, cu);
+    <span class="f">atomic_store</span>(ngu, <span class="s">0</span>);
+  }
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">bao</span>(atomic_uint *x, <span class="kw">unsigned</span> moi, atomic_uint *ngu) {
+  <span class="f">atomic_store</span>(x, moi);
+  <span class="kw">if</span> (kieu != QUAY &amp;&amp; <span class="f">atomic_load</span>(ngu)) <span class="f">ftx</span>(x, FUTEX_WAKE, <span class="s">1</span>);
+}
+<span class="kw">static</span> uint64_t <span class="f">cong</span>(<span class="kw">const</span> <span class="kw">char</span> *p) { uint64_t s = <span class="s">0</span>; <span class="kw">for</span> (<span class="kw">size_t</span> i = <span class="s">0</span>; i + <span class="s">8</span> &lt;= co; i += <span class="s">8</span>) s += *(<span class="kw">const</span> uint64_t *)(p + i); <span class="kw">return</span> s; }
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">ghi_het</span>(<span class="kw">int</span> fd, <span class="kw">const</span> <span class="kw">char</span> *p, <span class="kw">size_t</span> n) { <span class="kw">while</span> (n) { <span class="kw">ssize_t</span> r = <span class="f">write</span>(fd, p, n); <span class="kw">if</span> (r &lt;= <span class="s">0</span>) <span class="f">exit</span>(<span class="s">1</span>); p += r; n -= r; } }
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">doc_du</span>(<span class="kw">int</span> fd, <span class="kw">char</span> *p, <span class="kw">size_t</span> n) { <span class="kw">while</span> (n) { <span class="kw">ssize_t</span> r = <span class="f">read</span>(fd, p, n); <span class="kw">if</span> (r &lt;= <span class="s">0</span>) <span class="f">exit</span>(<span class="s">1</span>); p += r; n -= r; } }
+
+<span class="kw">struct</span> kenh { <span class="kw">struct</span> ring *r; <span class="kw">int</span> fd[<span class="s">2</span>]; };
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">gui</span>(<span class="kw">struct</span> kenh *k, <span class="kw">char</span> *buf, <span class="kw">long</span> i) {
+  <span class="kw">if</span> (kieu &lt;= SOCK) { <span class="f">memset</span>(buf, (<span class="kw">int</span>)i, co); <span class="f">ghi_het</span>(k-&gt;fd[<span class="s">1</span>], buf, co); <span class="kw">return</span>; }
+  <span class="kw">struct</span> ring *r = k-&gt;r;
+  <span class="kw">unsigned</span> t = <span class="f">atomic_load_explicit</span>(&amp;r-&gt;tail, memory_order_relaxed);
+  <span class="kw">if</span> (kieu == SEM) <span class="f">sem_wait</span>(&amp;r-&gt;trong);
+  <span class="kw">else</span> <span class="kw">while</span> (t - <span class="f">atomic_load</span>(&amp;r-&gt;head) == SLOT) <span class="f">cho</span>(&amp;r-&gt;head, t - SLOT, &amp;r-&gt;ngu_gui);
+  <span class="kw">char</span> *o = r-&gt;o + (t % SLOT) * co;
+  <span class="kw">if</span> (kieu == TAICHO) <span class="f">memset</span>(o, (<span class="kw">int</span>)i, co);
+  <span class="kw">else</span> { <span class="f">memset</span>(buf, (<span class="kw">int</span>)i, co); <span class="f">memcpy</span>(o, buf, co); }
+  <span class="kw">if</span> (kieu == SEM) { <span class="f">atomic_store_explicit</span>(&amp;r-&gt;tail, t + <span class="s">1</span>, memory_order_relaxed); <span class="f">sem_post</span>(&amp;r-&gt;day); }
+  <span class="kw">else</span> <span class="f">bao</span>(&amp;r-&gt;tail, t + <span class="s">1</span>, &amp;r-&gt;ngu_nhan);
+}
+<span class="kw">static</span> uint64_t <span class="f">nhan</span>(<span class="kw">struct</span> kenh *k, <span class="kw">char</span> *buf) {
+  <span class="kw">if</span> (kieu &lt;= SOCK) { <span class="f">doc_du</span>(k-&gt;fd[<span class="s">0</span>], buf, co); <span class="kw">return</span> <span class="f">cong</span>(buf); }
+  <span class="kw">struct</span> ring *r = k-&gt;r;
+  <span class="kw">unsigned</span> h = <span class="f">atomic_load_explicit</span>(&amp;r-&gt;head, memory_order_relaxed);
+  <span class="kw">if</span> (kieu == SEM) <span class="f">sem_wait</span>(&amp;r-&gt;day);
+  <span class="kw">else</span> <span class="f">cho</span>(&amp;r-&gt;tail, h, &amp;r-&gt;ngu_nhan);
+  <span class="kw">char</span> *o = r-&gt;o + (h % SLOT) * co;
+  uint64_t s;
+  <span class="kw">if</span> (kieu == TAICHO) s = <span class="f">cong</span>(o);
+  <span class="kw">else</span> { <span class="f">memcpy</span>(buf, o, co); s = <span class="f">cong</span>(buf); }
+  <span class="kw">if</span> (kieu == SEM) { <span class="f">atomic_store_explicit</span>(&amp;r-&gt;head, h + <span class="s">1</span>, memory_order_relaxed); <span class="f">sem_post</span>(&amp;r-&gt;trong); }
+  <span class="kw">else</span> <span class="f">bao</span>(&amp;r-&gt;head, h + <span class="s">1</span>, &amp;r-&gt;ngu_gui);
+  <span class="kw">return</span> s;
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">mo</span>(<span class="kw">struct</span> kenh *k) {
+  <span class="kw">if</span> (kieu == ONG) {
+    <span class="kw">if</span> (<span class="f">pipe</span>(k-&gt;fd)) <span class="f">exit</span>(<span class="s">1</span>);
+    <span class="kw">const</span> <span class="kw">char</span> *sz = <span class="f">getenv</span>(<span class="s">"PIPESZ"</span>);
+    <span class="kw">if</span> (sz &amp;&amp; <span class="f">fcntl</span>(k-&gt;fd[<span class="s">1</span>], F_SETPIPE_SZ, <span class="f">atoi</span>(sz)) &lt; <span class="f">atoi</span>(sz)) { <span class="f">perror</span>(<span class="s">"F_SETPIPE_SZ"</span>); <span class="f">exit</span>(<span class="s">1</span>); }
+  }
+  <span class="kw">else</span> <span class="kw">if</span> (kieu == SOCK) { <span class="kw">if</span> (<span class="f">socketpair</span>(AF_UNIX, SOCK_STREAM, <span class="s">0</span>, k-&gt;fd)) <span class="f">exit</span>(<span class="s">1</span>); }
+  <span class="kw">else</span> {
+    <span class="kw">size_t</span> n = <span class="kw">sizeof</span>(<span class="kw">struct</span> ring) + SLOT * co;
+    k-&gt;r = <span class="f">mmap</span>(<span class="kw">NULL</span>, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -<span class="s">1</span>, <span class="s">0</span>);
+    <span class="kw">if</span> (k-&gt;r == MAP_FAILED) <span class="f">exit</span>(<span class="s">1</span>);
+    <span class="f">memset</span>(k-&gt;r, <span class="s">0</span>, n);                                 /* chạm trang trước khi đo */
+    <span class="f">sem_init</span>(&amp;k-&gt;r-&gt;day, <span class="s">1</span>, <span class="s">0</span>);
+    <span class="f">sem_init</span>(&amp;k-&gt;r-&gt;trong, <span class="s">1</span>, SLOT);
+  }
+}
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">if</span> (argc &lt; <span class="s">5</span>) <span class="kw">return</span> <span class="s">2</span>;
+  <span class="kw">const</span> <span class="kw">char</span> *ten[] = {<span class="s">"ong"</span>, <span class="s">"sock"</span>, <span class="s">"sem"</span>, <span class="s">"ngu"</span>, <span class="s">"lai"</span>, <span class="s">"quay"</span>, <span class="s">"tai-cho"</span>};
+  <span class="kw">for</span> (kieu = <span class="s">0</span>; kieu &lt; TAICHO &amp;&amp; <span class="f">strcmp</span>(argv[<span class="s">1</span>], ten[kieu]); kieu++) ;
+  co = <span class="f">atol</span>(argv[<span class="s">2</span>]); sotin = <span class="f">atol</span>(argv[<span class="s">3</span>]);
+  SLOT = co &lt; <span class="s">4096</span> ? <span class="s">65536</span> / co : <span class="s">16</span>;
+  <span class="kw">int</span> pp = !<span class="f">strcmp</span>(argv[<span class="s">4</span>], <span class="s">"pp"</span>);
+  <span class="kw">int</span> ca = argc &gt; <span class="s">6</span> ? <span class="f">atoi</span>(argv[<span class="s">5</span>]) : <span class="s">2</span>, cb = argc &gt; <span class="s">6</span> ? <span class="f">atoi</span>(argv[<span class="s">6</span>]) : <span class="s">4</span>;
+  <span class="kw">struct</span> kenh di, ve;
+  <span class="f">mo</span>(&amp;di); <span class="f">mo</span>(&amp;ve);
+  <span class="kw">char</span> *buf = <span class="f">aligned_alloc</span>(<span class="s">64</span>, co);
+  <span class="f">memset</span>(buf, <span class="s">0</span>, co);
+  <span class="kw">pid_t</span> c = <span class="f">fork</span>();
+  <span class="kw">if</span> (!c) {
+    <span class="f">ghim</span>(cb);
+    uint64_t s = <span class="s">0</span>;
+    <span class="kw">for</span> (<span class="kw">long</span> i = <span class="s">0</span>; i &lt; sotin; i++) { s += <span class="f">nhan</span>(&amp;di, buf); <span class="kw">if</span> (pp) <span class="f">gui</span>(&amp;ve, buf, i); }
+    <span class="f">gui</span>(&amp;ve, buf, (<span class="kw">long</span>)(s &amp; <span class="s">0</span>));
+    <span class="f">_exit</span>(<span class="s">0</span>);
+  }
+  <span class="f">ghim</span>(ca);
+  double a = <span class="f">giay</span>();
+  <span class="kw">volatile</span> uint64_t s = <span class="s">0</span>;
+  <span class="kw">for</span> (<span class="kw">long</span> i = <span class="s">0</span>; i &lt; sotin; i++) { <span class="f">gui</span>(&amp;di, buf, i); <span class="kw">if</span> (pp) s += <span class="f">nhan</span>(&amp;ve, buf); }
+  s += <span class="f">nhan</span>(&amp;ve, buf);
+  double w = <span class="f">giay</span>() - a;
+  <span class="f">wait</span>(<span class="kw">NULL</span>);
+  <span class="kw">if</span> (pp) <span class="f">printf</span>(<span class="s">"%-7s %6zu B  đi và về %8.2f us\n"</span>, ten[kieu], co, w * 1e6 / sotin);
+  <span class="kw">else</span> <span class="f">printf</span>(<span class="s">"%-7s %6zu B  %9.0f nghìn tin/s  %7.2f GB/s\n"</span>, ten[kieu], co, sotin / w / 1e3, sotin * co / w / 1e9);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">rieng.c · futex PRIVATE</div>
+<pre>/* rieng.c: hai tiến trình chờ và gọi nhau trên một futex trong shm.
+   ./rieng private | shared : FUTEX_..._PRIVATE hay không */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;linux/futex.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/mman.h&gt;
+#<span class="kw">include</span> &lt;sys/syscall.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">int</span> rieng = argc &gt; <span class="s">1</span> &amp;&amp; !<span class="f">strcmp</span>(argv[<span class="s">1</span>], <span class="s">"private"</span>);
+  <span class="kw">int</span> fd = <span class="f">shm_open</span>(<span class="s">"/ht72f"</span>, O_RDWR | O_CREAT, <span class="s">0600</span>);
+  <span class="kw">if</span> (fd &lt; <span class="s">0</span> || <span class="f">ftruncate</span>(fd, <span class="s">4096</span>)) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="kw">unsigned</span> *u = <span class="f">mmap</span>(<span class="kw">NULL</span>, <span class="s">4096</span>, PROT_READ | PROT_WRITE, MAP_SHARED, fd, <span class="s">0</span>);
+  <span class="kw">if</span> (u == MAP_FAILED) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="kw">if</span> (<span class="f">fork</span>() == <span class="s">0</span>) {                        /* con: ngủ tối đa <span class="s">1</span> giây */
+    <span class="kw">struct</span> timespec t = {<span class="s">1</span>, <span class="s">0</span>};
+    <span class="kw">long</span> r = <span class="f">syscall</span>(SYS_futex, u, rieng ? FUTEX_WAIT_PRIVATE : FUTEX_WAIT, <span class="s">0</span>, &amp;t, <span class="kw">NULL</span>, <span class="s">0</span>);
+    <span class="f">printf</span>(<span class="s">"con: FUTEX_WAIT trả %ld %s\n"</span>, r, r ? <span class="f">strerror</span>(errno) : <span class="s">"(được gọi dậy)"</span>);
+    <span class="kw">return</span> <span class="s">0</span>;
+  }
+  <span class="f">usleep</span>(<span class="s">200000</span>);
+  <span class="kw">long</span> n = <span class="f">syscall</span>(SYS_futex, u, rieng ? FUTEX_WAKE_PRIVATE : FUTEX_WAKE, <span class="s">1</span>, <span class="kw">NULL</span>, <span class="kw">NULL</span>, <span class="s">0</span>);
+  <span class="f">printf</span>(<span class="s">"cha: FUTEX_WAKE gọi dậy %ld\n"</span>, n);
+  <span class="f">wait</span>(<span class="kw">NULL</span>);
+  <span class="f">shm_unlink</span>(<span class="s">"/ht72f"</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">hailan.c · double fetch</div>
+<pre>/* hailan.c: bên đọc tin độ dài trong shm hai lần (sai) hay một lần (đúng).
+   Semaphore ép đúng lịch xấu: bên ghi đổi độ dài giữa lúc kiểm và lúc dùng. */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;semaphore.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/mman.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+<span class="kw">struct</span> tin { sem_t kiem_xong, doi_xong; <span class="kw">volatile</span> <span class="kw">unsigned</span> dai; <span class="kw">char</span> chu[<span class="s">4096</span>]; };
+<span class="kw">static</span> <span class="kw">struct</span> { <span class="kw">char</span> buf[<span class="s">64</span>]; <span class="kw">char</span> canh[<span class="s">4096</span>]; } rieng;   /* canh: vùng ngay sau buf */
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">int</span> dung = argc &gt; <span class="s">1</span> &amp;&amp; !<span class="f">strcmp</span>(argv[<span class="s">1</span>], <span class="s">"mot"</span>);
+  <span class="kw">struct</span> tin *t = <span class="f">mmap</span>(<span class="kw">NULL</span>, <span class="kw">sizeof</span> *t, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -<span class="s">1</span>, <span class="s">0</span>);
+  <span class="kw">if</span> (t == MAP_FAILED) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="f">sem_init</span>(&amp;t-&gt;kiem_xong, <span class="s">1</span>, <span class="s">0</span>);
+  <span class="f">sem_init</span>(&amp;t-&gt;doi_xong, <span class="s">1</span>, <span class="s">0</span>);
+  <span class="f">memset</span>(t-&gt;chu, <span class="s">'A'</span>, <span class="kw">sizeof</span> t-&gt;chu);
+  t-&gt;dai = <span class="s">16</span>;
+  <span class="kw">if</span> (<span class="f">fork</span>() == <span class="s">0</span>) {                          /* bên ghi xấu (hoặc hỏng) */
+    <span class="f">sem_wait</span>(&amp;t-&gt;kiem_xong);
+    t-&gt;dai = <span class="s">1000</span>;
+    <span class="f">sem_post</span>(&amp;t-&gt;doi_xong);
+    <span class="f">_exit</span>(<span class="s">0</span>);
+  }
+  <span class="kw">unsigned</span> n = t-&gt;dai;                        /* lần đọc <span class="s">1</span> */
+  <span class="kw">if</span> (n &gt; <span class="kw">sizeof</span> rieng.buf) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="f">sem_post</span>(&amp;t-&gt;kiem_xong);
+  <span class="f">sem_wait</span>(&amp;t-&gt;doi_xong);
+  <span class="kw">unsigned</span> m = dung ? n : t-&gt;dai;             /* lần đọc <span class="s">2</span> (sai) */
+  <span class="f">memcpy</span>(rieng.buf, t-&gt;chu, m);
+  <span class="kw">int</span> tran = <span class="s">0</span>;
+  <span class="kw">for</span> (<span class="kw">size_t</span> i = <span class="s">0</span>; i &lt; <span class="kw">sizeof</span> rieng.canh; i++) tran += rieng.canh[i] != <span class="s">0</span>;
+  <span class="f">printf</span>(<span class="s">"%s: kiểm thấy %u, chép %u byte vào buf[64], %d byte tràn ra ngoài\n"</span>,
+         dung ? <span class="s">"đọc một lần"</span> : <span class="s">"đọc hai lần"</span>, n, m, tran);
+  <span class="f">wait</span>(<span class="kw">NULL</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">cut.c · SIGBUS và niêm phong</div>
+<pre>/* cut.c: SIGBUS khi chạm quá cuối file, và niêm phong kích thước bằng memfd */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;setjmp.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/mman.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+<span class="kw">static</span> sigjmp_buf ve;
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">bus</span>(<span class="kw">int</span> s) { <span class="f">siglongjmp</span>(ve, s); }
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">cham</span>(<span class="kw">char</span> *p, <span class="kw">const</span> <span class="kw">char</span> *ten) {
+  <span class="kw">int</span> s = <span class="f">sigsetjmp</span>(ve, <span class="s">1</span>);
+  <span class="kw">if</span> (!s) { *(<span class="kw">volatile</span> <span class="kw">char</span> *)p = <span class="s">1</span>; <span class="f">printf</span>(<span class="s">"%-32s ghi được\n"</span>, ten); }
+  <span class="kw">else</span> <span class="f">printf</span>(<span class="s">"%-32s %s\n"</span>, ten, s == SIGBUS ? <span class="s">"SIGBUS"</span> : <span class="s">"SIGSEGV"</span>);
+}
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="f">signal</span>(SIGBUS, bus);
+  <span class="kw">int</span> fd = <span class="f">memfd_create</span>(<span class="s">"vung"</span>, MFD_ALLOW_SEALING);
+  <span class="kw">if</span> (fd &lt; <span class="s">0</span> || <span class="f">ftruncate</span>(fd, <span class="s">5000</span>)) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="kw">char</span> *p = <span class="f">mmap</span>(<span class="kw">NULL</span>, <span class="s">3</span> * <span class="s">4096</span>, PROT_READ | PROT_WRITE, MAP_SHARED, fd, <span class="s">0</span>);
+  <span class="kw">if</span> (p == MAP_FAILED) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="f">cham</span>(p + <span class="s">4999</span>, <span class="s">"byte 4999 (trong file)"</span>);
+  <span class="f">cham</span>(p + <span class="s">6000</span>, <span class="s">"byte 6000 (cùng trang cuối)"</span>);
+  <span class="f">cham</span>(p + <span class="s">9000</span>, <span class="s">"byte 9000 (trang sau cuối file)"</span>);
+  <span class="kw">if</span> (<span class="f">ftruncate</span>(fd, <span class="s">0</span>)) <span class="kw">return</span> <span class="s">1</span>;                     /* <span class="s">"bên kia"</span> cắt file */
+  <span class="f">cham</span>(p, <span class="s">"byte 0 sau ftruncate(fd, 0)"</span>);
+  <span class="kw">if</span> (<span class="f">ftruncate</span>(fd, <span class="s">8192</span>) || <span class="f">fcntl</span>(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="kw">int</span> r = <span class="f">ftruncate</span>(fd, <span class="s">0</span>);
+  <span class="f">printf</span>(<span class="s">"đã niêm phong, ftruncate(fd, 0): %d %s\n"</span>, r, r ? <span class="f">strerror</span>(errno) : <span class="s">""</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">day.c · tmpfs đầy</div>
+<pre>/* day.c: tmpfs <span class="s">1</span> MB, xin <span class="s">4</span> MB. Chạy: unshare -Urm sh -c <span class="s">'mount -t tmpfs -o size=1M x /mnt &amp;&amp; ./day'</span> */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;setjmp.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/mman.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+<span class="kw">static</span> sigjmp_buf ve;
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">bus</span>(<span class="kw">int</span> s) { <span class="f">siglongjmp</span>(ve, s); }
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="kw">volatile</span> <span class="kw">long</span> i = <span class="s">0</span>;
+  <span class="f">signal</span>(SIGBUS, bus);
+  <span class="kw">int</span> fd = <span class="f">open</span>(<span class="s">"/mnt/v"</span>, O_RDWR | O_CREAT, <span class="s">0600</span>);
+  <span class="kw">if</span> (fd &lt; <span class="s">0</span>) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="f">printf</span>(<span class="s">"ftruncate(4 MB) = %d\n"</span>, <span class="f">ftruncate</span>(fd, <span class="s">4</span> &lt;&lt; <span class="s">20</span>));
+  <span class="kw">char</span> *p = <span class="f">mmap</span>(<span class="kw">NULL</span>, <span class="s">4</span> &lt;&lt; <span class="s">20</span>, PROT_READ | PROT_WRITE, MAP_SHARED, fd, <span class="s">0</span>);
+  <span class="kw">if</span> (p == MAP_FAILED) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="kw">if</span> (!<span class="f">sigsetjmp</span>(ve, <span class="s">1</span>)) <span class="kw">for</span> (; i &lt; <span class="s">4</span> &lt;&lt; <span class="s">20</span>; i += <span class="s">4096</span>) p[i] = <span class="s">1</span>;
+  <span class="f">printf</span>(<span class="s">"SIGBUS ở byte %ld (%ld KB)\n"</span>, i, i / <span class="s">1024</span>);
+  <span class="kw">int</span> e = <span class="f">posix_fallocate</span>(fd, <span class="s">0</span>, <span class="s">4</span> &lt;&lt; <span class="s">20</span>);
+  <span class="f">printf</span>(<span class="s">"posix_fallocate(4 MB): %s\n"</span>, e ? <span class="f">strerror</span>(e) : <span class="s">"ok"</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">fault.c · page fault và sem</div>
+<pre>/* fault.c: đếm page fault khi chạm vùng shm <span class="s">64</span> MB lần đầu; sem_wait không tranh chấp */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;semaphore.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/mman.h&gt;
+#<span class="kw">include</span> &lt;sys/resource.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+#<span class="kw">define</span> CO (64L &lt;&lt; <span class="s">20</span>)
+<span class="kw">static</span> <span class="kw">long</span> <span class="f">loi</span>(<span class="kw">void</span>) { <span class="kw">struct</span> rusage r; <span class="f">getrusage</span>(RUSAGE_SELF, &amp;r); <span class="kw">return</span> r.ru_minflt; }
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">cham</span>(<span class="kw">int</span> fd, <span class="kw">const</span> <span class="kw">char</span> *ai, <span class="kw">int</span> populate) {
+  <span class="kw">char</span> *p = <span class="f">mmap</span>(<span class="kw">NULL</span>, CO, PROT_READ | PROT_WRITE, MAP_SHARED | (populate ? MAP_POPULATE : <span class="s">0</span>), fd, <span class="s">0</span>);
+  <span class="kw">if</span> (p == MAP_FAILED) <span class="f">exit</span>(<span class="s">1</span>);
+  <span class="kw">long</span> a = <span class="f">loi</span>();
+  <span class="kw">for</span> (<span class="kw">long</span> i = <span class="s">0</span>; i &lt; CO; i += <span class="s">4096</span>) p[i]++;
+  <span class="f">printf</span>(<span class="s">"%-36s %6ld page fault\n"</span>, ai, <span class="f">loi</span>() - a);
+  <span class="f">munmap</span>(p, CO);
+}
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">if</span> (argc &gt; <span class="s">1</span>) {
+    sem_t s;
+    <span class="f">sem_init</span>(&amp;s, <span class="s">1</span>, <span class="s">1</span>);
+    <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">1000000</span>; i++) { <span class="f">sem_wait</span>(&amp;s); <span class="f">sem_post</span>(&amp;s); }
+    <span class="kw">return</span> <span class="s">0</span>;
+  }
+  <span class="kw">int</span> fd = <span class="f">memfd_create</span>(<span class="s">"vung"</span>, <span class="s">0</span>);
+  <span class="kw">if</span> (fd &lt; <span class="s">0</span> || <span class="f">ftruncate</span>(fd, CO)) <span class="kw">return</span> <span class="s">1</span>;
+  <span class="f">cham</span>(fd, <span class="s">"lần đầu (kernel phải cấp trang):"</span>, <span class="s">0</span>);
+  <span class="f">fflush</span>(stdout);
+  <span class="kw">if</span> (!<span class="f">fork</span>()) { <span class="f">cham</span>(fd, <span class="s">"tiến trình khác, trang đã có:"</span>, <span class="s">0</span>); <span class="f">fflush</span>(stdout); <span class="f">_exit</span>(<span class="s">0</span>); }
+  <span class="f">wait</span>(<span class="kw">NULL</span>);
+  <span class="f">cham</span>(fd, <span class="s">"mmap với MAP_POPULATE:"</span>, <span class="s">1</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">v.c · chủ semaphore chết</div>
+<pre>/* v.c: chủ chết khi đang giữ semaphore. ./v posix | sysv | undo */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;semaphore.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/ipc.h&gt;
+#<span class="kw">include</span> &lt;sys/sem.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">const</span> <span class="kw">char</span> *k = argc &gt; <span class="s">1</span> ? argv[<span class="s">1</span>] : <span class="s">"undo"</span>;
+  <span class="kw">if</span> (!<span class="f">strcmp</span>(k, <span class="s">"posix"</span>)) {
+    sem_t *s = <span class="f">sem_open</span>(<span class="s">"/ht72s"</span>, O_CREAT, <span class="s">0600</span>, <span class="s">1</span>);
+    <span class="kw">if</span> (s == SEM_FAILED) <span class="kw">return</span> <span class="s">1</span>;
+    <span class="kw">pid_t</span> c = <span class="f">fork</span>();
+    <span class="kw">if</span> (!c) { <span class="f">sem_wait</span>(s); <span class="f">pause</span>(); }
+    <span class="f">usleep</span>(<span class="s">100000</span>); <span class="f">kill</span>(c, SIGKILL); <span class="f">wait</span>(<span class="kw">NULL</span>);
+    <span class="kw">int</span> v; <span class="f">sem_getvalue</span>(s, &amp;v);
+    <span class="f">printf</span>(<span class="s">"POSIX sem_wait, chủ bị kill -9:        giá trị còn %d\n"</span>, v);
+    <span class="f">sem_unlink</span>(<span class="s">"/ht72s"</span>);
+  } <span class="kw">else</span> {
+    <span class="kw">int</span> id = <span class="f">semget</span>(IPC_PRIVATE, <span class="s">1</span>, <span class="s">0600</span>);
+    <span class="kw">if</span> (id &lt; <span class="s">0</span>) <span class="kw">return</span> <span class="s">1</span>;
+    <span class="f">semctl</span>(id, <span class="s">0</span>, SETVAL, <span class="s">1</span>);
+    <span class="kw">struct</span> sembuf lay = {<span class="s">0</span>, -<span class="s">1</span>, !<span class="f">strcmp</span>(k, <span class="s">"undo"</span>) ? SEM_UNDO : <span class="s">0</span>};
+    <span class="kw">pid_t</span> c = <span class="f">fork</span>();
+    <span class="kw">if</span> (!c) { <span class="kw">if</span> (<span class="f">semop</span>(id, &amp;lay, <span class="s">1</span>)) <span class="f">_exit</span>(<span class="s">1</span>); <span class="f">pause</span>(); }
+    <span class="f">usleep</span>(<span class="s">100000</span>); <span class="f">kill</span>(c, SIGKILL); <span class="f">wait</span>(<span class="kw">NULL</span>);
+    <span class="f">printf</span>(<span class="s">"System V semop%s, chủ bị kill -9: giá trị còn %d\n"</span>, lay.sem_flg ? <span class="s">" + SEM_UNDO"</span> : <span class="s">"           "</span>, <span class="f">semctl</span>(id, <span class="s">0</span>, GETVAL));
+    <span class="f">semctl</span>(id, <span class="s">0</span>, IPC_RMID);
+  }
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="1054" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · Storing Pointers in Shared Memory</a><span class="why">Vì sao trong vùng chung phải lưu offset thay vì con trỏ.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="1147" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · Comparisons with Other Synchronization Techniques</a><span class="why">Semaphore POSIX chỉ vào kernel khi có tranh chấp, System V thì lần nào cũng vào.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="1030" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · Semaphore Undo Values</a><span class="why">SEM_UNDO làm gì khi tiến trình chết, và vì sao không phải lúc nào cũng cứu được.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="1159" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · Comparisons Between Shared Memory APIs</a><span class="why">System V, mmap file, mmap ẩn danh và POSIX shared memory khác nhau chỗ nào.</span></li>
+<li><a class="book" data-file="CSAPP_2016.pdf" data-page="1027" data-vi="CSAPP_2016.vi.mono.pdf">CSAPP · Producer-Consumer Problem</a><span class="why">Bộ đệm có giới hạn với ba semaphore, bản gốc của phương án shm + semaphore.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../../thuc-chien/assets/tc-core.js"></script>
+<script src="../assets/ht-3d.js"></script>
+<script src="../../thuc-chien/assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* Bốn sân khấu: (1) hai bộ đệm và đường vòng qua kernel so với một trang dùng chung; (2) khóa trong file /dev/shm và người giữ bị giết;
+   (3) hai tháp địa chỉ cùng trỏ vào một trang; (4) vòng đệm với head, tail và lúc ngủ. */
+HT.scene({
+  el: "#demo", vb: [960, 600], aria: "Dữ liệu đi qua ống và qua bộ nhớ chia sẻ; khóa bị bỏ lại khi chủ chết; con trỏ và offset; vòng đệm ngủ và đánh thức",
+  legend: [["bo", "bên gửi hoặc bên A"], ["coban", "bên nhận hoặc bên B"], ["kem", "dữ liệu"], ["ok", "đúng"], ["loi", "lỗi"]],
+  term: true, chong: [["goc", "goc"], ["tin", "o"], ["o", "o"]],
+  modes: [
+    { name: "Chép hai lần", sub: "ống và chung trang", steps: [
+      { k: "ong", at: 0, v: "Hai bộ đệm riêng, chưa ai chép gì", n: "Bên gửi dựng tin trong bộ đệm của nó. Bên nhận có bộ đệm riêng. Hai không gian địa chỉ không nhìn thấy nhau.", term: [T("tin 64 KB trong buf của bên gửi", "p")] },
+      { k: "ong", at: 1, v: "write: chép lần 1, vào bộ đệm trong kernel", n: "Bên gửi không chạm được bộ nhớ bên nhận, nên phải nhờ kernel giữ hộ. Lệnh write chép cả tin vào các trang của ống.", term: [T("write(fd, buf, 65536)", "p")] },
+      { k: "ong", at: 2, v: "read: chép lần 2, ra bộ đệm bên nhận", n: "Lệnh read chép lại đúng số byte đó ra user space. Hai lần chép, hai lần syscall cho mỗi tin.", term: [T("ống đã nới 1 MB, 64 KB: 5,6 GB/s", "warn")] },
+      { k: "shm", at: 0, v: "mmap: hai bảng trang cùng trỏ một trang", n: "Cả hai ánh xạ cùng một file trên tmpfs. Kernel dựng bảng trang một lần rồi đứng ngoài đường đi của dữ liệu.", term: [T("mmap(MAP_SHARED) ở cả hai bên", "p")] },
+      { k: "shm", at: 1, good: 1, v: "Ghi là bên kia thấy: không chép, không syscall", n: "Bên gửi dựng tin ngay trong trang chung, bên nhận đọc tại chỗ. Đổi lại, không còn ai đứng giữa để báo tin mới hay chặn ghi đè.", term: [T("tại chỗ, 64 KB: 19,54 GB/s", "ok")] },
+      { k: "shm", at: 2, v: "Bên nhận đang ngủ thì vẫn phải gọi kernel", n: "Bộ nhớ chung không đánh thức ai. Nếu bên nhận đã ngủ, bên gửi phải gọi futex, và đi về một tin 64 B tốn cỡ 38 µs, gần như ống.", term: [T("ngủ 38 µs · quay 0,28 µs", "warn")] },
+    ] },
+    { name: "Chết khi giữ khóa", sub: "rồi robust cứu", steps: [
+      { k: "khoa", lk: "827", so: 0, tg: 0, a: "giu", v: "A đang giữ khóa trong vùng chung", n: "A khóa mutex nằm trong file /dev/shm. Từ khóa ghi TID của A. Bất biến: tong = 100 × so.", term: [T("A: lock → owner 827", "p")] },
+      { k: "khoa", lk: "827", so: 1, tg: 0, a: "giu", b: "cho", v: "A sửa được một nửa, B đang chờ", n: "A tăng so trước, chưa kịp cộng tong. B tới, thấy khóa có chủ, đánh dấu có người chờ rồi ngủ bằng futex.", term: [T("B: futex(FUTEX_WAIT, 2)", "p")] },
+      { k: "khoa", lk: "827", so: 1, tg: 0, a: "chet", b: "cho", bad: 1, v: "kill -9: khóa còn ghi TID của người chết", n: "Mutex thường: không ai dọn. Khóa nằm trong file, nên cả tiến trình mở lại sau khi khởi động dịch vụ cũng treo y như B.", term: [T("__owner = 827, /proc/827 không còn", "err")] },
+      { k: "khoa", lk: "CHẾT", so: 1, tg: 0, a: "chet", b: "day", ker: 1, v: "Robust: kernel đặt OWNER_DIED, gọi B", n: "Quay lại lúc A chết, lần này khóa là robust. Kernel đi dọc danh sách khóa của thread chết, đánh dấu và gọi một người chờ.", term: [T("exit_robust_list → WAKE 1", "p")] },
+      { k: "khoa", lk: "900", so: 1, tg: 0, a: "chet", b: "giu", v: "B có khóa, kèm EOWNERDEAD: dữ liệu dở", n: "B được khóa nhưng cũng được cảnh báo. Kernel chỉ lo cái khóa. so và tong vẫn lệch nhau.", term: [T("lock = EOWNERDEAD", "warn")] },
+      { k: "khoa", lk: "900", so: 1, tg: 100, a: "chet", b: "giu", good: 1, v: "B sửa dữ liệu rồi mới gọi consistent", n: "Chỉ code của bạn biết bất biến là gì. Sửa tong cho khớp so, sau đó pthread_mutex_consistent.", term: [T("tong = 100 · consistent", "ok")] },
+      { k: "khoa", lk: "0", so: 1, tg: 100, a: "chet", b: "xong", good: 1, v: "Mở khóa: hệ thống chạy tiếp", n: "Nếu mở khóa mà chưa gọi consistent, mọi lần khóa sau trả ENOTRECOVERABLE và phải dựng lại vùng.", term: [T("unlock · khóa dùng lại được", "ok")] },
+    ] },
+    { name: "Con trỏ và offset", sub: "hai địa chỉ", steps: [
+      { k: "dc", n: "A và B ánh xạ cùng một vùng. Kernel chọn cho mỗi bên một địa chỉ riêng, nên cùng một byte mang hai số khác nhau.", v: "Cùng một vùng, hai địa chỉ", term: [T("A: 0x7edf…000  B: 0x78f5…000", "p")] },
+      { k: "dc", ghi: 1, v: "A ghi chữ ở offset 4096", n: "Dữ liệu vào vùng chung. B đọc được ngay, miễn là biết nó nằm đâu.", term: [T("A: strcpy(g + 4096, \"xin chao\")", "p")] },
+      { k: "dc", ghi: 1, o: "ptr", v: "A cất con trỏ của mình vào vùng chung", n: "Con số này đúng trong bảng trang của A. Với B nó chỉ là một số nguyên bất kỳ.", term: [T("d->con_tro = 0x7edf…1000", "warn")] },
+      { k: "dc", ghi: 1, o: "ptr", bd: "sai", bad: 1, v: "B đi theo con trỏ: chỗ đó không có gì", n: "Trong không gian của B, địa chỉ ấy không có VMA nào, nên SIGSEGV. Nếu tình cờ có, B đọc rác hoặc tự ghi đè mình.", term: [T("B: Segmentation fault", "err")] },
+      { k: "dc", ghi: 1, o: "off", v: "Cất offset tính từ đầu vùng", n: "Offset không phụ thuộc vùng được đặt ở đâu. Đây là thứ duy nhất nên nằm trong bộ nhớ chung.", term: [T("d->offset = 4096", "p")] },
+      { k: "dc", ghi: 1, o: "off", bd: "dung", good: 1, v: "B cộng gốc của mình: tới đúng chỗ", n: "Mỗi bên cộng offset với địa chỉ gốc của chính nó.", term: [T("B: g + 4096 → \"xin chao\"", "ok")] },
+    ] },
+    { name: "Vòng đệm", sub: "ngủ và đánh thức", steps: [
+      { k: "ring", h: 0, t: 0, co: 1, v: "Ring rỗng: bên đọc dựng cờ ngủ", n: "Ring rỗng: head bằng tail. Bên đọc không có gì làm nên dựng cờ ngủ.", term: [T("head = 0, tail = 0, ngu = 1", "p")] },
+      { k: "ring", h: 0, t: 0, co: 1, ngu: 1, v: "FUTEX_WAIT(tail, 0): ngủ nếu tail vẫn 0", n: "Kernel so lại tail dưới khóa bucket. Nếu bên ghi vừa công bố thì lời gọi trả EAGAIN ngay.", term: [T("đọc: futex(&tail, WAIT, 0)", "p")] },
+      { k: "ring", h: 0, t: 0, co: 1, ngu: 1, viet: 1, v: "Bên ghi chép xong đã, tail chưa đổi", n: "Ô nằm sau tail chưa thuộc về ai khác. Bên ghi chết lúc này thì bản ghi dở coi như chưa từng có.", term: [T("ghi: memcpy vào ô 0", "p")] },
+      { k: "ring", h: 0, t: 1, co: 1, ngu: 1, viet: 1, v: "Tăng tail: một lệnh ghi công bố bản ghi", n: "Lệnh ghi này có ngữ nghĩa release trở lên: ai thấy tail mới thì cũng thấy đủ nội dung ô.", term: [T("ghi: tail = 1", "p")] },
+      { k: "ring", h: 0, t: 1, co: 1, viet: 1, goi: 1, v: "Công bố xong mới xem cờ, rồi gọi dậy", n: "Xem cờ trước khi công bố thì có khe: bên đọc dựng cờ ngay sau đó và ngủ, không ai gọi nữa.", term: [T("ghi: ngu == 1 → WAKE 1", "ok")] },
+      { k: "ring", h: 1, t: 1, co: 0, lay: 1, good: 1, v: "Chép ra xong rồi mới tăng head", n: "Tăng head là trả ô cho bên ghi. Trả sớm thì bên ghi đè lên dữ liệu bạn đang đọc.", term: [T("đọc: head = 1", "ok")] },
+      { k: "ring", h: 0, t: 1, co: 1, ngu: 1, viet: 1, bad: 1, v: "Sai: xem cờ trước công bố, ngủ mãi", n: "Bên ghi thấy cờ tắt, rồi bên đọc dựng cờ, thấy tail vẫn 0 và ngủ, cuối cùng bên ghi mới tăng tail. Dữ liệu nằm đó mà không ai dậy.", term: [T("tail = 1, bên đọc vẫn ngủ", "err")] },
+    ] },
+  ],
+  draw(g, S) {
+    if (S.k === "ong" || S.k === "shm") {
+      g.plate("beA", 160, 190, 130, { label: "BÊN GỬI", mau: "bo" });
+      g.plate("beB", 800, 190, 130, { label: "BÊN NHẬN", mau: "coban" });
+      g.orb("ker", 480, 130, { label: "KERNEL", on: (S.k === "ong" && S.at) || (S.k === "shm" && S.at !== 1) });
+      if (S.k === "ong") {
+        g.plate("ong", 480, 430, 140);
+        g.text("tenong", 480, 535, "bộ đệm ống trong kernel", { weight: 700 });
+        g.block("ba", 160, 178, { r: 52, text: "bản 1", tone: "bo" });
+        g.block(S.at === 2 ? "c3" : "bb", 800, 178, { r: 52, text: S.at === 2 ? "bản 3" : "trống", tone: S.at === 2 ? "coban" : "mo", from: S.at === 2 ? "kb" : undefined, lift: 70, at: [.1, .8] });
+        if (S.at >= 1) g.block("kb", 480, 418, { r: 56, text: "bản 2", tone: "kem", from: "ba", lift: 20, at: [.1, .8] });
+        g.pill("dem", 800, 500, "số lần chép: " + S.at, { tone: S.at ? "cam" : "socola" });
+      } else {
+        g.plate("trang", 480, 430, 140);
+        g.text("tenong", 480, 535, "một trang tmpfs", { weight: 700 });
+        g.block("kb", 480, 418, { r: 66, text: S.at ? "tin" : "0", tone: S.at === 1 ? "ok" : "kem" });
+        g.pill("pa", 160, 265, "0x7edf…000", { tone: "bo" });
+        g.pill("pb", 800, 265, "0x78f5…000", { tone: "coban" });
+        g.wire("wa", "pa:b", "kb:l", { tone: "bo" });
+        g.wire("wb", "pb:b", "kb:r", { tone: "coban" });
+        g.block("ba", 160, 178, { r: 50, h: 18, text: "VMA", tone: "bo" });
+        g.block("bb", 800, 178, { r: 50, h: 18, text: S.at === 2 ? "ngủ" : "VMA", tone: S.at === 2 ? "mo" : "coban" });
+        if (S.at === 1) { g.pulse("wa", { text: "ghi", tone: "bo", at: [.1, .45] }); g.pulse("wb", { text: "đọc", tone: "coban", rev: 1, at: [.5, .85] }); }
+        g.pill("dem", 800, 500, S.at === 2 ? "đánh thức: futex" : "số lần chép: 0", { tone: S.at === 2 ? "cam" : "ok" });
+        if (S.at === 2) { g.bolt("ker", "bb", { tone: "bo", at: [.4, .85] }); }
+      }
+    } else if (S.k === "khoa") {
+      const xA = 170, xB = 790;
+      g.plate("beA", xA, 150, 105, { label: "A · TID 827", mau: S.a === "chet" ? "loi" : "bo" });
+      g.plate("beB", xB, 150, 105, { label: "B · TID 900", mau: "coban" });
+      g.block("tA", xA, 138, { r: 40, text: S.a === "chet" ? "chết" : "A", tone: S.a === "chet" ? "loi" : "bo" });
+      g.block("tB", xB, 138, { r: 40, h: S.b === "cho" ? 14 : 40, text: S.b === "cho" ? "ngủ" : "B", tone: S.b ? "coban" : "mo" });
+      g.orb("ker", 480, 110, { label: "KERNEL", on: S.ker });
+      g.slab("file", 60, 252, 830, 40, { text: "/dev/shm/ht72 · file còn đó sau khi tiến trình chết", tone: "socola", ts: 18 });
+      const lk = S.lk;
+      g.plate("p1", 200, 440, 90); g.plate("p2", 480, 440, 90); g.plate("p3", 760, 440, 90);
+      g.block("lk", 200, 428, { r: 62, text: lk, tone: lk === "0" ? "kem" : lk === "CHẾT" || S.bad ? "loi" : lk === "900" ? "coban" : "bo" });
+      g.block("so", 480, 428, { r: 54, h: 40, text: String(S.so), tone: "kem" });
+      g.block("tg", 760, 428, { r: 54, h: 40, text: String(S.tg), tone: S.tg !== 100 * S.so ? "loi" : S.good ? "ok" : "kem" });
+      g.text("n1", 200, 528, "chủ khóa", { weight: 700 }); g.text("n2", 480, 528, "so", { weight: 700, mono: 1 }); g.text("n3", 760, 528, "tong", { weight: 700, mono: 1 });
+      if (S.a === "giu") { g.wire("wa", "tA:r", "lk:l", { tone: "bo", dash: 1 }); g.pulse("wa", { tone: "bo", at: [.2, .7] }); }
+      if (S.b === "giu") { g.wire("wb", S.tg ? "tB:l" : "tB:b", S.tg ? "tg:r" : "lk:t", { tone: "coban" }); g.pulse("wb", { text: S.tg ? "sửa" : "khóa", tone: "coban", at: [.2, .7] }); }
+      if (S.a === "chet" && !S.ker && S.b === "cho") g.shock("lk", { at: [.4, .85] });
+      if (S.ker) { g.bolt("ker", "lk", { tone: "bo", at: [.1, .5] }); g.bolt("ker", "tB", { tone: "ok", at: [.55, .9] }); }
+    } else if (S.k === "dc") {
+      g.plate("beA", 170, 180, 125, { label: "TIẾN TRÌNH A", mau: "bo" });
+      g.plate("beB", 790, 180, 125, { label: "TIẾN TRÌNH B", mau: "coban" });
+      g.block("vA", 170, 168, { r: 52, h: 30, text: "gốc", tone: "bo" });
+      g.block("vB", 790, 168, { r: 52, h: 30, text: "gốc", tone: "coban" });
+      g.pill("pa", 170, 265, "0x7edf…000", { tone: "bo" });
+      g.pill("pb", 790, 265, "0x78f5…000", { tone: "coban" });
+      g.block("ptr", 480, 298, { r: 68, h: 44, text: S.o === "ptr" ? "0x7edf" : S.o === "off" ? "4096" : "trống", tone: S.o === "ptr" ? "cam" : S.o === "off" ? "ok" : "mo" });
+      g.block("data", 480, 482, { r: 68, h: 44, text: S.ghi ? "xin" : "trống", tone: S.ghi ? (S.bd === "dung" ? "ok" : "kem") : "mo" });
+      g.text("n1", 480, 364, "ô đầu vùng", { weight: 700 }); g.text("n2", 480, 550, "offset 4096", { weight: 700 });
+      g.wire("wa", "pa:b", S.ghi && !S.o ? "data:l" : "ptr:l", { tone: "bo", dash: 1 }); if (S.bd !== "sai") g.wire("wb", "pb:b", "data:r", { tone: "coban", dash: 1 });
+      if (S.ghi && !S.o) g.pulse("wa", { text: "ghi", tone: "bo", at: [.15, .7] });
+      if (S.o && !S.bd) g.pulse("wa", { text: S.o === "ptr" ? "con trỏ" : "offset", tone: "bo", at: [.15, .7] });
+      if (S.bd === "sai") { g.block("ho", 790, 428, { r: 52, h: 30, text: "?", tone: "loi", ghost: 1 }); g.wire("ws", "pb:b", "ho:t", { tone: "loi" }); g.pulse("ws", { tone: "loi", at: [.1, .6] }); g.shock("ho", { at: [.55, .95] }); g.text("n3", 790, 528, "không ánh xạ", { weight: 700, tone: "loi" }); }
+      if (S.bd === "dung") g.pulse("wb", { text: "+4096", tone: "ok", at: [.15, .7] });
+    } else {
+      const X = i => 130 + i * 140;
+      g.plate("beW", 150, 152, 100, { label: "BÊN GHI", mau: "bo" });
+      g.plate("beR", 810, 152, 100, { label: "BÊN ĐỌC", mau: "coban" });
+      g.block("w", 150, 140, { r: 40, text: "ghi", tone: "bo" });
+      g.block("r", 810, 140, { r: 40, h: S.ngu ? 14 : 40, text: S.ngu ? "ngủ" : "đọc", tone: S.bad ? "loi" : "coban" });
+      g.orb("ker", 480, 120, { label: "KERNEL", on: S.goi });
+      g.pill("co", 810, 222, "cờ ngủ: " + S.co, { tone: S.co ? "coban" : "socola" });
+      for (let i = 0; i < 6; i++) { g.plate("s" + i, X(i), 410, 62); g.text("i" + i, X(i), 475, String(i), { weight: 700, tone: "socola" }); }
+      if (S.viet) g.block(S.bad ? "tin2" : "tin", X(0), 398, { r: 40, text: "tin", tone: S.t ? (S.bad ? "loi" : "kem") : "mo", from: "w", lift: 60, at: [.1, .75] });
+      if (S.lay) g.block("tin", 810, 318, { r: 40, text: "tin", tone: "ok", lift: 60 });
+      g.pill("head", X(S.h) - (S.h === S.t ? 30 : 0), 520, "head " + S.h, { tone: "coban" });
+      g.pill("tail", X(S.t) + (S.h === S.t ? 75 : 0), 520, "tail " + S.t, { tone: "bo" });
+      if (S.goi) { g.wire("wk", "ker:r", "r:l", { tone: "ok" }); g.pulse("wk", { text: "dậy", tone: "ok", at: [.25, .75] }); g.shock("r", { tone: "ok", at: [.65, .95] }); }
+      if (S.ngu && !S.viet) { g.wire("wz", "r:l", "ker:r", { tone: "coban", dash: 1 }); g.pulse("wz", { text: "WAIT", tone: "coban", at: [.2, .7] }); }
+      if (S.bad) g.shock("r", { at: [.4, .85] });
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Bản đầu: chạy được khi không ai chết, không ai phá. Mỗi thao tác trên vùng chung: yield ...
+function* lock(m, tid) {
+  while ((yield cas(m.khoa, 0, tid)) !== 0) {
+    // quay
+  }
+  return 0;
+}
+
+function* unlock(m) {
+  yield store(m.khoa, 0);
+}
+
+function* push(m, ghi, tid) {
+  yield* lock(m, tid);
+  const t = yield load(m.tail);
+  yield store(m.o[t % CAP], ghi.length);
+  yield store(m.tail, t + 1 + ghi.length);
+  for (let i = 0; i < ghi.length; i++)
+    yield store(m.o[(t + 1 + i) % CAP], ghi[i]);
+  yield* unlock(m);
+  return true;
+}
+
+function* pop(m) {
+  const h = yield load(m.head);
+  while ((yield load(m.tail)) === h) {
+    // chờ
+  }
+  const ghi = [];
+  for (let i = 0; i < (yield load(m.o[h % CAP])); i++)
+    ghi.push(yield load(m.o[(h + 1 + i) % CAP]));
+  yield store(m.head, h + 1 + ghi.length);
+  return ghi;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu. m.khoa: TID người giữ (0 = rảnh), thêm hai bit CHO và CHET.
+function* lock(m, tid) {
+  let daNgu = 0;                                   // đã từng ngủ thì không biết còn ai ngủ nữa không
+  for (;;) {
+    const v = yield load(m.khoa);
+    if ((v & TID) === 0) {                         // rảnh, hoặc chủ cũ đã chết
+      if ((yield cas(m.khoa, v, tid | (v & CHO) | daNgu)) === v)
+        return v & CHET ? "EOWNERDEAD" : 0;
+      continue;
+    }
+    if (!(v & CHO) && (yield cas(m.khoa, v, v | CHO)) !== v) continue;
+    yield futexWait(m.khoa, v | CHO);
+    daNgu = CHO;
+  }
+}
+
+function* unlock(m) {
+  if ((yield xchg(m.khoa, 0)) & CHO) yield futexWake(m.khoa, 1);
+}
+
+// Bản ghi trong ring: một ô độ dài n, rồi n ô dữ liệu. head và tail chỉ tăng.
+function* push(m, ghi, tid) {
+  if ((yield* lock(m, tid)) === "EOWNERDEAD") {
+    yield store(m.gui, yield load(m.tail));        // phục hồi: làm lại sổ cho khớp tail
+    if (yield load(m.ngu)) yield futexWake(m.tail, 1);   // người chết có thể chưa kịp gọi
+  }
+  const t = yield load(m.tail);
+  const h = yield load(m.head);
+  if (CAP - (t - h) < 1 + ghi.length) {
+    yield* unlock(m);
+    return false;                                  // đầy
+  }
+  yield store(m.o[t % CAP], ghi.length);
+  for (let i = 0; i < ghi.length; i++)
+    yield store(m.o[(t + 1 + i) % CAP], ghi[i]);
+  yield store(m.tail, t + 1 + ghi.length);         // công bố: SAU khi chép xong
+  yield store(m.gui, t + 1 + ghi.length);
+  if (yield load(m.ngu)) yield futexWake(m.tail, 1);     // đọc cờ SAU khi công bố
+  yield* unlock(m);
+  return true;
+}
+
+function* pop(m) {
+  const h = yield load(m.head);
+  let t = yield load(m.tail);
+  while (t === h) {
+    yield store(m.ngu, 1);
+    yield futexWait(m.tail, h);                    // chỉ ngủ nếu tail vẫn bằng h
+    yield store(m.ngu, 0);
+    t = yield load(m.tail);
+  }
+  const n = yield load(m.o[h % CAP]);              // đọc độ dài ĐÚNG MỘT LẦN
+  if (!Number.isInteger(n) || n < 0 || n > TOI_DA || 1 + n > t - h) {
+    yield store(m.head, t);                        // mất ranh giới bản ghi: bỏ hết
+    return "hong";
+  }
+  const ghi = [];
+  for (let i = 0; i < n; i++) ghi.push(yield load(m.o[(h + 1 + i) % CAP]));
+  yield store(m.head, h + 1 + n);                  // trả chỗ: SAU khi chép xong
+  return ghi;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "ht-lab-7-2", file: "ring.js", ntests: 14, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+/* ---------- máy mô phỏng: mỗi yield là một bước không chia được ---------- */
+const CAP = 8, TOI_DA = 5, TID = 0xff, CHO = 0x100, CHET = 0x200;
+let SINH = 0;
+const tao = k => (...a) => { SINH++; return { k, a }; };
+const CHI = { CAP, TOI_DA, TID, CHO, CHET };
+for (const k of ["load", "store", "cas", "xchg", "futexWait", "futexWake", "vao", "ra"]) CHI[k] = tao(k);
+
+/* kb: { ghi: [[bản ghi, …] cho từng bên ghi], cuoi: bản ghi của bên tới sau cùng hoặc null, doc: có bên đọc, khoa: chỉ thử khóa } */
+function May(f, kb) {
+  const o = [];
+  for (let i = 0; i < CAP; i++) o.push({ ten: "o[" + i + "]", i, v: 0 });
+  const bien = ten => ({ ten, v: 0 });
+  const m = { khoa: bien("khoa"), head: bien("head"), tail: bien("tail"), gui: bien("gui"), ngu: bien("ngu"), o };
+  const M = { m, T: [], q: [], congBo: [], nhan: [], chet: 0, hoiKernel: 0, wake: 0, log: null, loi: null, gang: null };
+  const ten = t => t.vai === "doc" ? "Đọc" : t.vai === "cuoi" ? "Sau" : "Ghi" + t.tid;
+  const fail = s => { if (!M.loi) M.loi = s; };
+  const tiep = (t, val) => {
+    const truoc = SINH;
+    let r;
+    try { r = t.gen.next(val); } catch (x) { fail(ten(t) + ": code ném lỗi: " + (x && x.message || x) + " (chỉ số ô phải là (vị trí) % CAP)"); t.st = "xong"; return; }
+    if (r.done) { if (SINH !== truoc) fail("có bước được gọi mà không yield."); t.st = "xong"; t.op = null; return; }
+    const op = r.value;
+    if (!op || typeof op.k !== "string" || SINH !== truoc + 1) { fail("mỗi bước phải viết đúng dạng `yield load(...)`: có chỗ quên yield, yield* hàm con, hoặc yield thứ không phải bước."); t.st = "xong"; return; }
+    if (op.k !== "vao" && op.k !== "ra" && (!op.a[0] || typeof op.a[0].ten !== "string")) { fail(ten(t) + ": " + op.k + " vào một ô không tồn tại. Chỉ số ô phải là (vị trí) % CAP."); t.st = "xong"; return; }
+    t.op = op;
+  };
+  const them = (vai, tid, than) => {
+    const t = { vai, tid, st: "chay", h: "", n: 0, op: null };
+    M.T.push(t);
+    t.gen = than(t);
+    tiep(t, undefined);
+    return t;
+  };
+  M.ten = ten;
+  if (kb.doc !== 0) them("doc", 0, function* (t) {
+    for (;;) {
+      const r = yield* f.pop(m);
+      t.n = 0; t.h = "";                            // pop mới: lịch sử cũ không còn ảnh hưởng
+      if (r === "hong") { M.nhan.push("hong"); continue; }
+      if (!Array.isArray(r)) { fail("pop phải trả mảng dữ liệu hoặc \"hong\", nhận " + JSON.stringify(r)); return; }
+      M.nhan.push(r.join(","));
+      if (!kb.pha && M.nhan[M.nhan.length - 1] !== M.congBo[M.nhan.length - 1])
+        fail(`bên đọc nhận [${r}] mà bản ghi thứ ${M.nhan.length} đã công bố là [${M.congBo[M.nhan.length - 1] ?? "chưa có"}].`);
+    }
+  });
+  (kb.ghi || []).forEach((ds, i) => them("ghi", i + 1, function* (t) {
+    for (const g of ds) {
+      if (kb.khoa) {
+        yield* f.lock(m, t.tid); yield CHI.vao(); yield CHI.ra(); yield* f.unlock(m);
+      } else {
+        t.dang = g;
+        t.ketQua = yield* f.push(m, g.slice(), t.tid);
+        t.n = 0; t.h = "x" + (t.xong = (t.xong || 0) + 1) + t.ketQua + ",";
+      }
+    }
+  }));
+  const themCuoi = () => {
+    if (kb.cuoi === undefined || kb.cuoi === null || M.cuoi) return;
+    if (M.T.some(t => t.vai === "ghi" && t.st !== "xong" && t.st !== "chet")) return;
+    M.cuoi = them("cuoi", 9, function* (t) { t.dang = kb.cuoi; t.ketQua = yield* f.push(m, kb.cuoi.slice(), 9); });
+  };
+  const goi = (dc, n) => {
+    const ds = M.q.filter(t => t.cho === dc).slice(0, Math.max(0, n));
+    for (const t of ds) { M.q.splice(M.q.indexOf(t), 1); t.st = "chay"; t.day = 1; t.h += "w"; }
+    return ds;
+  };
+  const chiSoChuaDoc = i => { for (let p = m.head.v; p < m.tail.v; p++) if (p % CAP === i) return true; return false; };
+  const ghiVao = (t, x, v) => {
+    if (x === m.khoa) { x.v = v; return; }
+    if (x === m.head || x === m.ngu) { if (t.vai !== "doc") fail(ten(t) + " ghi vào " + x.ten + ": đó là ô của bên đọc."); x.v = v; return; }
+    if (t.vai === "doc") { fail("bên đọc ghi vào " + x.ten + ": đó là ô của bên ghi."); return; }
+    if ((m.khoa.v & TID) !== t.tid) fail(`${ten(t)} ghi vào ${x.ten} mà không giữ khóa.`);
+    if (x.i !== undefined && chiSoChuaDoc(x.i)) fail(`${ten(t)} ghi đè ${x.ten}, ô đã công bố mà bên đọc chưa đọc xong.`);
+    if (x === m.tail) {
+      const a = x.v, n = o[a % CAP].v, g = t.dang;
+      if (v !== a) {
+        let chep = "";
+        for (let p = a + 1; p < v; p++) chep += (p > a + 1 ? "," : "") + o[p % CAP].v;
+        if (!g || v - a !== 1 + g.length || n !== g.length || chep !== g.join(","))
+          fail(`${ten(t)} công bố tail = ${v} khi bản ghi [${g}] chưa nằm đủ trong ring (đang là: độ dài ${n}, dữ liệu [${chep}]).`);
+        M.congBo.push(chep);
+      }
+    }
+    x.v = v;
+  };
+  M.chayDuoc = t => t.st === "chay";
+  M.buoc = c => {
+    if (c < 0) {                                        // kill -9, kernel dọn hộ
+      const t = M.T[~c];
+      t.st = "chet"; M.chet++; M.q = M.q.filter(x => x !== t); if (M.gang === t) M.gang = null;
+      let thuc = [];
+      if ((m.khoa.v & TID) === t.tid) {
+        const coCho = m.khoa.v & CHO;
+        m.khoa.v = coCho | CHET;
+        if (coCho) thuc = goi(m.khoa, 1);
+      } else if ((m.khoa.v & TID) === 0) thuc = goi(m.khoa, 1);   // list_op_pending
+      if (M.log) M.log.push(`${ten(t).padEnd(5)} bị kill -9` + ((m.khoa.v & CHET) ? "; kernel đặt CHET vào khoa" : "") + (thuc.length ? ", gọi " + thuc.map(ten) : ""));
+      for (const x of thuc) { x.day = 0; tiep(x, 0); }
+      themCuoi();
+      return;
+    }
+    const t = M.T[c], op = t.op, [x, a, b] = op.a;
+    let r, mt = "", thuc = [];
+    if (++t.n > (t.vai === "doc" ? 45 : 80)) { fail(ten(t) + " quay mãi mà không tiến được. Không làm được gì thì ngủ bằng futexWait."); t.st = "xong"; return; }
+    switch (op.k) {
+      case "load": r = x.v;
+        if (x.i !== undefined && t.vai === "doc") {
+          if (!chiSoChuaDoc(x.i)) fail(`bên đọc đọc ${x.ten}, nằm ngoài vùng đã công bố [head, tail).`);
+          if (kb.pha && x.i === m.head.v % CAP && !M.daPha) { M.daPha = 1; x.v = 1000; }
+        }
+        mt = `load(${x.ten}) → ${r}`; break;
+      case "store": ghiVao(t, x, a); mt = `store(${x.ten}, ${a})`; break;
+      case "cas": r = x.v; if (r === a) ghiVao(t, x, b); mt = `cas(${x.ten}, ${a}, ${b}) → ${r}`; break;
+      case "xchg": r = x.v; ghiVao(t, x, a); mt = `xchg(${x.ten}, ${a}) → ${r}`; break;
+      case "futexWait": M.hoiKernel++;
+        if (x.v !== a) { r = "EAGAIN"; mt = `futexWait(${x.ten}, ${a}) → EAGAIN`; }
+        else { t.st = "ngu"; t.cho = x; t.n = 0; M.q.push(t); mt = `futexWait(${x.ten}, ${a}) → ngủ`; }
+        break;
+      case "futexWake": M.hoiKernel++; M.wake++; thuc = goi(x, a); r = thuc.length; mt = `futexWake(${x.ten}, ${a}) → ${r}`; break;
+      case "vao": if (M.gang) fail(`HAI bên cùng giữ khóa: ${ten(M.gang)} và ${ten(t)}.`); M.gang = t; mt = "VÀO đoạn găng"; break;
+      case "ra": M.gang = null; mt = "RA khỏi đoạn găng"; break;
+      default: fail("bước lạ: " + op.k);
+    }
+    t.h += op.k[5] || op.k[0]; if (r !== undefined) t.h += r; t.h += ",";
+    if (M.log) M.log.push(`${ten(t).padEnd(5)} ${mt}`);
+    if (t.st === "chay") tiep(t, r);
+    for (const y of thuc) { y.day = 0; tiep(y, 0); }
+    themCuoi();
+    /* Ô dữ liệu không ai khác được đụng lúc này thì chạy luôn, khỏi xen kẽ: bên ghi (đang giữ khóa) ghi ô chưa công bố,
+       bên đọc đọc ô đã công bố. Làm sai thì ghiVao và phép kiểm vùng đọc bắt ngay tại bước đó. */
+    const y = t.st === "chay" && t.op && t.op.a[0];
+    if (!kb.tung && !M.loi && y && y.i !== undefined && (t.op.k === "store" ? t.vai !== "doc" : t.op.k === "load" && t.vai === "doc" && chiSoChuaDoc(y.i))) M.buoc(c);
+  };
+  M.khoaTrangThai = () => {
+    let k = m.khoa.v + "," + m.head.v + "," + m.tail.v + "," + m.gui.v + "," + m.ngu.v + ",";
+    for (const x of o) k += x.v + ".";
+    for (const t of M.T) k += "|" + t.st[0] + t.st[1] + t.h;
+    for (const t of M.q) k += "q" + t.tid;
+    return k + "/" + M.nhan.length + "/" + M.chet;
+  };
+  themCuoi();
+  return M;
+}
+
+/* kiểm sau mỗi bước, và khi không còn ai chạy được */
+function xet(M) {
+  if (M.loi) return M.loi;
+  if (M.T.some(t => t.st === "chay")) return null;
+  const m = M.m;
+  const ket = M.T.filter(t => t.vai !== "doc" && t.st === "ngu");
+  if (ket.length) return ket.map(M.ten).join(", ") + ` NGỦ MÃI trên khóa (khoa = ${m.khoa.v}).`;
+  const doc = M.T.find(t => t.vai === "doc");
+  if (doc && m.head.v !== m.tail.v) return `bên đọc NGỦ MÃI trong khi ring còn dữ liệu (head = ${m.head.v}, tail = ${m.tail.v}).`;
+  if (m.khoa.v & TID) return `mọi bên đã xong mà khóa vẫn có chủ (khoa = ${m.khoa.v}).`;
+  if (M.cuoi && m.gui.v !== m.tail.v) return `sổ lệch: gui = ${m.gui.v} mà tail = ${m.tail.v}. Người chết giữa chừng mà không ai sửa.`;
+  if (M.T.some(t => t.vai !== "doc" && !M.chet && t.ketQua === undefined && t.dang)) return "push phải trả true hoặc false.";
+  return null;
+}
+function vet(f, kb, lich) {
+  const M = May(f, kb);
+  M.log = [];
+  for (const c of lich) { if (M.loi) break; M.buoc(c); }
+  const L = M.log;
+  return (L.length > 30 ? ["…"].concat(L.slice(-30)) : L).join("\n");
+}
+const hong = (f, kb, lich, s) => ok(false, s + "\nCác bước dẫn tới lỗi:\n" + vet(f, kb, lich));
+const kiem = (f, kb, lich, M) => { const l = xet(M); if (l) hong(f, kb, lich, l); };
+
+/* Vét theo chiều rộng mọi lịch có tối đa kb.cat lần CẮT NGANG (đổi sang bên khác khi bên đang chạy vẫn chạy được),
+   và nếu kb.giet thì mọi điểm kill -9 (một lần). Đổi bên vì người kia ngủ, xong hay chết thì không tính. */
+function vetCan(f, kb) {
+  const thay = new Map(), CAT = kb.cat ?? 3;
+  let hang = [{ lich: [], cu: -1, cat: 0 }], tong = 0;
+  while (hang.length) {
+    const sau = [];
+    for (const nut of hang) {
+      const { lich, cu } = nut;
+      const M = May(f, kb);
+      for (const c of lich) M.buoc(c);
+      const l = xet(M);
+      if (l) hong(f, kb, lich, l);
+      const dangChay = cu >= 0 && M.T[cu].st === "chay";
+      const chon = [];
+      M.T.forEach((t, i) => {
+        if (t.st === "chay" && (!dangChay || i === cu || nut.cat < CAT)) chon.push(i);
+        if (kb.giet && !M.chet && t.vai === "ghi" && t.tid === 1 && (t.st === "chay" || t.st === "ngu")) chon.push(~i);
+      });
+      for (let j = 0; j < chon.length; j++) {
+        const c = chon[j];
+        let N = M;
+        if (j < chon.length - 1) { N = May(f, kb); for (const x of lich) N.buoc(x); }   // bản cuối dùng luôn M
+        N.buoc(c);
+        if (N.loi) hong(f, kb, [...lich, c], N.loi);
+        const moi = c < 0 ? cu : c, cat = nut.cat + (c >= 0 && dangChay && c !== cu ? 1 : 0);
+        const k = N.khoaTrangThai() + "@" + moi;
+        if (thay.has(k) && thay.get(k) <= cat) continue;
+        thay.set(k, cat);
+        sau.push({ lich: [...lich, c], cu: moi, cat });
+        if (++tong > 60000) hong(f, kb, lich, "quá nhiều trạng thái (trên 60.000): code có vòng lặp hay bước thừa.");
+      }
+    }
+    hang = sau;
+  }
+  if (globalThis.DEM) console.log("    trạng thái:", tong);
+  return tong;
+}
+/* chạy có kịch bản: cho bên i chạy tới khi dung(t), ngủ hoặc xong */
+function cho(M, lich, i, dung = () => false, toiDa = 80) {
+  const t = M.T[i];
+  for (let n = 0; n < toiDa && t && t.st === "chay" && !dung(t) && !M.loi; n++) { M.buoc(i); lich.push(i); }
+}
+function chayHet(M, lich) {                                   // cho mọi bên chạy tới khi đứng cả
+  for (let n = 0; n < 400 && !M.loi; n++) {
+    const i = M.T.findIndex((t, i) => i > 0 && t.st === "chay");
+    const j = i >= 0 ? i : M.T.findIndex(t => t.st === "chay");
+    if (j < 0) return;
+    M.buoc(j); lich.push(j);
+  }
+}
+const daNgu = M => M.T[0].st === "ngu";
+/* giết Ghi1 ở MỌI bước; truoc = 1: bên đọc đã ngủ sẵn */
+function moiDiemChet(f, kb, docTruoc) {
+  for (let k = 0; k < 60; k++) {
+    const M = May(f, kb), lich = [];
+    if (docTruoc) cho(M, lich, 0);
+    let n = 0;
+    cho(M, lich, 1, () => n++ >= k);
+    const conSong = M.T[1].st === "chay" || M.T[1].st === "ngu";
+    if (conSong) { M.buoc(~1); lich.push(~1); }
+    chayHet(M, lich);
+    kiem(f, kb, lich, M);
+    if (!conSong) return;
+  }
+  ok(false, "push không kết thúc sau 60 bước dù chỉ có một mình.");
+}
+
+function makeEnv(code) {
+  return load(code, ["lock", "unlock", "push", "pop"], CHI);
+}
+
+const TESTS = [
+  { name: "Một mình thì khóa không gọi kernel", desc: "lock rồi unlock 3 lần: 0 lời gọi futex, khoa trở về 0.", run(f) {
+    const kb = { ghi: [[[1], [2], [3]]], khoa: 1, doc: 0 }, M = May(f, kb), l = [];
+    cho(M, l, 0); kiem(f, kb, l, M);
+    ok(M.T[0].st === "xong", "lock/unlock một mình mà không chạy xong");
+    ok(M.hoiKernel === 0, "không ai tranh mà gọi kernel " + M.hoiKernel + " lần");
+    ok(M.m.khoa.v === 0, "xong rồi mà khoa = " + M.m.khoa.v);
+  } },
+  { name: "Gửi và nhận, độ dài thay đổi, quấn vòng", desc: "10 bản ghi dài 0 đến 5 ô đi qua ring 8 ô, đúng nội dung và thứ tự.", run(f) {
+    const ds = [3, 2, 5, 0, 4, 1, 5, 5, 2, 3].map((n, i) => Array.from({ length: n }, (_, j) => 10 * i + j + 11));
+    const kb = { ghi: [ds] }, M = May(f, kb), l = [];
+    for (let v = 0; v < 200 && !M.loi && M.T[1].st === "chay"; v++) {
+      const truoc = M.congBo.length;
+      cho(M, l, 1, () => M.congBo.length > truoc);
+      cho(M, l, 0);
+    }
+    chayHet(M, l); kiem(f, kb, l, M);
+    ok(M.nhan.length === 10, "gửi 10 bản ghi, bên đọc nhận " + M.nhan.length);
+  } },
+  { name: "Đầy thì trả false, không đè dữ liệu chưa đọc", desc: "Bên đọc đứng yên: gửi 4 ô, 4 ô, rồi 1 ô.", run(f) {
+    const kb = { ghi: [[[1, 2, 3], [4, 5, 6], []]] }, M = May(f, kb), l = [];
+    cho(M, l, 1); ok(!M.loi, M.loi);
+    ok(M.congBo.length === 2, "ring 8 ô chứa đúng hai bản ghi 4 ô, đang công bố " + M.congBo.length);
+    ok(M.T[1].ketQua === false, "ring đầy mà push không trả false");
+    chayHet(M, l); kiem(f, kb, l, M);
+  } },
+  { name: "Ring rỗng thì bên đọc ngủ, có tin thì được gọi", desc: "Bên đọc không quay suông. Không ai ngủ thì bên ghi không gọi futexWake.", run(f) {
+    let kb = { ghi: [[[7]]] }, M = May(f, kb), l = [];
+    cho(M, l, 0); kiem(f, { ghi: [[[7]]], doc: 1 }, l, M);
+    ok(daNgu(M), "ring rỗng mà bên đọc không ngủ");
+    chayHet(M, l); kiem(f, kb, l, M);
+    ok(M.nhan.length === 1, "bên đọc ngủ rồi không dậy");
+    kb = { ghi: [[[7]]] }; M = May(f, kb); l = [];
+    cho(M, l, 1); ok(!M.loi, M.loi);
+    ok(M.wake === 0, "bên đọc chưa ngủ mà bên ghi đã gọi futexWake " + M.wake + " lần");
+  } },
+  { name: "Vét cạn: một bên ghi, hai bản ghi", desc: "Mọi cách xen kẽ với bên đọc: không mất lần đánh thức nào.", run(f) { vetCan(f, { ghi: [[[1], [2, 3]]] }); } },
+  { name: "Vét cạn: hai bên ghi", desc: "Hai push xen kẽ nhau và xen với bên đọc.", run(f) { vetCan(f, { ghi: [[[1]], [[2]]] }); } },
+  { name: "Vét cạn: khóa với ba bên", desc: "Loại trừ nhau, không ai ngủ mãi.", run(f) { vetCan(f, { ghi: [[[1]], [[2]], [[3]]], khoa: 1, doc: 0 }); } },
+  { name: "kill -9 ở mọi bước, rồi một bên khác tới gửi", desc: "Bản ghi dở phải vô hình, bản đã công bố phải tới nơi, sổ gui khớp tail.", run(f) {
+    moiDiemChet(f, { ghi: [[[1, 2]]], cuoi: [3], tung: 1 }, 0);
+    moiDiemChet(f, { ghi: [[[1, 2]]], cuoi: [3], tung: 1 }, 1);
+  } },
+  { name: "Chết khi bên đọc đang ngủ và ring vừa đầy", desc: "Bên tới sau không còn chỗ để gửi. Bên đọc vẫn phải dậy.", run(f) {
+    moiDiemChet(f, { ghi: [[[1, 2, 3, 4, 5]]], cuoi: [6, 7], tung: 1 }, 1);
+    moiDiemChet(f, { ghi: [[[1, 2, 3], [4, 5, 6]]], cuoi: [], tung: 1 }, 1);
+  } },
+  { name: "Người đang phục hồi cũng bị kill", desc: "Ghi1 chết khi giữ khóa, Ghi2 chết ở mọi bước sau đó, bên thứ ba vẫn phải dọn được.", run(f) {
+    const kb = { ghi: [[[1, 2]], [[4]]], cuoi: [5], tung: 1 };
+    for (let a = 1; a < 40; a++) {
+      let conA = false;
+      for (let b = 0; b < 60; b++) {
+        const M = May(f, kb), l = [];
+        cho(M, l, 0);
+        let n = 0; cho(M, l, 1, () => n++ >= a);
+        conA = M.T[1].st === "chay";
+        if (!conA) break;
+        M.buoc(~1); l.push(~1);
+        n = 0; cho(M, l, 2, () => n++ >= b);
+        const conB = M.T[2].st === "chay";
+        if (conB) { M.buoc(~2); l.push(~2); }
+        chayHet(M, l); kiem(f, kb, l, M);
+        if (!conB) break;
+      }
+      if (!conA) return;
+    }
+  } },
+  { name: "Người vừa được kernel gọi dậy lại bị kill", desc: "A giữ khóa, B và C ngủ. A chết (B được gọi), D chen vào giành khóa, rồi B chết. C vẫn phải dậy.", run(f) {
+    const kb = { ghi: [[[1]], [[2]], [[3]], [[4]]], khoa: 1, doc: 0 }, M = May(f, kb), l = [];
+    const [a, b, c, d] = M.T;
+    cho(M, l, 0, () => M.gang === a);
+    cho(M, l, 1); cho(M, l, 2);
+    ok(!M.loi, M.loi); ok(b.st === "ngu" && c.st === "ngu", "A đang giữ khóa mà B, C không ngủ");
+    M.buoc(~0); l.push(~0);
+    cho(M, l, 3, () => M.gang === d);
+    ok(!M.loi && M.gang === d, M.loi || "D không giành được khóa mà chủ cũ để lại");
+    M.buoc(~1); l.push(~1);
+    chayHet(M, l); kiem(f, kb, l, M);
+  } },
+  { name: "Vét cạn: hai bên ghi và một lần kill -9 ở bất kỳ đâu", desc: "Mọi xen kẽ, mọi điểm chết, rồi một bên tới sau gửi thêm.", run(f) { vetCan(f, { ghi: [[[1]], [[2]]], cuoi: [3], giet: 1, cat: 1 }); } },
+  { name: "Độ dài lạ trong vùng chung", desc: "Ô độ dài là -1, 6, 1000, 2.5 hoặc dài hơn phần đã công bố: trả \"hong\", head = tail, rồi vẫn nhận được bản ghi sau.", run(f) {
+    for (const [x, so] of [[-1, 2], [6, 6], [1000, 2], [2.5, 3], [3, 2], [1, 0]]) {
+      const kb = { ghi: [], pha: 0 }, M = May(f, kb), l = [], m = M.m;
+      m.o[0].v = x; m.tail.v = so + 1;                       // một "bên ghi hỏng" viết thẳng vào ring
+      cho(M, l, 0);
+      ok(!M.loi, `độ dài ${x}, đã công bố ${so + 1} ô: ${M.loi}`);
+      ok(M.nhan[0] === "hong", `độ dài ${x}, đã công bố ${so + 1} ô: pop phải trả "hong", nhận ${JSON.stringify(M.nhan[0])}`);
+      ok(m.head.v === so + 1, `sau "hong" head phải bằng tail (${so + 1}), đang là ${m.head.v}`);
+      ok(M.nhan.length === 1 && daNgu(M), "sau khi bỏ dữ liệu hỏng, bên đọc phải ngủ chờ");
+    }
+  } },
+  { name: "Độ dài bị đổi ngay sau khi kiểm", desc: "Bên kia sửa ô độ dài sau lần đọc đầu của bạn (double fetch).", run(f) {
+    const kb = { ghi: [[[1, 2]]], pha: 1 }, M = May(f, kb), l = [];
+    cho(M, l, 1); ok(!M.loi, M.loi);
+    cho(M, l, 0); ok(!M.loi, M.loi);
+    ok(M.nhan[0] === "1,2", "đọc độ dài một lần thì bản ghi vẫn là [1,2], nhận " + JSON.stringify(M.nhan[0]));
+  } },
+];
+  },
+});
+</script>
+</body>
+</html>
