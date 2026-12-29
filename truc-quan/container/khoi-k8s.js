@@ -6,13 +6,20 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 
-export const XANH = "#326ce5", TIM = "#8a2be2", NGOC = "#14c9ac";
+export const XANH = "#326ce5", TIM = "#5b4a8f", NGOC = "#1f4483";
 export const V = (x, y, z) => new THREE.Vector3(x, y, z);
 export const C = h => new THREE.Color(h);
 
 /* ---------- vật liệu ---------- */
 export const chat = (m, o = {}) => new THREE.MeshStandardMaterial({ color: m, roughness: .42, metalness: .25, transparent: true, ...o });
 export const sang = (m, k = 1.6, o = {}) => new THREE.MeshBasicMaterial({ color: C(m).multiplyScalar(k), transparent: true, ...o });
+/* thép sơn cũ: loang màu, vệt bẩn dọc, độ bóng không đều */
+export const thep = (m, o = {}) => { const v = chat(m, { roughness: .58, metalness: .45, ...o }); v.onBeforeCompile = s => {
+  s.vertexShader = s.vertexShader.replace("#include <common>", "#include <common>\nvarying vec3 vO;").replace("#include <begin_vertex>", "#include <begin_vertex>\nvO=position;");
+  s.fragmentShader = s.fragmentShader.replace("#include <common>", `#include <common>
+varying vec3 vO;float hs(vec3 p){return fract(sin(dot(p,vec3(12.9,78.2,37.7)))*43758.5);}float ns(vec3 p){vec3 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(mix(hs(i),hs(i+vec3(1,0,0)),f.x),mix(hs(i+vec3(0,1,0)),hs(i+vec3(1,1,0)),f.x),f.y),mix(mix(hs(i+vec3(0,0,1)),hs(i+vec3(1,0,1)),f.x),mix(hs(i+vec3(0,1,1)),hs(i+vec3(1,1,1)),f.x),f.y),f.z);}`)
+    .replace("#include <color_fragment>", "#include <color_fragment>\nfloat bn=ns(vO*vec3(4.,.7,4.))*.6+ns(vO*2.1)*.4;diffuseColor.rgb*=mix(.58,1.12,bn);diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.1,.055,.03),smoothstep(.7,.86,ns(vO*vec3(5.,1.1,5.)+9.))*.5);")
+    .replace("#include <roughnessmap_fragment>", "#include <roughnessmap_fragment>\nroughnessFactor=clamp(roughnessFactor+(bn-.5)*.4,.2,1.);"); }; return v; };
 /* vỏ kính: viền sáng, giữa trong */
 export const kinh = (mau, manh = 1, mu = 2.2) => new THREE.ShaderMaterial({
   transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
@@ -67,7 +74,7 @@ export const thungLien = t => gop([t.khung, t.truoc, t.sau, t.dau, t.noc, t.cua]
 
 /* ---------- chữ và biểu tượng trên canvas ---------- */
 export function anh(w, h, ve) { const c = document.createElement("canvas"); c.width = w; c.height = h; ve(c.getContext("2d"), w, h); const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t; }
-export function bangChu(chu, w, h, { mau = "#fff", nen = null, co = .62, dam = 700, k = 1 } = {}) {
+export function bangChu(chu, w, h, { mau = "#e9e6df", nen = null, co = .62, dam = 500, k = 1 } = {}) {
   const H = 128, W = Math.round(H * w / h);
   const t = anh(W, H, g => { if (nen) { g.fillStyle = nen; g.fillRect(0, 0, W, H); } let s = H * co; g.font = `${dam} ${s}px Archivo,sans-serif`; const r = g.measureText(chu).width; if (r > W * .92) { s *= W * .92 / r; g.font = `${dam} ${s}px Archivo,sans-serif`; } g.fillStyle = mau; g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(chu, W / 2, H * .53); });
   return new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: t, transparent: true, depthWrite: false, color: C("#fff").multiplyScalar(k) }));
@@ -82,7 +89,7 @@ function veRang(g, x, y, r, mau, lo) { g.fillStyle = mau; g.beginPath(); for (le
 /* mặt huy hiệu: ten = chữ, kieu = pod | rang | node | tru */
 function matHuyHieu(ten, kieu) {
   return anh(256, 256, g => {
-    g.translate(128, 128); const tr = "#fff", x = XANH;
+    g.translate(128, 128); const tr = "#dfe4ee", x = "#1c3f8f";
     if (kieu === "pod") veHop(g, 0, -22, 54, tr, x);
     else if (kieu === "tru") { g.fillStyle = tr; g.beginPath(); g.ellipse(0, -48, 52, 18, 0, 0, 7); g.fill(); g.beginPath(); g.moveTo(-52, -40); g.ellipse(0, -40, 52, 18, 0, Math.PI, 0, true); g.lineTo(52, 0); g.ellipse(0, 0, 52, 18, 0, 0, Math.PI); g.closePath(); g.fill(); }
     else { duongBay(g, 0, -20, 74); g.fillStyle = tr; g.fill(); if (kieu === "node") { veHop(g, 0, -62, 15, x, tr); veHop(g, -17, -33, 15, x, tr); veHop(g, 17, -33, 15, x, tr); veRang(g, 14, 10, 22, x, tr); veRang(g, -22, 2, 14, x, tr); } else { veRang(g, 0, -56, 18, x, tr); veRang(g, -32, -24, 18, x, tr); veRang(g, 14, -8, 30, x, tr); } }
@@ -95,35 +102,34 @@ function phoiBay(r, day) { const s = new THREE.Shape(), d = bay(r), n = 7, e = .
   return new THREE.ExtrudeGeometry(s, { depth: day, bevelEnabled: true, bevelSize: r * .03, bevelThickness: r * .03, bevelSegments: 2, curveSegments: 5 }).translate(0, 0, -day / 2); }
 /* huy hiệu bảy cạnh dựng đứng, mặt trước hướng +z */
 export function huyHieu(ten, kieu, r = 1) {
-  const g = new THREE.Group(); g.add(new THREE.Mesh(phoiBay(r, r * .16), chat(XANH, { roughness: .35, metalness: .15, emissive: XANH, emissiveIntensity: .45 })));
+  const g = new THREE.Group(); g.add(new THREE.Mesh(phoiBay(r, r * .16), chat("#1c3f8f", { roughness: .38, metalness: .55 })));
   const m = new THREE.Mesh(new THREE.PlaneGeometry(r * 1.8, r * 1.8), new THREE.MeshBasicMaterial({ map: matHuyHieu(ten, kieu), transparent: true, depthWrite: false })); m.position.z = r * .125; g.add(m); return g;
 }
 /* biểu tượng Kubernetes: bảy cạnh và bánh lái bảy nan */
 export function banhLai(r = 1) {
-  const g = new THREE.Group(); g.add(new THREE.Mesh(phoiBay(r, r * .18), chat(XANH, { roughness: .3, metalness: .2, emissive: XANH, emissiveIntensity: .5 })));
+  const g = new THREE.Group(); g.add(new THREE.Mesh(phoiBay(r, r * .18), chat("#1c3f8f", { roughness: .34, metalness: .6 })));
   const ds = [new THREE.TorusGeometry(r * .46, r * .05, 10, 56), new THREE.TorusGeometry(r * .12, r * .045, 8, 28)];
   for (let i = 0; i < 7; i++) { const a = Math.PI / 2 + i * 2 * Math.PI / 7; ds.push(new THREE.CapsuleGeometry(r * .032, r * .56, 4, 8).translate(0, r * .42, 0).rotateZ(a - Math.PI / 2)); }
-  const m = new THREE.Mesh(gop(ds), chat("#ffffff", { emissive: "#ffffff", emissiveIntensity: .55 })); m.position.z = r * .15; g.add(m); g.userData.lai = m; return g;
+  const m = new THREE.Mesh(gop(ds), chat("#d8dce4", { roughness: .25, metalness: .8, emissive: "#8fa4cc", emissiveIntensity: .18 })); m.position.z = r * .15; g.add(m); g.userData.lai = m; return g;
 }
 
 /* ---------- cá voi ---------- */
 export function caVoi() {
-  const g = new THREE.Group(), N = 150, M = 72, p = [], mau = [], ix = [], xanh = C("#2496ed"), dam = C("#1b74d8"), bung = C("#e6f3ff");
+  const g = new THREE.Group(), N = 150, M = 72, p = [], mau = [], ix = [], xanh = C("#16365f"), dam = C("#0e2442"), bung = C("#2b4a70");
   const tr = (a, b, t) => { t = Math.max(0, Math.min(1, (t - a) / (b - a))); return t * t * (3 - 2 * t); };
   for (let i = 0; i <= N; i++) {
-    const s = i / N, x = -2.5 + s * 4.7, dau = Math.sqrt(Math.max(0, 1 - Math.pow(Math.max(0, (s - .74) / .26), 2.6))), th = tr(0, .42, s);
-    const day = -.98 * th * (.35 + .65 * dau) + (1 - th) * .72, dinh = .5 * th * (.25 + .75 * dau) + (1 - th) * 1.0, r = (.1 + 1.0 * tr(.02, .5, s)) * Math.max(.02, dau);
+    const s = i / N, x = -2.5 + s * 4.7, dau = Math.sqrt(Math.max(0, 1 - Math.pow(Math.max(0, (s - .5) / .5), 2.5))), th = tr(0, .42, s);
+    const day = -.9 * th * (.2 + .8 * dau) + (1 - th) * .72, dinh = .5 * th * (.1 + .9 * Math.pow(dau, .55)) + (1 - th) * 1.0, r = (.1 + 1.0 * tr(.02, .5, s)) * Math.max(.02, dau);
     for (let j = 0; j <= M; j++) { const a = j / M * 6.2832, c = Math.cos(a), n = Math.sin(a), e = n > 0 ? .55 : .86; /* lưng phẳng để chở thùng */
       const y = (day + dinh) / 2 + (dinh - day) / 2 * Math.sign(n) * Math.pow(Math.abs(n), e), z = r * Math.sign(c) * Math.pow(Math.abs(c), .8); p.push(x, y, z);
       const k = xanh.clone().lerp(dam, tr(.2, .55, y)); k.lerp(bung, tr(.02, -.02, y + .4 - .3 * tr(.42, .1, s)) * tr(.12, .3, s)); mau.push(k.r, k.g, k.b); }
   }
   for (let i = 0; i < N; i++) for (let j = 0; j < M; j++) { const a = i * (M + 1) + j, b = a + M + 1; ix.push(a, b, a + 1, b, b + 1, a + 1); }
   const b = new THREE.BufferGeometry(); b.setAttribute("position", new THREE.Float32BufferAttribute(p, 3)); b.setAttribute("color", new THREE.Float32BufferAttribute(mau, 3)); b.setIndex(ix); b.computeVertexNormals();
-  const da = { roughness: .38, metalness: .05, side: THREE.DoubleSide }; g.add(new THREE.Mesh(b, chat("#fff", { ...da, vertexColors: true, emissive: "#2a6fb0", emissiveIntensity: .22 })));
-  const la = new THREE.SphereGeometry(1, 24, 14), xm = chat("#2496ed", da), duoi = new THREE.Group();
-  for (const z of [-1, 1]) { const f = new THREE.Mesh(la, xm); f.scale.set(.27, .09, .62); f.position.set(-.2, .14, z * .42); f.rotation.set(z * -.35, z * .55, 0); duoi.add(f); }
+  const da = { roughness: .32, metalness: .35, side: THREE.DoubleSide }; g.add(new THREE.Mesh(b, chat("#fff", { ...da, vertexColors: true, })));
+  const la = new THREE.SphereGeometry(1, 24, 14), xm = chat("#13304f", da), duoi = new THREE.Group();
+  for (const z of [-1, 1]) { const f = new THREE.Mesh(la, xm); f.scale.set(.3, .05, .74); f.position.set(-.2, .14, z * .42); f.rotation.set(z * -.35, z * .55, 0); duoi.add(f); }
   duoi.position.set(-2.45, .92, 0); g.add(duoi); g.userData.duoi = duoi;
-  for (const z of [-1, 1]) { const f = new THREE.Mesh(la, xm); f.scale.set(.42, .07, .24); f.position.set(.75, -.62, z * 1.05); f.rotation.set(z * .5, z * .5, 0); g.add(f);
-    const e = new THREE.Mesh(la, chat("#08172e", { roughness: .1 })); e.scale.setScalar(.085); e.position.set(1.5, -.1, z * 1.0); g.add(e); const o = new THREE.Mesh(la, sang("#fff", 1.2)); o.scale.setScalar(.03); o.position.set(1.54, -.06, z * 1.075); g.add(o); }
+  for (const z of [-1, 1]) { const f = new THREE.Mesh(la, xm); f.scale.set(.42, .07, .24); f.position.set(.75, -.62, z * 1.05); f.rotation.set(z * .5, z * .5, 0); g.add(f); }
   return g;
 }
