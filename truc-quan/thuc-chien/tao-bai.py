@@ -110,6 +110,8 @@ def build(p):
     head,*rest=re.split(r'^===(\w+)\n',src,flags=re.M); M=dict(l.split(': ',1) for l in head.strip().split('\n')); X=dict(zip(rest[::2],rest[1::2]))
     khoa=M.get('khoa','thuc-chien'); TEN,ATTR,AS,LK=KHOA[khoa]; out_dir=OUT.parents[1]/khoa/'bai'
     pn,bn=M['id'].split('.'); body=md(X['html'])
+    if khoa=='container':  # nhãn ba bậc trên mục ①…④, đúng bảng đầu DAN-KHOA.md
+        for no,bac in zip('①②③④',('Cơ bản','Cơ bản','Nâng cao','Đào sâu')): body=re.sub(rf'(<h2><span class="no">{no}</span>.*?)</h2>',rf'\1 <span class="bac">{bac}</span></h2>',body)
     bk=[]
     for l in X['sach'].strip().split('\n'):
         f,pg,lab,why=[c.strip() for c in l.split('|')]

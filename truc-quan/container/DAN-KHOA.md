@@ -10,6 +10,13 @@ Mỗi bài trả lời một câu hỏi thật ("vì sao…", "chuyện gì xả
 
 Sau ba bậc là Lab (viết code ngay trên web trên mô hình thu nhỏ, kèm phần làm lại bằng `docker`, `kubectl`), Code và YAML, rồi Đọc sâu: sách trong `sach/`, mở thẳng PDF trên ổ.
 
+**Khuôn chung cho mọi bài** (rút ra từ bài thử 7.2):
+
+- Mục ①② gắn nhãn Cơ bản, ③ Nâng cao, ④ Đào sâu. `tao-bai.py` tự gắn.
+- Mục ④ dài khoảng 900–1.100 từ, có ít nhất một chỗ dễ hỏng khi chạy thật và cách nhận ra nó.
+- Bài nào có Hard Way trong phần Nguồn thì chỉ rõ file hoặc tài liệu số mấy, và nói phần nào đã thử, phần nào chỉ mới đọc.
+- Chủ đề đã có ở khóa khác thì dẫn thẳng tới bài đó, chỉ viết phần mới.
+
 **Quy mô:** 10 phần, 73 bài.
 
 | Phần | Tên | Số bài |
