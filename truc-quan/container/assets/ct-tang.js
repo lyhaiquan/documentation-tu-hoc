@@ -83,17 +83,19 @@
 
     /* ---- khung trang ---- */
     const host = document.querySelector(opt.el); host.classList.add("demo"); host.replaceChildren();
-    const tab = the("div", "modes"), san = the("div", "ct-san"), c = the("canvas"), g = c.getContext("2d"), duoi = the("div", "ct-duoi"), ke = the("div", "ct-ke"), bang = the("div", "ct-bang"), thanh = the("div", "stepbar"), ctrl = the("div", "ctrl"), tt = the("p", "ct-tt", "Bấm vào một khối để xem nó làm gì.");
-    ke.setAttribute("aria-live", "polite"); c.setAttribute("role", "img"); c.setAttribute("aria-label", "Sơ đồ theo tầng; lời dẫn của từng bước nằm ngay bên dưới"); san.append(c); duoi.append(ke, bang); host.append(tab, san, duoi, thanh, ctrl, tt);
+    const tab = the("div", "modes"), san = the("div", "ct-san"), c = the("canvas"), g = c.getContext("2d"), than = the("div", "ct-than"), ben = the("div", "ct-ben"), dk = the("div", "ct-dk"), doc = the("div", "ct-doc"), ke = the("div", "ct-ke"), bang = the("div", "ct-bang"), thanh = the("div", "stepbar"), ctrl = the("div", "ctrl"), tt = the("p", "ct-tt", "Bấm vào một khối để xem nó làm gì.");
+    ke.setAttribute("aria-live", "polite"); c.setAttribute("role", "img"); c.setAttribute("aria-label", "Sơ đồ theo tầng; lời dẫn của từng bước nằm trong bảng đi kèm"); san.append(c); dk.append(ctrl, thanh); doc.append(ke, bang, tt); ben.append(dk, doc); than.append(san, ben); host.append(tab, than);
     const nutTab = M.map((m, i) => { const b = the("button", "mode", m.ten); b.type = "button"; if (m.phu) b.append(the("small", "", m.phu)); b.onclick = () => { iL = i; iB = 0; ghi(); }; tab.append(b); return b; });
     const nutC = (t, f, cl) => { const b = the("button", "cbtn" + (cl ? " " + cl : ""), t); b.type = "button"; b.onclick = f; return b; };
-    const lui = nutC("Lùi", () => { chay(false); if (iB) buoc(-1); }), choi = nutC("Tự chạy", () => chay(!tu), "play"), toi = nutC("Tiếp", () => { chay(false); buoc(1); }), cach = the("span", "cach"), kieu = [nutC("Phẳng 2D", () => datK(0)), nutC("Nghiêng 3D", () => datK(1))]; cach.append(...kieu); ctrl.append(lui, choi, toi, cach);
+    const lui = nutC("Lùi", () => { chay(false); if (iB) buoc(-1); }), choi = nutC("Tự chạy", () => chay(!tu), "play"), toi = nutC("Tiếp", () => { chay(false); buoc(1); }), cach = the("span", "cach"), kieu = [nutC("Phẳng 2D", () => datK(0)), nutC("Nghiêng 3D", () => datK(1))]; cach.append(...kieu); ctrl.append(lui, choi, toi); ben.append(cach);
 
     /* ---- phép chiếu: k = 0 phẳng, k = 1 nghiêng ---- */
-    let iL = 0, iB = 0, tB = 0, gio = 0, tu = false, chon = null, k = 0, kd = 0, W = 0, H = 0, s = 1, ox = 0, cd = 1, tren = [], soi = null; const hien = {};
+    let iL = 0, iB = 0, tB = 0, gio = 0, tu = false, chon = null, k = 0, kd = 0, W = 0, H = 0, z = 1, caoCu = 0, s = 1, ox = 0, cd = 1, tren = [], soi = null; const hien = {};
+    const NGANG = matchMedia("(min-width: 1160px)"), thanhTren = document.querySelector(".top"); /* đủ rộng: bảng điều khiển nằm bên phải, cả khối vừa một màn hình */
     const boTri = () => {
-      W = Math.max(san.clientWidth, MIN); H = CAO0; const r = Math.min(devicePixelRatio || 1, 2);
-      if (c.width !== Math.round(W * r) || c.height !== Math.round(H * r)) { c.width = Math.round(W * r); c.height = Math.round(H * r); c.style.width = W + "px"; c.style.height = H + "px"; } g.setTransform(r, 0, 0, r, 0, 0);
+      const rong = san.clientWidth; H = CAO0; z = NGANG.matches ? Math.min(1, Math.max(.85, Math.min(rong / MIN, (innerHeight - (thanhTren ? thanhTren.offsetHeight : 0) - tab.offsetHeight - 14) / H))) : 1; /* z: thu cả hình, không dưới 0,85 để chữ còn đọc được */
+      W = Math.max(rong / z, MIN); const r = Math.min(devicePixelRatio || 1, 2) * z; if (caoCu !== H * z) { caoCu = H * z; host.style.setProperty("--cao", caoCu + "px"); }
+      if (c.width !== Math.round(W * r) || c.height !== Math.round(H * r)) { c.width = Math.round(W * r); c.height = Math.round(H * r); c.style.width = W * z + "px"; c.style.height = H * z + "px"; } g.setTransform(r, 0, 0, r, 0, 0);
       s = Math.min(1.3, (W - 16) / (1000 + 90 * k)); ox = (W - (1000 + 84 * k) * s) / 2; const tong = TANG.reduce((a, t) => a + t.d, 0), n = TANG.length - 1; cd = Math.min(1.25, (H - 58 - n * 42) / tong) * (1 - .36 * k);
       const ho = (H - 40 - 18 * k - tong * cd) / n; let y = 14 + 16 * k; tren = TANG.map(t => { const a = y; y += t.d * cd + ho; return a; });
     };
@@ -125,7 +127,7 @@
       boTri(); g.clearRect(0, 0, W, H); const L = M[iL], st = L.steps[iB], mauC = st.mau || L.mau, cham = new Set(st.sang || []); st.d.forEach(([d]) => d.split(">").forEach(i => cham.add(i)));
       const ten = [], bo = 18 * (1 - .2 * k);
       TANG.forEach((t, i) => t.o.forEach(([a, b], j) => { if ((L.giau || []).includes(i + "." + j)) return; bong(12, 4); da(o4(i, a, b, 0, t.d, -8), T.day, null, 1, bo); hetBong(); if (k > .02) for (let h = -7; h < 0; h++) da(o4(i, a, b, 0, t.d, h), T.day, null, 1, bo); da(o4(i, a, b, 0, t.d), T.mat, null, 1, bo);
-        const tx = (L.tenTam || {})[i + "." + j] ?? (t.con ? t.con[j] : t.ten); if (tx) { const v = Array.isArray(t.nhan[0]) ? t.nhan[j] : t.nhan, q = P(i, a + v[0], v[1]); ten.push([tx, q[0], q[1], 13, T.phu, t.can || "left", 500, "tầng"]); } }));
+        const tx = (L.tenTam || {})[i + "." + j] ?? (t.con ? t.con[j] : t.ten); if (tx) { const v = Array.isArray(t.nhan[0]) ? t.nhan[j] : t.nhan, q = P(i, a + v[0], v[1]), can = t.can || "left", dai = rongChu(tx, 13) / (can === "center" ? 2 : 1); q[0] = Math.min(q[0], P(i, b, v[1])[0] - dai - 8); /* hình hẹp: kéo tên tầng vào trong mép tấm */ ten.push([tx, q[0], q[1], 13, T.phu, can, 500, "tầng"]); } }));
       g.lineJoin = "round"; const cu = new Set(); for (let i = 0; i < iB; i++) { L.steps[i].d.forEach(([d]) => cu.add(d)); (L.steps[i + 1].bo || []).forEach(d => cu.delete(d)); } st.d.forEach(([d]) => cu.delete(d)); const vang = new Set([...(st.an || []), ...(st.mat || [])]); cu.forEach(d => { if (d.split(">").every(i => !vang.has(i)) && d.split(">").every(i => !K[i].pod || (st.co || L.co || []).includes(i))) net(mem(duong(d)), T.duong, 1.5); });
       let cong = 0; const ds = st.d.map(([d, t, o = {}]) => { const m = mem(duong(d)), x = { d, m, t, ...o, md: T[o.loi ? "do" : o.mau || mauC], tu: o.ss ? 0 : cong }; if (o.ss) cong = Math.max(cong, m.dai); else cong += m.dai; return x; });
       ds.forEach(x => net(x.m, pha(T.mat, x.md, T.nhat ? .34 : .42), 5)); ten.forEach(a => chu(...a));
@@ -146,19 +148,19 @@
     };
 
     /* ---- điều khiển ---- */
-    const ghi = () => { tB = 0; const L = M[iL], b = L.steps[iB]; nutTab.forEach((x, i) => { x.classList.toggle("on", i === iL); x.setAttribute("aria-pressed", i === iL); }); host.style.setProperty("--mau", T[b.mau || L.mau]);
+    const ghi = () => { tB = 0; doc.scrollTop = 0; const L = M[iL], b = L.steps[iB]; nutTab.forEach((x, i) => { x.classList.toggle("on", i === iL); x.setAttribute("aria-pressed", i === iL); }); host.style.setProperty("--mau", T[b.mau || L.mau]);
       ke.replaceChildren(the("span", "", `Bước ${iB + 1} / ${L.steps.length}`), the("h4", "", b.t), the("p", "", b.n));
       bang.replaceChildren(); if (b.bang) { const dl = the("dl"); b.bang.h.forEach(([n, v, c]) => { const e = the("dd", c || ""); if (Array.isArray(v)) e.append(the("del", "", v[0]), the("ins", "", v[1])); else e.textContent = v; dl.append(the("dt", "", n), e); }); bang.append(the("h5", "", b.bang.ten), dl); }
       thanh.replaceChildren(...L.steps.map((x, i) => { const e = the("button", i <= iB ? "on" : ""); e.type = "button"; e.setAttribute("aria-label", `Bước ${i + 1}: ${x.t}`); e.onclick = () => { chay(false); iB = i; ghi(); }; return e; })); lui.disabled = !iB; toi.textContent = iB === L.steps.length - 1 ? "Xem lại" : "Tiếp";
-      if (san.clientWidth < MIN) { boTri(); const xs = b.d.flatMap(([d]) => d.split(">")).concat(b.sang || []).map(i => P(K[i].t, K[i].x, K[i].y)[0]); if (xs.length) san.scrollTo({ left: (Math.min(...xs) + Math.max(...xs)) / 2 - san.clientWidth / 2, behavior: NHO ? "auto" : "smooth" }); } if (NHO) ve(); };
+      boTri(); if (san.clientWidth < W * z - 1) { const xs = b.d.flatMap(([d]) => d.split(">")).concat(b.sang || []).map(i => P(K[i].t, K[i].x, K[i].y)[0]); if (xs.length) san.scrollTo({ left: (Math.min(...xs) + Math.max(...xs)) / 2 * z - san.clientWidth / 2, behavior: NHO ? "auto" : "smooth" }); } if (NHO) ve(); };
     const buoc = d => { const n = M[iL].steps.length; iB = (iB + d + n) % n; ghi(); }, chay = v => { tu = v; choi.textContent = v ? "Dừng" : "Tự chạy"; }, datK = v => { kd = v; kieu.forEach((b, i) => b.setAttribute("aria-pressed", i === v)); try { localStorage.setItem("ct-kieu", v); } catch (e) {} if (NHO) { k = v; ve(); } };
-    c.onclick = e => { const r = c.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top, b = Object.values(K).find(b => { if (b.pod && hien[b.id] < .5) return; const q = P(b.t, b.x, b.y, CAO(b) / 2); return Math.abs(q[0] - x) < b.w * s / 2 + 4 && Math.abs(q[1] - y) < b.h * cd / 2 + 6 + CAO(b) * k / 2; }); chon = b && !b.pod ? b.id : null; tt.replaceChildren(); if (b) tt.append(the("b", "", b.ten + (b.ip ? " " + b.ip : "") + ". "), b.ta); else tt.textContent = "Bấm vào một khối để xem nó làm gì."; if (NHO) ve(); };
+    c.onclick = e => { const r = c.getBoundingClientRect(), x = (e.clientX - r.left) / z, y = (e.clientY - r.top) / z, b = Object.values(K).find(b => { if ((b.pod && hien[b.id] < .5) || (M[iL].steps[iB].mat || []).includes(b.id)) return; const q = P(b.t, b.x, b.y, CAO(b) / 2); return Math.abs(q[0] - x) < b.w * s / 2 + 4 && Math.abs(q[1] - y) < b.h * cd / 2 + 6 + CAO(b) * k / 2; }); chon = b && !b.pod ? b.id : null; tt.replaceChildren(); if (b) tt.append(the("b", "", b.ten + (b.ip ? " " + b.ip : "") + ". "), b.ta); else tt.textContent = "Bấm vào một khối để xem nó làm gì."; if (b && doc.scrollHeight > doc.clientHeight) doc.scrollTop = doc.scrollHeight; if (NHO) ve(); };
     let thay = true, truoc = 0; if (window.IntersectionObserver) new IntersectionObserver(e => (thay = e[0].isIntersecting)).observe(c);
     const vong = t => { const dt = Math.min(.05, (t - truoc) / 1000); truoc = t; if (thay) { k += (kd - k) * (1 - Math.exp(-dt * 6)); if (Math.abs(kd - k) < .001) k = kd; tB += dt; gio += dt; if (tu && tB > 4 + M[iL].steps[iB].n.length * .045) { if (iB === M[iL].steps.length - 1) chay(false); else buoc(1); } ve(); } requestAnimationFrame(vong); };
     { let v = 0; try { v = +localStorage.getItem("ct-kieu") ? 1 : 0; } catch (e) {} datK(v); k = v; } ghi(); chay(false);
-    document.fonts.ready.then(() => { if (NHO) { gio = 1.3; ve(); addEventListener("resize", ve); } else requestAnimationFrame(vong); });
+    document.fonts.ready.then(() => { addEventListener("resize", ve); if (NHO) { gio = 1.3; ve(); } else requestAnimationFrame(vong); });
 
-    const S = { opt, c, mauMoi() { host.style.setProperty("--mau", T[M[iL].steps[iB].mau || M[iL].mau]); if (NHO) ve(); },
+    const S = { opt, c, host, mauMoi() { host.style.setProperty("--mau", T[M[iL].steps[iB].mau || M[iL].mau]); if (NHO) ve(); },
       dat(l, b, kk = kd, giay = 1.3) { iL = l; iB = b; datK(kk); k = kk; ghi(); gio = giay; soi = { chu: [], loi: [], duong: [] }; ve(); const r = soi; soi = null; return r; },
       kiem() { const E = new Set(), L0 = iL, B0 = iB, K0 = kd; M.forEach((m, l) => m.steps.forEach((b, i) => [0, 1].forEach(kk => { const r = S.dat(l, i, kk), n = `${l + 1}.${i + 1}${kk ? " nghiêng" : ""}: `; r.loi.forEach(e => E.add(n + e));
         r.chu.forEach((a, x) => { if (a.x0 < 0 || a.x1 > W || a.y0 < 0 || a.y1 > H) E.add(n + "chữ ra ngoài khung: " + a.t); r.chu.slice(x + 1).forEach(b => { if (a.loai === "nhãn" && b.loai === "nhãn" && a.x0 < b.x1 + 16 && b.x0 < a.x1 + 16 && a.y0 < b.y1 + 9 && b.y0 < a.y1 + 9) E.add(n + `hai nhãn chạm nhau: "${a.t}" và "${b.t}"`); else if (a.x0 < b.x1 - 1 && b.x0 < a.x1 - 1 && a.y0 < b.y1 - 1 && b.y0 < a.y1 - 1) E.add(n + `chữ đè nhau: "${a.t}" và "${b.t}"`); });

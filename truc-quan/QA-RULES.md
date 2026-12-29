@@ -52,6 +52,10 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Tên tầng không được nằm trên đường dữ liệu: đặt ở chỗ trống trong khung tầng. Lỗi gốc: đường đi cắt ngang chữ "Control plane".
 - Bài của khóa vẽ bằng `CT.scene` (`container/assets/ct-tang.js`). Kiểm: mở bài, nạp `../qa/qa-ct.js`, chạy `await qaCT()`; mọi mục phải là `ok`
   (chữ đè chữ, đường cắt tên tầng, tương phản ở 5 bộ màu, cuộn ngang). Chạy ở khung rộng và khung 390 px, rồi xem ảnh vài bước ở cả hai kiểu nhìn.
+- Hình, nút bấm và lời dẫn phải vừa **một màn hình**: màn rộng từ 1160 px thì bảng điều khiển nằm bên phải hình, nút ở trên cùng bảng và đứng yên ở mọi bước;
+  màn hẹp hơn thì nút nằm ngay sát dưới hình, trước lời dẫn. Lỗi gốc (2026-12-30): nút nằm dưới cả hình lẫn lời dẫn, mỗi lần bấm phải cuộn xuống và hình bị khuất.
+  `qaKhung()` trong `qa-ct.js` kiểm điều này ở 7 cỡ màn hình, `kiem-trang.mjs` tự chạy nó.
+- Tên tầng không được tràn khỏi mép tấm khi hình hẹp lại. Lỗi gốc: chữ "Điều khiển" ở bài 3.1 lòi ra ngoài ở màn 1280 px.
 - Khối chưa tồn tại ở bước đó thì vẽ mờ bằng `an`, không để như đang có sẵn. Lỗi gốc: bản đầu bài 7.2 hiện Service ngay ở bước "chưa có Service".
 - Kiểm bằng `MAU.dat(p)` ở mọi bước chẵn và cả nửa bước (0,5; 1,5…): lúc bay xuyên qua là lúc dễ lộ khối cắt nhau nhất. Kiểm thêm khung 390 px.
 
