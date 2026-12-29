@@ -128,43 +128,43 @@ window.KHOA = [
     "id": "3.1",
     "title": "Vì sao một máy với Docker là chưa đủ: việc Kubernetes nhận làm thay bạn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "3-1-vi-sao-kubernetes.html",
+    "lab": true
    },
    {
     "id": "3.2",
     "title": "kubectl và YAML: mọi thứ trong cụm đều là object",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "3-2-kubectl-yaml-object.html",
+    "lab": true
    },
    {
     "id": "3.3",
     "title": "`kubectl apply` gộp thay đổi thế nào, và vì sao sửa tay hay bị ghi đè",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "3-3-apply-gop-ba-ben.html",
+    "lab": true
    },
    {
     "id": "3.4",
     "title": "Label và selector: sợi dây nối mọi thứ mà không ai nắm tên ai",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "3-4-label-selector.html",
+    "lab": true
    },
    {
     "id": "3.5",
     "title": "Namespace, context và hạn mức: nhiều đội dùng chung một cụm",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "3-5-namespace-quota.html",
+    "lab": true
    },
    {
     "id": "3.6",
     "title": "Pod: vì sao đơn vị nhỏ nhất không phải là container",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "3-6-pod.html",
+    "lab": true
    }
   ]
  },
