@@ -3,11 +3,13 @@
    CT.scene({ el, cao, tang, khoi, pod, duong, modes })
      tang : [{ ten, d (chiều sâu), o: [[x0, x1], …] các tấm, con: [tên từng tấm], nhan: [x, y] tính từ mép trái tấm, can: "left"|"center" }]
      khoi : [[id, tầng, x, y, w, h, tên, mô tả, loại hình]]      loại hình: khóa của HINH
-     pod  : [[id, tầng, x, y, tên, ip, mô tả]]                   vẽ hộp container trong khung nét đứt
+     pod  : [[id, tầng, x, y, tên, ip, mô tả]]                   vẽ hộp container trong khung nét đứt; ip là dòng chữ nhỏ tùy ý, tối đa 11 ký tự
      duong: { "a>b": { cx, kieu, xa, xb, l } }  cx: hành lang dọc khi vượt tầng; kieu "mang": chạy qua tầng `qua`; xa, xb: lệch hai đầu; l: lệch độ cao đoạn ngang
+     hopPhu: [tên các hộp tô màu thứ hai], mặc định ["web"]
      modes: [{ ten, phu, mau, hinh: "thu"|"thoi"|"tron", co: [pod có mặt], steps: [bước] }]
      bước : { t: tựa, n: lời dẫn, d: [["a>b", nhãn, { ve: 1 đi ngược, mau, loi: 1 rơi giữa đường, o: 0..1 vị trí nhãn }]], co, sang: [khối sáng thêm], an: [khối chưa tồn tại, vẽ mờ],
-              nhan: { pod: chữ thứ hai }, bang: { ten, h: [[nhãn, giá trị | [cũ, mới], "loi"|"duoc"]] } }
+              tenK: { khối: tên mới ở bước này }, mauK: { khối: "xanh"|"do"… }, mat: [khối vắng hẳn, không vẽ],
+              nhan: { pod hoặc khối: chữ thứ hai (khối cao từ 44 trở lên) }, bang: { ten, h: [[nhãn, giá trị | [cũ, mới], "loi"|"duoc"]] } }
      Hạt chạy nối tiếp qua các đường theo thứ tự trong d; đường nào có { ss: 1 } thì chạy song song từ đầu.
    Tọa độ: x 0..1000, y 0..d của tầng. CT.kiem() soi mọi bước ở cả hai kiểu nhìn, trả về danh sách lỗi (rỗng là đạt). */
 (function () {
@@ -54,9 +56,13 @@
     bien: b => { const e = 30 / b.w; return [[-1, -1], [1 - e, -1], [1, 0], [1 - e, 1], [-1, 1], [-1 + e, 0]]; },              /* kube-proxy: biển chỉ đường */
     so: b => { const e = 22 / b.w; return [[-1, -1], [-e, -1], [0, -.66], [e, -1], [1, -1], [1, 1], [e, 1], [0, 1.28], [-e, 1], [-1, 1]]; },  /* conntrack: cuốn sổ mở */
     bac: b => { const e = 34 / b.w; return [[-1, -1], [1 - 2 * e, -1], [1 - 2 * e, -.34], [1 - e, -.34], [1 - e, .34], [1, .34], [1, 1], [-1, 1]]; },  /* EndpointSlice: danh sách xếp bậc */
-    hop: () => [[-1, -1], [1, -1], [1, 1], [-1, 1]]
+    hop: () => [[-1, -1], [1, -1], [1, 1], [-1, 1]],
+    lop: b => { const e = 14 / b.w, m = 22 / b.w, u = 9 / b.h; return [[-1, -1], [-1 + m, -1], [-1 + m + e, -1 + u], [-1 + 3 * m, -1 + u], [-1 + 3 * m + e, -1], [1, -1], [1, 1], [-1 + 3 * m + e, 1], [-1 + 3 * m, 1 + u], [-1 + m + e, 1 + u], [-1 + m, 1], [-1, 1]]; },  /* lớp image: tấm có ngàm để xếp chồng */
+    tep: b => { const e = 30 / b.w; return [[-1, -1], [1 - e, -1], [1, -1 + 30 / b.h], [1, 1], [-1, 1]]; },                /* file, manifest, cấu hình: tờ giấy gập góc */
+    kinh: b => { const e = b.h / b.w; return cung(40, i => { const a = i * 2 * Math.PI, c = Math.cos(a), n = Math.sin(a); return [Math.sign(c) * (Math.abs(c) ** .55), n]; }).slice(0, 40); },  /* góc nhìn gộp: mắt kính */
+    nhan: b => { const e = 26 / b.w; return [[-1 + e, -1], [1, -1], [1, 1], [-1 + e, 1], [-1, 0]]; }                        /* tag: nhãn dán */
   };
-  const BO = { vien: 0, tru: 0, ve: 3, rang: 3, khuyet: 4, hop: 11, thoi: 9, so: 4, bac: 4 }, HEP = { thoi: .72, pheu: .8, muiten: .82, luc: .82, xien: .86, khuyet: .9, bien: .74, bac: .74 };
+  const BO = { vien: 0, tru: 0, ve: 3, rang: 3, khuyet: 4, hop: 11, thoi: 9, so: 4, bac: 4, lop: 3, tep: 5, kinh: 0, nhan: 5 }, HEP = { thoi: .72, pheu: .8, muiten: .82, luc: .82, xien: .86, khuyet: .9, bien: .74, bac: .74, kinh: .86, nhan: .82, tep: .84 };
 
   const mem = (ps, r = 18) => { /* bo góc, trả về dãy điểm dày để hạt chạy đều */
     const q = ps.filter((p, i) => !i || Math.hypot(p[0] - ps[i - 1][0], p[1] - ps[i - 1][1]) > 1), kq = [q[0]];
@@ -68,9 +74,10 @@
   const NHO = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   CT.scene = opt => {
-    const TANG = opt.tang, D = opt.duong, M = opt.modes, K = {}, MIN = opt.rong || 920, CAO0 = opt.cao || 560;
+    const HOP2 = opt.hopPhu || ["web"], TANG = opt.tang, D = opt.duong, M = opt.modes, K = {}, MIN = opt.rong || 920, CAO0 = opt.cao || 560;
     opt.khoi.forEach(([id, t, x, y, w, h, ten, ta, loai]) => { if (!HINH[loai]) throw new Error("không có hình " + loai); K[id] = { id, t, x, y, w, h, ten, ta, loai }; });
     (opt.pod || []).forEach(([id, t, x, y, ten, ip, ta]) => (K[id] = { id, t, x, y, w: 134, h: 66, ten, ip, ta, pod: true, loai: "hop" }));
+    M.forEach(m => m.steps.forEach(b => { for (const i of [...(b.co || []), ...(b.sang || []), ...(b.an || []), ...(b.mat || []), ...[b.tenK, b.mauK, b.nhan].flatMap(o => Object.keys(o || {}))]) if (!K[i]) throw new Error("khối chưa khai: " + i); }));
     M.forEach(m => m.steps.forEach(b => b.d.forEach(([d]) => { if (!D[d] || d.split(">").some(i => !K[i])) throw new Error("đường chưa khai: " + d); })));
 
     /* ---- khung trang ---- */
@@ -126,11 +133,12 @@
       Object.values(K).sort((a, b) => a.t - b.t || a.y - b.y).forEach(b => { const sg = cham.has(b.id);
         if (b.pod) { const co = (st.co || L.co || []).includes(b.id); hien[b.id] = (hien[b.id] ?? (co ? 1 : 0)) + ((co ? 1 : 0) - (hien[b.id] ?? (co ? 1 : 0))) * (soi ? 1 : .12); const h = hien[b.id]; if (h < .02 && !sg) return;
           const mx = T[(st.mauPod || {})[b.id] || mauC]; g.setLineDash([2, 5]); g.lineCap = "round"; da(o4(b.t, b.x - 67, b.x + 67, b.y - 33, b.y + 33), null, sg ? mx : T.duong, 1.6, 14); g.setLineDash([]); g.lineCap = "butt"; if (h < .02) return; g.globalAlpha = h;
-          const v = { ...b, x: b.x - 38, w: 50, h: 42 }; hopKhoi(v, b.ten === "web" ? T.db : T.hop, sg ? T.chu : null, CAO(b) * h); const q = P(b.t, v.x, b.y, CAO(b) * h); let co2 = 14; while (rongChu(b.ten, co2, 600) > 50 * s - 5 && co2 > 11.5) co2 -= .5; chu(b.ten, q[0], q[1], co2, b.ten === "web" ? T.chuDb : T.chuHop, "center", 600);
+          const v = { ...b, x: b.x - 38, w: 50, h: 42 }; hopKhoi(v, HOP2.includes(b.ten) ? T.db : T.hop, sg ? T.chu : null, CAO(b) * h); const q = P(b.t, v.x, b.y, CAO(b) * h); let co2 = 14; while (rongChu(b.ten, co2, 600) > 50 * s - 5 && co2 > 11.5) co2 -= .5; chu(b.ten, q[0], q[1], co2, HOP2.includes(b.ten) ? T.chuDb : T.chuHop, "center", 600);
           const nx = (st.nhan || {})[b.id], z = P(b.t, b.x + 27, b.y), dy = nx ? 9 : 0; chu(b.ip, z[0], z[1] - dy, 11.5, T.phu); if (nx) chu(nx, z[0], z[1] + 9, 14, T.chu, "center", 600); g.globalAlpha = 1; return; }
+        if ((st.mat || []).includes(b.id)) return; const mk = (st.mauK || {})[b.id], tb = (st.tenK || {})[b.id] ?? b.ten, nk = (st.nhan || {})[b.id];
         if ((st.an || []).includes(b.id)) { g.setLineDash([3, 5]); da(lat(b, 0), null, T.duong, 1.4, BO[b.loai] ?? 7); g.setLineDash([]); return; }
-        hopKhoi(b, sg ? pha(T.khoi, T[mauC], .2) : T.khoi, sg ? T[mauC] : null, CAO(b)); if (chon === b.id) da(lat(b, CAO(b), 5), null, T.chu, 1.6, 8);
-        const q = P(b.t, b.x, b.y, CAO(b)), m = b.w * s * (HEP[b.loai] || .92) - 6; let co = 14; if (b.loai === "tru") q[1] += 7 * (1 - k) * cd; if (b.loai === "nha") q[1] += 3; const r = rongChu(b.ten, 14); if (r > m) co = Math.max(11.5, 14 * m / r); if (soi && rongChu(b.ten, co) > m + 6) soi.loi.push("chữ chật ô: " + b.ten); chu(b.ten, q[0], q[1], co, T.chu); });
+        hopKhoi(b, mk ? pha(T.khoi, T[mk], .26) : sg ? pha(T.khoi, T[mauC], .2) : T.khoi, mk ? T[mk] : sg ? T[mauC] : null, CAO(b)); if (chon === b.id) da(lat(b, CAO(b), 5), null, T.chu, 1.6, 8);
+        const q = P(b.t, b.x, b.y, CAO(b)), m = b.w * s * (HEP[b.loai] || .92) - 6; let co = 14; if (b.loai === "tru") q[1] += 7 * (1 - k) * cd; if (b.loai === "nha") q[1] += 3; const r = rongChu(tb, 14); if (r > m) co = Math.max(11.5, 14 * m / r); if (soi && rongChu(tb, co) > m + 6) soi.loi.push("chữ chật ô: " + tb); chu(tb, q[0], q[1] - (nk ? 8.5 : 0), co, T.chu); if (nk) { let c2 = 12.5; while (rongChu(nk, c2, 600) > m && c2 > 11.5) c2 -= .5; if (soi && rongChu(nk, c2, 600) > m + 6) soi.loi.push("chữ chật ô: " + nk); chu(nk, q[0], q[1] + 9, c2, mk ? T[mk] : T.phu, "center", 600); } });
       ds.forEach(x => { if (!x.t) return; const q = x.m.goc; let best = -1, v; if (x.o != null) v = taiDo(x.m, x.m.dai * x.o); else for (let i = 1; i < q.length; i++) { const l = Math.hypot(q[i][0] - q[i - 1][0], q[i][1] - q[i - 1][1]); if (l > best) { best = l; v = [(q[i][0] + q[i - 1][0]) / 2, (q[i][1] + q[i - 1][1]) / 2]; } }
         const w = rongChu(x.t, 13, 600) + 18, X = Math.max(w / 2 + 4, Math.min(W - w / 2 - 4, v[0])); g.fillStyle = x.md; bong(5, 2); g.beginPath(); g.roundRect(X - w / 2, v[1] - 12, w, 24, 12); g.fill(); hetBong(); chu(x.t, X, v[1] + .5, 13, T.nhat ? "#ffffff" : T.nen, "center", 600, "nhãn"); });
       if (soi) soi.duong = ds;
