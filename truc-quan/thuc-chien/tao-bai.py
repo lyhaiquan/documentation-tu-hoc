@@ -14,10 +14,11 @@ OUT=pathlib.Path(__file__).resolve().parent/"bai"
 SACH=OUT.parents[2]/"sach"
 # tên khóa, thuộc tính thêm trên <body>, thư mục assets dùng chung, tiền tố khóa lưu code lab
 KHOA={'thuc-chien':('Bên dưới lớp vỏ','','../assets/','lab-'),
-      'he-thong':('Lập trình hệ thống và kernel',' data-course="Lập trình hệ thống và kernel" data-seen="he-thong-da-doc" data-ten-sang="Nền bơ" data-ten-toi="Nền sô cô la"','../../thuc-chien/assets/','ht-lab-')}
+      'he-thong':('Lập trình hệ thống và kernel',' data-course="Lập trình hệ thống và kernel" data-seen="he-thong-da-doc" data-ten-sang="Nền bơ" data-ten-toi="Nền sô cô la"','../../thuc-chien/assets/','ht-lab-'),
+      'container':('Container và Kubernetes',' data-course="Container và Kubernetes" data-seen="container-da-doc"','../../thuc-chien/assets/','ct-lab-')}
 # khóa he-thong dùng bảng màu và bộ máy animation khối 3D riêng (HT.scene, xem he-thong/assets/ht-3d.js)
-CSS={'he-thong':'\n<link rel="stylesheet" href="../assets/ht.css">'}
-MAY={'he-thong':'../assets/ht-3d.js'}
+CSS={'he-thong':'\n<link rel="stylesheet" href="../assets/ht.css">','container':'\n<link rel="stylesheet" href="../assets/ct.css">'}
+MAY={'he-thong':'../assets/ht-3d.js','container':'../assets/ct-tang.js'}  # container: sơ đồ theo tầng CT.scene
 KW={'go':'func type struct return if else for range var const defer go nil error string int bool byte package import interface map chan select case switch break continue true false err',
 'js':'const let var function return if else for while of in new async await try catch throw class export import true false null undefined',
 'py':'def return if else elif for while in import from as with try except raise class async await None True False not and or yield lambda',

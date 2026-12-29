@@ -1,0 +1,584 @@
+/* Sinh tự động bởi lap-khoa.py từ DAN-KHOA.md: đừng sửa tay. */
+window.KHOA = [
+ {
+  "no": 1,
+  "title": "Container và image",
+  "read": "DDD ch5–9; CS ch3–6; KUAR ch1; CND ch2",
+  "lessons": [
+   {
+    "id": "1.1",
+    "title": "\"Chạy trên máy tôi\": container giải quyết đúng chuyện gì, và khác máy ảo ở đâu",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "1.2",
+    "title": "Vòng đời một container: tạo, chạy, dừng, xóa, và lúc nào dữ liệu mất",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "1.3",
+    "title": "Viết Dockerfile đầu tiên: mỗi dòng để lại cái gì trong image",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "1.4",
+    "title": "Image là các lớp chồng lên nhau: tải 1 GB mà chỉ thật sự kéo 20 MB",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "1.5",
+    "title": "OverlayFS và copy-on-write: xóa file trong container mà image vẫn còn nguyên",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "1.6",
+    "title": "Tag, digest và registry: hôm qua chạy, hôm nay cùng tag lại hỏng",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "1.7",
+    "title": "Cache khi build: đổi một dòng code mà phải cài lại mọi thư viện",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "1.8",
+    "title": "Multi-stage và BuildKit: image nhỏ đi hàng chục lần, build chạy song song",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "1.9",
+    "title": "Từ `docker run` tới tiến trình: dockerd, containerd, shim, runc",
+    "star": false,
+    "slug": null,
+    "lab": false
+   }
+  ]
+ },
+ {
+  "no": 2,
+  "title": "Mạng và dữ liệu của container",
+  "read": "DDD ch9, ch11–13; CS ch3–4, ch12; CND ch8",
+  "lessons": [
+   {
+    "id": "2.1",
+    "title": "veth và bridge: container có card mạng riêng từ đâu ra",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "2.2",
+    "title": "`-p 8080:80`: gói tin bị đổi địa chỉ hai lần",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "2.3",
+    "title": "Compose: năm container gọi nhau bằng tên",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "2.4",
+    "title": "Container ở hai máy khác nhau nói chuyện: mạng overlay và VXLAN",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "2.5",
+    "title": "Volume: xóa container mà dữ liệu còn nguyên",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "2.6",
+    "title": "PID 1: vì sao `docker stop` hay mất đúng 10 giây",
+    "star": false,
+    "slug": null,
+    "lab": false
+   }
+  ]
+ },
+ {
+  "no": 3,
+  "title": "Dùng Kubernetes",
+  "read": "KUAR ch3–5; CND ch4, ch5, ch7, ch9",
+  "lessons": [
+   {
+    "id": "3.1",
+    "title": "Vì sao một máy với Docker là chưa đủ: việc Kubernetes nhận làm thay bạn",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "3.2",
+    "title": "kubectl và YAML: mọi thứ trong cụm đều là object",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "3.3",
+    "title": "`kubectl apply` gộp thay đổi thế nào, và vì sao sửa tay hay bị ghi đè",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "3.4",
+    "title": "Label và selector: sợi dây nối mọi thứ mà không ai nắm tên ai",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "3.5",
+    "title": "Namespace, context và hạn mức: nhiều đội dùng chung một cụm",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "3.6",
+    "title": "Pod: vì sao đơn vị nhỏ nhất không phải là container",
+    "star": false,
+    "slug": null,
+    "lab": false
+   }
+  ]
+ },
+ {
+  "no": 4,
+  "title": "Bên trong Kubernetes",
+  "read": "KUAR ch2, ch8, ch13; CND ch3–4; `phan-tan` các bài đồng thuận và reconcile; tài liệu chính thức",
+  "lessons": [
+   {
+    "id": "4.1",
+    "title": "Từ `kubectl apply` tới hộp chạy được: không ai ra lệnh cho ai",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "4.2",
+    "title": "API server: xác thực, phân quyền, admission, rồi mới được ghi",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "4.3",
+    "title": "etcd: trí nhớ duy nhất của cụm",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "4.4",
+    "title": "Watch và informer: hàng nghìn kubelet biết tin mà API server không gục",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "4.5",
+    "title": "Vòng reconcile: controller không nhớ mình đã làm gì",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "4.6",
+    "title": "Scheduler: lọc rồi chấm điểm, vì sao pod Pending dù cụm còn trống",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "4.7",
+    "title": "kubelet: từ một bản ghi tới tiến trình thật",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "4.8",
+    "title": "Node chết: gần một phút im lặng, năm phút chờ, rồi mới dựng lại",
+    "star": false,
+    "slug": null,
+    "lab": false
+   }
+  ]
+ },
+ {
+  "no": 5,
+  "title": "Dựng cụm bằng tay",
+  "read": "Kubernetes The Hard Way (docs 01–12); CS ch13; CND ch3, ch11; KUAR ch2",
+  "lessons": [
+   {
+    "id": "5.1",
+    "title": "Bản vẽ của cụm: bốn máy, mười chương trình, ai nói chuyện với ai",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "5.2",
+    "title": "Tự làm nhà cấp chứng chỉ: mỗi thành phần có một căn cước",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "5.3",
+    "title": "kubeconfig và Node authorizer: kubelet chỉ được đọc đồ của node mình",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "5.4",
+    "title": "Bật etcd rồi control plane: đọc từng cờ trong file dịch vụ",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "5.5",
+    "title": "Bật một worker: containerd, CNI, kubelet, kube-proxy",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "5.6",
+    "title": "Plugin CNI: kubelet gọi một chương trình, pod có mạng",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "5.7",
+    "title": "Đường đi giữa hai node: vài dòng `ip route`",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "5.8",
+    "title": "Nghiệm thu cụm: phá từng thứ rồi đọc triệu chứng",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "5.9",
+    "title": "Từ cụm để học tới cụm chạy thật: những gì Hard Way không làm",
+    "star": false,
+    "slug": null,
+    "lab": false
+   }
+  ]
+ },
+ {
+  "no": 6,
+  "title": "Chạy ứng dụng",
+  "read": "KUAR ch4, ch8–12; CND ch5, ch8–10, ch13; `thuc-chien` Phần 12",
+  "lessons": [
+   {
+    "id": "6.1",
+    "title": "Deployment và rolling update: thay hết pod mà không rớt request",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "6.2",
+    "title": "Ba loại probe: liveness đặt sai làm sập cả hệ thống",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "6.3",
+    "title": "Tắt êm: vì sao lần deploy nào cũng rớt vài request",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "6.4",
+    "title": "Request và limit: CPU bị kìm, RAM thì bị giết",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "6.5",
+    "title": "ConfigMap và Secret: sửa cấu hình rồi mà app vẫn chạy giá trị cũ",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "6.6",
+    "title": "PersistentVolume và CSI: xin một cái đĩa mà không cần biết đĩa ở đâu",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "6.7",
+    "title": "StatefulSet: database chạy trên thứ có thể biến mất bất cứ lúc nào",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "6.8",
+    "title": "DaemonSet, Job, CronJob: không phải việc nào cũng là web server",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "6.9",
+    "title": "Bảo trì mà không gián đoạn: drain, PodDisruptionBudget, trải đều",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "6.10",
+    "title": "Autoscaling: thêm pod, thêm node, và vì sao luôn đến muộn",
+    "star": false,
+    "slug": null,
+    "lab": false
+   }
+  ]
+ },
+ {
+  "no": 7,
+  "title": "Mạng của cụm",
+  "read": "KUAR ch6–7; CS ch12–13; CND ch9; tài liệu chính thức về CNI, Service, Gateway API",
+  "lessons": [
+   {
+    "id": "7.1",
+    "title": "Mỗi pod một IP: ba cách nối mạng giữa các node",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "7.2",
+    "title": "Service: địa chỉ IP không máy nào sở hữu",
+    "star": false,
+    "slug": "7-2-service.html",
+    "lab": true
+   },
+   {
+    "id": "7.3",
+    "title": "EndpointSlice và kube-proxy: pod mới nhận request từ lúc nào",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "7.4",
+    "title": "DNS trong cụm: một lần gọi `api.example.com` hóa ra nhiều câu hỏi",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "7.5",
+    "title": "Ingress và Gateway API: một cửa vào cho hàng chục dịch vụ",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "7.6",
+    "title": "NetworkPolicy: mặc định pod nào cũng gọi được pod nào",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "7.7",
+    "title": "eBPF và service mesh: đi vòng qua iptables, và khi nào không cần mesh",
+    "star": false,
+    "slug": null,
+    "lab": false
+   }
+  ]
+ },
+ {
+  "no": 8,
+  "title": "An toàn",
+  "read": "CS ch1–2, ch7–11, ch14–15; KUAR ch14–15; CND ch8, ch10–11",
+  "lessons": [
+   {
+    "id": "8.1",
+    "title": "root trong container là root ở đâu: capability, seccomp, user namespace",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "8.2",
+    "title": "SecurityContext và Pod Security Admission: chặn pod nguy hiểm ở cửa",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "8.3",
+    "title": "RBAC và ServiceAccount: token trong pod mở được những gì",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "8.4",
+    "title": "Secret trong etcd chỉ là base64: mã hóa, xoay khóa, kho bên ngoài",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "8.5",
+    "title": "Chuỗi cung ứng: tin một image lạ bằng cách nào",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "8.6",
+    "title": "Khi kẻ xấu đã vào trong: sandbox mạnh hơn và phát hiện lúc chạy",
+    "star": false,
+    "slug": null,
+    "lab": false
+   }
+  ]
+ },
+ {
+  "no": 9,
+  "title": "Mở rộng và phát hành",
+  "read": "CND ch9, ch12–14; KUAR ch13, ch15–16; CS ch9",
+  "lessons": [
+   {
+    "id": "9.1",
+    "title": "Helm và Kustomize: một ứng dụng, năm môi trường, không chép YAML",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "9.2",
+    "title": "CRD và operator: dạy Kubernetes một loại object mới",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "9.3",
+    "title": "Admission webhook và policy: luật của công ty viết thành code",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "9.4",
+    "title": "GitOps: Git là sự thật, cụm tự kéo về",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "9.5",
+    "title": "Nhiều cụm, nhiều vùng: khi một cụm không còn đủ",
+    "star": false,
+    "slug": null,
+    "lab": false
+   }
+  ]
+ },
+ {
+  "no": 10,
+  "title": "Bắt bệnh",
+  "read": "CND ch5–7, ch15–16; KUAR ch3; CS ch11; tài liệu gỡ lỗi chính thức",
+  "lessons": [
+   {
+    "id": "10.1",
+    "title": "Pod kẹt Pending: đọc sự kiện để biết ai đang chặn",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "10.2",
+    "title": "ImagePullBackOff và CrashLoopBackOff: hai cái tên giống nhau, hai tầng khác nhau",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "10.3",
+    "title": "OOMKilled: app báo còn RAM mà vẫn bị giết",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "10.4",
+    "title": "Service không tới được pod: đi lần theo từng chặng",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "10.5",
+    "title": "Container không có shell: `kubectl debug` và ephemeral container",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "10.6",
+    "title": "Cụm ốm: chứng chỉ hết hạn, etcd đầy, DNS chập chờn",
+    "star": false,
+    "slug": null,
+    "lab": false
+   },
+   {
+    "id": "10.7",
+    "title": "Diễn tập tổng: cụm hỏng ba chỗ cùng lúc lúc hai giờ sáng",
+    "star": false,
+    "slug": null,
+    "lab": false
+   }
+  ]
+ }
+];

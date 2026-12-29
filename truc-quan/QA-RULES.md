@@ -50,6 +50,9 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
   đổi màu thì kiểm lại chữ ở **cả 5 theme**, tương phản từ 4,5. Lỗi gốc: bản đầu nền nâu, ô vuông viền mảnh bị chê "thô cứng, màu xấu".
 - Mỗi loại ô một hình riêng (`HINH`, `LOAI` trong `luong-theo-tang.html`): API server lục giác, etcd và db hình trụ, Controller bánh răng, Scheduler hình thoi, Ingress cái phễu, kubelet tấm khiên… Loại mới phải có hình mới.
 - Tên tầng không được nằm trên đường dữ liệu: đặt ở chỗ trống trong khung tầng. Lỗi gốc: đường đi cắt ngang chữ "Control plane".
+- Bài của khóa vẽ bằng `CT.scene` (`container/assets/ct-tang.js`). Kiểm: mở bài, nạp `../qa/qa-ct.js`, chạy `await qaCT()`; mọi mục phải là `ok`
+  (chữ đè chữ, đường cắt tên tầng, tương phản ở 5 bộ màu, cuộn ngang). Chạy ở khung rộng và khung 390 px, rồi xem ảnh vài bước ở cả hai kiểu nhìn.
+- Khối chưa tồn tại ở bước đó thì vẽ mờ bằng `an`, không để như đang có sẵn. Lỗi gốc: bản đầu bài 7.2 hiện Service ngay ở bước "chưa có Service".
 - Kiểm bằng `MAU.dat(p)` ở mọi bước chẵn và cả nửa bước (0,5; 1,5…): lúc bay xuyên qua là lúc dễ lộ khối cắt nhau nhất. Kiểm thêm khung 390 px.
 
 ## Tình trạng `page-replacement.html` (2026-12-18)
