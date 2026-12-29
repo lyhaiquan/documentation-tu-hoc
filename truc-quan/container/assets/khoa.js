@@ -79,43 +79,43 @@ window.KHOA = [
     "id": "2.1",
     "title": "veth và bridge: container có card mạng riêng từ đâu ra",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-1-veth-bridge.html",
+    "lab": true
    },
    {
     "id": "2.2",
     "title": "`-p 8080:80`: gói tin bị đổi địa chỉ hai lần",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-2-publish-port-nat.html",
+    "lab": true
    },
    {
     "id": "2.3",
     "title": "Compose: năm container gọi nhau bằng tên",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-3-compose-dns.html",
+    "lab": true
    },
    {
     "id": "2.4",
     "title": "Container ở hai máy khác nhau nói chuyện: mạng overlay và VXLAN",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-4-overlay-vxlan.html",
+    "lab": true
    },
    {
     "id": "2.5",
     "title": "Volume: xóa container mà dữ liệu còn nguyên",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-5-volume.html",
+    "lab": true
    },
    {
     "id": "2.6",
     "title": "PID 1: vì sao `docker stop` hay mất đúng 10 giây",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "2-6-pid1-tin-hieu.html",
+    "lab": true
    }
   ]
  },
