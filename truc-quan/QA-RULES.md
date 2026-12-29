@@ -39,6 +39,13 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Ước lượng chiều rộng chữ khi thiết kế: ở khung hẹp, chữ phóng lên khoảng 19,5 đơn vị viewBox; mỗi ký tự rộng ≈ 0,55 × cỡ
   (chữ đậm ≈ 0,58, chữ mono ≈ 0,6). Ô rộng W chứa được khoảng (W − 28) / 10,7 ký tự thường.
 
+## Khóa `container/` (cảnh 3D)
+
+- Hình khối phải đúng quy ước quen thuộc của Docker và Kubernetes, tắt hết nhãn vẫn nhận ra: node là lục giác (thanh kubelet, containerd ở cạnh),
+  pod là đĩa tròn có vòm và địa chỉ IP, volume là trụ tím, container là thùng hàng vách tôn có cửa, thành phần Kubernetes là huy hiệu bảy cạnh, Docker là cá voi chở thùng.
+  Lấy khối từ `container/khoi-k8s.js`, không tự chế hình khác. Lỗi gốc: mẫu đầu vẽ node là hộp vuông, pod là viên nang, người dùng báo chưa đúng hình.
+- Kiểm bằng `MAU.dat(p)` ở mọi bước chẵn và cả nửa bước (0,5; 1,5…): lúc bay xuyên qua là lúc dễ lộ khối cắt nhau nhất. Kiểm thêm khung 390 px.
+
 ## Tình trạng `page-replacement.html` (2026-12-18)
 
 - Cả 9 bước có cảnh: 0 vi phạm ở khung pane (595×686) và 1024×768 (15 nhịp mỗi bước).
