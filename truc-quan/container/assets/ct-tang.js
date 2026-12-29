@@ -6,7 +6,7 @@
      pod  : [[id, tầng, x, y, tên, ip, mô tả]]                   vẽ hộp container trong khung nét đứt; ip là dòng chữ nhỏ tùy ý, tối đa 11 ký tự
      duong: { "a>b": { cx, kieu, xa, xb, l } }  cx: hành lang dọc khi vượt tầng; kieu "mang": chạy qua tầng `qua`; xa, xb: lệch hai đầu; l: lệch độ cao đoạn ngang
      hopPhu: [tên các hộp tô màu thứ hai], mặc định ["web"]
-     modes: [{ ten, phu, mau, hinh: "thu"|"thoi"|"tron", co: [pod có mặt], steps: [bước] }]
+     modes: [{ ten, phu, mau, hinh: "thu"|"thoi"|"tron", giau: ["tầng.tấm" không vẽ ở cảnh này], tenTam: { "tầng.tấm": tên khác }, co: [pod có mặt], steps: [bước] }]
      bước : { t: tựa, n: lời dẫn, d: [["a>b", nhãn, { ve: 1 đi ngược, mau, loi: 1 rơi giữa đường, o: 0..1 vị trí nhãn }]], co, sang: [khối sáng thêm], an: [khối chưa tồn tại, vẽ mờ],
               tenK: { khối: tên mới ở bước này }, mauK: { khối: "xanh"|"do"… }, mat: [khối vắng hẳn, không vẽ],
               nhan: { pod hoặc khối: chữ thứ hai (khối cao từ 44 trở lên) }, bang: { ten, h: [[nhãn, giá trị | [cũ, mới], "loi"|"duoc"]] } }
@@ -123,8 +123,8 @@
     const ve = () => {
       boTri(); g.clearRect(0, 0, W, H); const L = M[iL], st = L.steps[iB], mauC = st.mau || L.mau, cham = new Set(st.sang || []); st.d.forEach(([d]) => d.split(">").forEach(i => cham.add(i)));
       const ten = [], bo = 18 * (1 - .2 * k);
-      TANG.forEach((t, i) => t.o.forEach(([a, b], j) => { bong(12, 4); da(o4(i, a, b, 0, t.d, -8), T.day, null, 1, bo); hetBong(); if (k > .02) for (let h = -7; h < 0; h++) da(o4(i, a, b, 0, t.d, h), T.day, null, 1, bo); da(o4(i, a, b, 0, t.d), T.mat, null, 1, bo);
-        const tx = t.con ? t.con[j] : t.ten; if (tx) { const v = Array.isArray(t.nhan[0]) ? t.nhan[j] : t.nhan, q = P(i, a + v[0], v[1]); ten.push([tx, q[0], q[1], 13, T.phu, t.can || "left", 500, "tầng"]); } }));
+      TANG.forEach((t, i) => t.o.forEach(([a, b], j) => { if ((L.giau || []).includes(i + "." + j)) return; bong(12, 4); da(o4(i, a, b, 0, t.d, -8), T.day, null, 1, bo); hetBong(); if (k > .02) for (let h = -7; h < 0; h++) da(o4(i, a, b, 0, t.d, h), T.day, null, 1, bo); da(o4(i, a, b, 0, t.d), T.mat, null, 1, bo);
+        const tx = (L.tenTam || {})[i + "." + j] ?? (t.con ? t.con[j] : t.ten); if (tx) { const v = Array.isArray(t.nhan[0]) ? t.nhan[j] : t.nhan, q = P(i, a + v[0], v[1]); ten.push([tx, q[0], q[1], 13, T.phu, t.can || "left", 500, "tầng"]); } }));
       g.lineJoin = "round"; const cu = new Set(); for (let i = 0; i < iB; i++) L.steps[i].d.forEach(([d]) => cu.add(d)); st.d.forEach(([d]) => cu.delete(d)); cu.forEach(d => { if (d.split(">").every(i => !K[i].pod || (st.co || L.co || []).includes(i))) net(mem(duong(d)), T.duong, 1.5); });
       let cong = 0; const ds = st.d.map(([d, t, o = {}]) => { const m = mem(duong(d)), x = { d, m, t, ...o, md: T[o.loi ? "do" : o.mau || mauC], tu: o.ss ? 0 : cong }; if (o.ss) cong = Math.max(cong, m.dai); else cong += m.dai; return x; });
       ds.forEach(x => net(x.m, pha(T.mat, x.md, T.nhat ? .34 : .42), 5)); ten.forEach(a => chu(...a));
@@ -138,7 +138,7 @@
         if ((st.mat || []).includes(b.id)) return; const mk = (st.mauK || {})[b.id], tb = (st.tenK || {})[b.id] ?? b.ten, nk = (st.nhan || {})[b.id];
         if ((st.an || []).includes(b.id)) { g.setLineDash([3, 5]); da(lat(b, 0), null, T.duong, 1.4, BO[b.loai] ?? 7); g.setLineDash([]); return; }
         hopKhoi(b, mk ? pha(T.khoi, T[mk], .26) : sg ? pha(T.khoi, T[mauC], .2) : T.khoi, mk ? T[mk] : sg ? T[mauC] : null, CAO(b)); if (chon === b.id) da(lat(b, CAO(b), 5), null, T.chu, 1.6, 8);
-        const q = P(b.t, b.x, b.y, CAO(b)), m = b.w * s * (HEP[b.loai] || .92) - 6; let co = 14; if (b.loai === "tru") q[1] += 7 * (1 - k) * cd; if (b.loai === "nha") q[1] += 3; const r = rongChu(tb, 14); if (r > m) co = Math.max(11.5, 14 * m / r); if (soi && rongChu(tb, co) > m + 6) soi.loi.push("chữ chật ô: " + tb); chu(tb, q[0], q[1] - (nk ? 8.5 : 0), co, T.chu); if (nk) { let c2 = 12.5; while (rongChu(nk, c2, 600) > m && c2 > 11.5) c2 -= .5; if (soi && rongChu(nk, c2, 600) > m + 6) soi.loi.push("chữ chật ô: " + nk); chu(nk, q[0], q[1] + 9, c2, mk ? T[mk] : T.phu, "center", 600); } });
+        const q = P(b.t, b.x, b.y, CAO(b)), m = b.w * s * (HEP[b.loai] || .92) - 6; let co = nk ? 14 - 1.5 * k : 14; const c0 = co; if (b.loai === "tru") q[1] += 7 * (1 - k) * cd; if (b.loai === "nha") q[1] += 3; const r = rongChu(tb, c0); if (r > m) co = Math.max(11.5, c0 * m / r); if (soi && rongChu(tb, co) > m + 6) soi.loi.push("chữ chật ô: " + tb); chu(tb, q[0], q[1] - (nk ? 8.5 - 2 * k : 0), co, T.chu); if (nk) { let c2 = 12.5 - k; while (rongChu(nk, c2, 600) > m && c2 > 11.5) c2 -= .5; if (soi && rongChu(nk, c2, 600) > m + 6) soi.loi.push("chữ chật ô: " + nk); chu(nk, q[0], q[1] + 9 - 2.5 * k, c2, mk ? T[mk] : T.phu, "center", 600); } });
       ds.forEach(x => { if (!x.t) return; const q = x.m.goc; let best = -1, v; if (x.o != null) v = taiDo(x.m, x.m.dai * x.o); else for (let i = 1; i < q.length; i++) { const l = Math.hypot(q[i][0] - q[i - 1][0], q[i][1] - q[i - 1][1]); if (l > best) { best = l; v = [(q[i][0] + q[i - 1][0]) / 2, (q[i][1] + q[i - 1][1]) / 2]; } }
         const w = rongChu(x.t, 13, 600) + 18, X = Math.max(w / 2 + 4, Math.min(W - w / 2 - 4, v[0])); g.fillStyle = x.md; bong(5, 2); g.beginPath(); g.roundRect(X - w / 2, v[1] - 12, w, 24, 12); g.fill(); hetBong(); chu(x.t, X, v[1] + .5, 13, T.nhat ? "#ffffff" : T.nen, "center", 600, "nhãn"); });
       if (soi) soi.duong = ds;
