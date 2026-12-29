@@ -11,6 +11,7 @@
               tenK: { khối: tên mới ở bước này }, mauK: { khối: "xanh"|"do"… }, mat: [khối vắng hẳn, không vẽ],
               nhan: { pod hoặc khối: chữ thứ hai (khối cao từ 44 trở lên) }, bang: { ten, h: [[nhãn, giá trị | [cũ, mới], "loi"|"duoc"]] } }
      Hạt chạy nối tiếp qua các đường theo thứ tự trong d; đường nào có { ss: 1 } thì chạy song song từ đầu.
+   Bước có thể khai bo: ["a>b"]: từ bước này, không vẽ lại đường cũ a>b nữa (quan hệ đã bị cắt).
    Tọa độ: x 0..1000, y 0..d của tầng. CT.kiem() soi mọi bước ở cả hai kiểu nhìn, trả về danh sách lỗi (rỗng là đạt). */
 (function () {
   const CT = (window.CT = { scenes: [] }), FONT = '"Be Vietnam Pro",sans-serif';
@@ -125,7 +126,7 @@
       const ten = [], bo = 18 * (1 - .2 * k);
       TANG.forEach((t, i) => t.o.forEach(([a, b], j) => { if ((L.giau || []).includes(i + "." + j)) return; bong(12, 4); da(o4(i, a, b, 0, t.d, -8), T.day, null, 1, bo); hetBong(); if (k > .02) for (let h = -7; h < 0; h++) da(o4(i, a, b, 0, t.d, h), T.day, null, 1, bo); da(o4(i, a, b, 0, t.d), T.mat, null, 1, bo);
         const tx = (L.tenTam || {})[i + "." + j] ?? (t.con ? t.con[j] : t.ten); if (tx) { const v = Array.isArray(t.nhan[0]) ? t.nhan[j] : t.nhan, q = P(i, a + v[0], v[1]); ten.push([tx, q[0], q[1], 13, T.phu, t.can || "left", 500, "tầng"]); } }));
-      g.lineJoin = "round"; const cu = new Set(); for (let i = 0; i < iB; i++) L.steps[i].d.forEach(([d]) => cu.add(d)); st.d.forEach(([d]) => cu.delete(d)); const vang = new Set([...(st.an || []), ...(st.mat || [])]); cu.forEach(d => { if (d.split(">").every(i => !vang.has(i)) && d.split(">").every(i => !K[i].pod || (st.co || L.co || []).includes(i))) net(mem(duong(d)), T.duong, 1.5); });
+      g.lineJoin = "round"; const cu = new Set(); for (let i = 0; i < iB; i++) { L.steps[i].d.forEach(([d]) => cu.add(d)); (L.steps[i + 1].bo || []).forEach(d => cu.delete(d)); } st.d.forEach(([d]) => cu.delete(d)); const vang = new Set([...(st.an || []), ...(st.mat || [])]); cu.forEach(d => { if (d.split(">").every(i => !vang.has(i)) && d.split(">").every(i => !K[i].pod || (st.co || L.co || []).includes(i))) net(mem(duong(d)), T.duong, 1.5); });
       let cong = 0; const ds = st.d.map(([d, t, o = {}]) => { const m = mem(duong(d)), x = { d, m, t, ...o, md: T[o.loi ? "do" : o.mau || mauC], tu: o.ss ? 0 : cong }; if (o.ss) cong = Math.max(cong, m.dai); else cong += m.dai; return x; });
       ds.forEach(x => net(x.m, pha(T.mat, x.md, T.nhat ? .34 : .42), 5)); ten.forEach(a => chu(...a));
       const nh = L.hinh === "thu" ? 78 : 46, vt = 120; ds.forEach(x => { for (let e = (gio * vt) % nh - nh; e < x.tu + x.m.dai; e += nh) { const f0 = e - x.tu; if (f0 < 0) continue; if (x.loi && f0 > x.m.dai * (x.loi === 1 ? .82 : x.loi)) continue; const q = taiDo(x.m, x.ve ? x.m.dai - f0 : f0), u = taiDo(x.m, x.ve ? x.m.dai - f0 + 16 : f0 - 16), gr = g.createLinearGradient(u[0], u[1], q[0], q[1] + .01); gr.addColorStop(0, x.md + "00"); gr.addColorStop(1, x.md); g.strokeStyle = gr; g.lineWidth = 3; g.lineCap = "round"; g.beginPath(); g.moveTo(...u); g.lineTo(...q); g.stroke(); g.lineCap = "butt"; hat(q, x.md, L.hinh); }
