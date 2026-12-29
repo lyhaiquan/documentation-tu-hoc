@@ -9,64 +9,64 @@ window.KHOA = [
     "id": "1.1",
     "title": "\"Chạy trên máy tôi\": container giải quyết đúng chuyện gì, và khác máy ảo ở đâu",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-1-container-la-gi.html",
+    "lab": true
    },
    {
     "id": "1.2",
     "title": "Vòng đời một container: tạo, chạy, dừng, xóa, và lúc nào dữ liệu mất",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-2-vong-doi-container.html",
+    "lab": true
    },
    {
     "id": "1.3",
     "title": "Viết Dockerfile đầu tiên: mỗi dòng để lại cái gì trong image",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-3-dockerfile-dau-tien.html",
+    "lab": true
    },
    {
     "id": "1.4",
     "title": "Image là các lớp chồng lên nhau: tải 1 GB mà chỉ thật sự kéo 20 MB",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-4-lop-image.html",
+    "lab": true
    },
    {
     "id": "1.5",
     "title": "OverlayFS và copy-on-write: xóa file trong container mà image vẫn còn nguyên",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-5-overlayfs.html",
+    "lab": true
    },
    {
     "id": "1.6",
     "title": "Tag, digest và registry: hôm qua chạy, hôm nay cùng tag lại hỏng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-6-tag-digest-registry.html",
+    "lab": true
    },
    {
     "id": "1.7",
     "title": "Cache khi build: đổi một dòng code mà phải cài lại mọi thư viện",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-7-build-cache.html",
+    "lab": true
    },
    {
     "id": "1.8",
     "title": "Multi-stage và BuildKit: image nhỏ đi hàng chục lần, build chạy song song",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-8-multi-stage-buildkit.html",
+    "lab": true
    },
    {
     "id": "1.9",
     "title": "Từ `docker run` tới tiến trình: dockerd, containerd, shim, runc",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "1-9-docker-run-toi-tien-trinh.html",
+    "lab": true
    }
   ]
  },
