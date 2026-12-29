@@ -48,6 +48,8 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
   chữ vừa phải, nét 500. Tránh màu kẹo, nhiều màu sặc sỡ cạnh nhau, vòm bong bóng dày, mắt mũi cho cá voi, quả cầu cắm que, chữ to đậm. Lỗi gốc: bản đầu của `roi-vao-trong.html` bị chê "trông như trẻ con".
 - Sơ đồ 2D không được thô cứng: khối, đường đi và khung tầng đều bo tròn, bóng đổ nhẹ, không viền cứng quanh mọi khối; nền tránh nâu xỉn. Trang có 5 theme (`THEME` trong `luong-theo-tang.html`);
   đổi màu thì kiểm lại chữ ở **cả 5 theme**, tương phản từ 4,5. Lỗi gốc: bản đầu nền nâu, ô vuông viền mảnh bị chê "thô cứng, màu xấu".
+- Mỗi loại ô một hình riêng (`HINH`, `LOAI` trong `luong-theo-tang.html`): API server lục giác, etcd và db hình trụ, Controller bánh răng, Scheduler hình thoi, Ingress cái phễu, kubelet tấm khiên… Loại mới phải có hình mới.
+- Tên tầng không được nằm trên đường dữ liệu: đặt ở chỗ trống trong khung tầng. Lỗi gốc: đường đi cắt ngang chữ "Control plane".
 - Kiểm bằng `MAU.dat(p)` ở mọi bước chẵn và cả nửa bước (0,5; 1,5…): lúc bay xuyên qua là lúc dễ lộ khối cắt nhau nhất. Kiểm thêm khung 390 px.
 
 ## Tình trạng `page-replacement.html` (2026-12-18)
