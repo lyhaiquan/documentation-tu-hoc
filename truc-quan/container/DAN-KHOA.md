@@ -222,7 +222,7 @@ Sau ba bậc là Lab (viết code ngay trên web trên mô hình thu nhỏ, kèm
 6. Pod: vì sao đơn vị nhỏ nhất không phải là container
    - **Cơ bản:** các container luôn sống chết cùng chỗ thì chung một pod
    - **Nâng cao:** init container và sidecar gốc (`restartPolicy: Always` trong init container)
-   - **Đào sâu:** container `pause` giữ network namespace; vì sao app chết mà IP pod vẫn còn
+   - **Đào sâu:** containerd ghim network namespace bằng một file, `pause` là chỗ container khác bám vào; vì sao app chết mà IP pod vẫn còn
    - **Luồng:** pause vào trước, init chạy xong, sidecar lên, app lên; app chết, IP ở lại
    - **Lab:** xếp tiến trình vào pod, rồi viết trình tự khởi động có init và sidecar
    - **Nguồn:** KUAR ch4 (tr. 69–82); CND ch8 (tr. 160–163); CS ch4 (tr. 75), ch11 (tr. 179)
