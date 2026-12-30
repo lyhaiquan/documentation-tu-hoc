@@ -177,22 +177,22 @@ window.KHOA = [
     "id": "4.1",
     "title": "Từ `kubectl apply` tới hộp chạy được: không ai ra lệnh cho ai",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-1-apply-toi-container.html",
+    "lab": true
    },
    {
     "id": "4.2",
     "title": "API server: xác thực, phân quyền, admission, rồi mới được ghi",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-2-api-server.html",
+    "lab": true
    },
    {
     "id": "4.3",
     "title": "etcd: trí nhớ duy nhất của cụm",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-3-etcd.html",
+    "lab": true
    },
    {
     "id": "4.4",
