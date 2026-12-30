@@ -205,15 +205,15 @@ window.KHOA = [
     "id": "4.5",
     "title": "Vòng reconcile: controller không nhớ mình đã làm gì",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-5-vong-reconcile.html",
+    "lab": true
    },
    {
     "id": "4.6",
     "title": "Scheduler: lọc rồi chấm điểm, vì sao pod Pending dù cụm còn trống",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-6-scheduler.html",
+    "lab": true
    },
    {
     "id": "4.7",
