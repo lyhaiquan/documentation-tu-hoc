@@ -226,8 +226,8 @@ window.KHOA = [
     "id": "4.8",
     "title": "Node chết: gần một phút im lặng, năm phút chờ, rồi mới dựng lại",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-8-node-chet.html",
+    "lab": true
    }
   ]
  },
