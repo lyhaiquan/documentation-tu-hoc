@@ -240,22 +240,22 @@ window.KHOA = [
     "id": "5.1",
     "title": "Bản vẽ của cụm: bốn máy, mười chương trình, ai nói chuyện với ai",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-1-ban-ve-cum.html",
+    "lab": true
    },
    {
     "id": "5.2",
     "title": "Tự làm nhà cấp chứng chỉ: mỗi thành phần có một căn cước",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-2-chung-chi.html",
+    "lab": true
    },
    {
     "id": "5.3",
     "title": "kubeconfig và Node authorizer: kubelet chỉ được đọc đồ của node mình",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-3-node-authorizer.html",
+    "lab": true
    },
    {
     "id": "5.4",
