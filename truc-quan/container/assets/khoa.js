@@ -198,8 +198,8 @@ window.KHOA = [
     "id": "4.4",
     "title": "Watch và informer: hàng nghìn kubelet biết tin mà API server không gục",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-4-watch-informer.html",
+    "lab": true
    },
    {
     "id": "4.5",
