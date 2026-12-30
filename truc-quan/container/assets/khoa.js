@@ -219,8 +219,8 @@ window.KHOA = [
     "id": "4.7",
     "title": "kubelet: từ một bản ghi tới tiến trình thật",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "4-7-kubelet.html",
+    "lab": true
    },
    {
     "id": "4.8",

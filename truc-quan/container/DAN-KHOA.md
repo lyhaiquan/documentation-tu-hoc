@@ -254,7 +254,7 @@ Sau ba bậc là Lab (viết code ngay trên web trên mô hình thu nhỏ, kèm
 4. Watch và informer: hàng nghìn kubelet biết tin mà API server không gục
    - **Cơ bản:** hỏi liên tục so với list một lần rồi watch
    - **Nâng cao:** đứt kết nối thì tiếp từ đâu; lỗi `410 Gone` và list lại
-   - **Đào sâu:** watch cache của API server; Reflector, DeltaFIFO, Indexer, workqueue; bookmark
+   - **Đào sâu:** watch cache của API server; Reflector, hàng đợi FIFO (RealFIFO từ 1.36, trước là DeltaFIFO), Indexer, workqueue; bookmark
    - **Luồng:** hỏi liên tục làm API server nóng lên; chuyển sang watch thì chỉ còn thay đổi chảy qua
    - **Lab:** viết informer có bộ nhớ đệm, chịu được đứt kết nối
    - **Nguồn:** KUAR ch13 (tr. 220); mã nguồn client-go
