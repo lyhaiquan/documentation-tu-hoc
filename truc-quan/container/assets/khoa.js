@@ -345,8 +345,8 @@ window.KHOA = [
     "id": "6.6",
     "title": "PersistentVolume và CSI: xin một cái đĩa mà không cần biết đĩa ở đâu",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-6-pv-csi.html",
+    "lab": true
    },
    {
     "id": "6.7",
@@ -366,15 +366,15 @@ window.KHOA = [
     "id": "6.9",
     "title": "Bảo trì mà không gián đoạn: drain, PodDisruptionBudget, trải đều",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-9-drain-pdb.html",
+    "lab": true
    },
    {
     "id": "6.10",
     "title": "Autoscaling: thêm pod, thêm node, và vì sao luôn đến muộn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-10-autoscaling.html",
+    "lab": true
    }
   ]
  },
