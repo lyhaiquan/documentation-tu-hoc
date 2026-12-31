@@ -443,8 +443,8 @@ window.KHOA = [
     "id": "8.1",
     "title": "root trong container là root ở đâu: capability, seccomp, user namespace",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-1-root-trong-container.html",
+    "lab": true
    },
    {
     "id": "8.2",
@@ -457,15 +457,15 @@ window.KHOA = [
     "id": "8.3",
     "title": "RBAC và ServiceAccount: token trong pod mở được những gì",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-3-rbac-serviceaccount.html",
+    "lab": true
    },
    {
     "id": "8.4",
     "title": "Secret trong etcd chỉ là base64: mã hóa, xoay khóa, kho bên ngoài",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-4-ma-hoa-secret.html",
+    "lab": true
    },
    {
     "id": "8.5",
@@ -478,8 +478,8 @@ window.KHOA = [
     "id": "8.6",
     "title": "Khi kẻ xấu đã vào trong: sandbox mạnh hơn và phát hiện lúc chạy",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-6-sandbox-phat-hien.html",
+    "lab": true
    }
   ]
  },
