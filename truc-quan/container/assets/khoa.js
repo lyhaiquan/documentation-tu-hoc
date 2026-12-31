@@ -520,8 +520,8 @@ window.KHOA = [
     "id": "9.5",
     "title": "Nhiều cụm, nhiều vùng: khi một cụm không còn đủ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "9-5-nhieu-cum-nhieu-vung.html",
+    "lab": true
    }
   ]
  },
