@@ -569,8 +569,8 @@ window.KHOA = [
     "id": "10.6",
     "title": "Cụm ốm: chứng chỉ hết hạn, etcd đầy, DNS chập chờn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-6-cum-om.html",
+    "lab": true
    },
    {
     "id": "10.7",
