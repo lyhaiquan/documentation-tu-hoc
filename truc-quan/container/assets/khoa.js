@@ -261,8 +261,8 @@ window.KHOA = [
     "id": "5.4",
     "title": "Bật etcd rồi control plane: đọc từng cờ trong file dịch vụ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-4-bat-control-plane.html",
+    "lab": true
    },
    {
     "id": "5.5",
@@ -282,8 +282,8 @@ window.KHOA = [
     "id": "5.7",
     "title": "Đường đi giữa hai node: vài dòng `ip route`",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-7-route-giua-node.html",
+    "lab": true
    },
    {
     "id": "5.8",
