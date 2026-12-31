@@ -317,8 +317,8 @@ window.KHOA = [
     "id": "6.2",
     "title": "Ba loại probe: liveness đặt sai làm sập cả hệ thống",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-2-ba-loai-probe.html",
+    "lab": true
    },
    {
     "id": "6.3",
