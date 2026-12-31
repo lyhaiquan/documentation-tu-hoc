@@ -562,8 +562,8 @@ window.KHOA = [
     "id": "10.5",
     "title": "Container không có shell: `kubectl debug` và ephemeral container",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-5-kubectl-debug.html",
+    "lab": true
    },
    {
     "id": "10.6",
