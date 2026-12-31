@@ -408,15 +408,15 @@ window.KHOA = [
     "id": "7.4",
     "title": "DNS trong cụm: một lần gọi `api.example.com` hóa ra nhiều câu hỏi",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-4-dns-trong-cum.html",
+    "lab": true
    },
    {
     "id": "7.5",
     "title": "Ingress và Gateway API: một cửa vào cho hàng chục dịch vụ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-5-ingress-gateway.html",
+    "lab": true
    },
    {
     "id": "7.6",
