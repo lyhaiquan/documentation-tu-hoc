@@ -555,8 +555,8 @@ window.KHOA = [
     "id": "10.4",
     "title": "Service không tới được pod: đi lần theo từng chặng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-4-service-khong-toi-pod.html",
+    "lab": true
    },
    {
     "id": "10.5",
