@@ -499,22 +499,22 @@ window.KHOA = [
     "id": "9.2",
     "title": "CRD và operator: dạy Kubernetes một loại object mới",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "9-2-crd-operator.html",
+    "lab": true
    },
    {
     "id": "9.3",
     "title": "Admission webhook và policy: luật của công ty viết thành code",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "9-3-admission-webhook.html",
+    "lab": true
    },
    {
     "id": "9.4",
     "title": "GitOps: Git là sự thật, cụm tự kéo về",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "9-4-gitops.html",
+    "lab": true
    },
    {
     "id": "9.5",
