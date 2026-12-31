@@ -324,22 +324,22 @@ window.KHOA = [
     "id": "6.3",
     "title": "Tắt êm: vì sao lần deploy nào cũng rớt vài request",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-3-tat-em.html",
+    "lab": true
    },
    {
     "id": "6.4",
     "title": "Request và limit: CPU bị kìm, RAM thì bị giết",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-4-request-limit.html",
+    "lab": true
    },
    {
     "id": "6.5",
     "title": "ConfigMap và Secret: sửa cấu hình rồi mà app vẫn chạy giá trị cũ",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-5-configmap-secret.html",
+    "lab": true
    },
    {
     "id": "6.6",
@@ -352,15 +352,15 @@ window.KHOA = [
     "id": "6.7",
     "title": "StatefulSet: database chạy trên thứ có thể biến mất bất cứ lúc nào",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-7-statefulset.html",
+    "lab": true
    },
    {
     "id": "6.8",
     "title": "DaemonSet, Job, CronJob: không phải việc nào cũng là web server",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-8-job-cronjob-daemonset.html",
+    "lab": true
    },
    {
     "id": "6.9",
