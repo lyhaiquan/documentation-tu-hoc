@@ -296,8 +296,8 @@ window.KHOA = [
     "id": "5.9",
     "title": "Từ cụm để học tới cụm chạy thật: những gì Hard Way không làm",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-9-cum-chay-that.html",
+    "lab": true
    }
   ]
  },
