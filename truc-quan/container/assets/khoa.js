@@ -534,8 +534,8 @@ window.KHOA = [
     "id": "10.1",
     "title": "Pod kẹt Pending: đọc sự kiện để biết ai đang chặn",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-1-pod-pending.html",
+    "lab": true
    },
    {
     "id": "10.2",
@@ -576,8 +576,8 @@ window.KHOA = [
     "id": "10.7",
     "title": "Diễn tập tổng: cụm hỏng ba chỗ cùng lúc lúc hai giờ sáng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-7-dien-tap-tong.html",
+    "lab": true
    }
   ]
  }
