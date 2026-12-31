@@ -541,8 +541,8 @@ window.KHOA = [
     "id": "10.2",
     "title": "ImagePullBackOff và CrashLoopBackOff: hai cái tên giống nhau, hai tầng khác nhau",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-2-imagepull-crashloop.html",
+    "lab": true
    },
    {
     "id": "10.3",
