@@ -492,8 +492,8 @@ window.KHOA = [
     "id": "9.1",
     "title": "Helm và Kustomize: một ứng dụng, năm môi trường, không chép YAML",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "9-1-helm-kustomize.html",
+    "lab": true
    },
    {
     "id": "9.2",
