@@ -289,8 +289,8 @@ window.KHOA = [
     "id": "5.8",
     "title": "Nghiệm thu cụm: phá từng thứ rồi đọc triệu chứng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-8-nghiem-thu-cum.html",
+    "lab": true
    },
    {
     "id": "5.9",
