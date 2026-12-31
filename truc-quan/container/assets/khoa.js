@@ -401,8 +401,8 @@ window.KHOA = [
     "id": "7.3",
     "title": "EndpointSlice và kube-proxy: pod mới nhận request từ lúc nào",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-3-endpointslice-kube-proxy.html",
+    "lab": true
    },
    {
     "id": "7.4",
@@ -422,15 +422,15 @@ window.KHOA = [
     "id": "7.6",
     "title": "NetworkPolicy: mặc định pod nào cũng gọi được pod nào",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-6-network-policy.html",
+    "lab": true
    },
    {
     "id": "7.7",
     "title": "eBPF và service mesh: đi vòng qua iptables, và khi nào không cần mesh",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-7-ebpf-service-mesh.html",
+    "lab": true
    }
   ]
  },
