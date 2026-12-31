@@ -548,8 +548,8 @@ window.KHOA = [
     "id": "10.3",
     "title": "OOMKilled: app báo còn RAM mà vẫn bị giết",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "10-3-oomkilled.html",
+    "lab": true
    },
    {
     "id": "10.4",
