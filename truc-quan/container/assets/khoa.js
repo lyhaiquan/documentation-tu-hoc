@@ -387,8 +387,8 @@ window.KHOA = [
     "id": "7.1",
     "title": "Mỗi pod một IP: ba cách nối mạng giữa các node",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "7-1-mang-giua-node.html",
+    "lab": true
    },
    {
     "id": "7.2",
