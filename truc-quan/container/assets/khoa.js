@@ -268,15 +268,15 @@ window.KHOA = [
     "id": "5.5",
     "title": "Bật một worker: containerd, CNI, kubelet, kube-proxy",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-5-bat-worker.html",
+    "lab": true
    },
    {
     "id": "5.6",
     "title": "Plugin CNI: kubelet gọi một chương trình, pod có mạng",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "5-6-plugin-cni.html",
+    "lab": true
    },
    {
     "id": "5.7",
