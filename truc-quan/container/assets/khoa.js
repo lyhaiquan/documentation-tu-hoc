@@ -310,8 +310,8 @@ window.KHOA = [
     "id": "6.1",
     "title": "Deployment và rolling update: thay hết pod mà không rớt request",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "6-1-deployment-rolling.html",
+    "lab": true
    },
    {
     "id": "6.2",
