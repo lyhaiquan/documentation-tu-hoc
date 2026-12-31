@@ -450,8 +450,8 @@ window.KHOA = [
     "id": "8.2",
     "title": "SecurityContext và Pod Security Admission: chặn pod nguy hiểm ở cửa",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-2-pod-security-admission.html",
+    "lab": true
    },
    {
     "id": "8.3",
