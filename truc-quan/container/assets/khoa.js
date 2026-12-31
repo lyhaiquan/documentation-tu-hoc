@@ -471,8 +471,8 @@ window.KHOA = [
     "id": "8.5",
     "title": "Chuỗi cung ứng: tin một image lạ bằng cách nào",
     "star": false,
-    "slug": null,
-    "lab": false
+    "slug": "8-5-chuoi-cung-ung.html",
+    "lab": true
    },
    {
     "id": "8.6",
