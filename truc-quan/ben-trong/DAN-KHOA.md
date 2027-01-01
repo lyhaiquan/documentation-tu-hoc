@@ -47,7 +47,7 @@ Cái giá của lời giải này thường là bài toán kế tiếp. Cuối b
    - Chuỗi: máy chính chết là ngừng nhận ghi → vòng băm → nút ảo → N, R, W → máy tạm vắng: hinted handoff → hai bản ghi khác nhau: version → lệch âm thầm: cây Merkle, gossip
 5. DynamoDB: biến Dynamo thành dịch vụ cho hàng vạn khách dùng chung 🧪
    - Chuỗi: mỗi đội tự vận hành Dynamo thì quá khổ → bảng chia partition → khách ồn ào: hạn mức → partition nóng: tách, token dùng chung toàn bảng → bản sao chết: chỉ chép log → cache metadata rỗng làm sập dây chuyền: MemDS
-6. Amazon S3: giữ hàng trăm nghìn tỷ object trên ổ đĩa hay hỏng 🧪
+6. Amazon S3: giữ dữ liệu khổng lồ trên những ổ đĩa hay hỏng 🧪
    - Chuỗi: chép ba bản quá đắt → erasure coding → ổ đĩa to nhưng chậm → rải đều tải → tìm object: index tách khỏi dữ liệu → bit hỏng âm thầm: kiểm liên tục → đọc ngay sau khi ghi → chứng minh code đúng: ShardStore
 7. Spanner: giao dịch trên nhiều châu lục 🧪
    - Chuỗi: shard MySQL bằng tay rất khổ → chia tablet, mỗi tablet một nhóm Paxos → giao dịch chạm nhiều nhóm: 2PC trên Paxos → đồng hồ lệch nhau: TrueTime → chờ hết khoảng sai số → đọc không khóa
@@ -79,7 +79,7 @@ Cái giá của lời giải này thường là bài toán kế tiếp. Cuối b
    - Chuỗi: một hộp phần cứng đắt, chết là hết → nhiều máy thường, ECMP → gói cùng kết nối tới máy khác: băm nhất quán → bảng nối → bỏ qua kernel
 4. Envoy: một request đi qua proxy như thế nào 🧪
    - Chuỗi: mỗi app tự viết retry, timeout → sidecar → đổi cấu hình phải khởi động lại: xDS → máy khỏe giả: kiểm chủ động và bị động → retry làm sập nặng hơn: ngân sách retry, ngắt mạch
-5. Zanzibar: hỏi "người này được xem file này không" mười triệu lần mỗi giây 🧪
+5. Zanzibar: hỏi "người này được xem file này không" hàng triệu lần mỗi giây 🧪
    - Chuỗi: mỗi sản phẩm tự giữ bảng quyền → bộ ba quan hệ → nhóm lồng nhóm → vừa rút quyền vẫn xem được: zookie → điểm nóng: cache, gộp câu hỏi
 
 ## Phần 5. Nhắn tin và mạng xã hội (5 bài)
