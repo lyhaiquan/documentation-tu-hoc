@@ -1,6 +1,6 @@
 # Khóa "Mổ xẻ hệ thống lớn"
 
-Mỗi bài lấy một hệ thống thật và **dựng lại nó từ viên gạch đầu tiên**. Khuôn đã duyệt là bài Stripe (`mau-stripe.html`).
+Mỗi bài lấy một hệ thống thật và **dựng lại nó từ viên gạch đầu tiên**. Khuôn đã duyệt là bài Stripe (`bai/7-1-stripe.html`).
 
 **Nhịp của mỗi bài toán trong bài**
 
@@ -14,7 +14,7 @@ Cái giá của lời giải này thường là bài toán kế tiếp. Cuối b
 
 **Luật của khóa**
 
-- Dùng đúng ký hiệu system design, lấy từ `HINH` trong `mau-stripe.html`.
+- Dùng đúng ký hiệu system design, lấy từ `HINH` trong `assets/dung-dan.js`.
 - Tách rõ bốn loại thông tin: công ty công bố, người trong nghề kể, mình đo, mình suy luận. Ghi năm của nguồn, vì kiến trúc thay đổi theo thời gian.
 - Số đo trên mô hình chỉ cho thấy **kiểu hỏng**, không nói về hiệu năng của công ty đó.
 - Thứ tự bài toán sắp để dễ học. Chỗ nào khác lịch sử thật thì nói rõ.
@@ -56,7 +56,7 @@ Cái giá của lời giải này thường là bài toán kế tiếp. Cuối b
 
 *Đọc sâu: DDIA chương 10, 11*
 
-1. Kafka: đi theo một message 🔬 (đã có: `mau-kafka.html`)
+1. Kafka: đi theo một message 🔬 (đã có)
    - Kiểu "hành trình", để đối chiếu với kiểu "dựng dần"
 2. Kafka dựng từ đầu: từ một file log tới nền tảng của cả công ty 🔬
    - Chuỗi: N bên gửi nhân M bên nhận → log dùng chung → một consumer không kịp: nhóm → thêm máy là cả nhóm dừng: chia lại từng phần → đọc, xử lý, ghi bị lặp: giao dịch → log dài mãi: compaction → ZooKeeper thành nút cổ chai: KRaft → đĩa đầy: lưu theo tầng
@@ -114,7 +114,7 @@ Cái giá của lời giải này thường là bài toán kế tiếp. Cuối b
 
 *Đọc sâu: DDIA chương 7, 9*
 
-1. Stripe: dựng từ viên gạch đầu tiên 🧪 (đã có: `mau-stripe.html`)
+1. Stripe: dựng từ viên gạch đầu tiên 🧪 (đã có)
 2. Sàn giao dịch LMAX: sáu triệu lệnh mỗi giây trên một luồng 🧪
    - Chuỗi: khóa và DB cho mỗi lệnh thì chậm → giữ hết trong RAM, một luồng → mất điện: ghi lại mọi đầu vào rồi phát lại → hàng đợi thành nút cổ chai: Disruptor → máy dự phòng chạy song song cùng đầu vào
 3. Shopify: giờ mở bán, cả thế giới cùng bấm mua 🧪
