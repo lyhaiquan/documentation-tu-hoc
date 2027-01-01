@@ -292,3 +292,7 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Kiểm: `node ben-trong/qa/kiem-hanh-trinh.mjs <bài.html> [thư_mục_ảnh]`. Phải ra `ĐẠT`: không chữ đè chữ, message không che chữ,
   không tràn khung, chữ từ 12 px ở 4 cỡ màn hình, đủ tương phản ở hai nền. Sau đó vẫn phải xem ảnh.
 - Hình là hàm của nhịp `T` (`ve(T)`), nên kiểm được mọi nhịp và cả lúc đang bay. Không dùng trạng thái ẩn ngoài `T`.
+- Sơ đồ system design phải dùng ký hiệu quen thuộc, mỗi loại một hình: database hình trụ, hàng đợi ống nằm, load balancer vòng tròn chia mũi tên,
+  cache trụ có tia sét, dịch vụ lục giác, worker bánh răng, object storage cái xô, hệ thống ngoài tòa nhà có cột… Lấy từ `HINH` trong `mau-stripe.html`. Không vẽ toàn hộp chữ nhật.
+- Dây không được cắt chữ hay xuyên qua khối khác, chấm chạy phải đi đúng trên dây đang hiện (`KIEM_THEM` kiểm việc này).
+- Khối bị khung nhìn cắt thì làm mờ và giấu tên, không để chữ cụt ở mép.
