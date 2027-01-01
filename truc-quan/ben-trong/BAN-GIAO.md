@@ -4,9 +4,10 @@
 
 ## Đang ở đâu
 
-- Dàn ý 42 bài đã duyệt: `DAN-KHOA.md` (chuỗi bài toán và nguồn của từng bài). Đã có 3.1 Kafka, 4.1 DNS, 4.2 Cloudflare, 4.3 Maglev, 4.4 Envoy, 4.5 Zanzibar, 5.1 WhatsApp, 7.1 Stripe.
-- Người dùng đã duyệt cách làm của 4.1 và bảo **viết tiếp từ Phần 4 trở đi**, không cần dừng chờ duyệt từng bài. Phần 4 đã xong, đang ở 5.2. Phần 1–3 để sau.
-- Nhánh `claude/status-check-6b82d6`. Commit sau mỗi bài. Chỉ push khi được bảo.
+- Dàn ý 42 bài đã duyệt: `DAN-KHOA.md` (chuỗi bài toán và nguồn của từng bài). Đã có 3.1 Kafka, 4.1 DNS, 4.2 Cloudflare, 4.3 Maglev, 4.4 Envoy, 4.5 Zanzibar, 5.1 WhatsApp, 5.2 Discord, 7.1 Stripe.
+- Người dùng đã duyệt cách làm của 4.1 và bảo **viết tiếp từ Phần 4 trở đi**, không cần dừng chờ duyệt từng bài. Phần 4 đã xong, đang ở 5.3. Phần 1–3 làm sau cùng.
+- Nhánh `claude/status-check-6b82d6-3u59qq` (phiên cloud). Người dùng dặn ngày 1/1/2027: **xong cái nào push ngay cái đó, cứ viết tiếp tới hết khóa**. Repo công khai: không commit `.claude/`.
+- Phiên cloud chạy Linux, dùng `python3`. Nguồn nào bị chặn mạng thì nhờ người dùng cho phép trang đó. Bộ kiểm tự tìm Chromium có sẵn.
 
 ## Người dùng muốn gì
 
