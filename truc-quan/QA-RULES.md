@@ -286,3 +286,9 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Màu chủ đạo: nâu sô cô la, vàng bơ, xanh coban (`he-thong/assets/ht.css`). Đỏ chỉ cho lỗi, xanh lá chỉ cho "đã đúng".
 - Kiểm: `node truc-quan/he-thong/qa/kiem-trang.mjs <file bài> <thư mục ảnh>`: mọi mục phải `ok`, rồi mở ảnh ghép nhìn bằng mắt.
 - Khối bay (`from`) phải đi trong khe trống: chọn `lift` để không xuyên qua khối đang đứng. Lỗi gốc: bản chép ở bài 2.1 bay lẩn sau khối bên cạnh.
+
+## Khóa "Mổ xẻ hệ thống lớn" (`ben-trong/`, kiểu "hành trình")
+
+- Kiểm: `node ben-trong/qa/kiem-hanh-trinh.mjs <bài.html> [thư_mục_ảnh]`. Phải ra `ĐẠT`: không chữ đè chữ, message không che chữ,
+  không tràn khung, chữ từ 12 px ở 4 cỡ màn hình, đủ tương phản ở hai nền. Sau đó vẫn phải xem ảnh.
+- Hình là hàm của nhịp `T` (`ve(T)`), nên kiểm được mọi nhịp và cả lúc đang bay. Không dùng trạng thái ẩn ngoài `T`.
