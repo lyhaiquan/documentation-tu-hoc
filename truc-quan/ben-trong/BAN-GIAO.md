@@ -41,7 +41,7 @@ Tạo `nguon/<phần>-<số>-<tên>/` rồi viết bốn file:
 Code đo để cùng thư mục. Rồi chạy trong `truc-quan/ben-trong/`:
 
 ```sh
-python -X utf8 nguon/ghep-cuoi.py 4-2-cloudflare bien.mjs   # chèn code và số đo vào cuoi.html (@@CODE@@, @@ten@@)
+python -X utf8 nguon/ghep-cuoi.py 4-2-cloudflare bien.mjs   # từ cuoi.mau.html sinh cuoi.html, chèn code và số đo (@@CODE@@, @@ten@@)
 python -X utf8 tao-bai.py 4-1-dns
 python -X utf8 lap-khoa.py
 node qa/kiem-hanh-trinh.mjs bai/4-1-dns.html <thư_mục_ảnh> 0,3,6 1440,860,toi
