@@ -4,7 +4,7 @@
 
 ## Đang ở đâu
 
-- Dàn ý 42 bài đã duyệt: `DAN-KHOA.md` (chuỗi bài toán và nguồn của từng bài). Đã có 2.1 PostgreSQL, 2.2 Redis, 2.3 RocksDB, 2.4 Dynamo, 2.5 DynamoDB, 2.6 S3, 2.7 Spanner, 3.1 Kafka, 3.2 Kafka dựng từ đầu, 3.3 Elasticsearch, 4.1 DNS, 4.2 Cloudflare, 4.3 Maglev, 4.4 Envoy, 4.5 Zanzibar, 5.1 WhatsApp, 5.2 Discord, 5.3 Slack, 5.4 Twitter, 5.5 Facebook, 6.1 Haystack, 6.2 YouTube, 6.3 Netflix, 6.4 Gọi nhóm, 7.1 Stripe, 7.2 LMAX, 7.3 Shopify, 7.4 Đặt vé, 8.1 Uber, 8.2 Google Maps, 9.1 Google Docs, 9.2 Figma, 9.3 Dropbox, 9.4 GitHub, 9.5 Notion, 10.1 Google Search, 10.2 Gợi ý video, 10.3 Phục vụ LLM.
+- Dàn ý 42 bài đã duyệt: `DAN-KHOA.md` (chuỗi bài toán và nguồn của từng bài). Đã có 2.1 PostgreSQL, 2.2 Redis, 2.3 RocksDB, 2.4 Dynamo, 2.5 DynamoDB, 2.6 S3, 2.7 Spanner, 3.1 Kafka, 3.2 Kafka dựng từ đầu, 3.3 Elasticsearch, 3.4 ClickHouse, 4.1 DNS, 4.2 Cloudflare, 4.3 Maglev, 4.4 Envoy, 4.5 Zanzibar, 5.1 WhatsApp, 5.2 Discord, 5.3 Slack, 5.4 Twitter, 5.5 Facebook, 6.1 Haystack, 6.2 YouTube, 6.3 Netflix, 6.4 Gọi nhóm, 7.1 Stripe, 7.2 LMAX, 7.3 Shopify, 7.4 Đặt vé, 8.1 Uber, 8.2 Google Maps, 9.1 Google Docs, 9.2 Figma, 9.3 Dropbox, 9.4 GitHub, 9.5 Notion, 10.1 Google Search, 10.2 Gợi ý video, 10.3 Phục vụ LLM.
 - Người dùng đã duyệt cách làm của 4.1 và bảo **viết tiếp từ Phần 4 trở đi**, không cần dừng chờ duyệt từng bài. Phần 4–10 đã xong. Đang làm Phần 1–3, theo thứ tự 2.1 → 2.7, 3.2 → 3.5, rồi 1.1, 1.2.
 - Nhánh `claude/status-check-6b82d6-3u59qq` (phiên cloud). Người dùng dặn ngày 1/1/2027: **xong cái nào push ngay cái đó, cứ viết tiếp tới hết khóa**. Repo công khai: không commit `.claude/`.
 - Phiên cloud chạy Linux, dùng `python3`. Nguồn nào bị chặn mạng thì nhờ người dùng cho phép trang đó. Bộ kiểm tự tìm Chromium có sẵn.
