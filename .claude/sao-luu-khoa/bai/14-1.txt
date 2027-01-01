@@ -1,0 +1,555 @@
+id: 14.1
+phan: Kiến trúc và đánh đổi
+file: monolith-hay-microservice
+short: Monolith hay microservice
+lab: chi-phi-kien-truc.js
+title: Monolith, modular monolith hay microservice: chi phí tính bằng CPU và bằng con người
+lede: Đội 6 người tách một monolith bán hàng thành 8 dịch vụ để làm nhanh hơn. Sáu tháng sau, tính năng ra chậm hơn, trang thanh toán từ 43 ms lên 73 ms, và số pod từ 4 lên 18. Không ai viết code tệ. Họ chỉ chưa cộng cái giá của một đường ranh giới.
+===html
+@1 Vấn đề
+Shop có 8 phần: thanh toán (`checkout`), người dùng (`user`), giỏ (`cart`), danh mục (`catalog`), giá (`pricing`), khuyến mãi (`promo`), kho (`inventory`), giao hàng (`shipping`). Ban đầu tất cả nằm trong một tiến trình. Đội tách mỗi phần thành một dịch vụ, gọi nhau bằng HTTP/JSON qua service mesh (mỗi pod kèm một proxy sidecar).
+Trace của một request `GET /checkout` điển hình, trước và sau (số minh họa, mục ④ tính lại được từng số):
+```text
+TRƯỚC · monolith                          SAU · 8 dịch vụ
+GET /checkout              43 ms          GET /checkout              [[73 ms]]
+  checkout (tự làm)         3               checkout (tự làm)         3
+  user.Get                  4               → user                    4 + 1
+  cart.Get                  3               → cart                    3 + 1
+    catalog.Lay(12 món)     6  (1 JOIN)       → catalog ×12           [[12 × (1,5 + 1)]]
+  pricing.Tinh              5               → pricing                 5 + 1
+    promo.Ap                4                 → promo                 4 + 1
+  inventory.Kiem            8               → inventory               8 + 1
+  shipping.Phi             10               → shipping               10 + 1
+```
+Số `+ 1` là 1 ms mỗi lần đi qua ranh giới: đóng gói, gửi, hai proxy, mở gói. Riêng nó đã cho 18 ms. Phần còn lại (12 ms) đến từ `catalog`: trước là một câu JOIN, sau là 12 lời gọi, mỗi lời một câu truy vấn riêng.
+Bảng tổng kết cùng đợt, cùng tải đỉnh 200 request/giây:
+| | Trước | Sau |
+| Độ trễ `/checkout` | 43 ms | 73 ms |
+| CPU cho một request | 10 ms | 22,2 ms |
+| Pod (mỗi pod 1 vCPU) | 4 | 18 |
+| RAM giữ chỗ | 2,4 GB | 5,6 GB |
+| Pipeline, dashboard phải nuôi | 1 | 8 |
+| 10 thay đổi gần nhất: số lần deploy | 10 | 19 |
+| Trong đó phải phối hợp từ 2 dịch vụ | 0 | 6 |
+Ba loại hóa đơn: **độ trễ** (người dùng trả), **CPU và RAM** (công ty trả), **thời gian người** (đội trả, thường là phần lớn nhất và không hiện trên metric nào). Bài này đo cả ba.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: monolith có kỷ luật
+Quay về một khối, chia thư mục theo nghiệp vụ, và dặn nhau trong code review: “không gọi vào ruột module khác, không đọc bảng của nhau”.
+Cách này lấy lại ngay độ trễ, CPU và một pipeline. Với đội nhỏ, mã mới, nghiệp vụ còn đổi liên tục, đây thường là điểm xuất phát đúng: ranh giới sai thì chỉ cần di chuyển file, không phải di chuyển dịch vụ.
+Nhưng lời dặn không tự thi hành. Một chiều gấp deadline, ai đó viết `SELECT` thẳng vào bảng `kho` từ module giá. Review lọt. Đổi cột trong `kho` thì không ai biết ai đang đọc nó. Khối đặc dần, và lần sau muốn tách cũng không biết cắt ở đâu.
+Ở phía bên kia, một monolith **lớn và đông người** có những cái giá thật:
+- **Hàng chờ deploy.** Pipeline 30 phút, mỗi lúc một bản, một ngày 8 giờ được 16 lượt. 40 người, mỗi người một thay đổi mỗi ngày, thì phải gộp trung bình 2,5 thay đổi một lượt. Nếu mỗi thay đổi có 5% khả năng lỗi (giả định, độc lập), một lượt gộp 2,5 thay đổi hỏng khoảng 12% thay vì 5%. Đội 6 người thì không đụng trần này.
+- **Một lỗi kéo sập cả.** Một báo cáo ngốn hết RAM làm chết cả tiến trình, kể cả phần thanh toán. Nhiều bản sao giảm bớt chứ không hết: request lỗi đó có thể giết lần lượt từng bản (bài 14.7).
+- **Build và test chậm** dần theo mã.
+- **Phải scale cả khối** vì một phần nóng. Ví dụ `catalog` cần thêm 16 pod: với monolith là 16 × 600 MB = 9,6 GB, với dịch vụ riêng là 16 × 270 MB = 4,3 GB.
+
+@3 Giải pháp nâng cao: modular monolith, tách khi có lý do đo được
+**Modular monolith** vẫn là một tiến trình, một lần deploy, lời gọi giữa module vẫn là lời gọi hàm. Khác ở chỗ ranh giới được **máy kiểm**, không phải lời dặn.
+@@ a. Bốn luật
+1. **Mỗi module có một cửa công khai** (gói `api`, hoặc một file xuất). Module khác chỉ được import cửa đó.
+2. **Mỗi module sở hữu bảng của mình** (một schema riêng). Module khác hỏi qua cửa, không JOIN: câu JOIN ở mục ① thành **một** lời gọi lô vào `catalog`, mô hình vẫn tính 6 ms.
+3. **Không có vòng phụ thuộc.** `order` cần `promo` thì `promo` không được import ngược `order`.
+4. **Gọi thẳng khi cần kết quả, phát sự kiện khi chỉ báo tin.** Sự kiện trong process (đơn đã đặt → gửi email) giúp module phát không phải biết ai nghe.
+Công cụ theo ngôn ngữ: Go có sẵn thư mục `internal/` và cấm import vòng ngay khi biên dịch; Java có ArchUnit; Python có import-linter; JavaScript có dependency-cruiser. Database: mỗi module một schema và một role (mục ⑥).
+!! Sự kiện phát trong process **sau** commit sẽ mất nếu tiến trình chết giữa chừng. Việc không được phép mất thì ghi outbox trong cùng transaction (bài 9.2). Gọi đồng bộ hay sự kiện: bài 14.5.
+@@ b. Transaction vẫn dùng được, nhưng có chủ đích
+Đặt đơn và trừ kho vẫn là **một** transaction, lợi thế lớn so với tách dịch vụ. Nhưng nó cũng buộc hai module vào một database. Mỗi transaction cắt ngang hai module nên được ghi lại thành danh sách ngắn. Đó là việc phải làm nếu sau này tách (bài 14.3).
+@@ c. Khi nào tách thành dịch vụ
+Tách **từng** module, khi có con số chỉ ra monolith đang cản:
+| Lý do tách | Đo cái gì | Chỉ đúng khi |
+| Nhịp deploy khác | Thời gian một thay đổi chờ trong hàng deploy | Chờ vì module khác, không phải vì test chậm |
+| Tải khác hẳn | Pod phải thêm và RAM mỗi pod | Phần nóng nhỏ hơn nhiều so với cả khối |
+| Cô lập lỗi, bảo mật | Sự cố do module này kéo phần khác; phạm vi dữ liệu nhạy cảm phải kiểm toán | Người gọi chịu được khi nó chết (bài 11.3) |
+| Đội khác | Số thay đổi của đội A phải chờ đội B | Module đó ít bị sửa chung với phần còn lại (bài 14.4) |
+| Công nghệ khác | Thư viện hay phần cứng (GPU) chỉ module đó cần | Không gói được vào cùng tiến trình với chi phí chấp nhận được |
+Với shop, `shipping` là ứng viên tốt (minh họa): thư viện của hãng vận chuyển đã hai lần làm cả tiến trình OOM, nó ít bị sửa chung, và checkout có sẵn phí giao dự phòng khi shipping chết. Tách riêng nó: một lời gọi mạng mỗi request, thêm 0,7 ms khi không có mesh, 6 pod thay vì 4, và 10 thay đổi gần nhất cần 11 lần deploy, chỉ 1 lần phải phối hợp. Cách tách khi hệ thống đang chạy: bài 14.6.
+@@ d. Các lý do sai
+- “Microservice thì scale được.” Monolith không giữ trạng thái trong tiến trình cũng scale ngang được.
+- “Code rối, tách ra cho gọn.” Rối trong một khối chuyển thành rối qua mạng, khó sửa hơn (bài 14.2).
+- “Mỗi người một dịch vụ cho dễ chia việc.” Một tính năng vẫn cắt ngang, giờ thêm chi phí phối hợp.
+@@ e. Dấu hiệu ranh giới đang sai, đừng tách vội
+- Đa số thay đổi chạm từ 2 module trở lên (đếm trong lịch sử git).
+- Có vòng phụ thuộc, hoặc muốn đọc bảng của nhau.
+- Phải gọi qua lại nhiều lần cho một việc (12 lần lấy sản phẩm cho một giỏ).
+- Nhiều transaction cần ghi vào cả hai module cùng lúc.
+
+@4 Cơ chế chi tiết
+@@ Một lời gọi đi qua những gì
+Gọi hàm: đặt tham số vào thanh ghi hoặc stack, nhảy tới, quay về. Cỡ nano giây, không chép dữ liệu, không thể hỏng nửa chừng.
+Gọi qua mạng: đóng gói (serialize, bài 5.2), system call ghi vào socket (bài 3.1), ngăn xếp TCP trong kernel, proxy bên gửi, dây mạng, proxy bên nhận, bên kia đọc và mở gói, rồi cả chuỗi đó chạy ngược lại cho câu trả lời. Thêm những thứ hàm không có: hết giờ (bài 11.1), thử lại (bài 11.2), và trường hợp **không biết** bên kia đã làm hay chưa (bài 5.5).
+Đo trên một laptop (i5-12500H, Windows, Go, mã ở mục ⑥), gọi HTTP/JSON tới **chính máy đó**, không TLS, không proxy:
+```text
+BenchmarkGoiHam-16     59921215        21.98 ns/op       0 B/op       0 allocs/op
+BenchmarkGoiHTTP-16        6618    208067    ns/op    9246 B/op     109 allocs/op
+```
+`ns/op` là thời gian một lời gọi: 22 ns so với 208.000 ns, gấp gần 9.500 lần, chưa kể mạng thật. `allocs/op` là số lần cấp phát bộ nhớ: 109 lần mỗi lời gọi là việc thêm cho garbage collector (bài 2.4). Máy bạn sẽ ra số khác; cái giữ nguyên là cỡ chênh lệch.
+Bài dùng cho mô hình (số minh họa, cùng cỡ với bài 10.1): mỗi lời gọi qua mạng tốn **0,7 ms** độ trễ và **0,45 ms CPU** cộng hai đầu; mỗi proxy thêm **0,15 ms** và **0,1 ms CPU**, mỗi lời gọi qua hai proxy. Tổng: 1 ms và 0,65 ms CPU.
+@@ Cây gọi: độ trễ lấy đường dài nhất, CPU lấy tổng
+```text
+module      ms tự làm   CPU (ms)   RAM (MB)      10 thay đổi gần nhất chạm
+checkout         3          1          50        1 user pricing promo checkout
+user             4          0,5        40        2 promo pricing      3 shipping
+cart             3          1          40        4 catalog inventory  5 user
+catalog          6          2,5       120        6 cart pricing promo
+pricing          5          2          60        7 inventory checkout 8 catalog
+promo            4          1          30        9 cart              10 shipping checkout
+inventory        8          1          60
+shipping        10          1          50        catalog khi gọi lẻ:
+tổng            43         10         450        12 × (1,5 ms; 0,25 ms CPU)
+```
+- **Nối tiếp** thì độ trễ cộng lại. **Song song** thì lấy nhánh chậm nhất.
+- **CPU, số lời gọi** cộng tất cả, song song hay không.
+| Cấu hình | Lời gọi mạng | Độ trễ | CPU/request |
+| Monolith hoặc modular monolith | 0 | 43 ms | 10 ms |
+| 8 dịch vụ, `catalog` gọi 12 lần | 18 | 73 ms | 22,2 ms |
+| Gộp 12 lần thành 1 (bài 5.3) | 7 | 50 ms | 14,55 ms |
+| Thêm gọi song song | 7 | 25 ms | 14,55 ms |
+| Monolith, cũng song song | 0 | 22 ms | 10 ms |
+Đừng so 25 ms với 43 ms rồi kết luận dịch vụ nhanh hơn: monolith chạy song song được y như vậy, và còn 22 ms.
+@@ Đuôi trễ cộng dồn
+Không cộng p99 của các dịch vụ được. Cái tính được là xác suất một request **dính ít nhất một** lời gọi chậm. Nếu mỗi lời gọi qua mạng có 1% khả năng chậm (giả định độc lập): `1 − 0,99^n`. Với n = 7 là 6,8%, với n = 18 là 16,5%. Song song không giảm con số này, vì vẫn phải chờ đủ cả 18. Cách chống: bài 10.3.
+@@ CPU và RAM thành hóa đơn
+Quy tắc đếm pod của bài: mỗi pod 1 vCPU, dùng tối đa 0,5 core; số pod của một dịch vụ là `max(2, ceil(core cần / 0,5))`, tối thiểu 2 để một pod chết vẫn còn một. RAM mỗi pod là 150 MB runtime, cộng mã và cache của các module bên trong (cả 8 module là 450 MB), cộng 100 MB sidecar nếu có mesh.
+Monolith: 200 × 10 ms = 2 core, 4 pod × 600 MB = 2,4 GB. Tách 8: thêm 18 lời gọi × 0,65 ms × 200 = 2,34 core chỉ để đóng gói và chuyển tiếp, và 8 dịch vụ × tối thiểu 2 pod = ít nhất 16 pod dù phần lớn gần như rảnh.
+@@ Chi phí con người
+- Mỗi dịch vụ thêm một pipeline, một bộ dashboard, một bộ cảnh báo, một mục trong sổ trực. Người trực của đội 6 người phải hiểu cả 8.
+- Lời gọi nội bộ thành **API có phiên bản**. Đổi chữ ký hàm thì trình biên dịch chỉ chỗ gãy; đổi JSON thì phải giữ cả hai dạng cho tới khi mọi bên đã nâng (bài 5.7, 7.5).
+- Một thay đổi cắt ngang 4 dịch vụ là 4 pull request, 4 lần deploy theo đúng thứ tự, mỗi bước phải tương thích với bước trước.
+Ước lượng minh họa: 40 phút người cho một lần deploy (review, theo dõi), thêm 120 phút cho một thay đổi phải phối hợp. 10 thay đổi gần nhất: monolith 400 phút, 8 dịch vụ 19 × 40 + 6 × 120 = 1.480 phút. Thay hai con số 40 và 120 bằng số của đội bạn.
+
+@5 Lab: viết bộ ước lượng chi phí của một cách chia dịch vụ
+Cùng một cây gọi giữa các module, đổi cách gom module vào dịch vụ, xem hóa đơn đổi ra sao. Viết hai hàm.
+**`uocLuong(cay, nhom, cfg)`**. Một nút của cây:
+```js
+{ mod: "cart", ms: 3, cpu: 1, n: 1, goi: [ [conA, conB], [conC] ] }
+```
+`ms` và `cpu` là phần nút đó tự làm trong **một** lần chạy. `goi` là các đợt: các đợt chạy **nối tiếp**, các con trong một đợt chạy **song song**. `n` (mặc định 1) là số lần con được gọi **lần lượt** trong mỗi lần cha chạy. `nhom` ánh xạ module → tên dịch vụ. Lời gọi chỉ qua mạng khi cha và con khác dịch vụ.
+| Trường của cfg | Ý nghĩa |
+| `rps` | Request mỗi giây |
+| `mang` | `{ ms, cpu }`: giá một lời gọi mạng, `cpu` là cả hai đầu cộng lại |
+| `mesh` | `{ ms, cpu, mb }` hoặc `null`. Giá **một** proxy, lời gọi qua hai proxy; `mb` là RAM sidecar mỗi pod |
+| `corePerPod`, `vcpuPerPod`, `minPod` | Luật đếm pod ở mục ④ |
+| `runtimeMB`, `moduleMB` | RAM nền mỗi pod; RAM từng module (liệt kê **mọi** module) |
+| `pCham` | Xác suất một lời gọi mạng bị chậm |
+Trả về `{ goiMang, ms, cpuMs, dichVu, pod, vcpu, ramMB, pCham }`:
+- `goiMang`: số lời gọi mạng cho một request. Cha chạy 3 lần, gọi con 4 lần mỗi lần, là 12.
+- `cpuMs`: tổng CPU một request. CPU của lời gọi mạng chia đôi cho dịch vụ gọi và dịch vụ bị gọi.
+- `dichVu`: mỗi dịch vụ trong `nhom` một mục `{ core, pod, mb }`: `core = rps × cpu của nó / 1000`, `pod = max(minPod, ceil(core / corePerPod))`, `mb` là RAM **một** pod.
+- `pod`, `vcpu`, `ramMB`: tổng cả hệ.
+- `pCham`: xác suất request dính ít nhất một lời gọi chậm.
+Dùng `Math.ceil(x - 1e-9)` để sai số số thực không sinh thêm một pod. Không sửa đầu vào.
+**`phoiHop(thayDoi, nhom, gia)`**. `thayDoi` là mảng `{ ten, cham: ["user", "promo"] }`, `gia = { phutDeploy, phutPhoiHop }`. Một thay đổi phải deploy mỗi dịch vụ nó chạm đúng một lần. Trả về `{ pipeline, deploy, canPhoiHop, phut }`: số dịch vụ, tổng lần deploy, số thay đổi chạm từ 2 dịch vụ, và `deploy × phutDeploy + canPhoiHop × phutPhoiHop`.
+
+<div id="ide"></div>
+
+?? Gợi ý: viết một hàm đệ quy :: `di(nút, soLan)` trả về độ trễ của **một** lần chạy nút đó. `soLan` là số lần nút chạy trong một request, dùng để cộng CPU và đếm lời gọi. Con có số lần chạy `soLan × n`.
+?? Gợi ý: độ trễ của một đợt :: Mỗi con đóng góp `n × (độ trễ con + giá mạng nếu khác dịch vụ)`. Đợt lấy giá trị lớn nhất, nút cộng các đợt.
+
+@@ Làm lại với hệ thống thật (tùy chọn, 30 phút)
+<div class="lab">
+1. Trong một thư mục trống, chạy `go mod init shop`, lưu `goi_test.go` ở mục ⑥, rồi chạy `go test -run '^$' -bench . -benchmem`. So hai dòng.
+2. Thử ranh giới: tạo `pricing/internal/luat/l.go` (package `luat`, một hàm `Giam()`), rồi import `shop/pricing/internal/luat` từ `cart/c.go` và chạy `go build ./cart`. Go từ chối: `use of internal package … not allowed`.
+3. Cho `pricing` import `cart` và `cart` import `pricing`: `import cycle not allowed`.
+4. Chạy PostgreSQL: `docker run -d --name pg14 -e POSTGRES_PASSWORD=pg postgres:17`, rồi `docker exec pg14 sh -c 'until pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done'`. Lưu `quyen.sql` ở mục ⑥, chạy `docker cp quyen.sql pg14:/tmp/q.sql` và `docker exec pg14 psql -U postgres -f /tmp/q.sql`. Câu đọc kho bằng role `m_orders` phải báo lỗi quyền.
+5. Dọn: `docker rm -f pg14`.
+6. Trên repo của bạn: với 20 thay đổi gần nhất, đếm mỗi thay đổi chạm mấy module. Đó là đầu vào của `phoiHop`.
+</div>
+
+@6 Code
+```go goi_test.go · hàm so với HTTP (trong module tên shop)
+package shop
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+type Gio struct {
+	KhachID int      `json:"khach_id"`
+	Hang    []string `json:"hang"`
+	Tong    int      `json:"tong"`
+}
+
+//go:noinline
+func tinhGia(g Gio) Gio { g.Tong = len(g.Hang) * 1000; return g }
+
+var giuLai Gio
+
+func BenchmarkGoiHam(b *testing.B) {
+	g := Gio{KhachID: 7, Hang: []string{"ao", "quan", "mu"}}
+	for i := 0; i < b.N; i++ {
+		giuLai = tinhGia(g)
+	}
+}
+
+func BenchmarkGoiHTTP(b *testing.B) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var g Gio
+		json.NewDecoder(r.Body).Decode(&g)
+		json.NewEncoder(w).Encode(tinhGia(g))
+	}))
+	defer srv.Close()
+	g := Gio{KhachID: 7, Hang: []string{"ao", "quan", "mu"}}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		than, _ := json.Marshal(g)
+		res, err := http.Post(srv.URL, "application/json", bytes.NewReader(than))
+		if err != nil {
+			b.Fatal(err)
+		}
+		json.NewDecoder(res.Body).Decode(&giuLai)
+		io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+	}
+}
+```
+```js kiem-ranh-gioi.mjs · chạy trong CI: node kiem-ranh-gioi.mjs src
+// src/<module>/…; module khác chỉ được import src/<module>/api.js
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, resolve, relative, dirname, sep } from "node:path";
+const goc = resolve(process.argv[2] ?? "src"), canh = new Map(), loi = [];
+const tep = d => readdirSync(d).flatMap(t => { const p = join(d, t); return statSync(p).isDirectory() ? tep(p) : /\.m?js$/.test(p) ? [p] : []; });
+for (const f of tep(goc)) {
+  const tu = relative(goc, f).split(sep)[0];
+  for (const [, duong] of readFileSync(f, "utf8").matchAll(/(?:from\s+|import\s*\(\s*|import\s+)["'](\.[^"']+)["']/g)) {
+    const dich = relative(goc, resolve(dirname(f), duong)).split(sep);
+    if (dich[0] === tu || dich[0] === "..") continue;
+    canh.set(tu, (canh.get(tu) ?? new Set()).add(dich[0]));
+    if (dich.slice(1).join("/") !== "api.js") loi.push(`${relative(goc, f)} import vào ruột của ${dich[0]}`);
+  }
+}
+const xong = new Set();
+function di(m, duong) {                    // tìm vòng, in ra đúng đường đi
+  if (duong.includes(m)) return loi.push("vòng: " + [...duong.slice(duong.indexOf(m)), m].join(" → "));
+  if (xong.has(m)) return;
+  for (const k of canh.get(m) ?? []) di(k, [...duong, m]);
+  xong.add(m);
+}
+for (const m of canh.keys()) di(m, []);
+console.log(loi.join("\n") || "ranh giới sạch");
+process.exit(loi.length ? 1 : 0);
+```
+```sql quyen.sql · mỗi module một schema, một role, vẫn chung transaction
+CREATE ROLE app LOGIN NOINHERIT;            -- ứng dụng đăng nhập bằng role này
+CREATE ROLE m_orders NOLOGIN;
+CREATE ROLE m_inventory NOLOGIN;
+GRANT m_orders, m_inventory TO app;
+CREATE SCHEMA orders AUTHORIZATION m_orders;
+CREATE SCHEMA inventory AUTHORIZATION m_inventory;
+SET ROLE m_orders;
+CREATE TABLE orders.don (id bigint PRIMARY KEY, sp text NOT NULL);
+SET ROLE m_inventory;
+CREATE TABLE inventory.kho (sp text PRIMARY KEY, con int NOT NULL CHECK (con >= 0));
+INSERT INTO inventory.kho VALUES ('ao', 5);
+RESET ROLE;
+
+\c - app
+BEGIN;                                      -- một transaction, hai module
+SET LOCAL ROLE m_orders;
+INSERT INTO orders.don VALUES (1, 'ao');
+SET LOCAL ROLE m_inventory;
+UPDATE inventory.kho SET con = con - 1 WHERE sp = 'ao';
+COMMIT;
+
+BEGIN;
+SET LOCAL ROLE m_orders;
+SELECT con FROM inventory.kho;              -- ERROR: permission denied for schema inventory
+ROLLBACK;
+```
+!! Role ở đây là **rào chống nhầm**, không phải ranh giới bảo mật: cùng kết nối đó muốn `SET ROLE` sang module khác vẫn được. Trong mã, chỉ lớp truy cập dữ liệu của module mới được đặt role của nó. Cần cô lập thật (dữ liệu nhạy cảm) thì dùng tài khoản riêng, và khi đó mất transaction chung.
+===sach
+Microservices Patterns (Chris Richardson).pdf|34|Microservices Patterns · Living in monolithic hell|Những cái giá của một monolith đã lớn, phía bên kia của đánh đổi.
+Microservices Patterns (Chris Richardson).pdf|44|Microservices Patterns · Benefits and drawbacks|Lợi và hại của kiến trúc microservice đặt cạnh nhau.
+Microservices Patterns (Chris Richardson).pdf|87|Microservices Patterns · Obstacles to decomposition|Độ trễ mạng, gọi đồng bộ, dữ liệu dính nhau: những thứ cản việc tách.
+Designing Data-Intensive Applications (Kleppmann).pdf|156|Designing Data-Intensive Applications · The problems with RPC|Vì sao lời gọi qua mạng khác hẳn lời gọi hàm.
+===anim
+const M8 = ["checkout", "user", "cart", "catalog", "pricing", "promo", "inventory", "shipping"];
+/* đoạn: [hàng, bắt đầu ms, dài ms, mạng?] */
+function lich(par, lap, xa) {
+  const o = [], net = xa ? 1 : 0;
+  const seg = (row, t, d) => { if (xa && row) o.push([row, t, net, 1]); o.push([row, t + (row ? net : 0), d, 0]); return t + d + (row ? net : 0); };
+  o.push([0, 0, 3, 0]);
+  const cart = t => { let x = seg(2, t, 3); if (lap) for (let i = 0; i < 12; i++) x = seg(3, x, 1.5); else x = seg(3, x, 6); return x; };
+  const price = t => seg(5, seg(4, t, 5), 4);
+  let t = 3;
+  if (par) { t = Math.max(seg(1, t, 4), cart(t)); t = Math.max(price(t), seg(6, t, 8), seg(7, t, 10)); }
+  else { t = seg(1, t, 4); t = cart(t); t = price(t); t = seg(6, t, 8); t = seg(7, t, 10); }
+  return [o, t];
+}
+function gantt(g, S) {
+  const [o, tong] = lich(S.par, S.lap, S.xa), X = t => 170 + t * 9.6;
+  M8.forEach((m, i) => g.text(14, 62 + i * 36, m, { size: 14, weight: 700 }));
+  o.forEach(([r, t, d, net], k) => g.box(X(t), 46 + r * 36, Math.max(2, d * 9.6 - 1), 22, { r: 3, state: net ? "warn" : S.st, key: "s" + S.id + k }));
+  g.line([X(tong), 40], [X(tong), 340], { color: "acc", dash: "5 4" });
+  g.text(450, 24, S.title, { anchor: "middle", size: 16, weight: 700 });
+  g.text(450, 384, S.v, { anchor: "middle", size: 16, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const hop = (g, i, t, s, st) => g.box(8 + i * 179, 196, 168, 70, { title: t, sub: s, center: true, state: st, key: "h" + i });
+const svc = (g, i, name, sub, st) => g.box(20 + (i % 4) * 220, 84 + Math.floor(i / 4) * 100, 200, 66, { title: name, sub, center: true, state: st, key: "v" + i });
+TC.stepper({
+  el: "#demo", vb: [900, 400], aria: "Cái giá của ranh giới dịch vụ: một lời gọi, một cây gọi, một thay đổi, ranh giới module, monolith quá lớn",
+  legend: [["hl", "đang chạy"], ["ok", "ổn"], ["warn", "giá thêm"], ["fail", "bị chặn hoặc hỏng"]],
+  term: true,
+  modes: [
+    { name: "Một lời gọi", sub: "hàm và mạng", steps: [
+      { a: "hl", on: -1, v: "gọi hàm: cỡ chục nano giây", term: [T("gọi hàm trong process: 22 ns/op", "ok")],
+        n: "Trong cùng một tiến trình, checkout gọi pricing bằng cách nhảy tới địa chỉ hàm. Dữ liệu không phải chép hay đổi dạng, vì hai bên nhìn chung một bộ nhớ." },
+      { on: 0, v: "tách ra: phải đóng gói trước", term: [T("serialize: struct → JSON", "p")],
+        n: "Sau khi tách, hai bên không còn chung bộ nhớ. Đối tượng phải đổi thành byte, rồi một system call mới đưa được byte đó vào kernel. Cả hai việc đều tốn CPU của bên gửi." },
+      { on: 1, v: "proxy bên gửi", term: [T("sidecar A: thêm 0,15 ms (minh họa)", "warn")],
+        n: "Có service mesh thì byte đi qua proxy cạnh pod trước. Proxy đọc request, chọn đích, mã hóa rồi gửi đi. Đây là việc thật trên CPU thật, không miễn phí." },
+      { on: 2, v: "đoạn mạng", term: [T("mạng + TCP hai đầu: 0,7 ms tổng cả gói (minh họa)", "p")],
+        n: "Gói tin đi qua ngăn xếp TCP của hai kernel và dây mạng. Chậm hay mất gói xảy ra ở đây, nên từ giờ lời gọi cần hạn giờ." },
+      { on: 4, v: "tổng cả đi lẫn về: khoảng 1 ms, gọi hàm chỉ vài chục ns", term: [T("HTTP localhost, đo thật: 208.067 ns/op, 109 allocs", "err")],
+        n: "Bên nhận mở gói, chạy hàm, rồi cả chuỗi chạy ngược lại. Số đo thật ở máy trong bài chỉ là tới chính máy đó; qua mạng và proxy còn thêm. Đó là giá của một đường ranh giới, trả mỗi lần gọi." },
+    ] },
+    { name: "Cây gọi", sub: "nối tiếp, song song", steps: [
+      { id: "a", par: 0, lap: 0, xa: 0, st: "hl", title: "monolith, gọi nối tiếp", v: "43 ms · 0 lời gọi mạng", good: 1, term: [T("monolith: 43 ms, CPU 10 ms/request", "ok")],
+        n: "Mỗi thanh là thời gian một module làm việc. Catalog lấy 12 sản phẩm của giỏ bằng một câu JOIN. Toàn bộ request là các lời gọi hàm nối nhau." },
+      { id: "b", par: 0, lap: 1, xa: 1, st: "hl", title: "8 dịch vụ, catalog gọi 12 lần", v: "73 ms · 18 lời gọi mạng · 16,5% request dính đuôi", term: [T("8 dịch vụ: 73 ms, CPU 22,2 ms/request", "err")],
+        n: "Đoạn cam là giá mạng, mỗi lời gọi 1 ms. Catalog không còn JOIN được sang giỏ, và code gọi từng món một, nên 12 lần trả giá mạng cộng 12 câu truy vấn." },
+      { id: "c", par: 0, lap: 0, xa: 1, st: "hl", title: "gộp 12 lời gọi thành 1", v: "50 ms · 7 lời gọi mạng · 6,8%", term: [T("gộp lô: 50 ms, CPU 14,55 ms", "warn")],
+        n: "Thêm API nhận một danh sách mã sản phẩm. Số lời gọi từ 18 còn 7. Vẫn chậm hơn monolith vì 7 ranh giới còn đó." },
+      { id: "d", par: 1, lap: 0, xa: 1, st: "hl", title: "gọi song song những nhánh độc lập", v: "25 ms · vẫn 7 lời gọi, vẫn từng ấy CPU", good: 1, term: [T("song song: 25 ms, CPU vẫn 14,55 ms", "ok")],
+        n: "User chạy cùng lúc với cart; pricing, inventory, shipping chạy cùng nhau sau khi có giỏ. Độ trễ lấy nhánh dài nhất. CPU và xác suất dính đuôi không giảm chút nào." },
+      { id: "e", par: 1, lap: 0, xa: 0, st: "ok", title: "so cho công bằng: monolith cũng song song", v: "22 ms · 0 lời gọi mạng · CPU 10 ms", good: 1, term: [T("monolith song song: 22 ms", "ok")],
+        n: "Song song không phải đặc quyền của microservice. Goroutine hay thread trong một tiến trình làm được y như vậy, và không trả giá mạng." },
+    ] },
+    { name: "Một thay đổi", sub: "hạng thành viên", steps: [
+      { on: [0, 1, 4, 5], st: "ok", v: "monolith: 1 pull request, 1 lần deploy", good: 1, term: [T("PR #412: user + pricing + promo + checkout", "p"), T("deploy shop v88 → xong", "ok")],
+        n: "Thêm hạng thành viên để giảm giá. Bốn module phải đổi, nhưng trong một repo, một lần build. Đổi chữ ký một hàm thì trình biên dịch chỉ ra ngay chỗ quên sửa." },
+      { on: [1], seq: 1, v: "8 dịch vụ: deploy 1/4 là user", term: [T("deploy user v31: thêm trường hang (chưa ai đọc)", "warn")],
+        n: "Giờ là bốn dịch vụ, bốn lần deploy có thứ tự. User phải trả trường mới trước, nhưng các bên gọi cũ chưa biết nó, nên phải thêm mà không phá." },
+      { on: [1, 5], seq: 1, v: "deploy 2/4: promo", term: [T("deploy promo v14: nhận hang, thiếu vẫn chạy", "warn")],
+        n: "Promo được dạy hiểu hạng thành viên, và vẫn phải chạy đúng khi pricing bản cũ chưa gửi gì. Đoạn code tương thích này là việc thêm chỉ vì có ranh giới." },
+      { on: [1, 4, 5], seq: 1, v: "deploy 3/4: pricing", term: [T("deploy pricing v57: nhận hang, chuyển cho promo", "warn")],
+        n: "Pricing bắt đầu nhận hạng từ bên gọi và chuyển cho promo. Deploy sai thứ tự thì nó gửi một trường mà promo chưa hiểu." },
+      { on: [0, 1, 4, 5], seq: 1, v: "deploy 4/4: checkout · rồi còn phải dọn", term: [T("deploy checkout v90: hiện giảm giá", "warn"), T("4 PR · 4 deploy · 4 dịch vụ còn lại không đổi", "p")],
+        n: "Cuối cùng checkout lấy hạng từ user, truyền xuống pricing và hiện mức giảm. Nếu 4 dịch vụ buộc phải lên cùng lúc mới chạy, đó là distributed monolith, chủ đề bài 14.2." },
+    ] },
+    { name: "Ranh giới", sub: "máy kiểm", steps: [
+      { v: "gọi qua cửa api: hợp lệ", a: ["pricing → promo/api", 1], good: 1, term: [T("$ node kiem-ranh-gioi.mjs src", "p"), T("ranh giới sạch", "ok")],
+        n: "Mỗi module có một cửa công khai và bảng của riêng nó. Pricing chỉ gọi qua cửa của promo, nên promo đổi ruột thoải mái." },
+      { v: "import vào ruột: CI chặn", a: ["pricing → promo/luat", 0], term: [T("pricing/tinh.js import vào ruột của promo", "err")],
+        n: "Ai đó gọi thẳng hàm nội bộ cho nhanh. Script đọc các câu import và trả mã lỗi, pull request không merge được. Không trông vào việc người review có để ý." },
+      { v: "đọc bảng của module khác: database chặn", a: ["pricing → bảng ma_giam", 0], tb: 1, term: [T("ERROR: permission denied for schema promo", "err")],
+        n: "Kiểm import không thấy được câu SQL. Mỗi module một schema và một role thì câu JOIN lén sẽ lỗi ngay khi chạy test." },
+      { v: "vòng phụ thuộc: CI chỉ đường đi", a: ["promo → pricing/api", 0], back: 1, term: [T("vòng: pricing → promo → pricing", "err")],
+        n: "Promo hỏi ngược giá từ pricing. Cả hai giờ không hiểu được, test được hay tách được riêng. Sửa bằng cách đưa giá vào tham số, hoặc gộp hai module nếu chúng thật sự là một." },
+      { v: "chỉ báo tin: dùng sự kiện", a: ["pricing → promo/api", 1], ev: 1, good: 1, term: [T("sự kiện DaDatDon → email, thống kê", "p")],
+        n: "Đơn đặt xong thì phát sự kiện, ai quan tâm tự nghe. Module đặt đơn không phải import từng người nghe. Việc không được mất thì ghi outbox trong cùng transaction." },
+    ] },
+    { name: "Monolith quá to", sub: "phía bên kia", steps: [
+      { k: 1, v: "6 người, 6 thay đổi/ngày: còn thừa lượt", good: 1, term: [T("pipeline 30 phút → 16 lượt/ngày", "p")],
+        n: "Mỗi ô là một lượt deploy trong ngày. Đội nhỏ dùng chưa tới nửa số lượt, mỗi lượt mang đúng một thay đổi. Hàng chờ chưa phải lý do để tách." },
+      { k: 2, v: "40 người: 2,5 thay đổi một lượt, 12% lượt hỏng", term: [T("40 thay đổi / 16 lượt · lượt hỏng 12% (giả định lỗi 5%)", "warn")],
+        n: "Số lượt không tăng theo số người. Phải gộp thay đổi, lượt nào hỏng thì mọi người trong lượt cùng chờ, rồi mò xem lỗi của ai." },
+      { k: 3, v: "một báo cáo ngốn RAM, cả tiến trình chết", term: [T("OOMKilled: shop-7d9f (báo cáo cuối tháng)", "err")],
+        n: "Trong một tiến trình, module không có giới hạn RAM riêng. Báo cáo cuối tháng ăn hết bộ nhớ thì phần thanh toán chết theo. Tách phần phụ ra hoặc đặt giới hạn là hai cách chống." },
+      { k: 4, v: "catalog nóng: thêm 16 pod, mỗi pod cả khối", term: [T("16 × 600 MB = 9,6 GB · catalog riêng: 16 × 270 MB = 4,3 GB", "warn")],
+        n: "Muốn thêm sức cho một phần phải nhân bản cả khối. Khi phần nóng nhỏ mà RAM của cả khối lớn, đây là lý do đo được để tách đúng phần đó." },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    const big = (t, ok, y = 384) => g.text(450, y, t, { anchor: "middle", size: 16, weight: 700, color: ok ? "ok" : "bad" });
+    if (m === 0) {
+      g.text(14, 36, "một tiến trình", { size: 15, weight: 700 });
+      g.box(20, 52, 220, 56, { title: "checkout()", center: true, state: S.a });
+      g.box(420, 52, 220, 56, { title: "pricing()", center: true, state: S.a });
+      g.arrow([244, 80], [416, 80], "", { ok: true });
+      g.text(14, 170, "hai tiến trình, hai máy", { size: 15, weight: 700 });
+      const st = k => S.on === 4 || S.on === k ? (k ? "warn" : "hl") : "";
+      [["đóng gói", "và gửi"], ["proxy A", "sidecar"], ["mạng", "TCP"], ["proxy B", "sidecar"], ["mở gói", "rồi chạy"]].forEach(([t, s], k) => hop(g, k, t, s, st(k)));
+      for (let k = 0; k < 4; k++) g.line([176 + k * 179, 231], [187 + k * 179, 231], { color: "acc", width: 3 });
+      if (S.on === 4) { g.arrow([814, 300], [92, 300], "", {}); g.text(450, 336, "trả lời đi ngược đúng chuỗi đó", { anchor: "middle", size: 14, color: "mu" }); }
+      big(S.v, S.on === -1);
+    } else if (m === 1) gantt(g, S);
+    else if (m === 2) {
+      g.text(450, 40, S.seq ? "tám dịch vụ" : "một khối, tám module", { anchor: "middle", size: 16, weight: 700 });
+      M8.forEach((n, k) => svc(g, k, n, S.on.includes(k) ? (S.seq ? "đã deploy" : "trong 1 bản") : "không đổi", S.on.includes(k) ? (S.seq ? "warn" : "ok") : ""));
+      big(S.v, S.good);
+    } else if (m === 3) {
+      g.box(40, 50, 300, 66, { title: "pricing", sub: "api + ruột", center: true, state: "hl" });
+      g.box(560, 50, 300, 66, { title: "promo", sub: "api + ruột", center: true, state: "hl" });
+      g.box(40, 230, 300, 60, { title: "schema pricing", center: true });
+      g.box(560, 230, 300, 60, { title: "schema promo", center: true, state: S.tb ? "bad" : "" });
+      g.line([190, 118], [190, 228]); g.line([710, 118], [710, 228]);
+      if (S.tb) g.arrow([260, 120], [590, 228], "", { bad: true, key: "tb" });
+      else if (S.back) { g.arrow([556, 66], [344, 66], "", { bad: true, key: "bk" }); g.arrow([344, 100], [556, 100], "", { key: "fw" }); }
+      else g.arrow([344, 83], [556, 83], "", { ok: !!S.a[1], bad: !S.a[1], key: "a" + S.a[0] });
+      g.text(450, S.tb ? 336 : 160, S.a[0], { anchor: "middle", size: 15, weight: 700, color: S.a[1] ? "ok" : "bad" });
+      if (S.ev) g.box(300, 310, 300, 50, { title: "sự kiện → email", center: true, state: "ok" });
+      big(S.v, S.good, 388);
+    } else {
+      const k = S.k;
+      g.text(20, 60, k === 4 ? "pod cần thêm cho catalog" : k === 3 ? "một tiến trình, mọi module chung một vùng RAM" : "16 lượt deploy trong một ngày", { size: 15, weight: 700 });
+      if (k === 3) {
+        [...M8.slice(0, 7), "báo cáo"].forEach((n, j) => svc(g, j, n, j === 7 ? "ngốn hết RAM" : "chết theo", j === 7 ? "bad" : "warn"));
+        big(S.v, false, 330); return;
+      }
+      for (let j = 0; j < 16; j++) {
+        const t = k === 1 ? (j < 6 ? "1" : "") : k === 2 ? (j % 2 ? "2" : "3") : "600";
+        const st = k === 1 ? (j < 6 ? "ok" : "ghost") : k === 2 ? (j === 5 || j === 11 ? "bad" : "warn") : "warn";
+        g.box(20 + (j % 8) * 108, 80 + Math.floor(j / 8) * 80, 100, 62, { title: t, center: true, state: st, key: "d" + k + j });
+      }
+      g.text(450, 280, k === 4 ? "số trong ô: MB mỗi pod monolith" : "số trong ô: số thay đổi đi cùng lượt", { anchor: "middle", size: 14, color: "mu" });
+      big(S.v, S.good, 350);
+    }
+  },
+});
+===start
+// “Microservice thì mỗi dịch vụ lo phần mình.” Bản này mới chỉ cộng thời gian, hãy viết cho đúng.
+function uocLuong(cay, nhom, cfg) {
+  let ms = 0, cpuMs = 0, goiMang = 0;
+  function di(nut) {
+    ms += nut.ms;
+    cpuMs += nut.cpu;
+    for (const dot of nut.goi || []) for (const con of dot) {
+      goiMang++;
+      ms += cfg.mang.ms;
+      di(con);
+    }
+  }
+  di(cay);
+  return { goiMang, ms, cpuMs, dichVu: {}, pod: cfg.minPod, vcpu: cfg.minPod * cfg.vcpuPerPod, ramMB: 0, pCham: cfg.pCham };
+}
+
+function phoiHop(thayDoi, nhom, gia) {
+  const deploy = thayDoi.length;
+  return { pipeline: 1, deploy, canPhoiHop: 0, phut: deploy * gia.phutDeploy };
+}
+===sol
+// Lời giải mẫu
+function uocLuong(cay, nhom, cfg) {
+  const mesh = cfg.mesh || { ms: 0, cpu: 0, mb: 0 };
+  const msGoi = cfg.mang.ms + 2 * mesh.ms;       // hai proxy mỗi lời gọi
+  const cpuGoi = cfg.mang.cpu + 2 * mesh.cpu;
+  const cpu = {};
+  for (const s of Object.values(nhom)) cpu[s] = 0;
+  let goiMang = 0;
+
+  // trả về độ trễ của MỘT lần chạy nút; soLan = số lần nút chạy trong một request
+  function di(nut, soLan) {
+    const s = nhom[nut.mod];
+    cpu[s] += soLan * nut.cpu;
+    let ms = nut.ms;
+    for (const dot of nut.goi || []) {
+      let lauNhat = 0;
+      for (const con of dot) {
+        const n = con.n ?? 1, s2 = nhom[con.mod];
+        let mot = di(con, soLan * n);
+        if (s2 !== s) {                          // chỉ qua ranh giới dịch vụ mới tốn
+          mot += msGoi;
+          goiMang += soLan * n;
+          cpu[s] += soLan * n * cpuGoi / 2;
+          cpu[s2] += soLan * n * cpuGoi / 2;
+        }
+        lauNhat = Math.max(lauNhat, n * mot);    // song song: lấy nhánh chậm nhất
+      }
+      ms += lauNhat;                             // các đợt nối tiếp: cộng
+    }
+    return ms;
+  }
+  const ms = di(cay, 1);
+
+  const dichVu = {};
+  let pod = 0, ramMB = 0, cpuMs = 0;
+  for (const s in cpu) {
+    const core = cfg.rps * cpu[s] / 1000;
+    const p = Math.max(cfg.minPod, Math.ceil(core / cfg.corePerPod - 1e-9));
+    const mb = Object.keys(nhom).filter(m => nhom[m] === s)
+      .reduce((t, m) => t + cfg.moduleMB[m], cfg.runtimeMB + mesh.mb);
+    dichVu[s] = { core, pod: p, mb };
+    pod += p; ramMB += p * mb; cpuMs += cpu[s];
+  }
+  return { goiMang, ms, cpuMs, dichVu, pod, vcpu: pod * cfg.vcpuPerPod, ramMB,
+    pCham: 1 - (1 - cfg.pCham) ** goiMang };
+}
+
+function phoiHop(thayDoi, nhom, gia) {
+  let deploy = 0, canPhoiHop = 0;
+  for (const t of thayDoi) {
+    const dv = new Set(t.cham.map(m => nhom[m]));  // mỗi dịch vụ deploy một lần
+    deploy += dv.size;
+    if (dv.size >= 2) canPhoiHop++;
+  }
+  return { pipeline: new Set(Object.values(nhom)).size, deploy, canPhoiHop,
+    phut: deploy * gia.phutDeploy + canPhoiHop * gia.phutPhoiHop };
+}
+===worker
+    let last = null;
+    const MODS = ["checkout", "user", "cart", "catalog", "pricing", "promo", "inventory", "shipping"];
+    const MOT = () => Object.fromEntries(MODS.map(m => [m, "shop"]));
+    const TAM = () => Object.fromEntries(MODS.map(m => [m, m]));
+    const SHIP = () => ({ ...MOT(), shipping: "shipping" });
+    const N = (mod, ms, cpu, goi = [], n) => (n === undefined ? { mod, ms, cpu, goi } : { mod, ms, cpu, goi, n });
+    function CAY(lap, par) {
+      const cat = lap ? N("catalog", 1.5, 0.25, [], 12) : N("catalog", 6, 2.5);
+      const u = N("user", 4, 0.5), ca = N("cart", 3, 1, [[cat]]), pr = N("pricing", 5, 2, [[N("promo", 4, 1)]]), iv = N("inventory", 8, 1), sh = N("shipping", 10, 1);
+      return N("checkout", 3, 1, par ? [[u, ca], [pr, iv, sh]] : [[u], [ca], [pr], [iv], [sh]]);
+    }
+    const MESH = { ms: 0.15, cpu: 0.1, mb: 100 };
+    const CFG = x => ({ rps: 200, mang: { ms: 0.7, cpu: 0.45 }, mesh: null, corePerPod: 0.5, vcpuPerPod: 1, minPod: 2, runtimeMB: 150,
+      moduleMB: { checkout: 50, user: 40, cart: 40, catalog: 120, pricing: 60, promo: 30, inventory: 60, shipping: 50 }, pCham: 0.01, ...x });
+    const DOI = [["user", "pricing", "promo", "checkout"], ["promo", "pricing"], ["shipping"], ["catalog", "inventory"], ["user"], ["cart", "pricing", "promo"], ["inventory", "checkout"], ["catalog"], ["cart"], ["shipping", "checkout"]].map((cham, i) => ({ ten: "td" + (i + 1), cham }));
+    const GIA = { phutDeploy: 40, phutPhoiHop: 120 };
+    const near = (got, want, what) => ok(typeof got === "number" && Math.abs(got - want) < 1e-6, what + ": phải là " + +want.toFixed(4) + ", nhận " + got);
+    function makeEnv(code) {
+      const f = load(code, ["uocLuong", "phoiHop"]);
+      return {
+        uoc(c, nhom, cfg) { const r = f.uocLuong(c, nhom, cfg); ok(r && typeof r === "object", "uocLuong() phải trả về một object"); last = r; return r; },
+        hop(t, nhom, gia) { const r = f.phoiHop(t, nhom, gia); ok(r && typeof r === "object", "phoiHop() phải trả về một object"); last = r; return r; },
+      };
+    }
+    const so = (r, want, label) => { for (const k in want) near(r[k], want[k], label + " · " + k); };
+    const TESTS = [
+      { name: "Monolith không có lời gọi mạng", desc: "Mọi module trong một dịch vụ: 43 ms, 10 ms CPU, 4 pod × 600 MB, không request nào dính đuôi mạng.",
+        run(e) { const r = e.uoc(CAY(false, false), MOT(), CFG()); so(r, { goiMang: 0, ms: 43, cpuMs: 10, pod: 4, vcpu: 4, ramMB: 2400, pCham: 0 }, "monolith"); } },
+      { name: "Chỉ ranh giới dịch vụ mới tốn", desc: "Tách riêng shipping: đúng một lời gọi mạng. Gom cart với catalog thì lời gọi giữa chúng là gọi hàm dù các phần khác đã tách.",
+        run(e) { let r = e.uoc(CAY(false, false), SHIP(), CFG()); so(r, { goiMang: 1, ms: 43.7, cpuMs: 10.45, pod: 6, ramMB: 2600, pCham: 0.01 }, "tách shipping");
+          r = e.uoc(CAY(true, false), { ...TAM(), catalog: "cart" }, CFG()); so(r, { goiMang: 6, ms: 59.2, cpuMs: 13.2 }, "cart và catalog chung dịch vụ"); } },
+      { name: "Gọi lặp 12 lần", desc: "8 dịch vụ và 12 lần gọi catalog: 18 lời gọi, 73 ms, 22,2 ms CPU, 16,5% request dính ít nhất một lời chậm.",
+        run(e) { const r = e.uoc(CAY(true, false), TAM(), CFG({ mesh: MESH })); so(r, { goiMang: 18, ms: 73, cpuMs: 22.2, pod: 18, vcpu: 18, ramMB: 5560, pCham: 1 - 0.99 ** 18 }, "8 dịch vụ"); } },
+      { name: "Song song giảm độ trễ, không giảm CPU", desc: "Cùng cây, hai cách xếp đợt: 50 ms còn 25 ms; CPU, số lời gọi và xác suất dính đuôi giữ nguyên. Đảo thứ tự con trong đợt không đổi kết quả.",
+        run(e) { const cfg = CFG({ mesh: MESH }); const chung = { goiMang: 7, cpuMs: 14.55, pod: 16, ramMB: 4900, pCham: 1 - 0.99 ** 7 };
+          so(e.uoc(CAY(false, false), TAM(), cfg), { ...chung, ms: 50 }, "nối tiếp"); so(e.uoc(CAY(false, true), TAM(), cfg), { ...chung, ms: 25 }, "song song");
+          const c = CAY(false, true); c.goi = c.goi.map(d => [...d].reverse()); so(e.uoc(c, TAM(), cfg), { ...chung, ms: 25 }, "đảo thứ tự");
+          so(e.uoc(CAY(false, true), MOT(), CFG()), { ms: 22, cpuMs: 10 }, "monolith song song"); } },
+      { name: "Số lần gọi nhân qua nhiều tầng", desc: "A gọi B 3 lần, mỗi lần B gọi C 4 lần và D một lần song song: 3 + 12 + 3 = 18 lời gọi mạng.",
+        run(e) { const c = () => N("a", 1, 0, [[N("b", 2, 1, [[N("c", 1, 0.5, [], 4), N("d", 9, 1)]], 3)]]);
+          const cfg = CFG({ mang: { ms: 1, cpu: 0.2 }, moduleMB: { a: 1, b: 1, c: 1, d: 1 } });
+          so(e.uoc(c(), { a: "a", b: "b", c: "c", d: "d" }, cfg), { goiMang: 18, ms: 1 + 3 * (2 + 10 + 1), cpuMs: 3 + 6 + 3 + 3.6 }, "bốn dịch vụ");
+          so(e.uoc(c(), { a: "x", b: "x", c: "c", d: "x" }, cfg), { goiMang: 12, ms: 1 + 3 * Math.max(2 + 9, 2 + 8) }, "chỉ C tách riêng"); } },
+      { name: "Sidecar: hai proxy mỗi lời gọi", desc: "Cùng cách chia, có và không có mesh: 67,6 so với 73 ms, 18,6 so với 22,2 ms CPU. Sidecar chiếm RAM ở mọi pod, kể cả khi không có lời gọi nào.",
+        run(e) { so(e.uoc(CAY(true, false), TAM(), CFG()), { ms: 67.6, cpuMs: 18.6, pod: 17, ramMB: 3570 }, "không mesh");
+          so(e.uoc(CAY(false, false), MOT(), CFG({ mesh: MESH })), { ms: 43, cpuMs: 10, ramMB: 2800 }, "monolith cài mesh"); } },
+      { name: "CPU chia cho hai đầu, pod theo từng dịch vụ", desc: "A gọi B 5 lần: mỗi bên chịu một nửa CPU của lời gọi. Pod làm tròn lên theo từng dịch vụ, không phải theo tổng.",
+        run(e) { const c = N("a", 1, 1, [[N("b", 1, 3, [], 5)]]);
+          const r = e.uoc(c, { a: "sa", b: "sb" }, CFG({ rps: 100, mang: { ms: 1, cpu: 2 }, moduleMB: { a: 10, b: 20 }, minPod: 1 }));
+          ok(r.dichVu && r.dichVu.sa && r.dichVu.sb, "dichVu phải có mục cho sa và sb");
+          so(r.dichVu.sa, { core: 0.6, pod: 2, mb: 160 }, "bên gọi"); so(r.dichVu.sb, { core: 2, pod: 4, mb: 170 }, "bên bị gọi"); so(r, { cpuMs: 26, pod: 6, ramMB: 1000 }, "tổng"); } },
+      { name: "Tối thiểu bản sao và sai số số thực", desc: "0,1 + 0,2 ms CPU ở 1.000 req/s là 0,3 core: 3 pod 0,1 core, không phải 4. Dịch vụ không nằm trên đường gọi vẫn giữ minPod pod và RAM.",
+        run(e) { const c = N("a", 1, 0.1, [[N("b", 1, 0.2)]]);
+          const r = e.uoc(c, { a: "s", b: "s", z: "t" }, CFG({ rps: 1000, corePerPod: 0.1, vcpuPerPod: 2, moduleMB: { a: 1, b: 2, z: 7 } }));
+          so(r, { goiMang: 0, pod: 5, vcpu: 10, ramMB: 3 * 153 + 2 * 157 }, "tổng"); ok(r.dichVu && r.dichVu.t, "dịch vụ t không được gọi vẫn phải có trong dichVu"); so(r.dichVu.t, { core: 0, pod: 2, mb: 157 }, "dịch vụ rảnh"); } },
+      { name: "Nút lá và không sửa đầu vào", desc: "Cây một nút không có trường goi vẫn chạy. cay, nhom, cfg phải còn nguyên sau khi gọi, gọi hai lần ra như nhau.",
+        run(e) { so(e.uoc({ mod: "a", ms: 5, cpu: 1 }, { a: "a" }, CFG({ moduleMB: { a: 0 } })), { goiMang: 0, ms: 5, cpuMs: 1, pod: 2, pCham: 0 }, "một nút");
+          const c = CAY(true, true), nh = TAM(), cfg = CFG({ mesh: { ...MESH } }), truoc = JSON.stringify([c, nh, cfg]);
+          const a = e.uoc(c, nh, cfg), b = e.uoc(c, nh, cfg); ok(JSON.stringify([c, nh, cfg]) === truoc, "đầu vào bị sửa"); so(b, { ms: a.ms, cpuMs: a.cpuMs, goiMang: a.goiMang, pod: a.pod }, "lần gọi thứ hai"); } },
+      { name: "Deploy và phối hợp", desc: "10 thay đổi gần nhất dưới ba cách chia: 400, 560 và 1.480 phút người.",
+        run(e) { so(e.hop(DOI, MOT(), GIA), { pipeline: 1, deploy: 10, canPhoiHop: 0, phut: 400 }, "monolith");
+          so(e.hop(DOI, SHIP(), GIA), { pipeline: 2, deploy: 11, canPhoiHop: 1, phut: 560 }, "tách shipping");
+          so(e.hop([...DOI].reverse(), TAM(), GIA), { pipeline: 8, deploy: 19, canPhoiHop: 6, phut: 1480 }, "8 dịch vụ"); } },
+      { name: "Một dịch vụ chỉ deploy một lần", desc: "Hai module cùng dịch vụ trong một thay đổi là 1 deploy; module lặp lại không tính hai lần. Không có thay đổi thì vẫn còn đủ pipeline phải nuôi.",
+        run(e) { const nh = { a: "x", b: "x", c: "y", d: "z" };
+          so(e.hop([{ ten: "1", cham: ["a", "b"] }, { ten: "2", cham: ["c", "c"] }], nh, GIA), { deploy: 2, canPhoiHop: 0, phut: 80 }, "cùng dịch vụ");
+          so(e.hop([{ ten: "3", cham: ["a", "b", "c", "d"] }], nh, { phutDeploy: 10, phutPhoiHop: 7 }), { pipeline: 3, deploy: 3, canPhoiHop: 1, phut: 37 }, "ba dịch vụ");
+          so(e.hop([], nh, GIA), { pipeline: 3, deploy: 0, canPhoiHop: 0, phut: 0 }, "danh sách rỗng"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }

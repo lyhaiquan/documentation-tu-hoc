@@ -1,0 +1,501 @@
+khoa: container
+id: 3.6
+phan: Dùng Kubernetes
+file: pod
+short: Pod
+lab: pod.js
+title: Pod: vì sao đơn vị nhỏ nhất không phải là container
+lede: `RESTARTS 7` mà IP của pod không đổi. Một container mới thêm vào làm chính nó chết vì cổng đã có người dùng. Cả hai chuyện đến từ cùng một thiết kế, và bài này đo nó ở tầng kernel.
+===html
+@1 Vấn đề
+Đồng nghiệp thêm vào pod `web` một container xuất số liệu cho hệ thống giám sát. Vài phút sau pod báo đỏ:
+```text đầu ra minh họa
+$ kubectl get pod web -o wide
+NAME   READY   STATUS             RESTARTS      AGE   IP           NODE
+web    1/2     [[CrashLoopBackOff]]   7 (2m ago)    20m   10.244.1.7   node-1
+$ kubectl logs web -c exporter --previous
+listen tcp :8080: bind: [[address already in use]]
+```
+Image `exporter` chạy bằng `docker run` ở máy người viết thì ổn. Vào pod nó chết vì cổng 8080 đã có người nghe, dù trong image của nó không có gì khác nghe cổng đó. Người nghe là `app`, một container khác.
+
+Để ý thêm một điều: bảy lần khởi động lại, IP vẫn là `10.244.1.7`. Nếu mỗi container là một máy nhỏ riêng thì cả hai chuyện đều vô lý. Chúng có lý vì Kubernetes không xếp lịch từng container. Nó xếp lịch **pod**: một nhóm container chung một IP, chung một dải cổng, luôn nằm trên cùng một node. Container chết được thay, còn cái vỏ giữ IP thì ở lại.
+
+Bốn thẻ dưới đây là: pod khởi động, app chết, container giữ chỗ chết, và một Job bị sidecar kiểu cũ giữ lại.
+<div id="demo"></div>
+@2 Giải pháp ban đầu: chung số phận thì chung pod
+Phần lớn pod chỉ có một container. Câu hỏi chỉ xuất hiện khi bạn định bỏ cái thứ hai vào. Sách Kubernetes: Up and Running đưa ra một câu thử: hai container này có chạy đúng không nếu nằm ở **hai máy khác nhau**? Nếu có, hãy để chúng ở hai pod.
+
+| Cặp | Chung pod? | Vì sao |
+| web và database | Không | Nói chuyện qua mạng được. Web cần nhiều bản, database thì không. |
+| app và proxy mã hóa đi kèm | Có | Proxy nhận kết nối qua `127.0.0.1`, mỗi bản app cần một proxy. |
+| app ghi log ra file và tiến trình gửi log đi | Có | Đọc cùng một thư mục, sống chết cùng nhau. |
+| app và cache dùng chung cho mọi bản | Không | Mỗi pod một cache thì không còn là dùng chung. |
+
+Hậu quả của một pod hai container: chúng luôn được tạo, xóa và nhân bản **cùng nhau**. Đặt web chung pod với database thì tăng web lên 5 bản cũng sinh ra 5 database, mỗi cái một dữ liệu.
+
+Manifest dưới đây có đủ ba loại container mà bài này nói tới:
+```yaml pod.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  labels: { app: web }
+spec:
+  initContainers:
+  - name: migrate              # chạy xong rồi thoát
+    image: busybox:1.37
+    command: ["sh", "-c", "echo migrate xong"]
+    resources:
+      requests: { cpu: 500m, memory: 64Mi }
+  - name: log                  # sidecar: restartPolicy Always
+    image: busybox:1.37
+    restartPolicy: Always
+    command: ["sh", "-c", "tail -F /var/log/nginx/access.log"]
+    resources:
+      requests: { cpu: 100m, memory: 32Mi }
+    volumeMounts: [ { name: log, mountPath: /var/log/nginx } ]
+  containers:
+  - name: app
+    image: nginx:1.29
+    ports: [ { containerPort: 80 } ]
+    resources:
+      requests: { cpu: 200m, memory: 128Mi }
+    volumeMounts: [ { name: log, mountPath: /var/log/nginx } ]
+  volumes:
+  - name: log
+    emptyDir: {}
+```
+`app` và `log` cùng gắn volume `log`: mỗi container có hệ file riêng, chỉ thư mục này là chung.
+
+@3 Giải pháp nâng cao: init container và sidecar
+**Init container** nằm trong `initContainers`, chạy **lần lượt**, cái trước thoát với mã 0 thì cái sau mới bắt đầu, và xong hết thì app mới chạy. Hợp với việc chuẩn bị: đợi database, chạy migration, chép file cấu hình vào volume.
+
+**Sidecar** là container phụ chạy suốt bên cạnh app. Trước đây người ta khai nó trong `containers` như mọi container khác, và gặp hai tật:
+
+- Job không bao giờ xong. Container chính làm xong việc rồi thoát, proxy vẫn chạy, pod vẫn `Running`.
+- Lúc tắt pod, proxy có thể thoát **trước** app, nên app mất đường ra mạng khi đang dọn dẹp. Lúc khởi động cũng không có gì bảo đảm proxy đã sẵn sàng trước app.
+
+Cách mới (ổn định từ Kubernetes 1.33) là khai sidecar trong `initContainers` và thêm `restartPolicy: Always`, như container `log` ở trên. Kubelet đợi nó **khởi động xong** (có `startupProbe` thì đợi probe đạt) rồi mới sang bước kế, không đợi nó thoát. Khi tắt pod, nó bị dừng sau app. Với Job, nó không giữ pod lại.
+```yaml job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bao-cao
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      initContainers:
+      - name: proxy
+        image: envoyproxy/envoy:v1.36.0
+        restartPolicy: Always        # sidecar: không giữ Job lại
+      containers:
+      - name: worker
+        image: busybox:1.37
+        command: ["sh", "-c", "echo tinh bao cao"]
+```
+Sidecar được dùng `startupProbe`, `livenessProbe` và `readinessProbe`. Init container thường thì không, API server từ chối luôn:
+```text đo trên Kubernetes v1.37.4, kubelet giả lập
+The Pod "web" is invalid: spec.initContainers[0].readinessProbe: Forbidden: may not be set for init containers without restartPolicy=Always
+```
+Còn **ephemeral container** dùng để gỡ lỗi: `kubectl debug` chèn thêm một container vào pod đang chạy, mang theo công cụ mà image của app không có. Nó không được tự khởi động lại, và đã thêm thì không gỡ ra được.
+
+@4 Cơ chế chi tiết
+@@ Sandbox có trước, container sau
+Kubelet không tự tạo container. Nó gọi containerd qua giao diện **CRI** (<a href="1-9-docker-run-toi-tien-trinh.html">bài 1.9</a> đi từng tầng runtime). Lời gọi đầu tiên là `RunPodSandbox`: dựng cái vỏ chung của pod, gồm network namespace, IP, và một container nhỏ tên **pause**. Sau đó mỗi container của pod là một cặp `CreateContainer` và `StartContainer` trỏ vào sandbox ấy. Trong mã kubelet 1.37.4, thứ tự là sandbox, rồi ephemeral container nếu có, rồi init và sidecar, cuối cùng mới tới app.
+
+`pause` gần như không làm gì. Chương trình C của nó chỉ chờ tín hiệu: nhận `SIGTERM` thì thoát, nhận `SIGCHLD` thì dọn zombie. Việc dọn zombie chỉ có nghĩa khi bạn bật `shareProcessNamespace`, lúc đó nó là PID 1 của cả pod (<a href="2-6-pid1-tin-hieu.html">bài 2.6</a>).
+
+@@ Cái gì chung, cái gì riêng
+| Thứ | Trong một pod | Hệ quả |
+| network | chung | một IP, gọi nhau qua `127.0.0.1`, không trùng cổng được |
+| IPC, UTS (tên máy) | chung | shared memory, cùng hostname |
+| PID | riêng, trừ khi bật `shareProcessNamespace` | không thấy tiến trình của nhau |
+| hệ file | riêng | muốn trao file phải gắn chung volume |
+| cgroup | mỗi container một cgroup, nằm trong cgroup của pod | giới hạn riêng, tính chung |
+
+`containerPort` chỉ là ghi chú. Khi hai container khai trùng cổng, API server chỉ cảnh báo rồi vẫn nhận:
+```text đo trên Kubernetes v1.37.4, kubelet giả lập
+Warning: spec.containers[1].ports[0]: duplicate port definition with spec.containers[0].ports[0]
+pod/trung created (server dry run)
+```
+Lỗi thật xảy ra lúc chạy, khi container thứ hai gọi `bind`. Hai container không khai gì mà cùng nghe 8080 cũng chết y như vậy.
+
+@@ Đo: ai giữ network namespace
+Một network namespace sống chừng nào còn thứ trỏ vào nó: một tiến trình, một file descriptor đang mở, hoặc một bind mount (<a href="../../he-thong/bai/8-4-namespace-container.html">hệ thống, bài 8.4</a>). Tôi dựng một namespace, nối ra ngoài bằng một cặp veth (<a href="2-1-veth-bridge.html">bài 2.1</a>). Đầu veth bên ngoài biến mất nghĩa là namespace đã bị hủy. Đầu tiên là vai của pause:
+```text đo trên Ubuntu 24.04 trong WSL2
+== 1. có tiến trình giữ namespace
+GET http://127.0.0.1:8080 -> 200
+app thứ hai cùng nghe 8080:
+OSError: [Errno 98] Address already in use
+net:[4026532346]
+-- app đã chết
+v1 ngoài máy: còn
+eth0@if2         UP             10.244.1.7/24 
+GET http://127.0.0.1:8080 -> 200
+net:[4026532346]
+```
+App chết, namespace và IP còn nguyên, app mới vào đúng chỗ cũ. Không có ai giữ thì khác:
+```text đo trên Ubuntu 24.04 trong WSL2
+== 2. không có ai giữ: app tự tạo namespace
+v2 ngoài máy: còn
+-- app đã chết
+v2 ngoài máy: MẤT
+```
+Tiến trình cuối thoát, kernel dọn namespace, card mạng và IP đi theo. Còn đây là trường hợp không có tiến trình nào nhưng namespace được ghim vào một file:
+```text đo trên Ubuntu 24.04 trong WSL2
+== 3. không còn tiến trình, netns ghim bằng bind mount
+số tiến trình trong netns: 0
+v3 ngoài máy: còn
+eth0@if4         UP             10.244.1.9/24 
+```
+
+@@ containerd làm cả hai
+Câu quen miệng "pause giữ network namespace" mới đúng một nửa. Đọc mã containerd 2.4.4:
+
+1. Trước khi có container nào, containerd tạo network namespace và **bind mount** nó vào một file dưới `/var/run/netns`.
+2. `pause` được tạo và đặt vào namespace đó.
+3. Container app vào bằng đường `/proc/<PID của pause>/ns/net`, và tương tự cho IPC, UTS.
+
+Vậy file ghim giữ cho namespace sống kể cả khi không còn tiến trình nào, còn `pause` là **cửa vào** cho container sau và là dấu hiệu sandbox còn sống. Đo đúng cách ghép đó, rồi giết pause khi app vẫn chạy:
+```text đo trên Ubuntu 24.04 trong WSL2
+== 4. kiểu containerd: ghim bằng file, pause đứng trong đó, app vào theo PID của pause
+GET http://127.0.0.1:8080 -> 200
+-- pause đã chết, app còn sống
+v3 ngoài máy: còn
+eth0@if4         UP             10.244.1.9/24 
+app cũ vẫn trả lời: 200
+container mới xin vào qua /proc/<pid pause>/ns/net:
+nsenter: cannot open /proc/<pid pause>/ns/net: No such file or directory
+-- app cũng đã chết
+v3 ngoài máy: còn
+-- đã umount file ghim
+v3 ngoài máy: MẤT
+```
+Kernel không giết ai cả. App cũ vẫn phục vụ, chỉ là không container mới nào chui vào được. Khi cả pause lẫn app đã chết, file ghim vẫn giữ namespace; gỡ nó ra lúc không còn ai bên trong thì namespace mới mất.
+
+@@ Khi pause chết
+Người phá pod là **kubelet**. Nó thấy sandbox không còn `Ready`, nên dừng mọi container, bỏ sandbox cũ và dựng cái mới. Namespace mới, IP thường khác, và **init container chạy lại từ đầu**. Vì thế init phải chạy lại được nhiều lần mà không hỏng: migration đã chạy thì bỏ qua, ghi file thì ghi đè. Máy khởi động lại cũng đi đúng đường này.
+
+@@ App chết thì chạy lại tại chỗ
+Container thoát mà `restartPolicy` cho phép thì kubelet tạo container mới **trong sandbox cũ**, nên IP giữ nguyên. Lần đầu chạy lại ngay, các lần sau chờ 10, 20, 40, 80, 160 giây rồi đứng ở 300 giây. Trạng thái trong lúc chờ là `CrashLoopBackOff`. Chạy yên 10 phút thì đếm lại từ đầu. Đây là mặc định của 1.37. Có một feature gate còn tắt đổi nó thành 1 đến 60 giây, và quản trị node đặt được mức trần riêng.
+
+`READY 1/2` kéo theo một điều nữa: pod chỉ Ready khi **mọi** app và sidecar đều Ready. Một exporter hỏng đủ đưa cả pod ra khỏi Service (<a href="7-2-service.html">bài 7.2</a>), dù app vẫn khỏe.
+
+@@ Pod xin bao nhiêu tài nguyên
+Scheduler nhìn một con số cho cả pod, tính riêng cho CPU và bộ nhớ:
+
+- Lúc khởi động: mỗi init container cộng với các sidecar **khai trước nó**, lấy giá trị lớn nhất.
+- Lúc chạy: tổng mọi app và sidecar.
+- Pod xin giá trị lớn hơn trong hai cái.
+
+Tôi áp `pod.yaml` vào ba namespace có ResourceQuota rồi đọc phần đã dùng:
+```text đo trên Kubernetes v1.37.4, kubelet giả lập
+migrate trước log: requests.cpu requests.memory = 500m 160Mi
+log trước migrate: requests.cpu requests.memory = 600m 160Mi
+có spec.resources của pod: requests.cpu requests.memory = 1 256Mi
+```
+Chỉ đổi thứ tự hai dòng khai mà pod xin thêm 100m CPU. Dòng ba cho thấy `spec.resources` ở cấp pod (beta, bật mặc định) thay luôn phép cộng.
+
+Cái bẫy đi kèm: con số này được giữ chỗ **suốt đời pod**, kể cả sau khi init đã xong. Một `migrate` khai 2 CPU khiến mỗi bản `web` chiếm 2 CPU trên node dù app chỉ cần 0,2. Dấu hiệu là pod mới `Pending` với lý do `Insufficient cpu` trong khi CPU thật của node gần như rảnh. So cột requests trong `kubectl describe node` với mức dùng thật là thấy (<a href="4-6-scheduler.html">bài 4.6</a>).
+
+@@ Tắt pod
+Khi xóa pod, các container app nhận `SIGTERM` gần như cùng lúc, không theo thứ tự nào. Sidecar được giữ lại tới khi app thoát hết, rồi dừng theo thứ tự **ngược** với lúc khai. Tất cả nằm trong `terminationGracePeriodSeconds` (mặc định 30 giây). App ngốn hết hạn thì sidecar chỉ còn một khoảng rất ngắn trước `SIGKILL`, nên mã thoát khác 0 của sidecar lúc tắt là chuyện thường.
+
+@@ Chỗ dễ hỏng: pod trần
+Pod tạo trực tiếp như `pod.yaml` không có ai đứng sau. Xóa nó, hoặc node chết, là hết. Trên cụm thử, xóa xong 5 giây thì `kubectl get pods` trả `No resources found`. Dấu hiệu nhận ra: `kubectl get pod web -o jsonpath='{.metadata.ownerReferences}'` in ra rỗng. Ngoài lúc thử, hãy để Deployment, StatefulSet hay Job tạo pod cho bạn (bài 6.1).
+
+@5 Lab: xếp pod rồi khởi động nó
+Bạn viết ba hàm. `pod` là `{ ten, restartPolicy, initContainers, containers, resources }`. Mỗi container là `{ name, restartPolicy, cong, requests }`, với `requests` là `{ cpu, mem }` tính bằng millicore và Mi. `sk` mô tả chuyện xảy ra trên đồng hồ ảo, theo tên container: `{ giay, loi, tat }`.
+|api Bạn viết | Việc phải làm |
+| `hopLe(cacPod)` | mảng `{ pod, cong, ai }`, mỗi cổng bị giành một dòng, `ai` là tên container |
+| `taiNguyen(pod)` | `{ cpu, mem }` mà scheduler nhìn thấy |
+| `khoiDong(pod, sk)` | mảng sự kiện `{ t, viec, ten }` theo thời gian |
+Luật chơi:
+
+- Cổng: chỉ tranh nhau khi hai container **cùng pod** và cùng sống. Lab chỉ xét lúc pod đang chạy, tức app và sidecar. Init container thường đã thoát nên không tính (bỏ qua trường hợp nó đụng cổng một sidecar khai trước, lúc khởi động).
+- Tài nguyên: công thức ở trên. `pod.resources`, nếu có trường nào, thay trường đó.
+- `viec` là `chay`, `loi` (init thoát khác 0), `xong` (init thoát 0), `san` (sidecar đã khởi động), `hong` (cả pod thất bại, `ten` là `pod.ten`), `dung` (ra lệnh dừng), `thoat` (đã thoát).
+- Init thường chạy `sk[ten].giay` giây. Nó thất bại `sk[ten].loi` lần đầu. Sidecar mất `giay` giây để khởi động. App không cần `xong`.
+- Thử lại: sau lần lỗi thứ nhất chạy ngay, sau đó chờ 10, 20, 40… giây, trần 300.
+- `restartPolicy: "Never"` của pod: init lỗi là `hong`, không chạy gì thêm, sidecar đang chạy được tắt như lúc tắt pod (xem dòng dưới).
+- Sau khi app chạy, nếu có `sk.xoa = T` thì tại T mọi app nhận `dung`, app thoát sau `tat` giây (`thoat`). Khi app cuối thoát, từng sidecar được `dung` rồi `thoat` sau `tat` giây, xong cái này mới tới cái kế, từ cái khai sau cùng.
+<div id="ide"></div>
+?? Gợi ý 1: một đồng hồ :: Init chạy lần lượt, nên chỉ cần một biến `t` cộng dồn. Không cần hàng đợi sự kiện.
+?? Gợi ý 2: hai loại init :: `c.restartPolicy === "Always"` là sidecar: ghi `chay`, cộng `giay`, ghi `san`, nhớ vào một mảng để lúc tắt đảo ngược.
+?? Gợi ý 3: lúc tắt :: App tắt song song: thời điểm cả nhóm xong là số lớn nhất. Sidecar tắt nối tiếp: cộng dồn.
+@@ Làm lại trên cụm thật
+Cần một cụm bất kỳ và `kubectl`. Lưu hai file ở trên rồi chạy trong namespace riêng. Các lệnh trong khối đầu đã chạy trên cụm thử của tôi, nơi kubelet là giả lập nên không có tiến trình nào thật sự chạy:
+```sh
+kubectl create namespace thu-3-6
+kubectl config set-context --current --namespace=thu-3-6
+kubectl apply -f pod.yaml
+kubectl wait --for=condition=Ready pod/web --timeout=90s
+kubectl get pod web -o wide
+kubectl debug web --image=busybox:1.37 --target=app -c go-loi -- sleep 600
+kubectl get pod web -o jsonpath='{.spec.ephemeralContainers[*].name}{"\n"}'
+
+kubectl delete pod web                  # pod trần
+sleep 5; kubectl get pods               # không ai dựng lại
+kubectl apply -f job.yaml
+sleep 3; kubectl get job,pods
+
+# dọn, rồi trả context về namespace bạn vẫn dùng
+kubectl config set-context --current --namespace=default
+kubectl delete namespace thu-3-6 --timeout=60s
+```
+Ba lệnh sau cần kubelet thật, tôi **chưa chạy**. Chạy chúng trước lệnh xóa pod:
+```sh
+kubectl logs web -c log
+kubectl exec web -c app -- nginx -s stop    # app thoát, xem RESTARTS tăng
+kubectl get pod web -o wide                 # IP có đổi không?
+```
+
+@6 Code
+Gỡ một pod bị `CrashLoopBackOff` theo thứ tự này:
+```sh go-loi.sh
+# chưa chạy trên cụm thử vì cần kubelet thật
+kubectl get pod web -o wide                       # container nào, mấy lần, IP nào
+kubectl describe pod web                          # Last State, Exit Code, Events
+kubectl logs web -c exporter --previous           # log của lần vừa chết
+kubectl debug web -it --image=busybox:1.37 --target=app -- sh
+netstat -ltnp                                     # trong shell đó: ai đang nghe cổng nào
+```
+`--previous` là chỗ hay bị quên: không có nó, bạn đọc log của container vừa dựng lại và thường chẳng thấy gì.
+!! **Nhớ ba điều.** Chung pod nghĩa là chung node, chung IP, chung dải cổng, chung vòng đời. App chết được dựng lại trong sandbox cũ, còn mất sandbox thì mọi thứ chạy lại từ init. Sidecar đúng cách là init container có `restartPolicy: Always`.
+===sach
+Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf | 72 | Kubernetes: Up and Running, chương Pods, tr. 72 | Định nghĩa pod, cái gì chung và cái gì riêng.
+Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf | 163 | Cloud Native DevOps with Kubernetes, tr. 163 | Cái gì nên chung pod, kèm câu thử "hai máy khác nhau".
+Container Security 2nd Ed (Liz Rice).pdf | 75 | Container Security, chương 4, tr. 75 | Namespace nào các container trong pod dùng chung.
+Container Security 2nd Ed (Liz Rice).pdf | 180 | Container Security, chương 11, tr. 180–181 | Sidecar dùng để làm gì. Sách mô tả nó là container thêm trong pod, chưa nói tới kiểu khai trong initContainers.
+===anim
+const IP = "10.244.1.7";
+const khoi = [
+  ["kl", 0, 500, 27, 150, 36, "kubelet", "Tác nhân trên node. Nhận pod từ API server và ra lệnh cho containerd.", "rang"],
+  ["cri", 1, 500, 33, 180, 40, "containerd", "Runtime. Nhận lời gọi CRI, tạo sandbox và container.", "luc"],
+  ["ns", 3, 300, 40, 180, 42, "netns + IP", "Network namespace của pod: card eth0, IP, dải cổng. Được ghim vào một file.", "hop"],
+  ["vol", 3, 740, 40, 160, 42, "volume log", "emptyDir: thư mục chung của những container gắn nó.", "tru"],
+];
+const pod = [
+  ["pause", 2, 130, 50, "pause", "giữ chỗ", "Container nhỏ chỉ chờ tín hiệu. Container khác vào namespace qua PID của nó."],
+  ["mig", 2, 360, 50, "migrate", "init", "Init container: chạy xong rồi thoát."],
+  ["log", 2, 590, 50, "log", "sidecar", "Sidecar: init container có restartPolicy Always."],
+  ["app", 2, 820, 50, "app", "app", "Container chính của pod."],
+  ["px", 2, 400, 50, "proxy", "sidecar", "Proxy đi kèm một Job."],
+  ["wk", 2, 670, 50, "worker", "app", "Container làm việc của Job."],
+];
+const duong = {
+  "kl>cri": {}, "cri>pause": {}, "cri>mig": {}, "cri>log": {}, "cri>app": {}, "cri>px": {}, "cri>wk": {},
+  "cri>ns": { cx: 245 }, "pause>ns": {}, "app>ns": {}, "log>vol": {}, "app>vol": {}, "px>ns": {}, "wk>ns": {},
+};
+CT.scene({
+  el: "#demo", cao: 600,
+  tang: [
+    { ten: "Node", d: 56, o: [[20, 980]], nhan: [110, 27] },
+    { ten: "Runtime", d: 66, o: [[20, 980]], nhan: [110, 33] },
+    { ten: "Pod", d: 104, o: [[20, 980]], nhan: [928, 50] },
+    { ten: "Dùng chung", d: 82, o: [[20, 980]], nhan: [100, 40] },
+  ],
+  khoi, pod, duong,
+  modes: [
+    { ten: "Khởi động", phu: "sandbox trước", mau: "coban", hinh: "thu", co: [], steps: [
+      { t: "RunPodSandbox", n: "Pod đã được xếp vào node này. Kubelet gọi containerd dựng cái vỏ chung trước. Chưa có container nào của bạn.", an: ["ns", "vol"], d: [["kl>cri", "tạo sandbox"]], bang: { ten: "Pod web", h: [["giai đoạn", "Pending"], ["IP", "chưa có"]] } },
+      { t: "Namespace, IP, rồi pause", n: "containerd tạo network namespace, ghim nó vào một file, plugin mạng gắn IP. Sau đó pause được đặt vào namespace ấy.", co: ["pause"], sang: ["pause", "ns"], d: [["cri>ns", "IP"], ["cri>pause"], ["pause>ns", "vào"]], bang: { ten: "Sandbox", h: [["IP", IP, "duoc"], ["trạng thái", "Ready"]] } },
+      { t: "Init container lỗi", n: "migrate chạy một mình và thoát mã 1 vì database chưa sẵn sàng. Sidecar và app đều chưa được tạo. Kubelet sẽ chạy lại nó.", mau: "do", co: ["pause", "mig"], mauK: { cri: "do" }, d: [["cri>mig", "thoát mã 1", { loi: 1 }]], nhan: { mig: "lỗi" }, bang: { ten: "Trạng thái (minh họa)", h: [["STATUS", "Init:Error", "loi"], ["app", "chưa tạo"]] } },
+      { t: "Chạy lại và xong", n: "Lần thử lại đầu tiên diễn ra ngay. migrate thoát mã 0 thì không còn chạy nữa, và kubelet mới xét container kế tiếp.", co: ["pause", "mig"], d: [["cri>mig", "lần 2"]], nhan: { mig: "xong" }, bang: { ten: "Trạng thái (minh họa)", h: [["STATUS", "Init:1/2"], ["migrate", "Completed", "duoc"]] } },
+      { t: "Sidecar khởi động trước app", n: "log nằm trong initContainers nhưng có restartPolicy Always. Kubelet đợi nó khởi động xong, không đợi nó thoát.", co: ["pause", "mig", "log"], sang: ["log"], d: [["cri>log"], ["log>vol", "đọc"]], nhan: { mig: "xong" }, bang: { ten: "Trạng thái", h: [["log", "started", "duoc"], ["app", "chưa tạo"]] } },
+      { t: "App chạy, pod Ready", n: "App vào cùng namespace, gọi sidecar được qua 127.0.0.1, ghi log vào volume chung. Cả app và sidecar Ready thì pod mới Ready.", mau: "xanh", co: ["pause", "mig", "log", "app"], d: [["cri>app"], ["app>ns", "vào"], ["app>vol", "ghi"]], nhan: { mig: "xong" }, bang: { ten: "Pod web", h: [["READY", "2/2", "duoc"], ["IP", IP]] } },
+    ] },
+    { ten: "App chết", phu: "IP ở lại", mau: "coban", hinh: "thu", co: ["pause", "log", "app"], steps: [
+      { t: "Đang chạy bình thường", n: "pause, log và app cùng ở trong một sandbox. IP thuộc về namespace, không thuộc về app.", d: [["app>ns"], ["app>vol", "ghi"], ["log>vol", "đọc", { ve: 1 }]], bang: { ten: "Pod web", h: [["READY", "2/2", "duoc"], ["RESTARTS", "0"], ["IP", IP]] } },
+      { t: "Tiến trình app thoát", n: "Container app chết vì lỗi. pause và log không bị gì. Namespace, IP và file trong volume còn nguyên.", mau: "do", mauK: { cri: "do" }, d: [["cri>app", "đã thoát", { loi: 1 }], ["kl>cri", "hỏi", {}]], nhan: { app: "đã thoát" }, bang: { ten: "Pod web", h: [["READY", ["2/2", "1/2"], "loi"], ["IP", IP]] } },
+      { t: "Container mới, sandbox cũ", n: "Kubelet chỉ tạo lại đúng container đã chết. Lần đầu làm ngay. Không có RunPodSandbox nên IP không đổi.", d: [["kl>cri", "tạo lại"], ["cri>app"], ["app>ns", "vào lại"]], sang: ["app"], bang: { ten: "Pod web (minh họa)", h: [["RESTARTS", ["0", "1"]], ["IP", IP, "duoc"]] } },
+      { t: "Chết tiếp thì chờ lâu dần", n: "Lần hai chờ 10 giây, rồi 20, 40, 80, 160 và đứng ở 300. Trong lúc chờ, STATUS là CrashLoopBackOff và pod không nhận khách.", mau: "vang", mauK: { kl: "vang" }, nhan: { app: "đang chờ" }, d: [["kl>cri", "chờ", { loi: 1 }]], bang: { ten: "Thời gian chờ", h: [["lần 2, 3, 4", "10, 20, 40 s"], ["trần", "300 s", "loi"]] } },
+      { t: "Bảy lần, IP vẫn thế", n: "Như ở đầu bài: chạy lại là lại đụng cổng. Ở đó kẻ chết là exporter, ở đây ô app đóng vai nó. RESTARTS đếm số lần dựng lại container, còn IP thuộc sandbox.", mau: "do", nhan: { app: "CrashLoop" }, d: [["app>ns", "cổng bận", { loi: 1 }]], bang: { ten: "Pod web (minh họa)", h: [["RESTARTS", "7", "loi"], ["IP", IP, "duoc"]] } },
+    ] },
+    { ten: "Pause chết", phu: "làm lại cả pod", mau: "coban", hinh: "thu", co: ["pause", "log", "app"], steps: [
+      { t: "pause bị giết", n: "Ví dụ kernel thiếu bộ nhớ chọn trúng nó. App và sidecar vẫn đang chạy, namespace vẫn được file ghim giữ.", mau: "do", sang: ["pause"], nhan: { pause: "đã chết" }, d: [["cri>pause", "thoát", { loi: 1 }]], bang: { ten: "Ngay lúc đó", h: [["app", "còn chạy"], ["IP", IP], ["cửa vào", "mất", "loi"]] } },
+      { t: "Kubelet: sandbox hỏng", n: "containerd báo sandbox không còn Ready. Không container mới nào vào được nữa, nên kubelet quyết định làm lại cả pod.", mau: "do", mauK: { cri: "do" }, nhan: { pause: "đã chết" }, d: [["kl>cri", "NotReady", { ve: 1, loi: 1 }]], bang: { ten: "Sandbox", h: [["trạng thái", ["Ready", "NotReady"], "loi"]] } },
+      { t: "Dừng hết, bỏ sandbox cũ", n: "Kubelet dừng app rồi sidecar, sau đó bỏ sandbox: gỡ IP, umount file ghim. Lúc này namespace cũ mới thật sự biến mất.", mau: "vang", co: ["pause", "log", "app"], nhan: { app: "đang dừng", log: "đang dừng", pause: "đã chết" }, d: [["cri>app", "dừng"], ["cri>log", "dừng"], ["cri>ns", "gỡ", { loi: 1 }]], bang: { ten: "Sandbox cũ", h: [["IP", "trả lại"], ["namespace", "đã bỏ", "loi"]] } },
+      { t: "Sandbox mới, IP mới", n: "RunPodSandbox chạy lại: namespace khác, IP do plugin mạng cấp mới, thường không trùng IP cũ. Ai nhớ IP cũ sẽ gọi hụt.", co: ["pause"], sang: ["pause", "ns"], d: [["kl>cri", "tạo sandbox"], ["cri>ns", "IP mới"], ["cri>pause"]], bang: { ten: "Pod web (minh họa)", h: [["IP", [IP, "10.244.1.9"], "loi"]] } },
+      { t: "Init chạy lại từ đầu", n: "migrate đã từng xong nhưng phải chạy lần nữa. Migration không chịu được chạy hai lần sẽ hỏng đúng ở đây.", mau: "vang", co: ["pause", "mig"], d: [["cri>mig", "lần nữa"]], bang: { ten: "Trạng thái (minh họa)", h: [["STATUS", "Init:0/2"]] } },
+      { t: "Sidecar, app, Ready lại", n: "Cùng object pod, cùng tên, cùng node. Chỉ sandbox và container là mới. Pod không được dời đi đâu.", mau: "xanh", co: ["pause", "log", "app"], d: [["cri>log"], ["cri>app"], ["app>ns", "vào"]], bang: { ten: "Pod web (minh họa)", h: [["READY", "2/2", "duoc"], ["IP", "10.244.1.9"]] } },
+    ] },
+    { ten: "Job và sidecar", phu: "cũ so với mới", mau: "coban", hinh: "thu", co: ["pause", "px", "wk"], steps: [
+      { t: "Kiểu cũ: proxy trong containers", n: "Hai container ngang hàng, khởi động cùng lúc. Không có gì bảo đảm proxy sẵn sàng trước khi worker gọi ra ngoài.", mat: ["vol"], d: [["cri>px"], ["cri>wk"]], nhan: { px: "kiểu cũ" }, bang: { ten: "Job (theo tài liệu)", h: [["READY", "2/2"], ["COMPLETIONS", "0/1"]] } },
+      { t: "Worker xong, pod không xong", n: "worker thoát mã 0. proxy không biết việc đã xong nên chạy tiếp. Pod vẫn Running và Job treo cho tới khi có người giết.", mat: ["vol"], mau: "do", nhan: { px: "chạy mãi", wk: "xong" }, mauK: { kl: "do" }, d: [["kl>cri", "còn đợi", { loi: 1 }]], bang: { ten: "Job (theo tài liệu)", h: [["READY", ["2/2", "1/2"]], ["COMPLETIONS", "0/1", "loi"]] } },
+      { t: "Kiểu mới: proxy khởi động trước", n: "Chuyển proxy sang initContainers với restartPolicy Always. Kubelet đợi proxy khởi động xong mới tạo worker.", mat: ["vol"], co: ["pause", "px"], sang: ["px"], nhan: { px: "started" }, d: [["cri>px"], ["px>ns", "vào"]], bang: { ten: "Thứ tự", h: [["1", "proxy started", "duoc"], ["2", "worker"]] } },
+      { t: "Worker chạy qua proxy", n: "Proxy đã nghe cổng từ trước, worker gọi qua 127.0.0.1 ngay từ giây đầu.", mat: ["vol"], d: [["cri>wk"], ["wk>ns", "127.0.0.1"]], bang: { ten: "Job", h: [["READY", "2/2"]] } },
+      { t: "Worker xong, kubelet dừng proxy", n: "Mọi container trong containers đã thoát thành công. Kubelet tự dừng sidecar, pod thành Succeeded và Job hoàn tất.", mat: ["vol"], mau: "xanh", nhan: { px: "đã dừng", wk: "xong" }, d: [["kl>cri", "dừng proxy"], ["cri>px"]], bang: { ten: "Job (theo tài liệu)", h: [["pod", "Succeeded", "duoc"], ["COMPLETIONS", ["0/1", "1/1"], "duoc"]] } },
+    ] },
+  ],
+});
+===start
+// pod: { ten, restartPolicy, initContainers, containers, resources }
+// container: { name, restartPolicy, cong: [cổng], requests: { cpu, mem } }
+function hopLe(cacPod) {            // trả về [{ pod, cong, ai: [tên] }]
+  return [];
+}
+function taiNguyen(pod) {           // trả về { cpu, mem }
+  // cộng hết lại
+  const tong = { cpu: 0, mem: 0 };
+  for (const c of [...(pod.initContainers || []), ...pod.containers]) {
+    tong.cpu += c.requests?.cpu || 0;
+    tong.mem += c.requests?.mem || 0;
+  }
+  return tong;
+}
+function khoiDong(pod, sk = {}) {   // trả về [{ t, viec, ten }]
+  // coi như chạy bằng docker run: bật hết cùng lúc
+  return [...(pod.initContainers || []), ...pod.containers].map(c => ({ t: 0, viec: "chay", ten: c.name }));
+}
+===sol
+// pod: { ten, restartPolicy, initContainers, containers, resources }
+// container: { name, restartPolicy, cong: [cổng], requests: { cpu, mem } }
+const laSidecar = c => c.restartPolicy === "Always";
+
+function hopLe(cacPod) {            // trả về [{ pod, cong, ai: [tên] }]
+  const loi = [];
+  for (const pod of cacPod) {
+    const song = [...(pod.initContainers || []).filter(laSidecar), ...pod.containers];
+    const so = new Map();           // cổng -> tên những container nghe nó
+    for (const c of song)
+      for (const cong of new Set(c.cong || [])) so.set(cong, [...(so.get(cong) || []), c.name]);
+    for (const [cong, ai] of so) if (ai.length > 1) loi.push({ pod: pod.ten, cong, ai });
+  }
+  return loi;
+}
+
+function taiNguyen(pod) {           // trả về { cpu, mem }
+  const kq = {};
+  for (const k of ["cpu", "mem"]) {
+    const xin = c => c.requests?.[k] || 0;
+    let sidecar = 0, lucInit = 0;
+    for (const c of pod.initContainers || []) {
+      if (laSidecar(c)) sidecar += xin(c);
+      else lucInit = Math.max(lucInit, sidecar + xin(c));
+    }
+    const lucChay = sidecar + pod.containers.reduce((s, c) => s + xin(c), 0);
+    kq[k] = pod.resources?.[k] ?? Math.max(lucInit, lucChay);
+  }
+  return kq;
+}
+
+function khoiDong(pod, sk = {}) {   // trả về [{ t, viec, ten }]
+  const ra = [], sidecar = [];
+  let t = 0;
+  const ghi = (viec, ten, luc = t) => ra.push({ t: luc, viec, ten });
+  const tatLanLuot = () => {        // sidecar: từ cái khai sau cùng, xong cái này mới tới cái kia
+    for (const c of [...sidecar].reverse()) {
+      ghi("dung", c.name);
+      t += sk[c.name]?.tat || 0;
+      ghi("thoat", c.name);
+    }
+  };
+
+  for (const c of pod.initContainers || []) {
+    const { giay = 0, loi = 0 } = sk[c.name] || {};
+    if (laSidecar(c)) {
+      ghi("chay", c.name);
+      t += giay;
+      ghi("san", c.name);
+      sidecar.push(c);
+      continue;
+    }
+    for (let lan = 1; ; lan++) {
+      ghi("chay", c.name);
+      t += giay;
+      if (lan > loi) { ghi("xong", c.name); break; }
+      ghi("loi", c.name);
+      if (pod.restartPolicy === "Never") {
+        ghi("hong", pod.ten);
+        tatLanLuot();
+        return ra;
+      }
+      if (lan > 1) t += Math.min(300, 10 * 2 ** (lan - 2));
+    }
+  }
+
+  for (const c of pod.containers) ghi("chay", c.name);      // app chạy song song
+
+  if (sk.xoa !== undefined) {
+    t = Math.max(t, sk.xoa);
+    for (const c of pod.containers) ghi("dung", c.name);
+    const ra1 = pod.containers.map(c => ({ ten: c.name, luc: t + (sk[c.name]?.tat || 0) })).sort((a, b) => a.luc - b.luc);
+    for (const x of ra1) ghi("thoat", x.ten, x.luc);
+    t = Math.max(t, ...ra1.map(x => x.luc));
+    tatLanLuot();
+  }
+  return ra;
+}
+===worker
+const sao = x => JSON.parse(JSON.stringify(x));
+const Ct = (name, them) => ({ name, ...them });
+const SC = (name, them) => ({ name, restartPolicy: "Always", ...them });
+const P = (initContainers, containers, them) => ({ ten: "web", restartPolicy: "Always", initContainers, containers, ...them });
+function makeEnv(code) {
+  const f = load(code, ["hopLe", "taiNguyen", "khoiDong"]);
+  ok(f.hopLe && f.taiNguyen && f.khoiDong, "Cần đủ ba hàm hopLe, taiNguyen, khoiDong.");
+  const goi = (ten, ...a) => { const b = sao(a), r = f[ten](...b); ok(JSON.stringify(a) === JSON.stringify(b), `${ten} đã sửa dữ liệu đầu vào.`); return r; };
+  const cong = (cac, mong) => {
+    const r = goi("hopLe", cac); ok(Array.isArray(r), "hopLe phải trả về mảng.");
+    const gon = l => l.map(x => `${x.pod}:${x.cong} ${[...x.ai].sort().join("+")}`).sort().join(", ") || "không có";
+    ok(gon(r) === gon(mong), `hopLe: cần ${gon(mong)}, nhận ${gon(r)}.`);
+  };
+  const tn = (pod, cpu, mem) => { const r = goi("taiNguyen", pod) || {}; ok(r.cpu === cpu && r.mem === mem, `taiNguyen: cần cpu ${cpu}, mem ${mem}, nhận cpu ${r.cpu}, mem ${r.mem}.`); };
+  // mong: chuỗi "t viec ten", sự kiện cùng thời điểm được phép đảo nhau nếu là của các app
+  const kd = (pod, sk, mong) => {
+    const r = goi("khoiDong", pod, sk); ok(Array.isArray(r), "khoiDong phải trả về mảng.");
+    const gon = r.map(e => `${e.t} ${e.viec} ${e.ten}`);
+    ok(r.every((e, i) => !i || r[i - 1].t <= e.t), `Sự kiện phải theo thời gian: ${gon.join(" | ")}.`);
+    for (const nhom of mong) {
+      const can = Array.isArray(nhom) ? nhom : [nhom], co = gon.splice(0, can.length);
+      ok([...co].sort().join(" | ") === [...can].sort().join(" | "), `Cần "${can.join(" | ")}", nhận "${co.join(" | ") || "hết sự kiện"}".`);
+    }
+    ok(!gon.length, `Thừa sự kiện: ${gon.join(" | ")}.`);
+  };
+  return { cong, tn, kd };
+}
+const metaOf = () => "";
+const R = (cpu, mem) => ({ requests: { cpu, mem } });
+const TESTS = [
+  { name: "Cổng trong một pod", desc: "Hai pod cùng nghe 8080 thì không sao.", run(e) {
+    e.cong([{ ten: "a", containers: [Ct("app", { cong: [8080] })] }, { ten: "b", containers: [Ct("app", { cong: [8080] })] }], []);
+    e.cong([{ ten: "a", containers: [Ct("app", { cong: [8080, 9000] }), Ct("exp", { cong: [8080] }), Ct("x")] }], [{ pod: "a", cong: 8080, ai: ["app", "exp"] }]);
+    e.cong([{ ten: "a", containers: [Ct("app", { cong: [80, 80] })] }], []);
+    e.cong([{ ten: "a", containers: [Ct("p", { cong: [1] }), Ct("q", { cong: [1, 2] }), Ct("r", { cong: [1, 2] })] }], [{ pod: "a", cong: 1, ai: ["p", "q", "r"] }, { pod: "a", cong: 2, ai: ["q", "r"] }]); } },
+  { name: "Init đã thoát, sidecar còn", desc: "Chỉ container cùng sống mới giành cổng.", run(e) {
+    e.cong([P([Ct("mig", { cong: [8080] })], [Ct("app", { cong: [8080] })])], []);
+    e.cong([P([SC("proxy", { cong: [8080] })], [Ct("app", { cong: [8080] })])], [{ pod: "web", cong: 8080, ai: ["app", "proxy"] }]); } },
+  { name: "Tổng app", desc: "Lúc chạy cộng mọi app.", run(e) { e.tn(P([Ct("i", R(10, 1))], [Ct("a", R(200, 128)), Ct("b", R(100, 64)), Ct("c")]), 300, 192); e.tn({ ten: "x", containers: [Ct("a", R(50, 10))] }, 50, 10); } },
+  { name: "Init lớn", desc: "CPU và bộ nhớ tính riêng.", run(e) {
+    e.tn(P([Ct("i", R(500, 64)), Ct("j", R(400, 32))], [Ct("a", R(200, 128))]), 500, 128);
+    e.tn(P([Ct("i", R(100, 900))], [Ct("a", R(200, 128)), Ct("b", R(200, 128))]), 400, 900); } },
+  { name: "Thứ tự sidecar", desc: "Sidecar khai trước init thì cộng vào init.", run(e) {
+    e.tn(P([Ct("mig", R(500, 64)), SC("log", R(100, 32))], [Ct("a", R(200, 128))]), 500, 160);
+    e.tn(P([SC("log", R(100, 32)), Ct("mig", R(500, 64))], [Ct("a", R(200, 128))]), 600, 160); } },
+  { name: "Tài nguyên cấp pod", desc: "pod.resources thay từng trường được khai.", run(e) {
+    e.tn(P([], [Ct("a", R(200, 128))], { resources: { cpu: 1000, mem: 256 } }), 1000, 256);
+    e.tn(P([], [Ct("a", R(200, 128))], { resources: { mem: 512 } }), 200, 512); } },
+  { name: "Init lần lượt, app song song", desc: "Không có lỗi nào.", run(e) {
+    e.kd(P([Ct("a"), Ct("b")], [Ct("x"), Ct("y")]), { a: { giay: 3 }, b: { giay: 2 } }, ["0 chay a", "3 xong a", "3 chay b", "5 xong b", ["5 chay x", "5 chay y"]]);
+    e.kd(P(undefined, [Ct("x")]), {}, ["0 chay x"]); } },
+  { name: "Sidecar phải started", desc: "Bước kế đợi sidecar khởi động, không đợi thoát.", run(e) {
+    e.kd(P([SC("proxy"), Ct("mig"), SC("log")], [Ct("app")]), { proxy: { giay: 4 }, mig: { giay: 1 }, log: { giay: 2 } },
+      ["0 chay proxy", "4 san proxy", "4 chay mig", "5 xong mig", "5 chay log", "7 san log", "7 chay app"]); } },
+  { name: "Init lỗi thì thử lại", desc: "Ngay, rồi 10 và 20 giây.", run(e) {
+    for (const restartPolicy of ["Always", "OnFailure"])
+      e.kd(P([Ct("i")], [Ct("x")], { restartPolicy }), { i: { giay: 1, loi: 3 } },
+        ["0 chay i", "1 loi i", "1 chay i", "2 loi i", "12 chay i", "13 loi i", "33 chay i", "34 xong i", "34 chay x"]); } },
+  { name: "Trần 300 giây", desc: "Chờ không tăng mãi.", run(e) {
+    const mong = []; let t = 0;
+    [0, 10, 20, 40, 80, 160, 300, 300].forEach(cho => { mong.push(`${t} chay i`, `${t} loi i`); t += cho; });
+    mong.push(`${t} chay i`, `${t} xong i`, `${t} chay x`);
+    e.kd(P([Ct("i")], [Ct("x")]), { i: { loi: 8 } }, mong); } },
+  { name: "Never: init lỗi là hỏng", desc: "Không app, sidecar bị dừng.", run(e) {
+    e.kd(P([SC("s1"), SC("s2"), Ct("i"), Ct("j")], [Ct("x")], { restartPolicy: "Never" }), { i: { giay: 1, loi: 1 }, s2: { tat: 2 } },
+      ["0 chay s1", "0 san s1", "0 chay s2", "0 san s2", "0 chay i", "1 loi i", "1 hong web", "1 dung s2", "3 thoat s2", "3 dung s1", "3 thoat s1"]); } },
+  { name: "Tắt: app trước, sidecar ngược", desc: "Sidecar dừng lần lượt sau app cuối.", run(e) {
+    e.kd(P([SC("s1"), SC("s2")], [Ct("x"), Ct("y")]), { xoa: 100, x: { tat: 5 }, y: { tat: 2 }, s1: { tat: 1 }, s2: { tat: 3 } },
+      ["0 chay s1", "0 san s1", "0 chay s2", "0 san s2", ["0 chay x", "0 chay y"], ["100 dung x", "100 dung y"], "102 thoat y", "105 thoat x", "105 dung s2", "108 thoat s2", "108 dung s1", "109 thoat s1"]); } },
+];

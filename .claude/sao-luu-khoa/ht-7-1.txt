@@ -1,0 +1,931 @@
+khoa: he-thong
+id: 7.1
+phan: IPC và mạng trong kernel
+file: ong-ben-trong
+short: Ống bên trong
+lab: ong.js
+title: Ống bên trong: vòng đệm, `PIPE_BUF`, và lúc `write` bị chặn
+lede: Một chương trình gọi tiến trình con qua hai ống, chạy đúng với mọi bộ kiểm thử, rồi treo cứng khi gặp file lớn. Muốn hiểu vì sao phải mở cái đệm trong kernel ra: nó chia thành gì, đầy theo đơn vị nào, và ai đánh thức ai.
+===html
+@1 Vấn đề
+Chương trình `deadlock.c` (mục ⑥) làm việc rất bình thường: chạy `tr a-z A-Z` làm con, nối hai ống, **ghi hết đầu vào, đóng, rồi đọc đầu ra**.
+```text
+$ ./deadlock 65536
+gui 65536, nhan 65536
+$ ./deadlock 139000
+gui 139000, nhan 139000
+$ timeout 2 ./deadlock 150000; echo $?
+124                                 ← treo, timeout phải giết
+```
+Không lỗi, không log, không tốn CPU. Nhìn hai tiến trình khi đang treo (lượt chạy với 200000 byte; `syscall` phải đọc từ shell đã sinh ra chúng, tiến trình khác bị từ chối vì `ptrace_scope`, còn `/proc/PID/stack` cần root):
+```text
+PID  STAT WCHAN         COMMAND      /proc/PID/syscall (3 đối số đầu)
+673  S+   [[pipe_write]]    deadlock     1  0x4  …  0x30d40   ← write(4, …, 200000)
+674  S+   [[pipe_write]]    tr           1  0x1  …  0x1000    ← write(1, …, 4096)
+```
+Cả hai đang **ghi**, không ai đọc. `strace -f` (lược còn các dòng cuối) cho thấy `tr` đọc từng 8192 byte, ghi hai lần 4096, rồi kẹt:
+```text
+696  read(0, "aaaa"..., 8192) = 8192
+696  write(1, "AAAA"..., 4096 <unfinished ...>
+695  <... write resumed>)     = [[139264]]        ← cha mới ghi được chừng này rồi bị giết
+```
+`139264 = 65536 + 65536 + 8192`: ống vào đầy, ống ra đầy, cộng mẩu `tr` đang cầm. Chia đôi để tìm ngưỡng, ba lượt đều ra: 139.044 byte còn chạy, 139.288 byte đã treo. Vậy ngưỡng không phải "64 KB": nó là **sức chứa của cả đường vòng**, và đổi theo tiến trình con.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu
+Tăng đệm. Linux cho đổi sức chứa của một ống:
+```c
+fcntl(vao[1], F_SETPIPE_SZ, 1 << 20);   /* 1 MiB, cho cả hai ống */
+```
+Đo lại: 2.105.223 byte chạy, 2.105.461 byte treo, tức vẫn là 2 × 1 MiB + 8 KiB. Bạn chỉ dời điểm treo tới đúng cỡ file mà bộ kiểm thử không có. Người không có `CAP_SYS_RESOURCE` cũng không tăng được quá `/proc/sys/fs/pipe-max-size` (mặc định 1048576): xin 1048577 nhận `EPERM`.
+
+@3 Giải pháp nâng cao: đọc và ghi xen kẽ
+Gốc của lỗi là cha **ngủ trong một đầu trong khi việc cần làm nằm ở đầu kia**. Chữa bằng cách đợi cả hai đầu cùng lúc bằng `poll` (`bom.c`, mục ⑥; về I/O không chặn xem bài 3.5 khóa Bên dưới lớp vỏ, còn `epoll` bên trong là bài 7.5):
+```c
+fcntl(vao[1], F_SETFL, O_NONBLOCK);
+while (p[1].fd >= 0) {                  /* p[0]: đầu ghi, p[1]: đầu đọc */
+    poll(p, 2, -1);
+    if (p[0].revents)  /* ghi được bao nhiêu thì ghi; hết thì close */
+    if (p[1].revents)  /* đọc; read trả 0 thì xong */
+}
+```
+`./bom 100000000` đi qua 100 MB. Ba chi tiết quyết định đúng sai:
+- **`POLLOUT` chỉ hứa ống còn ít nhất một slot** (4096 byte). `write` 1 MB trên đầu ghi để chặn sẽ lấp slot đó rồi ngủ. Nên hoặc bật `O_NONBLOCK`, hoặc mỗi lần chỉ ghi không quá `PIPE_BUF`. Chạy `./bom 1000000 chan` (bỏ cờ): treo y như cũ.
+- **Đóng đầu thừa**, và đóng đầu ghi ngay khi gửi xong, nếu không con không thấy EOF (bài 2.4).
+- **Bỏ qua `SIGPIPE`** để con chết sớm thành lỗi `EPIPE` thay vì giết cha.
+
+`subprocess.run(input=…, capture_output=True)` của Python (`communicate()`) làm đúng việc này, và tài liệu `subprocess` cũng cảnh báo về deadlock nếu tự đọc ghi lần lượt. Bản 3.12.3 trên máy đo dùng cách khác một chút: đầu ghi vẫn để **chặn**, nhưng mỗi lần `selector` báo ghi được chỉ ghi tối đa `PIPE_BUF` = 4096 byte, nên không bao giờ ngủ. `strace` thấy đúng thế: `poll`, `write(4, …, 4096)`, `poll`, `read(5, …, 32768)`.
+
+Hai thread (một ghi, một đọc) cũng đúng: ai kẹt thì người kia vẫn chạy. Còn nếu đầu vào là file thì khỏi cần ống vào: `dup2` thẳng fd của file lên `stdin` của con.
+
+@4 Cơ chế chi tiết
+Đọc theo `fs/pipe.c` và `include/linux/pipe_fs_i.h` của **kernel 6.6**, đúng dòng của máy đo (Ubuntu 24.04 trong WSL2, 6.6.87, 16 CPU ảo).
+
+@@ Cái đệm là một vòng slot
+```c
+struct pipe_inode_info {                 /* lược bớt */
+    struct mutex mutex;                  /* một khóa cho cả ống */
+    wait_queue_head_t rd_wait, wr_wait;  /* hai hàng ngủ */
+    unsigned int head, tail;             /* chỉ tăng, không che bit */
+    unsigned int max_usage, ring_size;   /* 16; ring_size là lũy thừa 2 */
+    unsigned int readers, writers;
+    struct page *tmp_page;               /* giữ lại một trang vừa trả */
+    struct pipe_buffer *bufs;            /* mảng ring_size phần tử */
+};
+struct pipe_buffer {
+    struct page *page;                   /* trang chứa dữ liệu */
+    unsigned int offset, len;            /* đoạn còn chưa đọc trong trang */
+    const struct pipe_buf_operations *ops;
+    unsigned int flags;                  /* CAN_MERGE, PACKET, … */
+};
+```
+65.536 byte không phải một khối nhớ: là **16 slot × 1 trang**, trang cấp khi cần. Vị trí trong mảng là `head & (ring_size − 1)`. `head` và `tail` không bao giờ bị cắt về 0, nên không mơ hồ giữa đầy và rỗng:
+- rỗng: `head == tail`;
+- đầy: `head − tail >= max_usage` (phép trừ không dấu, tràn số vẫn đúng).
+
+Đầy được đếm theo **slot**, không theo byte.
+
+@@ Ghi vào slot cuối
+Đầu `pipe_write`, nếu ống không rỗng:
+```c
+chars = total_len & (PAGE_SIZE-1);                /* phần lẻ */
+buf = &pipe->bufs[(head - 1) & mask];             /* slot cuối */
+offset = buf->offset + buf->len;
+if ((buf->flags & PIPE_BUF_FLAG_CAN_MERGE) &&
+    offset + chars <= PAGE_SIZE)                  /* vừa TRỌN mới gộp */
+        /* chép nối đuôi, buf->len += chars */
+```
+Phần còn lại đi từng trang vào slot mới. Luật này giải thích trọn bảng đo sau (`suc.c`: ống rỗng, không ai đọc, ghi từng n byte với `O_NONBLOCK` tới khi `EAGAIN`):
+
+| mỗi lần ghi n | lần ghi trọn | `FIONREAD` (byte trong ống) | vì sao |
+| 1 | 65536 | 65536 | gộp kín từng trang |
+| 1000 | 64 | 64000 | 4 lần một trang, phí 96 byte |
+| 2049 | 16 | [[32784]] | hai bản ghi không chung trang được |
+| 4095 | 16 | 65520 | mỗi slot một bản ghi |
+| 4096 | 16 | 65536 | vừa khít |
+| 4097 | 10 + 4096 byte | 45066 | 2 lần ghi tốn 3 slot |
+| 6000 | 10 + 4096 byte | 64096 | cứ 2 lần ghi thì gộp được 1 |
+
+Hàng 4097: lần 1 chiếm một trang đầy và một slot 1 byte; lần 2 gộp 1 byte lẻ vào slot đó (thành 2) rồi lấy slot mới cho 4096. Lần 3 thấy slot cuối đã đầy nên lại mở hai slot. Byte lãng phí là chỗ trống trong các slot giữa, không bao giờ được lấp lại.
+
+Hệ quả nhìn ngược từ phía đọc: **slot chỉ được trả khi đọc hết**. Đổ đầy 16 × 4096 rồi đọc bớt:
+
+| đã đọc | `poll` báo `POLLOUT` | `write` 1 byte |
+| 1 byte | không | `EAGAIN` |
+| 4095 byte | không | `EAGAIN` |
+| 4096 byte | có | 1 |
+
+Và một ca lạ: 15 slot đầy, slot cuối mới có 100 byte. `poll` báo **không** ghi được (nó chỉ xét `!pipe_full`), nhưng `write` 1 byte vẫn thành công nhờ gộp.
+
+@@ Ai ngủ, ai đánh thức
+`write` gặp ống đầy: nhả `mutex`, gọi người đọc nếu lúc nãy ống rỗng, rồi `wait_event_interruptible_exclusive(pipe->wr_wait, …)`. Tỉnh dậy thì khóa lại và **xét lại từ đầu**.
+
+| sự kiện | đánh thức |
+| ghi vào ống đang rỗng | một người đọc (`was_empty`; thêm cả khi ống từng được `poll`/`epoll`, cờ `poll_usage`) |
+| đọc từ ống lúc vào đang đầy | một người ghi (`was_full`), dù có thể chưa slot nào được trả |
+| người ghi từng ngủ, ghi xong, còn chỗ | người ghi kế (`wake_next_writer`) |
+| người đọc từng ngủ, đọc xong, còn dữ liệu | người đọc kế (`wake_next_reader`) |
+| đầu đọc hoặc đầu ghi cuối cùng đóng | **tất cả**, cả hai hàng |
+
+**Exclusive** nghĩa là một lần gọi chỉ dựng dậy một người trong số người chờ kiểu này, tránh cả đàn thức để tranh một slot. Cái giá là người được gọi phải chuyền tiếp, đó là hai hàng `wake_next_*`. Hai hàng đầu chỉ gọi khi trạng thái **đổi** (rỗng sang có, đầy sang vơi), nên 512 lần ghi nhỏ liên tiếp không gọi 512 lần.
+
+Hàng cuối nằm trong `pipe_release`: nó chạy khi con trỏ cuối cùng tới `struct file` của một đầu biến mất (bài 2.4, bài 6.2). Đó cũng là lúc duy nhất sinh ra EOF hoặc `SIGPIPE`/`EPIPE`. Nếu đang ghi dở mà người đọc đóng, `write` trả **số byte đã vào** (kèm tín hiệu `SIGPIPE`), lần gọi sau mới trả `EPIPE`.
+
+@@ PIPE_BUF: khi nhiều người ghi
+`PIPE_BUF` trên Linux là 4096. Lời hứa: một `write` không quá chừng đó **không bị xen** với `write` của người khác. Nhìn mã thì thấy nó rơi ra từ hai điều: phần lẻ chỉ gộp khi vừa trọn, và một trang được chép vào một slot trong một lần giữ `mutex`. Bản ghi lớn hơn thì cần nhiều slot; hễ hết slot giữa chừng là `mutex` bị nhả, người khác chen vào.
+
+`nhieu.c`: 4 tiến trình, tổng khoảng 32 MiB, mỗi bản ghi một lần `write` toàn một chữ cái. Người đọc đếm các đoạn cùng chữ có độ dài không chia hết cho cỡ bản ghi (đoạn bị cắt). Ba lượt:
+
+| cỡ bản ghi | người đọc nhanh (64 KiB một lần) | người đọc chậm (1000 byte, nghỉ 20 µs) |
+| 4096 | 0, 0, 0 | 0, 0, 0 |
+| 4097 | 204, 296, 361 | 1656, 2001, 1382 |
+| 12288 | 229, 106, 194 | chưa đo |
+| 20480 | 374, 423, 572 | chưa đo |
+| 16384 | 0, 0, 0 | 801, 808, 801 |
+| 65536 | 0, 0, 0 | 797, 822, 958 |
+
+Hai cỡ ra 0 ở cột "nhanh" là 16 KiB và 64 KiB, tức 4 và 16 slot, **chia hết** vòng 16 slot. **Suy ra**: người đọc vét tới 64 KiB một lần nên ống luôn đầy đúng ở ranh giới bản ghi. 12 KiB và 20 KiB (3 và 5 slot) thì bị cắt ngay. Số 0 đó là may mắn về số học, không phải bảo đảm. Cần bản ghi lớn từ nhiều người ghi thì mỗi người một ống, hoặc một khóa chung quanh `write`.
+
+@@ O_NONBLOCK, gói tin, FIFO, và các hạn mức
+| tình huống (đo thật) | kết quả |
+| còn 96 byte ở slot cuối, không còn slot; `write` 200 | `EAGAIN`, không ghi byte nào (≤ `PIPE_BUF`: trọn hoặc không) |
+| trống một slot; `write` 10000 | trả 4096 (> `PIPE_BUF`: ghi một phần) |
+| `pipe2(O_DIRECT)`: ghi "mot", "hai2" | mỗi `write` một gói; `read` 100 trả 3; `read` 2 byte của gói 4 byte thì **mất** phần còn lại |
+| chế độ gói, ghi từng 1 byte | đầy sau 16 byte: gói không gộp |
+| `mkfifo`, mở đầu ghi `O_NONBLOCK` khi chưa ai đọc | `ENXIO` |
+| `open` đầu ghi để chặn, người đọc mở sau 300 ms | `open` chặn đúng 300 ms |
+| `F_SETPIPE_SZ` 5000 / 100000 | nhận 8192 / 131072 (làm tròn lên lũy thừa 2 trang) |
+| `F_SETPIPE_SZ` 8192 khi đang dùng 3 slot | `EBUSY` |
+
+FIFO chỉ khác ống ở chỗ có tên và phải `open` để nối hai đầu; đọc ghi đi cùng một mã.
+
+Còn một hạn mức ít người biết. Mỗi người dùng có `pipe-user-pages-soft` (mặc định 16384 trang, tức khoảng 1024 ống cỡ mặc định). Vượt qua thì `pipe()` vẫn thành công nhưng ống mới chỉ có **2 slot** (8192 byte), và tăng lại bị `EPERM`. Đo: từ ống thứ 1021. Chương trình từng chạy tốt có thể treo chỉ vì một tiến trình khác cùng người dùng mở quá nhiều ống.
+
+@@ Tốc độ theo cỡ khối
+Chuyển 256 MiB giữa hai tiến trình (`nhanh.c`, ba lượt):
+
+| mỗi `read`/`write` | GiB/s | số `write` | lần ngủ tự nguyện, cả hai |
+| 512 B | 0,94 – 0,99 | 524288 | 131 – 274 |
+| 4 KiB | 3,15 – 3,40 | 65536 | 80 – 164 |
+| 64 KiB | 2,91 – 2,98 | 4096 | 518 – 722 |
+| 1 MiB | 0,91 – 1,05 | 256 | 6954 – 7163 |
+
+512 byte thì tốn syscall. Khối lớn hơn cả ống không nhanh hơn: người ghi phải ngủ nhiều lần ngay trong một `write`, và số lần ngủ tăng vọt. Một lượt chạy khác cùng ngày ra 2,2 GiB/s ở 4 KiB và 1,2 GiB/s ở 1 MiB: đọc thứ bậc, đừng đọc số lẻ. Vì sao 1 MiB chậm hơn hẳn thì bài chưa đo được (không có `perf`); **suy ra** việc ngủ và thức luân phiên là một phần. Số này của máy ảo, máy thật sẽ khác. Muốn bỏ cả bước chép qua user space thì dùng `splice` (bài 7.6): slot trỏ thẳng vào trang của page cache.
+
+@@ Dirty Pipe: một trường không được khởi tạo
+Chính `splice` đó từng sinh CVE-2022-0847. Slot trong vòng được **dùng lại** mãi, mỗi lần dùng phải gán đủ mọi trường. Hai hàm tạo slot mới trong `lib/iov_iter.c`, một trong đó đưa trang page cache vào ống, đã quên gán `flags`, nên slot giữ cờ của lần dùng trước. Lỗi vô hại nhiều năm, tới khi kernel 5.8 thêm cờ `CAN_MERGE`: một slot đang trỏ vào trang page cache của file (có thể chỉ mở để đọc) mang cờ cũ đó, và lần ghi sau vào ống được gộp **thẳng vào trang ấy**. Bản vá là hai dòng `buf->flags = 0`, có trong 5.16.11, 5.15.25 và 5.10.102. Ở 6.6, `splice_folio_into_pipe` gán cả cấu trúc một lần (`*buf = (struct pipe_buffer){…}`), trường không nêu tự bằng 0. Bài học: đối tượng tái dùng thì khởi tạo trọn, đừng gán từng trường và hy vọng không sót.
+
+@5 Lab: viết ống có chặn và đánh thức
+Bạn viết `pipeWrite`, `pipeRead`, `pipeClose` cho một ống thu nhỏ: **trang 4 byte = PIPE_BUF, 2 slot**. Mỗi tiến trình là một generator; mỗi `yield` là chỗ bộ lập lịch được quyền cho kẻ khác chạy. Bộ kiểm duyệt **cạn** các cách xen kẽ của kịch bản nhỏ với tối đa 2 hoặc 3 lần chen ngang, rồi chạy thêm 750 lịch ngẫu nhiên, nên một lần quên đánh thức sẽ lộ ra thành "TREO" kèm vết.
+
+|api Bạn gọi | Làm gì
+| `yield k.lock(pipe)` | xin mutex, chờ nếu đang có chủ
+| `yield k.unlock(pipe)` | nhả mutex
+| `k.prepare(q)` | ghi tên vào hàng `pipe.rd` hoặc `pipe.wr`, chưa ngủ
+| `yield k.schedule()` | ngủ, trừ khi đã có người gọi từ lúc `prepare`
+| `k.finish(q)` | rút tên khỏi hàng
+| `k.wakeOne(q)`, `k.wakeAll(q)` | gọi một hoặc tất cả người đang có tên
+| `k.sigpipe()` | gửi `SIGPIPE` cho tiến trình đang chạy
+
+Kết quả trả về: `pipeWrite` trả số byte đã ghi, hoặc `"EAGAIN"`, `"EPIPE"`; `pipeRead` trả chuỗi (`""` là EOF) hoặc `"EAGAIN"`. Slot `i` là `pipe.bufs[i % pipe.ringSize] = { page, off }`.
+
+<div id="ide"></div>
+
+?? Gợi ý: ngủ sao cho không mất lời gọi :: Thứ tự: `k.prepare(q)` khi **còn giữ** mutex, `yield k.unlock`, `yield k.schedule()`, `k.finish(q)`, `yield k.lock`. Vào hàng sau khi nhả khóa thì lời gọi đến giữa chừng rơi vào hàng trống.
+?? Gợi ý: vòng lặp :: Đừng viết "if đầy thì ngủ rồi ghi". Đặt cả việc ghi và việc ngủ trong một `while`, sau khi thức thì quay lên đầu xét lại, và tính lại `wasEmpty`/`wasFull`.
+?? Gợi ý: trả về gì khi dở dang :: Giữ riêng `done` và `loi`; cuối hàm `return done || loi`.
+
+@@ Làm lại trên Linux thật (tùy chọn, 10 phút)
+Chép năm file ở mục ⑥ rồi:
+```sh
+gcc -O1 -Wall deadlock.c -o deadlock && gcc -O1 -Wall bom.c -o bom
+gcc -O1 -Wall suc.c -o suc && gcc -O1 -Wall nhieu.c -o nhieu
+gcc -O1 -Wall nhanh.c -o nhanh
+./deadlock 100000; timeout 2 ./deadlock 200000; echo "ma thoat $?"
+./deadlock 200000 & P=$!; sleep 1
+ps -o pid,stat,wchan:14,comm --ppid $P -p $P
+pkill -P $P                  # giết tr: cha nhận SIGPIPE và chết theo
+./bom 100000000
+./suc
+./nhieu 4 4096 1; ./nhieu 4 4097 1
+./nhanh 4096; ./nhanh 1048576
+rm deadlock bom suc nhieu nhanh
+```
+Số cuối của `nhieu` là `1` cho người đọc chậm, `0` cho nhanh.
+
+@6 Code
+```c deadlock.c
+/* cha gọi con qua hai ống: ghi HẾT đầu vào rồi mới đọc đầu ra */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+int main(int argc, char **argv) {
+    size_t n = argc > 1 ? strtoul(argv[1], NULL, 10) : 100000;
+    int vao[2], ra[2];                        /* cha -> con, con -> cha */
+    if (pipe(vao) < 0 || pipe(ra) < 0) { perror("pipe"); return 1; }
+    if (fork() == 0) {
+        dup2(vao[0], 0); dup2(ra[1], 1);
+        close(vao[0]); close(vao[1]); close(ra[0]); close(ra[1]);
+        execlp("tr", "tr", "a-z", "A-Z", (char *)NULL);
+        _exit(127);
+    }
+    close(vao[0]); close(ra[1]);
+
+    char *buf = malloc(n);
+    memset(buf, 'a', n);
+    for (size_t xong = 0; xong < n; ) {       /* bước 1: ghi hết */
+        ssize_t w = write(vao[1], buf + xong, n - xong);
+        if (w < 0) { perror("write"); return 1; }
+        xong += w;
+    }
+    close(vao[1]);
+
+    size_t nhan = 0; ssize_t r;               /* bước 2: rồi mới đọc */
+    while ((r = read(ra[0], buf, n)) > 0) nhan += r;
+    wait(NULL);
+    printf("gui %zu, nhan %zu\n", n, nhan);
+    return 0;
+}
+```
+```c bom.c
+/* vừa ghi vừa đọc bằng poll: bản chữa của deadlock.c
+   ./bom N          fd ghi O_NONBLOCK, ghi được bao nhiêu thì ghi
+   ./bom N chan     fd ghi để chặn, ghi cả phần còn lại sau POLLOUT (SAI)  */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <poll.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+int main(int argc, char **argv) {
+    size_t n = argc > 1 ? strtoul(argv[1], NULL, 10) : 100000;
+    int vao[2], ra[2];
+    if (pipe(vao) < 0 || pipe(ra) < 0) { perror("pipe"); return 1; }
+    if (fork() == 0) {
+        dup2(vao[0], 0); dup2(ra[1], 1);
+        close(vao[0]); close(vao[1]); close(ra[0]); close(ra[1]);
+        execlp("tr", "tr", "a-z", "A-Z", (char *)NULL);
+        _exit(127);
+    }
+    close(vao[0]); close(ra[1]);               /* đóng đầu thừa */
+    signal(SIGPIPE, SIG_IGN);                  /* con chết sớm thì nhận EPIPE */
+    if (argc < 3) fcntl(vao[1], F_SETFL, O_NONBLOCK);
+
+    char *gui = malloc(n), dem[65536];
+    memset(gui, 'a', n);
+    size_t daGui = 0, nhan = 0;
+    struct pollfd p[2] = { { vao[1], POLLOUT, 0 }, { ra[0], POLLIN, 0 } };
+    while (p[1].fd >= 0) {
+        if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; perror("poll"); return 1; }
+        if (p[0].revents) {                    /* ghi được (hoặc lỗi) */
+            ssize_t w = write(p[0].fd, gui + daGui, n - daGui);
+            if (w > 0) daGui += w;
+            if (daGui == n || (w < 0 && errno != EAGAIN)) {
+                close(p[0].fd);                /* con thấy EOF */
+                p[0].fd = -1;                  /* poll bỏ qua fd âm */
+            }
+        }
+        if (p[1].revents) {                    /* có dữ liệu hoặc EOF */
+            ssize_t r = read(p[1].fd, dem, sizeof dem);
+            if (r > 0) nhan += r;
+            else if (r == 0) { close(p[1].fd); p[1].fd = -1; }
+        }
+    }
+    wait(NULL);
+    printf("gui %zu, nhan %zu\n", daGui, nhan);
+    return 0;
+}
+```
+```c suc.c
+/* Ống rỗng, không ai đọc: ghi từng n byte (O_NONBLOCK) tới khi bị EAGAIN */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+
+static char buf[1 << 16];
+
+static void thu(size_t n) {
+    int fd[2];
+    if (pipe2(fd, O_NONBLOCK) < 0) { perror("pipe2"); exit(1); }
+    long tron = 0, tong = 0, phan = 0; ssize_t w;
+    while ((w = write(fd[1], buf, n)) > 0) {
+        tong += w;
+        if ((size_t)w == n) tron++; else phan = w;
+    }
+    int co = 0; ioctl(fd[0], FIONREAD, &co);
+    printf("%6zu  %8ld  %6ld  %8d  %5.1f%%", n, tron, phan, co, 100.0 * co / fcntl(fd[1], F_GETPIPE_SZ));
+    printf("   (errno %s, byte dem duoc %ld)\n", errno == EAGAIN ? "EAGAIN" : "khac", tong);
+    close(fd[0]); close(fd[1]);
+}
+
+static int ghi_duoc(int fd) { struct pollfd p = { fd, POLLOUT, 0 }; return poll(&p, 1, 0) == 1 && (p.revents & POLLOUT); }
+
+int main(void) {
+    printf("  n      lan_tron  phan_cuoi  FIONREAD  day\n");
+    size_t co[] = { 1, 100, 1000, 2048, 2049, 4095, 4096, 4097, 6000, 65536 };
+    for (int i = 0; i < 10; i++) thu(co[i]);
+
+    /* 16 slot đã dùng hết nhưng slot cuối còn chỗ */
+    int fd[2]; if (pipe2(fd, O_NONBLOCK) < 0) return 1;
+    for (int i = 0; i < 15; i++) if (write(fd[1], buf, 4096) != 4096) return 1;
+    if (write(fd[1], buf, 100) != 100) return 1;
+    printf("\n15x4096 + 100: poll ghi duoc=%d, ", ghi_duoc(fd[1]));
+    printf("write 1 = %zd, ", write(fd[1], buf, 1));
+    ssize_t w = write(fd[1], buf, 4096);
+    printf("write 4096 = %zd %s\n", w, w < 0 ? strerror(errno) : "");
+
+    /* đầy đủ 16 x 4096, rồi đọc bớt: bao giờ mới ghi tiếp được? */
+    close(fd[0]); close(fd[1]); if (pipe2(fd, O_NONBLOCK) < 0) return 1;
+    for (int i = 0; i < 16; i++) if (write(fd[1], buf, 4096) != 4096) return 1;
+    size_t doc[] = { 1, 4094, 1 };
+    long daDoc = 0;
+    for (int i = 0; i < 3; i++) {
+        daDoc += read(fd[0], buf, doc[i]);
+        int p = ghi_duoc(fd[1]);
+        w = write(fd[1], buf, 1);
+        printf("da doc %4ld byte: poll ghi duoc=%d, write 1 = %zd %s\n", daDoc, p, w, w < 0 ? strerror(errno) : "");
+    }
+
+    /* O_NONBLOCK: <= PIPE_BUF thì tất cả hoặc không; lớn hơn thì ghi một phần */
+    close(fd[0]); close(fd[1]); if (pipe2(fd, O_NONBLOCK) < 0) return 1;
+    for (int i = 0; i < 15; i++) if (write(fd[1], buf, 4096) != 4096) return 1;
+    if (write(fd[1], buf, 4000) != 4000) return 1;      /* 16 slot, cuối còn 96 byte */
+    w = write(fd[1], buf, 200);  printf("\ncon 96 byte: write 200  = %zd %s\n", w, w < 0 ? strerror(errno) : "");
+    if (read(fd[0], buf, 4096) != 4096) return 1;       /* trống 1 slot */
+    w = write(fd[1], buf, 10000); printf("trong 1 slot: write 10000 = %zd\n", w);
+    return 0;
+}
+```
+```c nhieu.c
+/* N tiến trình cùng ghi bản ghi R byte vào một ống; đếm bản ghi bị xen */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+int main(int argc, char **argv) {
+    int N = atoi(argv[1]); size_t R = atoi(argv[2]); int cham = atoi(argv[3]);
+    int moi = (32 << 20) / N / R;               /* tổng ~32 MiB */
+    int fd[2]; if (pipe(fd) < 0) return 1;
+    for (int k = 0; k < N; k++)
+        if (fork() == 0) {
+            close(fd[0]);
+            char *m = malloc(R); memset(m, 'A' + k, R);
+            for (int i = 0; i < moi; i++)
+                if (write(fd[1], m, R) != (ssize_t)R) _exit(1);   /* một write cho một bản ghi */
+            _exit(0);
+        }
+    close(fd[1]);
+    long tong = (long)N * moi * R;
+    unsigned char *d = malloc(tong); long co = 0; ssize_t r;
+    size_t khoi = cham ? 1000 : 65536;
+    while (co < tong && (r = read(fd[0], d + co, tong - co < (long)khoi ? (size_t)(tong - co) : khoi)) > 0) {
+        co += r;
+        if (cham) usleep(20);
+    }
+    while (wait(NULL) > 0) ;
+    /* mỗi bản ghi lẽ ra là một đoạn R byte cùng chữ; đoạn cùng chữ không chia hết cho R là bị cắt */
+    long xen = 0, doan = 0;
+    for (long i = 0, j; i < co; i = j) {
+        for (j = i + 1; j < co && d[j] == d[i]; j++) ;
+        if ((j - i) % R) xen++;
+        doan++;
+    }
+    printf("N=%d R=%-6zu %-4s ban ghi %-6ld doan_le %-6ld (nhan %ld/%ld byte)\n", N, R, cham ? "cham" : "nhanh", (long)N * moi, xen, co, tong);
+    return 0;
+}
+```
+```c nhanh.c
+/* chuyển 256 MiB qua ống, mỗi read/write một khối c byte */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sys/resource.h>
+
+static double giay(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+
+int main(int argc, char **argv) {
+    size_t c = atoi(argv[1]); long tong = 256L << 20;
+    char *b = malloc(c); memset(b, 1, c);
+    int fd[2]; if (pipe(fd) < 0) return 1;
+    double t0 = giay();
+    if (fork() == 0) {
+        close(fd[0]);
+        for (long x = 0; x < tong; x += c) if (write(fd[1], b, c) != (ssize_t)c) _exit(1);
+        _exit(0);
+    }
+    close(fd[1]);
+    long x = 0, doc = 0; ssize_t r;
+    while ((r = read(fd[0], b, c)) > 0) { x += r; doc++; }
+    wait(NULL);
+    double t = giay() - t0;
+    struct rusage a, con; getrusage(RUSAGE_SELF, &a); getrusage(RUSAGE_CHILDREN, &con);
+    printf("%7zu %6.2f GiB/s  write %-7ld read %-7ld  ngu_tu_nguyen %ld\n", c, x / t / (1 << 30), tong / (long)c, doc, a.ru_nvcsw + con.ru_nvcsw);
+    return 0;
+}
+```
+===sach
+The Linux Programming Interface (Kerrisk).pdf|935|TLPI · Pipes, PIPE_BUF|Vì sao ghi lớn hơn PIPE_BUF có thể bị xen.
+The Linux Programming Interface (Kerrisk).pdf|962|TLPI · O_NONBLOCK và PIPE_BUF|Bảng đủ các trường hợp ghi không chặn.
+Operating Systems - Three Easy Pieces.pdf|354|OSTEP · Condition Variables: While, Not If|Đúng lỗi "thức dậy không xét lại", trên bộ đệm có chặn.
+Linux Kernel Development 3rd Ed (Robert Love).pdf|86|Linux Kernel Development · Sleeping and Waking Up|Hàng chờ, và cuộc đua giữa xét điều kiện với đi ngủ. Sách viết cho 2.6.34.
+===anim
+/* Sân khấu: vòng slot (đệm) là tám bệ xếp tròn, cao của khối = số byte trong trang; hai ống là hai dãy ô; người ghi là khối màu. */
+const VI = i => { const a = (-90 + i * 45) * Math.PI / 180; return [Math.round(480 + 318 * Math.cos(a)), Math.round(296 + 148 * Math.sin(a))]; };
+const VONG = (s, tail, head, k) => ({ s, tail, head, ...k });
+/* hai ống: vao/ra = số ô đầy trên 8 ô (mỗi ô 8 KiB) */
+const HAI = (vao, ra, giu, k) => ({ vao, ra, giu, ...k });
+const NG = (o, ra, k) => ({ o, ra, ...k });
+HT.scene({
+  el: "#demo", vb: [960, 600], aria: "Ống là một vòng slot trang; ghi nhỏ được gộp; hai ống đầy làm cha và con cùng ngủ; poll gỡ thế kẹt; bản ghi lớn bị xen; đầu ghi thừa khiến không bao giờ EOF",
+  legend: [["coban", "người ghi thứ hai, dữ liệu vào"], ["bo", "người ghi, cha"], ["kem", "dữ liệu"], ["loi", "kẹt"]],
+  term: true,
+  modes: [
+    { name: "Vòng slot", sub: "gộp và quay vòng", steps: [
+      VONG({}, 0, 0, { kieu: 1, w: "chưa ghi", v: "Ống mới: 16 slot (vẽ 8), chưa có trang nào", n: "Ống là một mảng pipe_buffer. Mỗi slot trỏ tới tối đa một trang 4096 byte, trang chỉ được cấp khi có dữ liệu. head là slot sắp ghi, tail là slot sắp đọc.", term: [["pipe(fd)  →  F_GETPIPE_SZ = 65536", "p"]] }),
+      VONG({ 0: 100 }, 0, 1, { kieu: 1, w: "100 byte", vao: 0, v: "Ống rỗng: cấp trang mới, head lên 1", n: "Lần ghi đầu cấp một trang, chép 100 byte vào đầu trang và tăng head. Slot này được đánh cờ CAN_MERGE: còn nhận thêm được.", term: [["write(fd[1], 100) = 100", "p"]] }),
+      VONG({ 0: 200 }, 0, 1, { kieu: 1, w: "100 byte", vao: 0, v: "Ghi tiếp: nối vào slot cuối, head đứng yên", n: "Slot cuối còn chỗ nên 100 byte mới được chép nối đuôi, không tốn slot. Nhờ vậy ghi từng 1 byte vẫn chứa đủ 65.536 byte.", term: [["write(fd[1], 100) = 100", "p"]] }),
+      VONG({ 0: 200, 1: 4096 }, 0, 2, { kieu: 1, w: "4096 byte", vao: 1, v: "Đúng một trang: không có phần lẻ để gộp", n: "Kernel chỉ gộp phần lẻ (độ dài chia 4096 lấy dư). 4096 dư 0 nên đi thẳng vào slot mới, dù slot 0 còn trống 3.896 byte.", term: [["write(fd[1], 4096) = 4096", "p"]] }),
+      VONG({ 0: 200, 1: 4096, 2: 2049 }, 0, 3, { kieu: 1, w: "2049 byte", vao: 2, v: "2049 byte vào slot mới", n: "Slot 1 đã đầy nên cần slot 2. Trang này còn trống 2.047 byte.", term: [["write(fd[1], 2049) = 2049", "p"]] }),
+      VONG({ 0: 200, 1: 4096, 2: 2049, 3: 2049 }, 0, 4, { kieu: 1, w: "2049 byte", vao: 3, phi: 2, v: "Không vừa trọn: mở slot mới, phí nửa trang", n: "2049 + 2049 lớn hơn 4096. Kernel không cắt đôi để lấp chỗ trống, nên slot 2 bỏ phí 2.047 byte. Ghi toàn 2049 byte thì ống chỉ chứa được 32.784 byte.", term: [["16 lần 2049 byte → đầy ở 32784 (đo thật)", "warn"]] }),
+      VONG({ 1: 200, 2: 2049, 3: 2049 }, 1, 4, { kieu: 1, r: "4096 byte", ra: 1, v: "Đọc hết slot 0 mới trả nó, tail lên 1", n: "read(4096) lấy 200 byte của slot 0 rồi 3.896 byte của slot 1. Slot 0 rỗng nên được trả. Slot 1 còn 200 byte nên vẫn chiếm chỗ.", term: [["read(fd[0], 4096) = 4096", "p"]] }),
+      VONG({ 0: 4096, 1: 200, 2: 2049, 3: 2049, 4: 4096, 5: 4096, 6: 4096, 7: 4096 }, 1, 9, { kieu: 1, w: "5 × 4096", vao: 4, day: 1, v: "head − tail = số slot: ống đầy", bad: 1, n: "head tiếp tục tăng, vị trí trong mảng là head & (ring_size − 1) nên quay về slot 0. Đầy khi head − tail bằng số slot, không tính theo byte.", term: [["write tiếp → ngủ ở pipe_write (hoặc EAGAIN)", "err"]] }),
+    ] },
+    { name: "Hai ống kẹt", sub: "deadlock và poll", steps: [
+      HAI(0, 0, 0, { kieu: 2, gui: 0, cha: "write()", con: "read()", v: "Cha gửi 200.000 byte rồi mới đọc", n: "Cha nối tr bằng hai ống. Code ghi hết đầu vào, đóng, rồi mới đọc đầu ra. Với vài KB thì chạy đúng.", term: [["./deadlock 200000", "p"]] }),
+      HAI(8, 0, 1, { kieu: 2, gui: 72, cha: "write()", con: "read 8K", v: "Ống vào đầy, tr lấy từng mẩu 8 KiB", n: "Cha ghi nhanh hơn tr đọc. tr lấy 8 KiB ra khỏi ống vào, đổi chữ, rồi ghi sang ống ra.", term: [["tr: read(0, …, 8192) = 8192", "p"]] }),
+      HAI(8, 8, 0, { kieu: 2, gui: 128, cha: "write()", con: "write()", v: "Ống ra đầy: không ai đọc nó", n: "tr đã đẩy 64 KiB sang ống ra. Cha còn bận ghi nên chưa đọc byte nào ở đó.", term: [["ống ra: 65536 byte, 16/16 slot", "warn"]] }),
+      HAI(8, 8, 1, { kieu: 2, gui: 136, cha: "ngủ", con: "ngủ", ket: 1, v: "Cả hai ngủ trong pipe_write", bad: 1, n: "tr giữ 8 KiB nên ống vào còn chỗ đúng một lần, rồi đầy lại. tr chờ cha đọc, cha chờ tr đọc. Kẹt ở byte thứ 139.264 = 64 + 64 + 8 KiB.", term: [["wchan: cha pipe_write, tr pipe_write", "err"]] }),
+      HAI(8, 8, 1, { kieu: 2, gui: 2056, cha: "ngủ", con: "ngủ", ket: 1, to: 1, v: "Đệm 1 MiB chỉ dời điểm kẹt tới 2 MiB", bad: 1, n: "F_SETPIPE_SZ làm ống chứa nhiều hơn nhưng vẫn có đáy. Đo thật với hai ống 1 MiB: 2.105.223 byte còn chạy, 2.105.461 byte thì treo.", term: [["fcntl(fd, F_SETPIPE_SZ, 1048576)", "p"], ["treo lại ở ≈ 2 × 1 MiB + 8 KiB", "err"]] }),
+      HAI(8, 5, 1, { kieu: 2, gui: 136, cha: "poll → read", con: "ngủ", doc: 1, v: "Sửa: poll thấy ống ra có dữ liệu, đọc trước", n: "Cha đợi cùng lúc hai đầu bằng poll. Đầu ra đọc được thì đọc ngay. Đầu ghi để O_NONBLOCK nên không bao giờ ngủ trong write.", term: [["poll() → ra: POLLIN", "p"]] }),
+      HAI(6, 7, 0, { kieu: 2, gui: 160, cha: "write()", con: "write()", v: "Slot trống: tr dậy, rồi cha ghi tiếp", good: 1, n: "Đọc trả slot làm tr được đánh thức. tr xả tiếp, đọc thêm ống vào, ống vào có chỗ và poll báo cha ghi được.", term: [["poll() → vào: POLLOUT", "p"]] }),
+      HAI(0, 0, 0, { kieu: 2, gui: 195, cha: "xong", con: "thoát", dong: 1, v: "Ghi đủ thì đóng đầu vào để tr thấy EOF", good: 1, n: "close đầu ghi để tr đọc được 0 và thoát. Cha đọc tiếp tới khi đầu ra cũng EOF.", term: [["gui 200000, nhan 200000", "ok"]] }),
+    ] },
+    { name: "Nhiều người ghi", sub: "PIPE_BUF", steps: [
+      NG([0, 0, 0, 0], [], { kieu: 3, mx: "trống", v: "Hai tiến trình ghi chung một ống", n: "Mỗi bản ghi là một lần write. Mutex của ống cho một người ghi vào một lúc.", term: [["bản ghi 4096 byte = PIPE_BUF", "p"]] }),
+      NG([1, 0, 0, 0], [], { kieu: 3, mx: "W1", a: 1, v: "W1 giữ mutex, đặt TRỌN bản ghi", n: "Bản ghi không quá 4096 byte luôn vào trọn một slot (hoặc gộp trọn vào slot cuối), ngay trong một lần giữ mutex.", term: [["W1: write(4096) = 4096", "p"]] }),
+      NG([1, 2, 1, 2], [], { kieu: 3, mx: "trống", v: "Xen giữa các bản ghi, không xen bên trong", good: 1, n: "Thứ tự ai trước ai sau là tùy lịch. Nhưng mỗi slot chứa nguyên một bản ghi, và người đọc nhận chúng theo slot.", term: [["đo: 8192 bản ghi 4096 byte, 0 đoạn bị cắt", "ok"]] }),
+      NG([3, 3, 3, 0], [], { kieu: 3, mx: "trống", to: 1, v: "Giờ W1, W2 ghi bản ghi 8192 byte", n: "Ống còn đúng một slot trống. Bản ghi cần hai slot.", term: [["bản ghi 8192 byte > PIPE_BUF", "p"]] }),
+      NG([3, 3, 3, 1], [], { kieu: 3, mx: "nhả", to: 1, s1: "ngủ", bad: 1, v: "W1 ghi nửa đầu, đầy, nhả mutex, ngủ", n: "Kernel không giữ mutex khi ngủ, nếu không người đọc chẳng vào lấy dữ liệu được. Nửa sau của W1 còn nằm ở user space.", term: [["W1: ngủ trong pipe_write", "warn"]] }),
+      NG([0, 0, 3, 1], [3, 3], { kieu: 3, mx: "trống", to: 1, v: "Người đọc lấy hai slot: có chỗ", n: "Đọc trả slot và gọi người ghi dậy. Ai giành được mutex trước thì ghi trước, không ai giữ chỗ cho W1.", term: [["read(8192) = 8192", "p"]] }),
+      NG([2, 2, 3, 1], [3, 3], { kieu: 3, mx: "W2", to: 1, s1: "chờ", bad: 1, v: "W2 chen vào giữa hai nửa của W1", n: "W2 gặp chỗ trống đúng lúc W1 chưa kịp chạy. Bản ghi của W1 giờ bị tách: nửa đầu, rồi cả bản ghi W2, rồi mới tới nửa sau.", term: [["W2: write(8192) = 8192", "p"]] }),
+      NG([0, 0, 1, 0], [3, 3, 3, 1, 2, 2], { kieu: 3, mx: "trống", to: 1, cat: 1, bad: 1, v: "Người đọc thấy W1, W2, rồi W1 tiếp", n: "Cả hai lời gọi write đều trả đủ 8192, không lỗi gì. Chỉ luồng byte ở đầu kia là bị trộn.", term: [["đo: bản ghi 16 KiB, người đọc chậm: ~800 đoạn bị cắt", "err"]] }),
+    ] },
+    { name: "Đầu ghi thừa", sub: "không bao giờ EOF", steps: [
+      { kieu: 4, ref: 2, fdc: 1, fdp: 1, dl: 0, cha: "cha", con: "con", v: "Sau fork: hai fd cùng trỏ một đầu ghi", n: "fork không tạo đầu ghi mới, chỉ thêm con trỏ tới cùng struct file. writers vẫn là 1.", term: [["pipe(fd); fork();", "p"]] },
+      { kieu: 4, ref: 2, fdc: 1, fdp: 1, dl: 1, cha: "cha", con: "write()", v: "Con ghi \"xong\"", n: "Dữ liệu nằm trong slot, chờ cha đọc.", term: [["con: write(fd[1], \"xong\", 4) = 4", "p"]] },
+      { kieu: 4, ref: 1, fdc: 0, fdp: 1, dl: 1, cha: "cha", con: "thoát", v: "Con thoát: mất một con trỏ, chưa mất đầu ghi", n: "Số tham chiếu của struct file giảm còn 1 vì fd của cha vẫn mở. Kernel chưa gọi pipe_release.", term: [["con: exit(0)", "p"]] },
+      { kieu: 4, ref: 1, fdc: 0, fdp: 1, dl: 0, cha: "read()", con: "thoát", v: "Cha đọc được 4 byte", n: "Ống rỗng trở lại.", term: [["cha: read = 4", "p"]] },
+      { kieu: 4, ref: 1, fdc: 0, fdp: 1, dl: 0, cha: "ngủ", con: "thoát", ket: 1, bad: 1, v: "read tiếp: rỗng mà writers = 1, ngủ mãi", n: "Kernel không biết người còn giữ đầu ghi chính là người đang đọc. Còn một đầu ghi mở là còn có thể có dữ liệu.", term: [["cha: read(fd[0]) … không trả về", "err"]] },
+      { kieu: 4, ref: 0, fdc: 0, fdp: 0, dl: 0, cha: "read = 0", con: "thoát", good: 1, v: "Sửa: cha close(fd[1]) ngay sau fork", n: "Con trỏ cuối mất đi thì pipe_release giảm writers về 0 và gọi mọi người đang ngủ dậy. read trả 0.", term: [["close(fd[1]);  →  read = 0 (EOF)", "ok"]] },
+    ] },
+  ],
+  draw(g, S) {
+    if (S.kieu === 1) {
+      for (let i = 0; i < 8; i++) {
+        const [x, y] = VI(i), n = S.s[i];
+        g.plate("p" + i, x, y, 56, { tone: "mo" });
+        g.text("l" + i, x, y + 49, "slot " + i, { size: 17, tone: "mo", weight: 700 });
+        if (n) g.block("b" + i, x, y - 8, { r: 46, h: Math.round(10 + 46 * n / 4096), text: String(n), ts: 20, tone: S.day ? "cam" : n < 4096 && S.phi === i ? "loi" : "kem" });
+      }
+      const chi = (k, slot, ten, tone, lech) => { const [x, y] = VI(slot % 8); g.pill(k, Math.round(480 + (x - 480) * .52), Math.round(296 + (y - 296) * .34) + lech, ten, { tone }); };
+      const trung = S.head % 8 === S.tail % 8;
+      chi("head", S.head, "head", "bo", trung ? -14 : 0);
+      chi("tail", S.tail, "tail", "coban", trung ? 30 : 0);
+      g.text("dem", 115, 128, "head " + S.head + " · tail " + S.tail, { size: 21, weight: 800 });
+      g.slab("w", 16, 30, 196, 62, { text: "write()", sub: S.w || "nghỉ", tone: S.w ? "bo" : "mo" });
+      g.slab("r", 738, 30, 196, 62, { text: "read()", sub: S.r || "nghỉ", tone: S.r ? "coban" : "mo" });
+      if (S.vao !== undefined) g.shock("b" + S.vao, { tone: "bo", at: [.35, .8] });
+      if (S.ra !== undefined) g.shock("b" + S.ra, { tone: "coban", at: [.35, .8] });
+      if (S.day) g.shock("w", { at: [.55, .95] });
+    } else if (S.kieu === 2) {
+      const o = (k, y, n, tone, ten) => { const t = Array.from({ length: 8 }, (_, i) => (i < n ? tone : "mo")); g.cells(k, 288, y, 8, 1, { size: 48, tones: t }); g.text(k + "t", 480, y - 26, ten, { size: 19, weight: 700 }); };
+      const sc = S.to ? "1 MiB" : "64 KiB";
+      o("vao", 160, S.vao, "coban", "ống vào · " + sc);
+      o("ra", 390, S.ra, "kem", "ống ra · " + sc);
+      g.plate("pc", 100, 316, 84, { tone: "mo" }); g.plate("pt", 860, 316, 84, { tone: "mo" });
+      g.block("cha", 100, 304, { r: 60, h: 66, text: "CHA", ts: 22, tone: S.ket ? "loi" : "bo" });
+      g.block("con", 860, 304, { r: 60, h: 66, text: "tr", ts: 24, tone: S.ket ? "loi" : "coban" });
+      g.text("ct", 100, 392, S.cha, { size: 18, weight: 700 }); g.text("tt", 860, 392, S.con, { size: 18, weight: 700 });
+      if (S.giu) g.slab("giu", 790, 140, 140, 54, { text: "giữ 8K", tone: "cam" });
+      g.wire("w1", "cha:t", "vao:l", { tone: "bo", flow: S.ket || S.dong ? 0 : 1 });
+      g.wire("w2", "vao:r", [830, 236], { tone: "coban", flow: S.ket ? 0 : 1 });
+      g.wire("w3", [830, 366], "ra:r", { tone: "coban", flow: S.ket ? 0 : 1 });
+      g.wire("w4", "ra:l", [130, 366], { tone: "bo", flow: S.doc || S.dong ? 1 : 0 });
+      g.text("dg", 480, 286, S.to ? "file lớn: kẹt ở KiB thứ " + S.gui : "cha đã ghi: " + S.gui + " KiB / 195", { size: 22, weight: 800, tone: S.ket ? "loi" : "kem" });
+      if (S.ket) { g.shock("cha", { at: [.45, .85] }); g.shock("con", { at: [.55, .95] }); }
+      if (S.doc) g.pulse("w4", { text: "24K", tone: "bo", at: [.1, .8] });
+      else if (S.good) g.pulse("w3", { tone: "coban", at: [.1, .8] });
+      else if (S.gui && !S.ket) g.pulse("w1", { tone: "bo", at: [.05, .6] });
+      g.text("kl", 480, 500, S.dong ? "đầu vào đã đóng" : S.doc || S.good ? "vừa ghi vừa đọc" : "cha chỉ ghi, chưa đọc", { size: 19, tone: "mo" });
+    } else if (S.kieu === 3) {
+      const T = [null, "bo", "coban", "socola"];
+      g.plate("p1", 110, 150, 80, { tone: "mo" }); g.plate("p2", 850, 150, 80, { tone: "mo" });
+      g.block("W1", 110, 138, { r: 54, h: 58, text: "W1", ts: 24, tone: "bo", ghost: S.s1 === "ngủ" });
+      g.block("W2", 850, 138, { r: 54, h: 58, text: "W2", ts: 24, tone: "coban" });
+      if (S.s1) g.text("w1tt", 110, 225, S.s1 === "ngủ" ? "ngủ" : "chưa chạy", { size: 18, tone: "loi", weight: 800 });
+      g.slab("mx", 360, 40, 240, 60, { text: "pipe->mutex", sub: S.mx === "trống" ? "trống" : S.mx === "nhả" ? "W1 vừa nhả" : S.mx + " đang giữ", icon: S.mx === "W1" || S.mx === "W2" ? "khoa" : "mo", tone: "socola" });
+      for (let i = 0; i < 4; i++) {
+        const x = 252 + i * 152, v = S.o[i];
+        g.plate("s" + i, x, 312, 60, { tone: "mo" });
+        g.text("st" + i, x, 364, "slot " + i, { size: 17, tone: "mo", weight: 700 });
+        if (v) g.block("k" + i + "_" + v, x, 302, { r: 46, h: 46, text: v === 1 ? "W1" : v === 2 ? "W2" : "cũ", ts: 20, tone: T[v], from: v === 1 ? "W1" : v === 2 ? "W2" : undefined, lift: 60 });
+      }
+      g.text("dr", 480, 424, "người đọc đã nhận (theo thứ tự)", { size: 19, weight: 700 });
+      const t = Array.from({ length: 6 }, (_, i) => T[S.ra[i] || 0] || "mo");
+      g.cells("ra", 312, 448, 6, 1, { size: 56, tones: t });
+      g.text("kt", 480, 532, S.cat ? "nửa sau W1 tới sau cả W2" : S.to ? "mỗi bản ghi: 2 slot" : "mỗi bản ghi: 1 slot", { size: 19, tone: S.cat ? "loi" : "mo" });
+      if (S.bad) g.shock(S.mx === "nhả" ? "W1" : S.cat ? "ra" : "W2", { at: [.5, .9] });
+    } else {
+      g.plate("pc", 130, 200, 90, { tone: "mo" }); g.plate("pt", 130, 440, 90, { tone: "mo" });
+      g.block("cha", 130, 188, { r: 60, h: 62, text: "cha", ts: 22, tone: S.ket ? "loi" : "bo" });
+      g.block("con", 130, 428, { r: 60, h: 62, text: "con", ts: 22, tone: "coban", ghost: S.con === "thoát" });
+      g.text("ct", 130, 270, S.cha === "cha" ? "" : S.cha, { size: 18, weight: 700, tone: S.ket ? "loi" : "kem" });
+      g.text("tt", 130, 510, S.con === "con" ? "" : S.con, { size: 18, weight: 700 });
+      g.slab("fw", 390, 110, 250, 62, { text: "file: đầu ghi", sub: "tham chiếu " + S.ref, tone: S.ref ? "socola" : "mo", ghost: !S.ref });
+      g.slab("fr", 390, 340, 250, 62, { text: "file: đầu đọc", sub: "cha giữ", tone: "socola" });
+      g.plate("pp", 800, 300, 90, { tone: "mo" });
+      if (S.dl) g.block("dl", 800, 288, { r: 52, h: 36, text: "xong", ts: 20, tone: "kem" });
+      g.text("wr", 800, 400, "writers = " + (S.ref ? 1 : 0), { size: 22, weight: 800, tone: S.ket ? "loi" : "kem" });
+      g.text("on", 800, 180, "ống", { size: 20, weight: 700 });
+      if (S.fdp) g.wire("a", "cha:r", "fw:l", { tone: "bo" });
+      if (S.fdc) g.wire("b", "con:r", "fw:l", { tone: "coban" });
+      g.wire("r", "cha:r", "fr:l", { tone: "bo", flow: 0 });
+      g.wire("c", "fw:r", [740, 262], { tone: "coban", flow: S.ref ? 1 : 0, dash: !S.ref });
+      g.wire("d", "fr:r", [740, 318], { tone: "bo", flow: 0 });
+      if (S.ket) g.shock("cha", { at: [.4, .9] });
+      if (S.good) g.shock("fw", { tone: "bo", at: [.3, .8] });
+      if (S.dl && S.con === "write()") g.pulse("c", { text: "4", tone: "coban", at: [.05, .6] });
+    }
+  },
+});
+===start
+// Có sẵn: pipe.page (4 byte, cũng là PIPE_BUF), pipe.ringSize (2 slot), pipe.bufs,
+//   pipe.head, pipe.tail (chỉ tăng; slot i là pipe.bufs[i % pipe.ringSize] = { page, off }),
+//   pipe.readers, pipe.writers, pipe.rd, pipe.wr (hai hàng chờ)
+//   yield k.lock(pipe) / yield k.unlock(pipe) / yield k.schedule()   (mỗi yield: kẻ khác được chạy)
+//   k.prepare(q), k.finish(q), k.wakeOne(q), k.wakeAll(q), k.sigpipe()
+// Bản ngây thơ dưới đây chạy được nhưng sai. Viết lại cho đúng.
+
+function* pipeWrite(k, pipe, data, nonblock) {
+  yield k.lock(pipe);
+  let done = 0;
+  while (done < data.length && pipe.head - pipe.tail < pipe.ringSize) {
+    const part = data.slice(done, done + pipe.page);
+    pipe.bufs[pipe.head % pipe.ringSize] = { page: part, off: 0 };
+    pipe.head++;
+    done += part.length;
+  }
+  k.wakeOne(pipe.rd);
+  yield k.unlock(pipe);
+  return done;
+}
+
+function* pipeRead(k, pipe, n, nonblock) {
+  yield k.lock(pipe);
+  let out = "";
+  while (out.length < n && pipe.head !== pipe.tail) {
+    const buf = pipe.bufs[pipe.tail % pipe.ringSize];
+    out += buf.page.slice(buf.off);
+    pipe.tail++;
+  }
+  k.wakeOne(pipe.wr);
+  yield k.unlock(pipe);
+  return out;
+}
+
+function* pipeClose(k, pipe, end) {        // end là "r" hoặc "w"
+  yield k.lock(pipe);
+  if (end === "r") pipe.readers--; else pipe.writers--;
+  yield k.unlock(pipe);
+}
+===sol
+// Lời giải mẫu: rút gọn từ fs/pipe.c (6.6), giữ đúng thứ tự các bước
+function* pipeWrite(k, pipe, data, nonblock) {
+  if (data.length === 0) return 0;
+  const day = () => pipe.head - pipe.tail >= pipe.ringSize;
+  let done = 0, loi = null, wakeNextWriter = false;
+
+  yield k.lock(pipe);
+  if (!pipe.readers) {
+    k.sigpipe();
+    yield k.unlock(pipe);
+    return "EPIPE";
+  }
+  let wasEmpty = pipe.head === pipe.tail;
+
+  // phần lẻ được gộp vào slot cuối, chỉ khi CẢ phần lẻ vừa trang
+  const le = data.length % pipe.page;
+  if (le && !wasEmpty) {
+    const buf = pipe.bufs[(pipe.head - 1) % pipe.ringSize];
+    if (buf.page.length + le <= pipe.page) {
+      buf.page += data.slice(0, le);
+      done = le;
+    }
+  }
+
+  while (done < data.length) {
+    if (!pipe.readers) { k.sigpipe(); loi = "EPIPE"; break; }
+    if (!day()) {
+      const part = data.slice(done, done + pipe.page);
+      pipe.bufs[pipe.head % pipe.ringSize] = { page: part, off: 0 };
+      pipe.head++;
+      done += part.length;
+      continue;
+    }
+    if (nonblock) { loi = "EAGAIN"; break; }
+    if (wasEmpty) k.wakeOne(pipe.rd);      // người đọc phải biết TRƯỚC khi mình ngủ
+    k.prepare(pipe.wr);                    // vào hàng chờ khi còn giữ mutex
+    yield k.unlock(pipe);
+    yield k.schedule();
+    k.finish(pipe.wr);
+    yield k.lock(pipe);
+    wasEmpty = pipe.head === pipe.tail;
+    wakeNextWriter = true;
+  }
+
+  if (day()) wakeNextWriter = false;
+  yield k.unlock(pipe);
+  if (wasEmpty) k.wakeOne(pipe.rd);
+  if (wakeNextWriter) k.wakeOne(pipe.wr);  // còn chỗ: gọi người ghi kế tiếp
+  return done || loi;                      // đã ghi được gì thì trả số byte đó
+}
+
+function* pipeRead(k, pipe, n, nonblock) {
+  if (n === 0) return "";
+  const day = () => pipe.head - pipe.tail >= pipe.ringSize;
+  let out = "", loi = null, wakeNextReader = false;
+
+  yield k.lock(pipe);
+  let wasFull = day();
+  while (true) {
+    if (pipe.head !== pipe.tail) {
+      const buf = pipe.bufs[pipe.tail % pipe.ringSize];
+      const lay = Math.min(n - out.length, buf.page.length - buf.off);
+      out += buf.page.slice(buf.off, buf.off + lay);
+      buf.off += lay;
+      if (buf.off === buf.page.length) pipe.tail++;   // đọc hết mới trả slot
+      if (out.length === n) break;
+      if (pipe.head !== pipe.tail) continue;
+    }
+    if (!pipe.writers) break;              // EOF: "" nếu chưa đọc được gì
+    if (out.length) break;                 // có gì trả nấy, không đợi đủ n
+    if (nonblock) { loi = "EAGAIN"; break; }
+    if (wasFull) k.wakeOne(pipe.wr);
+    k.prepare(pipe.rd);
+    yield k.unlock(pipe);
+    yield k.schedule();
+    k.finish(pipe.rd);
+    yield k.lock(pipe);
+    wasFull = day();
+    wakeNextReader = true;
+  }
+  if (pipe.head === pipe.tail) wakeNextReader = false;
+  yield k.unlock(pipe);
+  if (wasFull) k.wakeOne(pipe.wr);
+  if (wakeNextReader) k.wakeOne(pipe.rd);  // còn dữ liệu: gọi người đọc kế tiếp
+  return loi || out;
+}
+
+function* pipeClose(k, pipe, end) {
+  yield k.lock(pipe);
+  if (end === "r") pipe.readers--; else pipe.writers--;
+  // một phía vừa hết hẳn: MỌI người đang ngủ phải dậy xem lại
+  if (!pipe.readers !== !pipe.writers) {
+    k.wakeAll(pipe.rd);
+    k.wakeAll(pipe.wr);
+  }
+  yield k.unlock(pipe);
+}
+===worker
+    const stat = { runs: 0 };
+    const PAGE = 4, SLOTS = 2;
+    const J = v => JSON.stringify(v);
+
+    /* một "máy" chạy các tiến trình (generator) trên một ống */
+    function May(fns, cfg) {
+      const pipe = { page: PAGE, ringSize: SLOTS, bufs: new Array(SLOTS), head: 0, tail: 0, readers: cfg.readers, writers: cfg.writers, rd: { ten: "rd", q: [] }, wr: { ten: "wr", q: [] } };
+      for (const s of cfg.dau || []) pipe.bufs[pipe.head++ % SLOTS] = { page: s, off: 0 };
+      let owner = null, cur = null;
+      const vet = [], procs = [];
+      const xoa = q => { const i = q.q.indexOf(cur); if (i >= 0) q.q.splice(i, 1); };
+      const k = {
+        lock: () => ({ op: "lock" }), unlock: () => ({ op: "unlock" }), schedule: () => ({ op: "schedule" }),
+        prepare: q => { xoa(q); cur.woken = false; q.q.push(cur); },
+        finish: q => xoa(q),
+        wakeOne: q => { const p = q.q.find(x => !x.woken); if (p) { p.woken = true; vet.push("  → đánh thức " + p.ten + " (hàng " + q.ten + ")"); } },
+        wakeAll: q => { q.q.forEach(p => (p.woken = true)); },
+        sigpipe: () => { cur.sigpipe = (cur.sigpipe || 0) + 1; },
+      };
+      const fail = m => { throw { fail: m + "\nVết: " + vet.slice(-22).join(" | ") }; };
+      const io = {
+        pipe, fail,
+        check: (c, m) => { if (!c) fail(m); },
+        write: (s, nb) => fns.pipeWrite(k, pipe, s, !!nb),
+        read: (n, nb) => fns.pipeRead(k, pipe, n, !!nb),
+        close: end => fns.pipeClose(k, pipe, end),
+        me: () => cur,
+      };
+      cfg.procs.forEach(([ten, fn]) => procs.push({ ten, gen: fn(io), pend: null, done: false, woken: false }));
+      const chayDuoc = p => !p.done && (!p.pend || (p.pend.op === "lock" ? owner === null : p.pend.op === "schedule" ? p.woken : true));
+      const chup = () => J([pipe.bufs, pipe.head, pipe.tail, pipe.readers, pipe.writers]);
+      function buoc(p) {
+        cur = p;
+        if (p.pend && p.pend.op === "lock") owner = p;
+        const giu = owner === p, truoc = giu ? null : chup();
+        let r;
+        try { r = p.gen.next(); } catch (x) { if (x && x.fail) throw x; fail(p.ten + " ném lỗi: " + (x && x.message || x)); }
+        if (!giu && chup() !== truoc) fail(p.ten + " sửa ống khi không giữ mutex");
+        if (r.done) { p.done = true; if (owner === p) fail(p.ten + " trả về mà còn giữ mutex"); vet.push(p.ten + ": xong"); return; }
+        p.pend = r.value;
+        const op = p.pend && p.pend.op;
+        if (op === "lock") { if (owner === p) fail(p.ten + " khóa mutex hai lần"); vet.push(p.ten + ": xin mutex"); }
+        else if (op === "unlock") {
+          if (owner !== p) fail(p.ten + " nhả mutex mà không giữ");
+          owner = null; vet.push(p.ten + ": nhả mutex");
+          const n = pipe.head - pipe.tail;
+          if (n < 0 || n > SLOTS) fail("head - tail = " + n + ", vòng chỉ có " + SLOTS + " slot");
+          for (let i = pipe.tail; i < pipe.head; i++) { const b = pipe.bufs[i % SLOTS]; if (!b || b.page.length > PAGE || b.off >= b.page.length) fail("slot " + (i % SLOTS) + " hỏng: " + J(b) + " (trang " + PAGE + " byte, slot đọc hết phải được trả)"); }
+        } else if (op === "schedule") {
+          if (owner === p) fail(p.ten + " đi ngủ khi còn giữ mutex");
+          vet.push(p.ten + ": schedule() " + (p.woken ? "(đã được gọi, chạy tiếp)" : "→ ngủ"));
+        } else fail(p.ten + ": yield lạ " + J(p.pend) + " (chỉ yield k.lock / k.unlock / k.schedule)");
+      }
+      return { pipe, procs, buoc, chayDuoc, vet, fail, io, chay(chon) {
+        stat.runs++;
+        let truoc = null;
+        for (let n = 0; ; n++) {
+          const ds = procs.filter(chayDuoc);
+          if (!ds.length) break;
+          if (n > 250) fail("quá 250 bước mà chưa xong: vòng lặp không nhả CPU cho ai tiến được?");
+          if (truoc && ds.includes(truoc)) { ds.splice(ds.indexOf(truoc), 1); ds.unshift(truoc); }
+          const i = chon(ds, ds[0] === truoc, n);
+          truoc = ds[i]; buoc(truoc);
+        }
+        const ket = procs.filter(p => !p.done);
+        if (ket.length) fail("TREO: " + ket.map(p => p.ten + (p.pend.op === "schedule" ? " ngủ, không ai đánh thức" : " chờ mutex mãi")).join("; "));
+        if (cfg.cuoi) cfg.cuoi(io, procs);
+      } };
+    }
+
+    /* duyệt CẠN các xen kẽ có tối đa b lần chen ngang, b = 0, 1, 2, 3 (ít chen ngang trước) */
+    function duyet(fns, mk, maxB = 3, tran = 12000) {
+      for (let b = 0; b <= maxB; b++) {
+        const ds = [];
+        for (let lan = 0; lan < tran; lan++) {
+          let chen = 0;
+          May(fns, mk()).chay((r, conCu, t) => {
+            const n = conCu && chen >= b ? 1 : r.length;
+            if (t === ds.length) ds.push({ n, i: 0 });
+            const i = Math.min(ds[t].i, r.length - 1);
+            if (conCu && i > 0) chen++;
+            return i;
+          });
+          while (ds.length && ds[ds.length - 1].i + 1 >= ds[ds.length - 1].n) ds.pop();
+          if (!ds.length) break;
+          ds[ds.length - 1].i++;
+        }
+      }
+    }
+    const rand = seed => () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8;
+    function ngauNhien(fns, mk, hat, lan) {
+      for (const h of hat) { const R = rand(h * 7919); for (let i = 0; i < lan; i++) May(fns, mk()).chay(r => R() % r.length); }
+    }
+
+    function makeEnv(code) {
+      return load(code, ["pipeWrite", "pipeRead", "pipeClose"]);
+    }
+
+    /* --- kịch bản dùng chung --- */
+    const trangCua = io => { const p = io.pipe, ra = []; for (let i = p.tail; i < p.head; i++) { const b = p.bufs[i % SLOTS]; ra.push(b.page.slice(b.off)); } return ra; };
+    function* docDenEOF(io, n, gom) {
+      for (;;) {
+        const s = yield* io.read(n, false);
+        io.check(typeof s === "string", "read chặn phải trả chuỗi, nhận " + J(s));
+        if (s === "") { io.check(io.pipe.writers === 0, "read trả EOF trong khi còn đầu ghi mở"); io.check(io.pipe.head === io.pipe.tail, "read trả EOF trong khi ống còn dữ liệu"); return; }
+        io.check(s.length <= n, "read(" + n + ") trả " + s.length + " byte");
+        gom.push(s);
+      }
+    }
+    function* ghiHet(io, ds) {
+      for (const s of ds) { const r = yield* io.write(s, false); io.check(r === s.length, "write chặn " + J(s) + " phải trả " + s.length + ", nhận " + J(r)); }
+    }
+    /* một tiến trình chạy tuần tự các lời gọi và đối chiếu kết quả lẫn bố cục slot */
+    function tuanTu(fns, cfg, buocs) {
+      May(fns, { readers: 1, writers: 1, ...cfg, procs: [["P", function* (io) {
+        for (const [ten, arg, kq, slot] of buocs) {
+          let r;
+          if (ten === "w") r = yield* io.write(arg, true);
+          else if (ten === "W") r = yield* io.write(arg, false);
+          else if (ten === "r") r = yield* io.read(arg, true);
+          else { yield* io.close(ten === "cr" ? "r" : "w"); r = kq; }
+          const goi = { w: "write(nonblock) " + J(arg), W: "write " + J(arg), r: "read " + arg, cr: "đóng đầu đọc", cw: "đóng đầu ghi" }[ten];
+          io.check(r === kq, goi + " phải trả " + J(kq) + ", nhận " + J(r));
+          if (slot) io.check(J(trangCua(io)) === J(slot), "sau " + goi + " các slot (từ tail) phải là " + J(slot) + ", đang là " + J(trangCua(io)));
+        }
+      }]] }).chay(() => 0);
+    }
+
+    const TESTS = [
+      { name: "Ghi nhỏ được gộp vào slot cuối", desc: "Phần lẻ (dài % trang) gộp trước nếu vừa TRỌN vào trang cuối; không vừa thì mở slot mới.",
+        run(f) {
+          tuanTu(f, {}, [["w", "a", 1, ["a"]], ["w", "b", 1, ["ab"]], ["w", "cd", 2, ["abcd"]], ["w", "e", 1, ["abcd", "e"]], ["r", 5, "abcde", []]]);
+          tuanTu(f, {}, [["w", "ab", 2, ["ab"]], ["w", "cde", 3, ["ab", "cde"]]]);
+          tuanTu(f, {}, [["w", "a", 1, ["a"]], ["w", "bcdef", 5, ["ab", "cdef"]]]);
+          tuanTu(f, {}, [["w", "abc", 3, ["abc"]], ["w", "defghi", 4, ["abc", "defg"]]]);
+          tuanTu(f, {}, [["w", "a", 1, ["a"]], ["w", "bcde", 4, ["a", "bcde"]]]);
+        } },
+      { name: "Sức chứa và O_NONBLOCK", desc: "Hết slot vẫn gộp được. n ≤ PIPE_BUF: trọn hoặc EAGAIN. n lớn hơn: ghi một phần.",
+        run(f) {
+          tuanTu(f, {}, [["w", "abc", 3], ["w", "def", 3, ["abc", "def"]], ["w", "gh", "EAGAIN", ["abc", "def"]], ["w", "g", 1, ["abc", "defg"]], ["w", "h", "EAGAIN", ["abc", "defg"]]]);
+          tuanTu(f, {}, [["w", "abcd", 4], ["w", "efghijkl", 4, ["abcd", "efgh"]], ["w", "mnop", "EAGAIN"]]);
+        } },
+      { name: "Slot chỉ trống khi đọc hết", desc: "read lấy tối đa n byte theo thứ tự; đọc dở một slot thì slot đó vẫn chiếm chỗ.",
+        run(f) {
+          tuanTu(f, {}, [["w", "abcd", 4], ["w", "efgh", 4], ["r", 3, "abc", ["d", "efgh"]], ["w", "ij", "EAGAIN", ["d", "efgh"]], ["r", 2, "de", ["fgh"]], ["w", "ij", 2, ["fgh", "ij"]], ["r", 100, "fghij", []]]);
+        } },
+      { name: "EOF và EAGAIN phía đọc", desc: "Ống rỗng còn người ghi: EAGAIN. Hết người ghi: trả nốt dữ liệu rồi mới \"\".",
+        run(f) {
+          tuanTu(f, {}, [["r", 4, "EAGAIN"], ["r", 0, ""], ["w", "abcde", 5], ["cw"], ["r", 2, "ab"], ["r", 9, "cde"], ["r", 9, ""]]);
+          tuanTu(f, { writers: 2 }, [["cw"], ["r", 4, "EAGAIN"], ["cw"], ["r", 4, ""]]);
+        } },
+      { name: "EPIPE, SIGPIPE, ghi dở dang", desc: "Không còn người đọc: SIGPIPE và EPIPE. Đang ghi dở mà người đọc đóng: trả số byte đã ghi.",
+        run(f) {
+          May(f, { readers: 1, writers: 1, procs: [["W", function* (io) { yield* io.close("r"); const r = yield* io.write("a", false); io.check(r === "EPIPE", "ghi vào ống hết người đọc phải trả \"EPIPE\", nhận " + J(r)); io.check(io.me().sigpipe === 1, "phải gọi k.sigpipe() đúng một lần"); io.check(io.pipe.head === io.pipe.tail, "không được ghi vào ống hết người đọc"); }]] }).chay(() => 0);
+          duyet(f, () => ({ readers: 1, writers: 1, procs: [
+            ["W", function* (io) { const r = yield* io.write("abcdefghijklmnop", false); io.check(r === 8 || r === 12, "người đọc đóng giữa chừng: write phải trả số byte đã ghi (8 hoặc 12), nhận " + J(r)); io.check(io.me().sigpipe === 1, "phải gọi k.sigpipe()"); }],
+            ["R", function* (io) { const s = yield* io.read(4, false); io.check(s === "abcd", "read(4) phải trả \"abcd\", nhận " + J(s)); yield* io.close("r"); }],
+          ] }), 2);
+        } },
+      { name: "Ghi lớn hơn ống, một đọc một ghi", desc: "Người ghi ngủ giữa chừng. Trước khi ngủ phải báo người đọc; thức dậy phải xét lại từ đầu.",
+        run(f) {
+          for (const n of [100, 3]) duyet(f, () => { const g = []; return { readers: 1, writers: 1, procs: [
+            ["W", function* (io) { yield* ghiHet(io, ["abcdefghij", "klmnop"]); yield* io.close("w"); }],
+            ["R", io => docDenEOF(io, n, g)],
+          ], cuoi: io => io.check(g.join("") === "abcdefghijklmnop", "người đọc nhận " + J(g.join("")) + ", phải nhận abcdefghijklmnop") }; });
+        } },
+      { name: "Thức dậy chưa chắc đã có chỗ", desc: "Người đọc lấy 1 byte khỏi ống đầy: người ghi bị gọi dậy nhưng chưa slot nào trống.",
+        run(f) {
+          duyet(f, () => { const g = []; return { readers: 1, writers: 1, dau: ["1234", "5678"], procs: [
+            ["W", function* (io) { yield* ghiHet(io, ["abcd"]); yield* io.close("w"); }],
+            ["R", io => docDenEOF(io, 1, g)],
+          ], cuoi: io => io.check(g.join("") === "12345678abcd", "nhận " + J(g.join("")) + ", phải là 12345678abcd") }; }, 2);
+        } },
+      { name: "Hai người ghi cùng ngủ", desc: "Một lần đọc giải phóng cả hai slot nhưng chỉ gọi một người ghi: người đó phải gọi tiếp người kia.",
+        run(f) {
+          duyet(f, () => ({ readers: 1, writers: 2, dau: ["1234", "5678"], procs: [
+            ["W1", function* (io) { yield* ghiHet(io, ["aaaa"]); }],
+            ["W2", function* (io) { yield* ghiHet(io, ["bbbb"]); }],
+            ["R", function* (io) { const s = yield* io.read(8, false); io.check(s === "12345678", "read(8) nhận " + J(s)); }],
+          ], cuoi: io => io.check(J(trangCua(io).sort()) === J(["aaaa", "bbbb"]), "cả hai bản ghi phải nằm trong ống, đang là " + J(trangCua(io))) }));
+        } },
+      { name: "Hai người đọc cùng ngủ", desc: "Một lần ghi chỉ gọi một người đọc. Người đó lấy một phần rồi thì phải gọi người kế.",
+        run(f) {
+          duyet(f, () => { const g = []; const doc = function* (io) { const s = yield* io.read(2, false); g.push(s); }; return { readers: 2, writers: 1, procs: [
+            ["R1", doc], ["R2", doc], ["W", function* (io) { yield* ghiHet(io, ["abcd"]); }],
+          ], cuoi: io => io.check(J(g.slice().sort()) === J(["ab", "cd"]), "hai người đọc phải nhận ab và cd, nhận " + J(g)) }; });
+        } },
+      { name: "Đóng đầu cuối phải gọi TẤT CẢ dậy", desc: "Hai người đọc ngủ rồi người ghi đóng; hai người ghi ngủ rồi người đọc đóng.",
+        run(f) {
+          duyet(f, () => { const g = []; return { readers: 2, writers: 1, procs: [
+            ["R1", io => docDenEOF(io, 4, g)], ["R2", io => docDenEOF(io, 4, g)], ["W", function* (io) { yield* io.close("w"); }],
+          ] }; });
+          duyet(f, () => { const ghi = function* (io) { const r = yield* io.write("abcd", false); io.check(r === "EPIPE", "write phải trả \"EPIPE\", nhận " + J(r)); }; return { readers: 1, writers: 2, dau: ["1234", "5678"], procs: [
+            ["W1", ghi], ["W2", ghi], ["R", function* (io) { yield* io.close("r"); }],
+          ] }; });
+        } },
+      { name: "Bản ghi ≤ PIPE_BUF không bị xen", desc: "Hai người ghi, bản ghi 3 và 2 byte: mỗi bản ghi phải liền một mạch ở phía đọc.",
+        run(f) {
+          duyet(f, () => { const g = []; return { readers: 1, writers: 2, procs: [
+            ["W1", function* (io) { yield* ghiHet(io, ["abc", "def", "ghi"]); yield* io.close("w"); }],
+            ["W2", function* (io) { yield* ghiHet(io, ["12", "34"]); yield* io.close("w"); }],
+            ["R", io => docDenEOF(io, 3, g)],
+          ], cuoi: io => { const s = g.join(""); for (const r of ["abc", "def", "ghi", "12", "34"]) io.check(s.includes(r), "bản ghi " + r + " bị xé: người đọc nhận " + J(s)); io.check(s.length === 13, "nhận " + s.length + " byte, phải là 13: " + J(s)); } }; }, 2);
+        } },
+      { name: "Ngẫu nhiên, 5 hạt giống", desc: "3 người ghi, 2 người đọc, bản ghi dài ngắn khác nhau, 150 lịch mỗi hạt. Không treo, không mất, không lặp byte.",
+        run(f) {
+          ngauNhien(f, () => { const g = []; const ghi = ds => function* (io) { yield* ghiHet(io, ds); yield* io.close("w"); }; return { readers: 2, writers: 3, procs: [
+            ["W1", ghi(["aaa", "aaaaaaaaa", "a"])], ["W2", ghi(["bbbbbb", "bb"])], ["W3", ghi(["c", "c", "cccc"])],
+            ["R1", io => docDenEOF(io, 3, g)], ["R2", io => docDenEOF(io, 6, g)],
+          ], cuoi: io => { const s = g.join(""), dem = c => s.split(c).length - 1; io.check(dem("a") === 13 && dem("b") === 8 && dem("c") === 6, "số byte nhận a=" + dem("a") + " b=" + dem("b") + " c=" + dem("c") + ", phải là 13, 8, 6"); } }; }, [1, 2, 3, 4, 5], 150);
+        } },
+    ];
+    function metaOf() { return stat.runs ? stat.runs + " lịch chạy" : ""; }

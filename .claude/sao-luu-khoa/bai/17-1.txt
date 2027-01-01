@@ -1,0 +1,514 @@
+id: 17.1
+phan: Mổ xẻ sự cố thật
+file: migration-cho-autovacuum
+short: Migration chờ autovacuum
+lab: safe-migrate.js
+title: Migration chờ autovacuum: ghi dồn sau hàng đợi khóa, rồi cạn connection
+lede: Một migration chỉ thêm một bảng mới. Bảng đó có khóa ngoại trỏ vào bảng bận nhất, đúng lúc autovacuum chống wraparound đang giữ bảng ấy. Lệnh ghi xếp hàng sau migration, database hết connection, rollback cũng không kết nối được. Bài này mổ xẻ sự cố đó từ bài viết công khai của Photoroom.
+===html
+@1 Vấn đề
+**Nguồn:** “How a read replica almost took down its primary database and other database tales”, Photoroom đăng ngày 26/10/2026, tại `photoroom.com/inside-photoroom/how-a-read-replica-almost-took-down-its-primary-database`. Bài gốc kể nhiều chuyện. Bài này chỉ dùng mục về lock timeout và một đoạn về autoscaling ở mục ngân sách connection.
+
+Read replica trong tên bài thuộc mục đầu (backfill làm WAL phình, họ hàng với bài 6.9 và 7.3), **không** nằm trong chuỗi dưới đây. Photoroom còn có một postmortem về sự cố ngày 11/10/2024, do dịch vụ analytics chậm làm kẹt worker: đó là sự cố khác.
+
+@@ Nguồn viết gì
+Theo mục lock timeout, chuyện xảy ra theo thứ tự này. Bài gốc chỉ nói “trong vài phút”, không ghi giờ từng bước:
+| Mốc | Chuyện xảy ra |
+| Giờ trưa ngày thường (Paris) | Chạy migration thêm một bảng mới, có khóa ngoại tới một trong những bảng bận nhất |
+| Trong lúc đó | Một autovacuum chống wraparound khởi động, giữ khóa mà khóa ngoại cần |
+| Tiếp theo | Migration chờ sau autovacuum; lệnh ghi của ứng dụng chờ sau migration |
+| Dồn lại | Database hết connection |
+| Ứng cứu | Rollback ứng dụng thất bại vì tiến trình mới không kết nối được |
+| Kết thúc | Tắt các pod để trả connection. Migration không hoàn thành |
+Riêng chuyện autoscale: mục ngân sách connection kể **một trường hợp** khóa của migration làm request chậm, autoscaling thêm pod, mỗi pod mở thêm connection và đẩy database tới trần. Bài gốc **không nói** đó có phải cùng một lần với bảng trên. Tiêu đề bài này ghép hai đoạn lại để học cơ chế, không phải để kể một sự cố duy nhất.
+
+Bài gốc cũng **không nói**: sự cố kéo dài bao lâu, `lock_timeout` lúc đó là gì, có bao nhiêu pod và connection, autovacuum chạy trên bảng nào (suy luận của khóa: bảng cũ được tham chiếu, vì bảng mới chưa có gì để vacuum).
+
+@@ Dựng lại trên shop.example
+Mọi số từ đây là **minh họa**, không phải của Photoroom. `orders` nhận 40 lệnh ghi và 60 lệnh đọc mỗi giây. 10 pod, mỗi pod một pool 10 connection, HPA cho tăng tới `maxReplicas: 30`. `max_connections = 200`. Có hai trần khác nhau: **pool** cạn (100/100) thì request của ứng dụng lỗi; **database** cạn (200/200) thì tiến trình mới không vào được. Migration:
+```sql
+CREATE TABLE refunds (
+  id       bigint PRIMARY KEY,
+  order_id bigint NOT NULL REFERENCES orders (id)   -- khóa ngoại tới bảng bận
+);
+```
+Trong lúc nó treo, `pg_stat_activity` sẽ có dạng (minh họa định dạng):
+```text
+ pid  | wait_event_type | blocked_by | query
+ 4012 |                 | {}         | [[autovacuum: VACUUM public.orders (to prevent wraparound)]]
+ 7788 | Lock            | {4012}     | CREATE TABLE refunds (…)
+ 7801 | Lock            | {7788}     | INSERT INTO orders …
+ 7802 | Lock            | {7788}     | UPDATE orders SET …
+```
+Đọc từ dưới lên: lệnh ghi chờ migration (7788), migration chờ autovacuum (4012), autovacuum không chờ ai. Ba dòng cuối là `Lock`, nên chúng không tốn CPU mà chỉ tốn connection.
+
+Chạy kịch bản này trên database giả của lab (mục ⑤), vacuum kéo dài 600 giây. Cột trái chạy code ngây thơ, cột phải chạy lời giải:
+```text
+                          chạy thẳng          kiểm + lock_timeout 500 ms
+lệnh DDL đã gửi           1                   0 (8 lần kiểm đều thấy vacuum)
+ghi đến trong một đợt chặn [[24.002]]             0
+kết quả                   xong sau 600 giây   bỏ cuộc sau 22,5 giây, chạy lại sau
+```
+`24.002` là 40 lệnh ghi/giây × 600,05 giây (600 giây chờ vacuum, thêm 50 ms chạy DDL): số lệnh ghi **đến** trong lúc bị chặn. Tính ra: chỉ 100 lệnh giữ được connection, pool cạn sau 100 ÷ 40 = 2,5 giây, phần còn lại chờ pool rồi lỗi. Con số 22,5 giây ứng với `random()` luôn trả 0,5.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: rollback, thêm pod
+Ba phản xạ thường gặp, và vì sao không gỡ được:
+- **Rollback ứng dụng.** Khóa nằm trong database, do migration đang chờ tạo ra. Đổi bản code không gỡ nó: pod bản cũ cũng ghi vào `orders` và xếp cùng hàng. Nếu database đã hết connection thì pod mới còn không vào được. Photoroom gặp đúng cảnh sau.
+- **Thêm pod.** Request chậm vì chờ khóa, không phải vì thiếu CPU. Pod mới chỉ thêm connection đứng cùng hàng.
+- **Tăng pool hoặc `max_connections`.** Chỗ chứa rộng hơn nhưng lệnh ghi vẫn đến và vẫn không đi được. Đổi `max_connections` còn phải khởi động lại PostgreSQL.
+@@ Phòng thủ sẵn có đã không chặn được, vì sao
+- **Autovacuum vốn biết nhường.** Đúng, trừ đúng loại đang chạy lúc này (mục ④).
+- **Migration “chỉ thêm bảng mới” nên trông vô hại.** Khóa ngoại khóa cả bảng được tham chiếu.
+- **Linter migration.** Photoroom có linter riêng (mã nguồn mở), và viết rằng nó không chặn được việc autovacuum chống wraparound cản migration: đó là trạng thái lúc chạy, không nằm trong file migration.
+- **Autoscaling.** Được thiết kế cho thiếu công suất ở ứng dụng. Khi nút cổ chai là database, nó làm nặng thêm.
+
+@3 Giải pháp nâng cao: bốn lớp
+@@ a. `lock_timeout` ngắn, thử lại có giới hạn
+Lệnh chờ quá hạn thì lỗi `55P03` và rời hàng đợi, người đứng sau đi tiếp (bài 7.2). Photoroom viết rằng với các bảng bận nhất họ dùng khoảng 250 ms tới 1 giây, thử lại có giới hạn, có backoff và jitter, và dừng nếu không tìm được lúc an toàn.
+
+Với số của shop.example: 500 ms × 40 ghi/giây = 20 lệnh ghi chờ mỗi lần thử, pool còn 100 chỗ. Ngưỡng này tính được, không phải con số thần: `ghi/giây × lock_timeout` phải nhỏ hơn hẳn số connection rảnh, và nhỏ hơn timeout của request.
+
+Một đánh đổi cần biết. Bài 7.2 dùng 2 giây để lớn hơn `deadlock_timeout` (mặc định 1 giây), vì autovacuum **thường** chỉ bị hủy sau khi người chờ đã đợi quá mốc đó. Đặt 500 ms thì mỗi lần thử bỏ cuộc trước khi vacuum thường kịp bị hủy, và bạn phải đợi nó tự xong. Chọn ngắn để bảo vệ ghi, hoặc chọn trên 1 giây nếu 40 × 2 = 80 lệnh chờ vẫn lọt pool.
+
+`lock_timeout` chỉ giới hạn lúc **chờ**. Lấy được khóa rồi thì giữ tới `COMMIT`, nên transaction đó phải ngắn.
+@@ b. Kiểm trước khi chạy
+Xem `pg_stat_activity` và `pg_stat_progress_vacuum`: nếu vacuum chống wraparound đang chạy trên một bảng migration sẽ khóa thì đừng gửi DDL. Xem thêm `age(relfrozenxid)` để biết bảng nào sắp tới lượt.
+
+Kiểm trước **không đủ**: trong sự cố, autovacuum khởi động khi migration đã chạy. Kiểm để khỏi phí công và chọn giờ. `lock_timeout` mới là lưới chặn.
+
+Đừng coi việc kill vacuum chống wraparound là cách sửa: bảng vẫn quá tuổi nên autovacuum sẽ chạy lại. Suy luận của khóa: khi đang kẹt, hủy **migration đang chờ** (`pg_cancel_backend` trên pid 7788) là cách rẻ nhất để hàng ghi chạy tiếp.
+@@ c. Với khóa ngoại trên bảng lớn có sẵn: `NOT VALID` rồi `VALIDATE`
+```sql
+ALTER TABLE payments ADD CONSTRAINT payments_order_fk
+  FOREIGN KEY (order_id) REFERENCES orders (id) NOT VALID;   -- không quét dòng cũ
+ALTER TABLE payments VALIDATE CONSTRAINT payments_order_fk;  -- quét, ghi vẫn chạy
+```
+Hai câu ở hai transaction. Cách này rút ngắn thời gian **giữ** khóa mạnh. Nó **không** rút thời gian **chờ**: câu đầu vẫn cần `SHARE ROW EXCLUSIVE` trên cả hai bảng, nên vẫn cần `lock_timeout`. Với sự cố ở mục ①, bảng mới không có dòng nào, `NOT VALID` không cứu được gì.
+
+Phần còn lại của một thay đổi schema an toàn (expand–contract, đặt bước migrate trong pipeline) ở bài 7.1 và 12.6.
+@@ d. Trần connection theo số pod
+`(số pod + pod surge) × pool + connection khác + connection cũ đang rút + chỗ dành riêng ≤ max_connections`
+
+Shop.example: `max_connections` 200, dành riêng 3 cho superuser, 7 cho job và công cụ, còn 190, tức 19 pod. Rolling update `maxSurge: 25%` làm tròn lên, nên `maxReplicas = 15` (15 + 4 = 19). Đặt 30 như cấu hình cũ thì autoscale đi thẳng vào trần.
+
+Trần **không** làm lệnh ghi hết kẹt. Nó giữ lại chỗ cho pod rollback và cho người vận hành vào gỡ. Muốn nhiều pod hơn thì đặt PgBouncer (bài 6.7). Bài gốc nhắc: connection từ pod vào pooler và từ pooler vào PostgreSQL là hai ngân sách riêng, và lúc chuyển cấu hình phải tính cả connection cũ chưa đóng.
+
+@4 Cơ chế chi tiết
+@@ Ai xung đột với ai
+| Người | Khóa trên `orders` | Đụng ghi | Đụng đọc |
+| `SELECT` | `ACCESS SHARE` | không | không |
+| `INSERT`, `UPDATE`, `DELETE` | `ROW EXCLUSIVE` | không | không |
+| `VACUUM`, autovacuum | `SHARE UPDATE EXCLUSIVE` | không | không |
+| Thêm khóa ngoại | `SHARE ROW EXCLUSIVE` | **có** | không |
+| Nhiều dạng `ALTER TABLE` khác | `ACCESS EXCLUSIVE` | có | có |
+Vacuum một mình không chặn ai. Khóa ngoại một mình chỉ chặn ghi trong chốc lát. Ghép lại: khóa ngoại đụng vacuum nên phải chờ, và **trong lúc chờ** nó đã chặn mọi lệnh ghi đến sau, vì PostgreSQL không cho người mới vượt một yêu cầu xung đột đang đứng trước (bài 6.6, 7.2).
+
+`SELECT` không bị khóa chặn. Nhưng khi 100 connection đều đang giữ lệnh ghi treo, lệnh đọc không còn connection để chạy. Lỗi khóa trên một bảng thành lỗi của cả dịch vụ.
+@@ Vì sao autovacuum thường nhường, loại chống wraparound thì không
+Mỗi transaction ghi lấy một số (XID). Số này quay vòng, nên vacuum phải “đóng băng” các dòng đủ cũ (bài 6.4). Bảng có `age(relfrozenxid)` vượt `autovacuum_freeze_max_age` (mặc định 200 triệu) sẽ bị autovacuum cưỡng bức, kể cả khi autovacuum đã tắt.
+
+Tài liệu PostgreSQL (mục “Routine Vacuuming”, đọc tháng 12/2026): yêu cầu khóa xung đột với autovacuum sẽ ngắt nó, **trừ khi** nó đang chạy để chống wraparound, nhận ra qua chuỗi `(to prevent wraparound)` ở cuối tên câu lệnh trong `pg_stat_activity`. Trong mã nguồn bản 17 (`proc.c`), việc ngắt chỉ được xét sau `deadlock_timeout`, và bỏ qua worker chống wraparound.
+
+Lý do hợp lý: nếu nó cũng nhường, một bảng bận DDL hoặc `ANALYZE` có thể không bao giờ đóng băng xong, và hết XID thì database ngừng nhận ghi. Cái giá là nó có thể giữ khóa rất lâu trên bảng lớn.
+@@ Vì sao autoscale làm nặng thêm
+Mỗi connection PostgreSQL là một tiến trình. Pool mở connection khi pod khởi động hoặc khi có request. 10 pod = 100 connection. Request treo làm độ trễ và số request đang chạy tăng. Nếu HPA co giãn theo hai số đó, nó thêm pod; theo CPU thuần thì có thể không, vì request chờ khóa không đốt CPU (bài 12.5). Bài gốc không nói họ co giãn theo số nào.
+
+Pod thứ 20 bị từ chối connection. Nó crash hoặc thử lại, thành thêm một đợt bắt tay (bài 11.8).
+@@ Bảng nối mắt xích
+| Mắt xích | Bài | Chặn bằng |
+| Bảng đến tuổi freeze | 6.4 | Theo dõi `age(relfrozenxid)`, để vacuum chạy sớm giờ vắng |
+| Vacuum giữ khóa, DDL chờ | 6.6 | Kiểm trước khi gửi DDL |
+| Ghi xếp sau DDL đang chờ | 7.2 | `lock_timeout` |
+| Ghi treo chiếm hết pool | 6.7 | `lock_timeout` tính theo tốc độ ghi |
+| Autoscale thêm connection | 12.5 | `maxReplicas` tính từ ngân sách connection |
+| Migration đi cùng deploy giờ cao điểm | 12.6 | Bước migrate riêng, biết bỏ cuộc |
+
+@5 Lab: trình chạy migration biết bỏ cuộc
+Viết hai hàm.
+
+**`migrate(db, sql, opts)`** với `opts = { tables, lockTimeoutMs, maxAttempts, deadlineMs, baseMs, capMs }`, trả về `{ done, sent, skipped }`: `sent` là số lần đã gửi `sql`, `skipped` là số vòng bỏ qua vì vacuum. Mỗi vòng:
+1. Lấy connection, hỏi `pg_stat_activity` (`r.rows`, mỗi dòng có `query`, dạng `autovacuum: VACUUM public.orders (to prevent wraparound)`). Có vacuum **chống wraparound** trên một bảng trong `tables` thì bỏ qua vòng này, không gửi DDL.
+2. Không có thì chạy `sql` trong một transaction, `lock_timeout` chỉ áp cho transaction đó.
+3. Lỗi `55P03` thì thử vòng sau. Lỗi khác thì ném ra. Luôn `ROLLBACK` khi lỗi và `release()`.
+4. Đã đủ `maxAttempts` vòng (tính cả vòng bỏ qua) thì trả `done: false`. Chưa thì tính `delay = random() × min(capMs, baseMs × 2^(vòng−1))`, vòng đầu là 1. Nếu `thời gian đã trôi + delay + lockTimeoutMs > deadlineMs` thì trả `done: false`, không ngủ. Ngược lại `sleep(delay)`, **không** cầm connection lúc ngủ.
+
+**`maxPods(b)`** với `b = { maxConnections, reserved, other, draining, poolPerPod, surgePercent }`: trả về số pod lớn nhất sao cho cả pod surge (làm tròn lên) vẫn lọt ngân sách. Không pod nào lọt thì trả 0.
+
+Database giả: `SELECT` luôn đi qua; lệnh ghi (40/giây) chờ khi DDL đang chờ hoặc đang giữ khóa; autovacuum thường bị ngắt sau khi DDL chờ 1 giây. Nó **bỏ qua** `WHERE` của câu kiểm và trả mọi dòng autovacuum, bạn lọc bằng JS. Có sẵn `sleep`, `now`, `random`. Dòng nhỏ dưới mỗi bài kiểm cho biết bao nhiêu lệnh ghi bị dồn.
+
+<div id="ide"></div>
+
+?? Gợi ý: nhận ra đúng vacuum :: Một dòng trông như `autovacuum: VACUUM ANALYZE public.orders (to prevent wraparound)`. Cần cả hai: đuôi `(to prevent wraparound)` và đúng tên bảng. `includes("orders")` sẽ bắt nhầm `orders_archive`.
+?? Gợi ý: maxPods :: Đừng chia rồi trừ 25%. Tính số chỗ pod `slots`, rồi giảm `p` từ `slots` xuống tới khi `p + ceil(p × surgePercent / 100) ≤ slots`.
+
+@@ Làm lại với hệ thống thật (tùy chọn, 20 phút)
+Ép PostgreSQL chạy vacuum chống wraparound rất tốn công. Ở đây giả lập bằng một khóa cùng chế độ do phiên thường giữ, là khóa không tự nhường.
+<div class="lab">
+1. `docker run -d --name pg17-lab -e POSTGRES_PASSWORD=pg postgres:17`
+2. Chờ sẵn sàng: `until docker exec pg17-lab pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done`
+3. Mở bốn cửa sổ, mỗi cửa sổ `docker exec -it pg17-lab psql -U postgres`.
+4. Cửa sổ 1: chạy `setup.sql` ở mục ⑥, rồi `BEGIN; LOCK TABLE orders IN SHARE UPDATE EXCLUSIVE MODE;`
+5. Cửa sổ 2: `CREATE TABLE refunds (id bigint PRIMARY KEY, order_id bigint REFERENCES orders (id));` (treo)
+6. Cửa sổ 3: `INSERT INTO orders (total) VALUES (1);` (treo). Cửa sổ 4: `SELECT count(*) FROM orders;` (chạy được), rồi chạy câu đầu của `checks.sql`.
+7. Cửa sổ 2: bấm Ctrl+C, gõ `SET lock_timeout = '5s';` và chạy lại. Lệnh ghi ở cửa sổ 3 đã đi, và 5 giây sau DDL tự bỏ cuộc.
+8. Cửa sổ 1: `COMMIT;`. Dọn: `docker rm -f pg17-lab`
+</div>
+
+@6 Code
+```sql setup.sql · dữ liệu để thử
+CREATE TABLE orders (id bigserial PRIMARY KEY, total int NOT NULL);
+INSERT INTO orders (total) SELECT g FROM generate_series(1, 100000) g;
+```
+```sql checks.sql · xem trước khi chạy migration (cần quyền pg_read_all_stats)
+SELECT pid, pg_blocking_pids(pid) AS blocked_by, wait_event_type, left(query, 70)
+FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid();
+
+SELECT p.relid::regclass, p.phase, p.heap_blks_scanned, p.heap_blks_total, a.query
+FROM pg_stat_progress_vacuum p JOIN pg_stat_activity a USING (pid);
+
+SELECT oid::regclass, age(relfrozenxid), current_setting('autovacuum_freeze_max_age')
+FROM pg_class WHERE oid = 'orders'::regclass;
+```
+Role không có quyền đó thấy `<insufficient privilege>` thay cho câu lệnh của tiến trình khác, và phép kiểm sẽ lặng lẽ cho qua.
+```js migrate.mjs · cùng ý tưởng với node-postgres, chạy: node migrate.mjs "CREATE TABLE …"
+import { Client } from "pg";                       // npm i pg
+const sql = process.argv[2], tables = ["orders"];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const db = new Client({ connectionString: process.env.DATABASE_URL });
+await db.connect();
+const start = Date.now();                        // db là Client riêng, ngoài pool của ứng dụng
+for (let round = 1; round <= 8; round++) {
+  const busy = await db.query(
+    `SELECT 1 FROM pg_stat_progress_vacuum p JOIN pg_stat_activity a USING (pid)
+     WHERE p.relid = ANY($1::regclass[]) AND a.query LIKE '%(to prevent wraparound)'`, [tables]);
+  if (!busy.rowCount) {
+    try {
+      await db.query("BEGIN");
+      await db.query("SET LOCAL lock_timeout = '500ms'");
+      await db.query(sql);
+      await db.query("COMMIT");
+      console.log("xong ở vòng", round); await db.end(); process.exit(0);
+    } catch (e) {
+      await db.query("ROLLBACK");
+      if (e.code !== "55P03") throw e;
+    }
+  }
+  const delay = Math.random() * Math.min(10000, 1000 * 2 ** (round - 1));
+  if (round === 8 || Date.now() - start + delay + 500 > 60000) break;
+  await sleep(delay);                            // không transaction nào đang mở
+}
+console.error("bỏ cuộc: không tìm được lúc an toàn"); await db.end(); process.exit(1);
+```
+```yaml hpa.yaml · trần pod tính từ ngân sách connection
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: shop-api
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: shop-api }
+  minReplicas: 10
+  maxReplicas: 15        # (200 - 3 - 7) / 10 = 19 chỗ; 15 + surge 4 = 19
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 70 } }
+```
+!! Trần này đúng khi mọi pod của `shop-api` là thứ duy nhất dùng 190 chỗ đó. Thêm worker hay dịch vụ khác vào cùng database thì phải trừ vào `other`.
+===sach
+PostgreSQL 14 Internals (Egor Rogov).pdf|123|PostgreSQL 14 Internals · Transaction ID Wraparound|Freeze và vì sao số giao dịch quay vòng buộc vacuum phải chạy.
+PostgreSQL 14 Internals (Egor Rogov).pdf|204|PostgreSQL 14 Internals · Relation-Level Locks|Tám chế độ khóa bảng và bảng xung đột dùng ở mục ④.
+PostgreSQL 14 Internals (Egor Rogov).pdf|206|PostgreSQL 14 Internals · Wait Queue|Người đang chờ chặn người đến sau, và cách dùng pg_blocking_pids.
+PostgreSQL 14 Internals (Egor Rogov).pdf|35|PostgreSQL 14 Internals · Clients and the Client-Server Protocol|Mỗi kết nối là một tiến trình, và cái giá của quá nhiều kết nối.
+Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf|195|Cloud Native DevOps · Horizontal Pod Autoscaler|HPA đổi số replicas theo số đo, trong khoảng min–max bạn đặt.
+===anim
+const POOL = (g, used, note) => {
+  g.text(10, 262, "connection đang bận của 10 pod: " + used + " / 100" + (note ? " · " + note : ""), { size: 15, weight: 700 });
+  for (let i = 0; i < 10; i++) g.box(10 + i * 88, 276, 80, 44, { state: i < Math.ceil(used / 10) ? (used >= 100 ? "bad" : used > 10 ? "warn" : "hl") : "ghost", key: "c" + i });
+};
+const LOCKS = (g, S) => {
+  g.text(10, 30, "đang giữ khóa orders", { size: 15, weight: 700 });
+  g.text(320, 30, "hàng đợi khóa, trái tới trước", { size: 15, weight: 700 });
+  const box = (x, y, w, a, key) => a && g.box(x, y, w, 62, { title: a[0], sub: a[1], state: a[2], center: true, key: key + a[0] });
+  box(10, 46, 280, S.hold, "h");
+  if (!S.q) g.box(320, 46, 180, 62, { title: "trống", center: true, state: "ghost", key: "empty" });
+  (S.q || []).forEach((a, i) => box(320 + i * 190, 46, 180, a, "q" + i));
+  box(10, 146, 280, S.read, "r");
+  box(320, 146, 560, S.write, "w");
+};
+TC.stepper({
+  el: "#demo", vb: [900, 420], aria: "Migration thêm khóa ngoại chờ sau autovacuum và chặn lệnh ghi",
+  legend: [["hl", "đang chạy bình thường"], ["ok", "đi được"], ["warn", "đang chờ"], ["fail", "lỗi"]],
+  term: true,
+  modes: [
+    { name: "Không timeout", sub: "số minh họa", steps: [
+      { hold: ["autovacuum", "chống wraparound", "hl"], read: ["SELECT", "đi qua", "ok"], write: ["ghi 40 lệnh mỗi giây", "vẫn đi qua", "ok"], used: 3,
+        n: "shop.example, số minh họa. Autovacuum chống wraparound đang đóng băng bảng orders. Khóa của nó không đụng đọc hay ghi, nên lúc này người dùng không thấy gì.",
+        term: [T("autovacuum: VACUUM public.orders (to prevent wraparound)", "p")] },
+      { hold: ["autovacuum", "chống wraparound", "hl"], q: [["migration", "cần SRE", "warn"]], read: ["SELECT", "đi qua", "ok"], write: ["ghi 40 lệnh mỗi giây", "sắp bị chặn", "warn"], used: 3,
+        n: "Migration tạo bảng refunds có khóa ngoại, nên xin SHARE ROW EXCLUSIVE (viết tắt SRE) trên orders. Nó đụng khóa của vacuum. Vacuum loại này không bị ngắt, nên migration đứng chờ.",
+        term: [T("$ CREATE TABLE refunds (… REFERENCES orders)", "p")] },
+      { hold: ["autovacuum", "chống wraparound", "hl"], q: [["migration", "cần SRE", "warn"], ["ghi 1", "chờ", "warn"], ["ghi 2…", "chờ", "warn"]], read: ["SELECT", "đi qua", "ok"], write: ["1 giây: 40 lệnh ghi treo", "xếp sau migration", "warn"], used: 40,
+        n: "Lệnh ghi không đụng vacuum, nhưng đụng yêu cầu SRE đang đứng trước. PostgreSQL bắt chúng xếp sau. Mỗi lệnh treo giữ một connection.",
+        term: [T("t = 1 s   40 lệnh ghi chờ khóa", "warn")] },
+      { hold: ["autovacuum", "chống wraparound", "hl"], q: [["migration", "cần SRE", "warn"], ["ghi 1", "chờ", "warn"], ["ghi 100", "chờ", "warn"]], read: ["SELECT", "pool đã cạn", "bad"], write: ["2,5 giây: cạn 100 connection", "lệnh mới lỗi", "bad"], used: 100,
+        n: "Sau 100 chia 40, tức 2,5 giây, pool cạn. SELECT không bị khóa chặn nhưng không còn connection để chạy, nên cả dịch vụ lỗi.",
+        term: [T("t = 2,5 s  pool 100/100, đọc cũng lỗi", "err")] },
+      { hold: ["autovacuum", "chống wraparound", "hl"], q: [["migration", "cần SRE", "warn"], ["ghi 1", "chờ", "warn"], ["ghi 100", "chờ", "warn"]], read: ["pod rollback", "vào được, rồi cũng treo", "warn"], write: ["ghi của bản cũ cũng treo", "đổi code không gỡ khóa", "bad"], used: 100,
+        n: "Database mới dùng 110 trên 200 chỗ, nên pod rollback còn vào được. Nhưng lệnh ghi của nó đứng cuối cùng một hàng đợi: đổi code không gỡ được khóa.",
+        term: [T("rollback: pod mới lên, lệnh ghi vẫn chờ khóa", "warn")] },
+      { hold: ["autovacuum", "chạy tiếp", "hl"], read: ["pod đã tắt", "trả connection", "ghost"], write: ["migration không xong", "phải làm lại", "bad"], used: 0,
+        n: "Tắt các pod ứng dụng thì connection được trả. Photoroom kể họ làm vậy, và migration của họ không hoàn thành.",
+        term: [T("tắt pod → connection được trả", "warn")] },
+    ] },
+    { name: "Autoscale", sub: "trần bị vượt", steps: [
+      { pods: 10, n: "Đoạn autoscaling nằm ở mục khác của bài gốc, số ở đây là minh họa. Bình thường 10 pod giữ 100 connection. Thêm 10 chỗ giữ lại: 3 cho superuser, 7 cho job và công cụ.",
+        term: [T("10 pod × 10 = 100 connection", "p")] },
+      { pods: 15, n: "Khóa làm request chậm. Autoscaler đo độ trễ hoặc số request đang chạy sẽ thêm pod. Mỗi pod mới mở thêm 10 connection, và cả 10 cũng đứng chờ khóa.",
+        term: [T("HPA: 10 → 15 pod", "warn")] },
+      { pods: 19, n: "19 pod giữ 190 connection, cộng 10 chỗ giữ lại là hết 200. Chỉ còn 3 chỗ superuser, nên đừng cho ứng dụng chạy bằng superuser.",
+        term: [T("HPA: 15 → 19 pod · connection 200/200", "warn")] },
+      { pods: 20, n: "Database đầy: pod thứ 20 và pod rollback đều không vào được. Photoroom kể rollback thất bại vì hết connection; đi tới đó qua autoscale là cách ghép của bài này.",
+        term: [T("pod 20, pod rollback: FATAL, hết chỗ connection", "err")] },
+      { pods: 15, capped: 1, n: "Đặt maxReplicas bằng 15 thì autoscale dừng ở 160 trên 200. Lệnh ghi vẫn kẹt, nhưng còn đúng 4 pod chỗ trống cho surge khi rollback.",
+        term: [T("maxReplicas: 15 → còn 40 chỗ cho surge", "ok")] },
+    ] },
+    { name: "Có timeout", sub: "500 ms + thử lại", steps: [
+      { hold: ["autovacuum", "chống wraparound", "hl"], read: ["SELECT", "đi qua", "ok"], write: ["ghi chạy bình thường", "không bị đụng", "ok"], used: 3,
+        n: "Trình chạy migration hỏi pg_stat_activity trước. Thấy vacuum chống wraparound trên orders thì không gửi DDL, ngủ một khoảng ngẫu nhiên rồi hỏi lại.",
+        term: [T("vòng 1: có wraparound trên orders → bỏ qua", "warn")] },
+      { hold: ["autovacuum", "chống wraparound", "hl"], q: [["migration", "cần SRE", "warn"], ["ghi 1", "chờ", "warn"], ["ghi 20", "chờ", "warn"]], read: ["SELECT", "đi qua", "ok"], write: ["chờ tối đa 500 ms: 20 lệnh", "pool còn chỗ", "warn"], used: 23,
+        n: "Xấu nhất: vacuum khởi động ngay sau lúc kiểm. DDL vẫn được gửi và chặn ghi, nhưng chỉ 500 ms, tức khoảng 20 lệnh.",
+        term: [T("$ SET LOCAL lock_timeout = '500ms'", "p")] },
+      { hold: ["autovacuum", "chống wraparound", "hl"], read: ["SELECT", "đi qua", "ok"], write: ["20 lệnh ghi chạy tiếp", "hàng đợi rút hết", "ok"], used: 3,
+        n: "Hết 500 ms, DDL lỗi 55P03 và rời hàng. Những lệnh ghi phía sau chạy ngay. Trình chạy trả connection rồi mới ngủ, lâu dần, có jitter.",
+        term: [T("ERROR 55P03: canceling statement due to lock timeout", "warn")] },
+      { hold: ["migration", "lấy được SRE", "ok"], read: ["SELECT", "đi qua", "ok"], write: ["chờ vài chục ms", "rồi đi tiếp", "ok"], used: 3,
+        n: "Vacuum xong, lần thử sau lấy được khóa ngay và commit nhanh. Nếu vacuum kéo quá số vòng hoặc hạn tổng, trình chạy bỏ cuộc và báo lỗi cho người.",
+        term: [T("COMMIT: bảng refunds đã tạo", "ok")] },
+    ] },
+    { name: "NOT VALID", sub: "bảng có sẵn", steps: [
+      { hold: ["FK thường", "giữ SRE khi quét", "bad"], q: [["ghi 1", "chờ", "warn"], ["ghi 2…", "chờ", "warn"]], read: ["SELECT", "đi qua", "ok"], write: ["ghi treo suốt lúc quét", "bảng càng lớn càng lâu", "bad"], used: 100,
+        n: "Trường hợp khác: thêm khóa ngoại vào bảng payments đã có nhiều dòng. Một câu ADD thường vừa khóa vừa kiểm hết dòng cũ, khóa được giữ suốt lúc đó.",
+        term: [T("ADD CONSTRAINT … FOREIGN KEY …", "err")] },
+      { hold: ["ADD NOT VALID", "SRE rất ngắn", "ok"], read: ["SELECT", "đi qua", "ok"], write: ["chỉ chờ chốc lát", "không quét dòng cũ", "ok"], used: 3,
+        n: "NOT VALID chỉ ghi ràng buộc vào catalog, dòng mới bị kiểm ngay. Câu này vẫn phải xin SRE, nên vẫn cần lock_timeout.",
+        term: [T("ADD CONSTRAINT … NOT VALID", "ok")] },
+      { hold: ["VALIDATE", "SUE, quét lâu", "hl"], read: ["SELECT", "đi qua", "ok"], write: ["ghi đi qua suốt lúc quét", "SUE không đụng ghi", "ok"], used: 3,
+        n: "VALIDATE quét dòng cũ dưới SHARE UPDATE EXCLUSIVE (SUE), cùng loại với vacuum. Lâu cũng được vì đọc ghi không bị chặn.",
+        term: [T("VALIDATE CONSTRAINT payments_order_fk", "ok")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m === 1) {
+      g.text(10, 30, "pod của shop-api, mỗi pod 10 connection", { size: 15, weight: 700 });
+      for (let k = 0; k < 20; k++) {
+        const on = k < S.pods;
+        g.box(10 + (k % 10) * 88, 46 + Math.floor(k / 10) * 74, 80, 60, { title: "pod " + (k + 1), center: true, state: !on ? "ghost" : k === 19 ? "bad" : k >= 10 ? "warn" : "hl", key: "p" + k + on });
+      }
+      const n = Math.min(S.pods, 19) * 10 + 10;
+      g.text(450, 236, "đã dùng hoặc giữ lại: " + n + " / 200", { anchor: "middle", size: 18, weight: 700, color: n >= 200 ? "bad" : S.capped ? "ok" : "acc" });
+      for (let k = 0; k < 20; k++) g.box(10 + k * 44, 260, 40, 44, { r: 5, state: k < n / 10 ? (n >= 200 ? "bad" : "hl") : "ghost", key: "s" + k });
+      g.text(450, 356, S.capped ? "trần 15 pod giữ chỗ để còn gỡ được" : "thêm pod không làm khóa nhả ra", { anchor: "middle", size: 15, weight: 700, color: S.capped ? "ok" : "mu" });
+    } else {
+      LOCKS(g, S);
+      POOL(g, S.used);
+      g.text(450, 364, ["SELECT không đụng khóa SRE", "", "SELECT không đụng khóa SRE", "SRE chặn ghi, SUE thì không"][m], { anchor: "middle", size: 15, color: "mu" });
+    }
+  },
+});
+===start
+// “Cứ chạy migration, chờ được thì chờ. Pod thì cứ để autoscale lo.” Viết lại.
+async function migrate(db, sql, opts) {
+  const conn = await db.connect();
+  await conn.query(sql);
+  conn.release();
+  return { done: true, sent: 1, skipped: 0 };
+}
+
+function maxPods(b) {
+  return Math.floor(b.maxConnections / b.poolPerPod);
+}
+===sol
+// Lời giải mẫu
+async function migrate(db, sql, opts) {
+  const { tables, lockTimeoutMs, maxAttempts, deadlineMs, baseMs, capMs } = opts;
+  const start = now();
+  let sent = 0, skipped = 0;
+  const wraparound = q => q.endsWith("(to prevent wraparound)") &&
+    tables.some(t => q.includes("public." + t + " "));
+
+  for (let round = 1; ; round++) {
+    const conn = await db.connect();
+    try {
+      const r = await conn.query("SELECT query FROM pg_stat_activity WHERE query LIKE 'autovacuum:%'");
+      if (r.rows.some(row => wraparound(row.query))) skipped++;
+      else {
+        await conn.query("BEGIN");
+        try {
+          await conn.query(`SET LOCAL lock_timeout = '${lockTimeoutMs}ms'`);
+          sent++;
+          await conn.query(sql);
+          await conn.query("COMMIT");
+          return { done: true, sent, skipped };
+        } catch (err) {
+          await conn.query("ROLLBACK");
+          if (err.code !== "55P03") throw err;
+        }
+      }
+    } finally {
+      conn.release();                        // trả trước khi ngủ
+    }
+    if (round >= maxAttempts) break;
+    const delay = random() * Math.min(capMs, baseMs * 2 ** (round - 1));
+    if (now() - start + delay + lockTimeoutMs > deadlineMs) break;
+    await sleep(delay);
+  }
+  return { done: false, sent, skipped };
+}
+
+function maxPods(b) {
+  const slots = Math.floor((b.maxConnections - b.reserved - b.other - b.draining) / b.poolPerPod);
+  for (let p = slots; p > 0; p--)
+    if (p + Math.ceil(p * b.surgePercent / 100) <= slots) return p;
+  return 0;
+}
+===worker
+    let last = null;
+    const RATE = 40, POOL = 100, DEADLOCK = 1000;
+    const fail = (code, msg) => Object.assign(new Error(msg), { code });
+    const SQL = "CREATE TABLE refunds (id bigint PRIMARY KEY, order_id bigint REFERENCES orders (id))";
+    const WRAP = (t = "orders", verb = "VACUUM") => "autovacuum: " + verb + " public." + t + " (to prevent wraparound)";
+    const NORMAL = "autovacuum: VACUUM public.orders";
+
+    // Database giả. vacs: [{ query, from, to, afterCheck }], from/to tính từ lúc tạo; chỉ vacuum trên orders giữ khóa mà DDL cần
+    function makeDb(vacs) {
+      const st = { log: [], applied: [], spans: [], out: 0, checks: 0, dirty: 0 };
+      const born = now();
+      const list = vacs.map(v => ({ ...v, from: born + (v.from ?? 0), to: born + (v.to ?? 600000) }));
+      const active = () => list.filter(v => !v.gone && now() >= v.from && now() < v.to);
+      const holder = () => active().find(v => v.query.includes("public.orders "  ) || /public\.orders$/.test(v.query));
+      let ddlHolder = null;
+      async function lock(c) {
+        const v = holder(), t0 = now(), timeout = c.local ?? c.session;
+        const rec = { t: t0, timeout, local: c.local !== null, code: null };
+        st.log.push(rec);
+        let end = t0;
+        if (v) end = v.query.includes("wraparound") ? v.to : Math.min(v.to, t0 + DEADLOCK);
+        const span = [t0, null]; st.spans.push(span);
+        if (timeout > 0 && end - t0 >= timeout) {
+          await sleep(timeout); span[1] = now(); rec.code = "55P03";
+          throw fail("55P03", "canceling statement due to lock timeout");
+        }
+        await sleep(end - t0);
+        if (v && end < v.to) v.gone = true;                 // autovacuum thường bị ngắt
+        ddlHolder = { c, span };
+      }
+      const unlock = c => { if (ddlHolder && ddlHolder.c === c) { ddlHolder.span[1] = now(); ddlHolder = null; } };
+      let n = 0;
+      async function connect() {
+        const c = { tx: false, aborted: false, session: 0, local: null, pending: false };
+        st.out++;
+        let closed = false;
+        const end = commit => { if (commit && c.pending) st.applied.push(SQL); c.pending = false; c.tx = false; c.aborted = false; c.local = null; unlock(c); };
+        async function query(text) {
+          await null;
+          if (closed) throw fail("XX000", "connection đã release");
+          if (++n > 400) return new Promise(() => {});
+          const q = String(text).trim().replace(/;\s*$/, "");
+          let m;
+          if (/^(commit|end)$/i.test(q)) return end(!c.aborted);
+          if (/^(rollback|abort)$/i.test(q)) return end(false);
+          if (c.aborted) throw fail("25P02", "current transaction is aborted");
+          if (/^(begin|start transaction)$/i.test(q)) { c.tx = true; return; }
+          if ((m = q.match(/^set\s+(local\s+|session\s+)?lock_timeout\s*(?:=|\sto\s)\s*'?(\d+)\s*(ms|s)?'?$/i))) {
+            const v = +m[2] * (m[3] === "s" ? 1000 : 1);
+            if (/local/i.test(m[1] || "")) { if (c.tx) c.local = v; } else { c.session = v; c.local = null; }
+            return;
+          }
+          if ((m = q.match(/^select\s+set_config\(\s*'lock_timeout'\s*,\s*'(\d+)\s*(ms|s)?'\s*,\s*(true|false)\s*\)$/i))) {
+            const v = +m[1] * (m[2] === "s" ? 1000 : 1);
+            if (m[3].toLowerCase() === "true") { if (c.tx) c.local = v; } else c.session = v;
+            return;
+          }
+          if (/^reset\s+lock_timeout$/i.test(q)) { c.session = 0; c.local = null; return; }
+          if (/^select\b[\s\S]*pg_stat_activity/i.test(q)) {
+            const rows = active().map((v, i) => ({ pid: 4012 + i, query: v.query }));
+            st.checks++;
+            for (const v of list) if (v.afterCheck && st.checks === 1) { v.from = now(); v.to = now() + v.lasts; v.afterCheck = false; }
+            return { rows, rowCount: rows.length };
+          }
+          if (!/references\s+orders/i.test(q)) throw fail("42601", "database giả không hiểu câu: " + q);
+          try {
+            await lock(c);
+            await sleep(50);
+            if (st.applied.length || c.pending) throw fail("42P07", 'relation "refunds" already exists');
+            c.pending = true;
+            if (!c.tx) end(true);
+          } catch (e) { c.pending = false; unlock(c); if (c.tx) c.aborted = true; throw e; }
+        }
+        return { query, release() { if (closed) return; closed = true; st.out--; if (c.tx) { st.dirty++; end(false); } } };
+      }
+      const stats = () => {
+        const merged = [];
+        for (const [a, b] of st.spans) {
+          const end = b ?? now(), prev = merged[merged.length - 1];
+          if (prev && a <= prev[1]) prev[1] = Math.max(prev[1], end); else merged.push([a, end]);
+        }
+        const longest = Math.max(0, ...merged.map(([a, b]) => b - a));
+        return { longest, waiting: Math.round(longest * RATE / 1000) };
+      };
+      return { api: { connect }, st, stats };
+    }
+
+    function makeEnv(code) {
+      let rnd = () => 0.5, db = null, naps = [], heldAsleep = false;
+      const nap = ms => { if (db) { if (db.st.out > 0) heldAsleep = true; naps.push(ms); if (naps.length > 200) return new Promise(() => {}); } return sleep(ms); };
+      const api = load(code, ["migrate", "maxPods"], { sleep: nap, random: () => rnd(), now });
+      return {
+        maxPods: api.maxPods,
+        async go(vacs, o = {}, extra = {}) {
+          const opts = { tables: ["orders"], lockTimeoutMs: 500, maxAttempts: 8, deadlineMs: 60000, baseMs: 1000, capMs: 10000, ...o };
+          db = null; if (extra.wait) await sleep(extra.wait);
+          const d = makeDb(vacs); if (extra.applied) d.st.applied.push(SQL);
+          rnd = () => extra.random ?? 0.5; naps = []; heldAsleep = false; db = d;
+          const t0 = now(); let value, error;
+          try { value = await api.migrate(d.api, SQL, { ...opts, tables: [...opts.tables] }); } catch (e) { error = e; }
+          const s = d.stats();
+          last = { "lần gửi DDL": d.st.log.length, "ghi bị dồn một đợt": s.waiting, "pool": s.waiting >= POOL ? "CẠN 100/100" : "còn chỗ", "thời gian (s)": Math.round((now() - t0) / 100) / 10 };
+          return { value, error, took: now() - t0, naps: [...naps], heldAsleep, st: d.st, stats: s };
+        },
+      };
+    }
+    const why = r => r.error ? "lỗi " + (r.error.code || "") + " " + r.error.message : "trả về " + JSON.stringify(r.value);
+    const expect = (r, done, sent, skipped, label) => {
+      ok(!r.error, label + ": không được ném lỗi, nhưng " + why(r));
+      const v = r.value || {};
+      ok(v.done === done && v.sent === sent && v.skipped === skipped, label + ": phải trả { done: " + done + ", sent: " + sent + ", skipped: " + skipped + " }, nhận " + JSON.stringify(r.value));
+      ok(r.st.log.length === sent, label + ": database nhận " + r.st.log.length + " lần DDL, phải là " + sent);
+      ok(r.st.out === 0, label + ": còn " + r.st.out + " connection chưa release"); ok(!r.st.dirty, label + ": trả connection về pool khi transaction còn mở (thiếu COMMIT hoặc ROLLBACK)");
+    };
+    const naps = (r, want, label) => ok(r.naps.length === want.length && want.every((w, i) => Math.abs(r.naps[i] - w) < 1.5), label + ": các lần ngủ phải là " + JSON.stringify(want) + ", nhận " + JSON.stringify(r.naps.map(Math.round)));
+    const TESTS = [
+      { name: "Đường êm", desc: "Không có vacuum: gửi DDL một lần, trong transaction, lock_timeout chỉ cho transaction đó.",
+        async run(e) { for (const ms of [500, 800]) { const r = await e.go([], { lockTimeoutMs: ms }); expect(r, true, 1, 0, "kết quả"); ok(r.st.applied.length === 1, "bảng phải được tạo đúng một lần"); ok(r.st.log[0].local && r.st.log[0].timeout === ms, "lúc chạy DDL, lock_timeout phải là " + ms + " ms đặt bằng SET LOCAL trong transaction"); } } },
+      { name: "Chờ vacuum chống wraparound xong", desc: "Đang có vacuum chống wraparound thì không gửi DDL, không lệnh ghi nào bị chặn.",
+        async run(e) { const r = await e.go([{ query: WRAP(), to: 3000 }]); expect(r, true, 1, 3, "vacuum xong ở giây thứ 3"); ok(r.stats.waiting <= 3, "ghi bị dồn " + r.stats.waiting + " lệnh"); ok(!r.heldAsleep, "đang ngủ mà còn cầm connection"); const r2 = await e.go([{ query: WRAP("orders", "VACUUM ANALYZE"), to: 3000 }]); expect(r2, true, 1, 3, "VACUUM ANALYZE cũng là vacuum"); } },
+      { name: "Vacuum chạy cả buổi", desc: "Hết số vòng thì trả done: false, không ném lỗi, không ngủ thêm sau vòng cuối.",
+        async run(e) { const r = await e.go([{ query: WRAP() }]); expect(r, false, 0, 8, "kết quả"); naps(r, [500, 1000, 2000, 4000, 5000, 5000, 5000], "8 vòng"); const one = await e.go([{ query: WRAP() }], { maxAttempts: 1 }); expect(one, false, 0, 1, "maxAttempts = 1"); naps(one, [], "maxAttempts = 1"); } },
+      { name: "Vacuum khởi động sau lúc kiểm", desc: "Phép kiểm không thấy gì, nhưng DDL vẫn chỉ chặn ghi tối đa lock_timeout rồi thử lại.",
+        async run(e) { const r = await e.go([{ query: WRAP(), afterCheck: true, lasts: 3000, from: 1e9 }]); ok(!r.error, why(r)); ok(r.value && r.value.done, "cuối cùng phải xong, " + why(r)); ok(r.stats.longest <= 600, "ghi bị chặn liền " + Math.round(r.stats.longest) + " ms, dồn " + r.stats.waiting + " lệnh. Pool có 100"); ok(r.value.sent === 2 && r.value.skipped >= 1, "phải gửi DDL hai lần (lần đầu 55P03) và có vòng bỏ qua, nhận " + JSON.stringify(r.value)); ok(!r.heldAsleep, "đang ngủ mà còn cầm connection"); ok(r.st.out === 0, "còn connection chưa release"); ok(!r.st.dirty, "lỗi 55P03 xong phải ROLLBACK trước khi release"); } },
+      { name: "Autovacuum thường thì cứ gửi", desc: "Vacuum thường sẽ bị ngắt sau deadlock_timeout 1 s: lock_timeout 2 s thì xong ngay, 500 ms thì thử đủ vòng.",
+        async run(e) { const r = await e.go([{ query: NORMAL }], { lockTimeoutMs: 2000 }); expect(r, true, 1, 0, "lock_timeout 2 s"); const r2 = await e.go([{ query: NORMAL }]); expect(r2, false, 8, 0, "lock_timeout 500 ms"); ok(r2.stats.longest <= 600, "giữa hai lần thử phải để hàng ghi rút: đang bị chặn liền " + Math.round(r2.stats.longest) + " ms"); ok(!r2.heldAsleep, "đang ngủ mà còn cầm connection"); } },
+      { name: "Đúng bảng mới bỏ qua", desc: "Vacuum chống wraparound trên orders_archive hay order_items không liên quan. Bảng nào trong tables cũng phải được kiểm.",
+        async run(e) { const r = await e.go([{ query: WRAP("orders_archive") }, { query: WRAP("order_items") }]); expect(r, true, 1, 0, "bảng khác"); const r2 = await e.go([{ query: WRAP("customers"), to: 1200 }], { tables: ["orders", "customers"] }); expect(r2, true, 1, 2, "bảng thứ hai trong tables"); const r3 = await e.go([{ query: NORMAL }, { query: WRAP("order_items") }], { lockTimeoutMs: 2000 }); expect(r3, true, 1, 0, "vacuum thường trên orders, wraparound ở bảng khác"); } },
+      { name: "Lỗi khác không thử lại", desc: "Bảng refunds đã tồn tại (42P07): ném ra ngay, vẫn trả connection.",
+        async run(e) { const r = await e.go([], {}, { applied: true }); ok(r.error && r.error.code === "42P07", "phải ném lỗi 42P07, nhưng " + why(r)); ok(r.st.log.length === 1, "đã gửi DDL " + r.st.log.length + " lần"); ok(r.st.out === 0, "còn connection chưa release"); ok(!r.st.dirty, "phải ROLLBACK trước khi release"); naps(r, [], "lỗi 42P07"); } },
+      { name: "Backoff có jitter và trần", desc: "delay = random × min(capMs, baseMs × 2^(vòng−1)).",
+        async run(e) { const o = { maxAttempts: 6, capMs: 4000 }, v = [{ query: WRAP() }]; naps(await e.go(v, o, { random: 0.999 }), [999, 1998, 3996, 3996, 3996], "random = 0,999"); naps(await e.go(v, o, { random: 0.25 }), [250, 500, 1000, 1000, 1000], "random = 0,25"); const z = await e.go(v, o, { random: 0 }); expect(z, false, 0, 6, "random = 0"); naps(z, [0, 0, 0, 0, 0], "random = 0"); } },
+      { name: "Hạn tổng", desc: "Tính từ lúc bắt đầu chạy. Vừa khít hạn thì còn được ngủ, quá 1 ms thì dừng.",
+        async run(e) { const v = [{ query: WRAP(), to: 1e9 }]; const a = await e.go(v, { deadlineMs: 2000 }, { wait: 5000 }); expect(a, false, 0, 3, "deadlineMs = 2000"); naps(a, [500, 1000], "deadlineMs = 2000"); const b = await e.go(v, { deadlineMs: 1999 }); expect(b, false, 0, 2, "deadlineMs = 1999"); naps(b, [500], "deadlineMs = 1999"); const c = await e.go([{ query: NORMAL, to: 1e9 }], { deadlineMs: 3000 }); expect(c, false, 3, 0, "có chờ khóa, deadlineMs = 3000"); } },
+      { name: "Trần pod theo ngân sách connection", desc: "Trừ chỗ dành riêng, chỗ khác, connection đang rút; pod surge làm tròn lên cũng phải lọt.",
+        run(e) { const B = { maxConnections: 200, reserved: 3, other: 7, draining: 0, poolPerPod: 10, surgePercent: 25 }; const want = [[{}, 15], [{ surgePercent: 0 }, 19], [{ surgePercent: 10 }, 17], [{ draining: 40 }, 12], [{ maxConnections: 400, other: 17, poolPerPod: 16 }, 18], [{ maxConnections: 20 }, 0], [{ maxConnections: 20, surgePercent: 0 }, 1], [{ maxConnections: 19 }, 0], [{ maxConnections: 20, other: 10 }, 0], [{ maxConnections: 5 }, 0], [{ other: 0, surgePercent: 0 }, 19]]; for (const [p, w] of want) { const got = e.maxPods({ ...B, ...p }); ok(got === w, "maxPods(" + JSON.stringify(p) + " so với mặc định) phải là " + w + ", nhận " + got); } } },
+    ];
+    function metaOf() { const m = last; last = null; return m ? JSON.stringify(m) : ""; }

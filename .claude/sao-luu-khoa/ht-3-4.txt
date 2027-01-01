@@ -1,0 +1,612 @@
+khoa: he-thong
+id: 3.4
+phan: Bộ lập lịch
+file: ngu-danh-thuc
+short: Ngủ, đánh thức và trạng thái D
+lab: waitqueue.js
+title: Ngủ và đánh thức: vì sao tiến trình ở trạng thái D không chết với `kill -9`
+lede: Load tăng vọt, CPU rảnh, `ps` hiện một đàn chữ D, `kill -9` xong chúng vẫn nằm đó. Muốn hiểu thì phải xem kernel cho một task đi ngủ thế nào, và ai được phép gọi nó dậy.
+===html
+@1 Vấn đề
+Một hệ thống file do chương trình khác phục vụ (NFS, sshfs, ổ mạng) ngừng trả lời. 21 tiến trình cùng `stat` một file trên đó. Bài tái hiện cảnh này không cần root: `treo.c` (mục ⑥) là một máy chủ FUSE tí hon cố ý nhận yêu cầu rồi im, mount trong một user namespace riêng. Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo.
+```text
+$ unshare -Urm ./treo dong
+  nguoi goi dau          State: S (sleeping)    wchan: request_wait_answer
+  nguoi xep sau          State: D (disk sleep)  wchan: d_alloc_parallel  SigPnd: 0000000000000000
+  nguoi xep sau, kill -9 State: [[D (disk sleep)]]  wchan: d_alloc_parallel  SigPnd: 0000000000000100
+  /proc/loadavg: [[2.09]] 2.89 1.42 1/256 1198          ← rồi chờ 15 giây
+  /proc/loadavg: [[6.05]] 3.73 1.72 1/256 1198
+     20 D        ← đếm trạng thái bằng ps
+      1 R        ← chính là ps
+     13 S
+  r  b  … us sy id wa        ← vmstat
+  0  0  …  0  0 [[100]]  0
+```
+Đọc từng dòng:
+- **`SigPnd: …100`** là bit 8 tính từ 0, tức tín hiệu số 9. `SIGKILL` đã tới, đang chờ. Task không xử lý nó.
+- **Load từ 2,09 lên 6,05** trong 15 giây mà CPU rảnh 100%. Load 1 phút là trung bình giảm dần theo hàm mũ; với 20 task D thì 2,09·e^(−15/60) + 20·(1 − e^(−15/60)) ≈ 6,05 (suy ra, khớp số đo).
+- **`b` của `vmstat` bằng 0**: cột đó đếm task đang chờ I/O theo một sổ khác (iowait), không phải mọi task D. Đừng dùng nó để tìm D.
+- `wchan` là tên hàm kernel nơi task đang ngủ. Ở đây 20 task đứng sau người gọi đầu, chờ nó tra xong cùng một tên file.
+
+Khi máy chủ FUSE bị giết, cả đàn dậy. Đĩa hỏng, DMA kẹt hay NFS cứng cũng cho cảnh tương tự, nhưng bài không tái hiện được các ca đó; chúng chỉ được minh họa.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: `kill -9` giết được mọi thứ
+Mô hình thường có: `SIGKILL` không chặn được, không bắt được, nên gửi là chết. Vế đầu đúng. Nhưng tín hiệu không tự làm gì cả: nó chỉ được xử lý khi **chính task đó chạy** và đi qua điểm kiểm tra tín hiệu trên đường về user space (bài 2.5). Task đang ngủ thì phải có người đánh thức nó trước, và không phải giấc ngủ nào cũng cho phép.
+
+| `ps` | Trạng thái trong kernel | Tín hiệu đánh thức được |
+| S | `TASK_INTERRUPTIBLE` | mọi tín hiệu không bị chặn |
+| D | `TASK_KILLABLE` | chỉ tín hiệu làm chết tiến trình |
+| D | `TASK_UNINTERRUPTIBLE` | không tín hiệu nào |
+
+Hai hàng dưới **cùng hiện chữ D**. Thử bằng `vf.c`: cha gọi `clone` với `CLONE_VFORK` nên ngủ tới khi con thoát. Đầu ra dưới đây được gộp mỗi ca một dòng.
+```text
+$ ./vf
+A. kill -9                      truoc: D (disk sleep)   -> chet vi tin hieu 9
+B. SIGTERM, khong dat handler   truoc: D (disk sleep)   -> chet vi tin hieu 15
+C. SIGTERM, co handler          sau khi kill: [[D (disk sleep)]]   -> con sleep xong cha moi chay tiep
+```
+Trên 6.6, `wait_for_vfork_done` ngủ ở trạng thái killable. Nên một tiến trình D vẫn chết với `kill -9`, thậm chí với `SIGTERM` mặc định, vì lúc gửi, kernel đổi một tín hiệu chắc chắn gây chết thành `SIGKILL` cho cả nhóm thread. Đặt handler thì `SIGTERM` không còn chắc gây chết, và nó phải chờ. Chữ D không đủ để kết luận "không giết được".
+
+Chiều ngược lại cũng có. Một `stat` đang chờ FUSE ở trạng thái **S**, rồi `kill -9` biến nó thành **D**:
+```text
+$ unshare -Urm ./treo nhan          ← máy chủ đã đọc yêu cầu
+  truoc kill -9          State: S (sleeping)    wchan: request_wait_answer
+  sau kill -9            State: [[D (disk sleep)]]  wchan: request_wait_answer
+$ unshare -Urm ./treo khong-nhan    ← máy chủ chưa đọc yêu cầu
+  truoc kill -9          State: S (sleeping)    wchan: request_wait_answer
+  sau kill -9            State: [[Z (zombie)]]
+```
+Cùng syscall, cùng hàm, hai số phận. Trong `request_wait_answer` (`fs/fuse/dev.c`, 6.6), lần ngủ đầu nghe mọi tín hiệu. Bị ngắt thì ngủ lại kiểu killable. Gặp tín hiệu chết người: yêu cầu còn nằm trong hàng đợi thì gỡ ra và trả `-EINTR`; yêu cầu đã giao cho máy chủ thì không rút lại được, nên gọi `wait_event` thường và chờ cho xong.
+
+@3 Giải pháp nâng cao: tìm xem nó đang chờ cái gì
+Không giết được người chờ thì xử lý thứ đang được chờ.
+| Công cụ | Cho biết | Cần gì |
+| `ps -eo pid,stat,wchan:32,cmd` | ai đang D, ngủ trong hàm nào | người dùng thường |
+| `cat /proc/PID/stack` | cả chuỗi gọi trong kernel | root (người dùng thường nhận Permission denied) |
+| `dmesg` | cảnh báo "blocked for more than … seconds" | tùy máy |
+Đọc `wchan` hoặc stack rồi đi tới gốc: hàm của NFS thì xem máy chủ và mạng; của block layer thì xem đĩa; của FUSE thì giết daemon, hoặc ghi vào `/sys/fs/fuse/connections/<N>/abort` (tài liệu FUSE của kernel).
+
+@@ Người gác "hung task"
+Thread `khungtaskd` báo task ngủ `TASK_UNINTERRUPTIBLE` quá lâu, ngưỡng mặc định 120 giây (`CONFIG_DEFAULT_HUNG_TASK_TIMEOUT`). Mẫu dòng báo trong `kernel/hung_task.c` (minh họa, không đo được ở đây):
+```text
+INFO: task stat:4321 blocked for more than 120 seconds.
+```
+Nó **bỏ qua** task killable và task `TASK_IDLE`. Nó chỉ báo, mặc định không giết gì. Trên máy đo, `/proc/sys/kernel/hung_task_timeout_secs` là `0`, tức người gác đang tắt: im lặng trong log không chứng minh là không có ai kẹt.
+
+@4 Cơ chế chi tiết
+@@ Ngủ là rời runqueue
+Task chạy được nằm trên **runqueue** của một CPU (bài 3.2). Ngủ nghĩa là rời runqueue, và để còn đường về, nó ghi tên vào một **wait queue** gắn với sự kiện đang chờ: "bộ đệm ống có dữ liệu", "đĩa đọc xong". Ai làm sự kiện xảy ra thì đi đánh thức hàng đợi đó.
+
+Lệnh đưa task đi ngủ là `schedule()`. Nó đọc `task->__state` đúng một lần: khác `TASK_RUNNING` (và không có tín hiệu khớp đang chờ) thì gỡ task khỏi runqueue; bằng `TASK_RUNNING` thì task ở lại, chỉ có thể nhường CPU. `set_current_state(TASK_UNINTERRUPTIBLE)` vì vậy chưa làm ai ngủ. Nó chỉ tuyên bố ý định.
+
+@@ Vòng chờ chuẩn
+`wait_event*` bung ra gần như thế này (rút gọn từ `___wait_event` trong `include/linux/wait.h`, 6.6):
+```c
+for (;;) {
+    long sig = prepare_to_wait_event(&wq, &entry, state); /* vào hàng, đặt trạng thái */
+    if (condition)                                        /* RỒI mới kiểm */
+        break;
+    if (sig)                        /* chỉ có với S và killable */
+        return sig;                 /* -ERESTARTSYS */
+    schedule();
+}
+finish_wait(&wq, &entry);           /* TASK_RUNNING, rời hàng */
+```
+`DEFINE_WAIT`, `prepare_to_wait`, `finish_wait` là dạng viết tay của cùng khuôn này. Nếu có tín hiệu khớp, `prepare_to_wait_event` gỡ task khỏi hàng thay vì đặt trạng thái, và điều kiện vẫn được kiểm **trước** khi trả lỗi.
+
+@@ Đánh thức lỡ
+Đổi thứ tự thành "kiểm trước, đặt trạng thái sau" là mở một khe:
+| CPU 0 (người chờ) | CPU 1 (người đánh thức) |
+| đọc `condition` = sai | |
+| | `condition = đúng; wake_up()` |
+| | thấy task đang RUNNING: không làm gì |
+| `set_current_state(D)` | |
+| `schedule()`: ngủ, không còn ai gọi | |
+Đặt trạng thái trước rồi mới kiểm thì mọi thời điểm đều an toàn. Lời đánh thức tới trước lúc kiểm: người chờ thấy điều kiện đúng. Tới sau: nó đổi trạng thái về `TASK_RUNNING`, và `schedule()` không cho task ngủ nữa.
+
+Đoạn mẫu ở *Linux Kernel Development* trang PDF 86 viết `while (!condition)` rồi mới `prepare_to_wait` trong thân vòng. Chép nguyên mà hai phía không chung một khóa thì có đúng khe trên. Ví dụ `inotify_read` ở trang 87 thì kiểm sau `prepare_to_wait`.
+
+Thứ tự viết trong C chưa đủ: CPU có thể để lệnh ghi trạng thái lộ ra sau lệnh đọc điều kiện. `set_current_state` dùng `smp_store_mb` (ghi kèm rào), và `try_to_wake_up` có rào đối ứng trước khi đọc trạng thái (bài 5.6).
+
+@@ try_to_wake_up
+`wake_up()` duyệt wait queue, gọi hàm của từng mục; hàm mặc định dẫn tới `try_to_wake_up(task, mask)`:
+1. `task->__state & mask` bằng 0 thì thôi. Không có "đánh thức để dành".
+2. Task chưa kịp rời runqueue: chỉ đặt lại `TASK_RUNNING`.
+3. Đã rời: đặt `TASK_WAKING`, chọn CPU (bài 3.5), đưa vào runqueue. Sau đó bộ lập lịch quyết định có cho nó chen ngang không (bài 3.2).
+
+`kill` đi đúng cửa này. Tín hiệu được đánh dấu pending, rồi kernel gọi `try_to_wake_up` với mask `TASK_INTERRUPTIBLE`, thêm `TASK_WAKEKILL` nếu là tín hiệu chết người. `TASK_KILLABLE` là `TASK_UNINTERRUPTIBLE | TASK_WAKEKILL`, khớp mask. `TASK_UNINTERRUPTIBLE` trơn là `0x2`, không khớp bit nào. Đó là toàn bộ lý do `kill -9` "không ăn": lời gọi dậy bị lọc bỏ.
+
+@@ Vì sao phải có vòng lặp
+Dậy không có nghĩa là điều kiện đã đúng. Có thể người khác được dậy trước đã lấy mất dữ liệu, hoặc một lời đánh thức dành cho việc khác tới muộn. Mã kernel coi mọi lần dậy chỉ là gợi ý để kiểm lại.
+
+@@ Vì sao cần D
+Lúc một số đoạn kernel đang chờ, bỏ ngang là không an toàn hoặc chưa ai viết đường lùi. Ví dụ điển hình: thiết bị đang DMA vào một trang; người chờ bỏ đi và trang bị dùng vào việc khác thì dữ liệu ghi đè lên đó. Ví dụ đo được: yêu cầu FUSE đã nằm trong tay máy chủ, hay đang chờ người khác tra xong một tên file (`d_wait_lookup` trong `fs/dcache.c` dùng `TASK_UNINTERRUPTIBLE`).
+
+`TASK_KILLABLE` có từ 2.6.25 để chữa phần sửa được: nơi nào viết được đường lùi cho tiến trình sắp chết thì chuyển sang (NFS là nơi đầu tiên, theo *TLPI*). *TLPI* cũng nói thẳng: kẹt ở `UNINTERRUPTIBLE` mà không gỡ được gốc thì phải khởi động lại máy.
+
+@@ Load đếm cả D
+Load của Linux cộng task chạy được với task ngủ uninterruptible (`calc_load_fold_active`: `nr_running` + `nr_uninterruptible`), kể cả killable. `TASK_IDLE` có thêm cờ `TASK_NOLOAD` để thread kernel rảnh rỗi không làm load tăng. Bài 10.6 khóa Bên dưới lớp vỏ nói cách đọc load cùng USE/RED.
+
+@@ Đánh thức độc quyền
+Mười worker cùng chờ một kết nối, `wake_up` đánh thức cả mười thì chín đứa dậy chỉ để ngủ lại. Mục gắn cờ `WQ_FLAG_EXCLUSIVE` giải quyết:
+- Mục thường được thêm vào **đầu** hàng, mục độc quyền vào **cuối**.
+- `wake_up` đi từ đầu, gọi hết mục thường, và dừng sau khi đánh thức **thành công** `n` mục độc quyền (`wake_up`: n = 1; `wake_up_all`: không giới hạn).
+
+`accept()` chặn dùng đúng cơ chế này: `inet_csk_wait_for_connect` gọi `prepare_to_wait_exclusive`. Với epoll thì có cờ `EPOLLEXCLUSIVE` (bài 3.5 khóa Bên dưới lớp vỏ). Một người chờ độc quyền bị tín hiệu cắt ngang không được trả lỗi nếu đã nhận lời đánh thức và điều kiện đúng, nếu không lời đánh thức duy nhất đó mất theo.
+
+@5 Lab: viết wait_event và wake_up
+Viết hai hàm trên mô hình một CPU "người chờ". Bộ kiểm thử chèn CPU khác (sinh dữ liệu, gửi tín hiệu, đánh thức hờ) vào **trước mỗi lời gọi** `k.…` và `dieuKien()`, lần lượt ở mọi vị trí.
+|api Có sẵn | Ý nghĩa |
+| `k.RUNNING` … | 0; `INTERRUPTIBLE` 1; `UNINTERRUPTIBLE` 2; `WAKEKILL` 0x100; `KILLABLE` = 2 + 0x100 |
+| `k.ERESTARTSYS` | 512 |
+| `k.newEntry(docQuyen)` | mục chờ của task hiện tại, có `.exclusive` |
+| `k.addHead(wq, e)`, `k.addTail` | thêm vào hàng; thêm hai lần là lỗi |
+| `k.remove(wq, e)`, `k.queued(e)` | gỡ (gỡ thừa không sao), đang trong hàng? |
+| `k.setState(s)` | đặt trạng thái task hiện tại |
+| `k.signalPending()` | có tín hiệu nào đang chờ |
+| `k.fatalPending()` | có tín hiệu chết người đang chờ |
+| `k.schedule()` | ngủ nếu trạng thái khác RUNNING và không có tín hiệu khớp |
+| `k.entries(wq)` | bản chụp các mục, từ đầu tới cuối |
+| `k.wake(e)` | `try_to_wake_up` cho chủ mục; `false` nếu nó đang RUNNING |
+Cần viết:
+1. `waitEvent(k, wq, dieuKien, cheDo)`, `cheDo = { state, exclusive }`. Trả 0 khi điều kiện đúng, `-k.ERESTARTSYS` khi tín hiệu khớp chế độ mà điều kiện chưa đúng. Lúc trả về: task `RUNNING`, không còn trong hàng.
+2. `wakeUp(k, wq, n)`: đánh thức mọi mục thường và tối đa `n` mục độc quyền (`n = 0` là tất cả). Chỉ gỡ mục đánh thức được.
+
+<div id="ide"></div>
+
+?? Gợi ý: khuôn vòng lặp :: Mỗi lượt: quyết định tín hiệu có tính không (theo bit của `cheDo.state`). Có thì gỡ khỏi hàng, không thì vào hàng (nếu chưa ở trong) rồi đặt trạng thái. Sau đó mới gọi `dieuKien()`, cuối cùng mới trả lỗi hoặc `schedule()`.
+?? Gợi ý: đếm trong wakeUp :: Chỉ trừ `n` khi `k.wake(e)` trả `true` và `e.exclusive`.
+
+@@ Làm lại trên Linux thật (tùy chọn, 15 phút)
+Cần `gcc`, `/dev/fuse` (header `linux/fuse.h`), và được phép tạo user namespace. Không cần root. Một số bản Ubuntu cài trên máy thật chặn `unshare` của người thường bằng AppArmor; khi đó làm trong máy ảo.
+<div class="lab">
+1. `gcc -O1 -Wall vf.c -o vf && ./vf`
+2. `gcc -O1 -Wall treo.c -o treo`, rồi lần lượt `unshare -Urm ./treo nhan`, `… khong-nhan`, `… dong` (ca cuối mất khoảng 20 giây).
+3. Trong lúc ca `dong` đang chờ, mở cửa sổ khác: `ps -eo pid,stat,wchan:32,cmd | grep treo`. Máy chủ luôn bị giết ở cuối chương trình, nên không tiến trình nào kẹt lại. Nếu bạn Ctrl+C giữa chừng, `pkill -9 treo` giải phóng chúng.
+</div>
+
+@6 Code
+```c vf.c · D mà vẫn giết được
+#define _GNU_SOURCE
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+static char stack[65536] __attribute__((aligned(16)));
+static int con(void *a) { (void)a; sleep(2); return 0; }
+static void xu_ly(int s) { (void)s; }
+
+static void xem(pid_t p, const char *khi) {
+  char path[64], line[256];
+  snprintf(path, sizeof path, "/proc/%d/status", p);
+  FILE *f = fopen(path, "r");
+  char state[64] = "(khong con)", pnd[32] = "";
+  while (f && fgets(line, sizeof line, f)) {
+    if (!strncmp(line, "State:", 6)) sscanf(line + 6, " %63[^\n]", state);
+    if (!strncmp(line, "ShdPnd:", 7)) sscanf(line + 7, " %31s", pnd);
+  }
+  if (f) fclose(f);
+  char w[64] = "-";
+  snprintf(path, sizeof path, "/proc/%d/wchan", p);
+  f = fopen(path, "r");
+  if (f) { if (!fgets(w, sizeof w, f)) strcpy(w, "-"); fclose(f); }
+  printf("  %-16s State: %-16s wchan: %-14s ShdPnd: %s\n", khi, state, w, pnd);
+}
+
+static void thu(const char *ten, int sig, int co_handler) {
+  printf("%s\n", ten);
+  pid_t cha = fork();
+  if (cha == 0) {
+    if (co_handler) signal(SIGTERM, xu_ly);
+    clone(con, stack + sizeof stack, CLONE_VFORK | SIGCHLD, NULL);   // cha ngủ tới khi con thoát
+    _exit(0);
+  }
+  usleep(300000);
+  xem(cha, "truoc khi kill");
+  kill(cha, sig);
+  usleep(300000);
+  xem(cha, "sau khi kill");
+  int st;
+  if (waitpid(cha, &st, WNOHANG) == 0) { waitpid(cha, &st, 0); puts("  -> con sleep xong cha moi chay tiep"); }
+  if (WIFSIGNALED(st)) printf("  -> chet vi tin hieu %d\n", WTERMSIG(st));
+  else printf("  -> thoat binh thuong\n");
+  sleep(2);                                     // chờ đứa cháu mồ côi tự thoát
+}
+
+int main(void) {
+  setvbuf(stdout, NULL, _IONBF, 0);
+  thu("A. kill -9", SIGKILL, 0);
+  thu("B. SIGTERM, khong dat handler", SIGTERM, 0);
+  thu("C. SIGTERM, co handler", SIGTERM, 1);
+  return 0;
+}
+```
+```c treo.c · máy chủ FUSE cố ý không trả lời
+// Một máy chủ FUSE cố ý không trả lời. Chạy: unshare -Urm ./treo <che_do>
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <linux/fuse.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+#define DIR_MNT "/tmp/treo-mnt"
+
+static void may_chu(int fd, int nhan_yeu_cau) {
+  static char buf[1 << 17];
+  prctl(PR_SET_PDEATHSIG, SIGKILL);
+  for (;;) {
+    ssize_t n = read(fd, buf, sizeof buf);
+    if (n < 0) _exit(1);
+    struct fuse_in_header *in = (void *)buf;
+    if (in->opcode != FUSE_INIT) continue;        // đọc rồi lờ đi
+    struct { struct fuse_out_header h; struct fuse_init_out o; } r = {0};
+    r.h.len = sizeof r; r.h.unique = in->unique;
+    r.o.major = FUSE_KERNEL_VERSION; r.o.minor = FUSE_KERNEL_MINOR_VERSION;
+    r.o.max_write = 4096;
+    if (write(fd, &r, sizeof r) < 0) _exit(1);
+    if (!nhan_yeu_cau) for (;;) pause();          // sau INIT không đọc nữa
+  }
+}
+
+static void xem(pid_t p, const char *ai) {
+  char path[64], line[256], state[64] = "(khong con)", pnd[32] = "", w[64] = "-";
+  snprintf(path, sizeof path, "/proc/%d/status", p);
+  FILE *f = fopen(path, "r");
+  while (f && fgets(line, sizeof line, f)) {
+    if (!strncmp(line, "State:", 6)) sscanf(line + 6, " %63[^\n]", state);
+    if (!strncmp(line, "SigPnd:", 7)) sscanf(line + 7, " %31s", pnd);
+  }
+  if (f) fclose(f);
+  snprintf(path, sizeof path, "/proc/%d/wchan", p);
+  f = fopen(path, "r");
+  if (f) { if (!fgets(w, sizeof w, f)) strcpy(w, "-"); fclose(f); }
+  printf("  %-22s State: %-13s wchan: %-20s SigPnd: %s\n", ai, state, w, pnd);
+}
+
+static void in_file(const char *path) {
+  char line[256];
+  FILE *f = fopen(path, "r");
+  if (f && fgets(line, sizeof line, f)) printf("  %s: %s", path, line);
+  if (f) fclose(f);
+}
+
+static pid_t goi_stat(void) {
+  pid_t p = fork();
+  if (p == 0) { struct stat st; stat(DIR_MNT "/x", &st); _exit(0); }
+  return p;
+}
+
+int main(int argc, char **argv) {
+  const char *che_do = argc > 1 ? argv[1] : "nhan";
+  int dam_dong = !strcmp(che_do, "dong");
+  setvbuf(stdout, NULL, _IONBF, 0);
+  mkdir(DIR_MNT, 0700);
+  int fd = open("/dev/fuse", O_RDWR);
+  char opt[128];
+  snprintf(opt, sizeof opt, "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
+  if (fd < 0 || mount("treo", DIR_MNT, "fuse", 0, opt)) { perror("mount"); return 1; }
+  pid_t sv = fork();
+  if (sv == 0) may_chu(fd, strcmp(che_do, "khong-nhan") != 0);
+  close(fd);                                    // chỉ máy chủ giữ /dev/fuse
+  usleep(100000);
+
+  pid_t a = goi_stat();
+  usleep(300000);
+  if (!dam_dong) {
+    xem(a, "truoc kill -9");
+    kill(a, SIGKILL);
+    usleep(500000);
+    xem(a, "sau kill -9");
+  } else {
+    pid_t b[20];
+    for (int i = 0; i < 20; i++) b[i] = goi_stat();
+    usleep(300000);
+    xem(a, "nguoi goi dau");
+    xem(b[0], "nguoi xep sau");
+    kill(b[0], SIGKILL);
+    usleep(500000);
+    xem(b[0], "nguoi xep sau, kill -9");
+    in_file("/proc/loadavg");
+    sleep(15);
+    in_file("/proc/loadavg");
+    if (system("ps -e -o state= | sort | uniq -c; vmstat 1 3 | tail -n 2")) puts("loi");
+  }
+  kill(sv, SIGKILL);                            // máy chủ chết: kết nối FUSE bị hủy
+  waitpid(sv, NULL, 0);
+  usleep(300000);
+  if (!dam_dong) xem(a, "sau khi may chu chet");
+  int st;
+  if (waitpid(a, &st, WNOHANG) == a)
+    printf("  -> nguoi goi dau: %s\n", WIFSIGNALED(st) ? "chet vi SIGKILL" : "stat tra ve, thoat binh thuong");
+  else { puts("  -> con treo"); kill(a, SIGKILL); }
+  while (wait(NULL) > 0) {}
+  umount2(DIR_MNT, MNT_DETACH);
+  return 0;
+}
+```
+!! Gặp tiến trình D trên production: đọc `wchan` hoặc stack trước, đừng bắn `kill -9` hàng loạt. Nó không làm D trơn chết sớm hơn, và có thể đổi một tiến trình S đang chờ thành D.
+===sach
+Linux Kernel Development 3rd Ed (Robert Love).pdf|86|Linux Kernel Development · Wait Queues|Khuôn DEFINE_WAIT, prepare_to_wait, finish_wait. Để ý vị trí kiểm điều kiện trong đoạn mẫu.
+Linux Kernel Development 3rd Ed (Robert Love).pdf|88|Linux Kernel Development · Waking Up|wake_up, try_to_wake_up và đánh thức hờ. Sách viết cho 2.6.34.
+The Linux Programming Interface (Kerrisk).pdf|495|TLPI · Sleep States|S, D, TASK_KILLABLE và khi nào phải khởi động lại máy.
+Operating Systems - Three Easy Pieces.pdf|326|OSTEP · wakeup/waiting race|Cùng lỗi đánh thức lỡ, nhìn từ khóa ở user space.
+Systems Performance 2nd Ed (Brendan Gregg).pdf|295|Systems Performance · Load Averages|Vì sao Linux tính cả task uninterruptible vào load.
+===anim
+/* Sân khấu: đường chạy (runqueue) phía trên, bệ ngủ (wait queue) phía dưới; bên trái là các lệnh của người chờ,
+   bên phải là CPU khác và công tắc trạng thái. */
+const L_DUNG = ["vào hàng, đặt D", "kiểm xong == 1", "schedule()", "finish_wait()"];
+const L_LO = ["vào hàng", "kiểm xong == 0", "đặt trạng thái D", "schedule()"];
+const L_KILL = ["chờ tra tên file", "đặt trạng thái D", "schedule()"];
+const RQ = [480, 190], BED = [480, 440];
+/* cảnh một task */
+const c = (k) => ({ at: "rq", st: "R", xong: 0, hl: -1, ...k });
+HT.scene({
+  el: "#demo", vb: [960, 600], aria: "Một task rời runqueue xuống wait queue khi ngủ, được đánh thức quay lên; SIGKILL bị chặn khi task ở trạng thái D",
+  legend: [["bo", "người chờ"], ["coban", "bên đánh thức"], ["ok", "đúng"], ["loi", "lỗi / tín hiệu"]],
+  term: true,
+  modes: [
+    { name: "Đánh thức lỡ", sub: "kiểm trước", steps: [
+      c({ code: L_LO, n: "Người chờ đang chạy trên CPU của nó. Nó sẽ vào hàng, kiểm cờ, thấy chưa xong mới đặt trạng thái ngủ: đúng thứ tự mà trông rất tự nhiên.", term: [T("add_wait_queue(); while (!xong) …", "p")] }),
+      c({ code: L_LO, hl: 0, inq: 1, v: "Đã vào hàng, trạng thái vẫn R", n: "Người đánh thức giờ tìm thấy được task này. Nhưng trạng thái của nó chưa nói gì về ý định ngủ.", term: [T("add_wait_queue(q, &wait)", "p")] }),
+      c({ code: L_LO, hl: 1, inq: 1, doc: "0", v: "Đọc cờ: xong = 0", n: "Kết quả đọc đã nằm trong tay người chờ. Từ lúc này nó hành động theo một giá trị có thể cũ ngay lập tức.", term: [T("CPU0 đọc xong = 0", "p")] }),
+      c({ code: L_LO, hl: 1, inq: 1, xong: 1, bell: 1, miss: 1, bad: 1, v: "wake_up tới sớm: task đang R, không làm gì", n: "CPU khác đặt cờ và gọi wake_up. try_to_wake_up thấy task đang RUNNING nên không có gì để đổi. Lời gọi không được cất lại cho lần sau.", term: [T("CPU1: xong = 1; wake_up()", "warn")] }),
+      c({ code: L_LO, hl: 2, inq: 1, xong: 1, st: "D", bad: 1, v: "Người chờ vẫn tin cờ cũ: đặt D", n: "Nó không biết gì về lời gọi vừa rồi. Trạng thái D được đặt sau khi người đánh thức đã đi qua.", term: [T("CPU0: set_current_state(D)", "p")] }),
+      c({ code: L_LO, hl: 3, xong: 1, st: "D", at: "bed", bad: 1, v: "schedule(): rời runqueue", n: "schedule đọc trạng thái, thấy khác RUNNING nên gỡ task khỏi runqueue. Công việc đã xong mà người chờ lại đi ngủ.", term: [T("CPU0: schedule()", "p")] }),
+      c({ code: L_LO, hl: 3, xong: 1, st: "D", at: "bed", bad: 1, frozen: 1, v: "Ngủ mãi: cờ = 1 nhưng không ai gọi nữa", n: "Người đánh thức chỉ gọi một lần. Đây là tiến trình treo mà không có lỗi phần cứng nào, chỉ có các dòng sai thứ tự.", term: [T("(minh họa) task blocked for more than 120 seconds", "err")] }),
+    ] },
+    { name: "Đúng thứ tự", sub: "đặt rồi kiểm", steps: [
+      c({ code: L_DUNG, n: "Cùng tình huống, đảo thứ tự: tuyên bố ý định ngủ trước, rồi mới nhìn cờ.", term: [T("wait_event(wq, xong == 1)", "p")] }),
+      c({ code: L_DUNG, hl: 0, st: "D", inq: 1, v: "Vào hàng, đặt D, nhưng vẫn đang chạy", n: "Đặt trạng thái chưa làm task ngủ. Nó vẫn trên runqueue, nhưng ai gọi wake_up từ giờ cũng thấy một task đáng đánh thức.", term: [T("prepare_to_wait_event(…, D)", "p")] }),
+      c({ code: L_DUNG, hl: 1, st: "D", inq: 1, doc: "0", v: "Kiểm cờ: xong = 0", n: "Giá trị này vẫn có thể cũ ngay sau đó. Khác biệt là giờ người đánh thức có chỗ để tác động: trạng thái của task.", term: [T("đọc xong = 0", "p")] }),
+      c({ code: L_DUNG, hl: 1, xong: 1, st: "R", bell: 1, inq: 1, good: 1, v: "wake_up đổi D về R ngay trên đường chạy", n: "try_to_wake_up thấy trạng thái khớp nên đặt lại RUNNING. Task chưa rời runqueue nên không phải xếp hàng lại.", term: [T("CPU1: xong = 1; wake_up()", "ok")] }),
+      c({ code: L_DUNG, hl: 2, xong: 1, st: "R", inq: 1, good: 1, v: "schedule(): thấy R, không ngủ", n: "schedule đọc trạng thái lúc này là RUNNING nên giữ task trên runqueue. Lời đánh thức đã không mất.", term: [T("schedule(): vẫn RUNNING", "ok")] }),
+      c({ code: L_DUNG, hl: 3, doc: "1", xong: 1, st: "R", good: 1, v: "Lặp lại, kiểm đúng, rời hàng", n: "Vòng lặp kiểm cờ lần nữa, thấy đúng thì thoát. finish_wait đặt RUNNING và gỡ mục khỏi wait queue.", term: [T("finish_wait()", "ok")] }),
+    ] },
+    { name: "D và kill -9", sub: "tín hiệu bị lọc", steps: [
+      c({ code: L_KILL, hl: 0, xong: null, n: "Task này stat đúng tên file mà một task khác đang tra dở với máy chủ ở xa. Nó phải đợi lượt tra đó, bằng giấc ngủ uninterruptible.", term: [T("stat(\"/mnt/x\")", "p")] }),
+      c({ code: L_KILL, hl: 2, xong: null, st: "D", at: "bed", load: 1, v: "Ngủ D: vẫn được tính vào load", n: "Task rời runqueue nên không tốn CPU. Linux vẫn cộng nó vào load, vì có việc đang chờ mà chưa xong.", term: [T("State: D  wchan: d_alloc_parallel", "p")] }),
+      c({ code: L_KILL, hl: 2, xong: null, st: "D", at: "bed", load: 1, sig: "toi", ban: 1, bad: 1, v: "kill -9: đánh dấu pending, không gọi dậy được", n: "Tín hiệu được ghi vào SigPnd. Lời gọi dậy đi kèm mang mask INTERRUPTIBLE | WAKEKILL, không trùng bit nào với D, nên bị bỏ qua.", term: [T("kill -9 → SigPnd: …100", "err")] }),
+      c({ code: L_KILL, hl: 2, xong: null, st: "D", at: "bed", load: 1, sig: "cho", ban: 2, bad: 1, v: "Bắn thêm bao nhiêu lần cũng vậy", n: "Một bit pending đã bật thì bật lần nữa không khác gì. Người chờ không chạy nên không có ai đọc bit đó.", term: [T("kill -9 (lần 2): State vẫn D", "err")] }),
+      c({ code: L_KILL, hl: 2, xong: 1, st: "R", bell: 1, sig: "cho", v: "Sự kiện xong (hoặc daemon chết): được gọi dậy", n: "Chỉ bên đang được chờ mới gỡ được. Giết máy chủ làm yêu cầu của người gọi đầu kết thúc, lượt tra đó xong, và người xếp sau được gọi dậy.", term: [T("kill daemon → wake_up", "ok")] }),
+      c({ code: L_KILL, hl: -1, xong: 1, st: null, gone: 1, good: 1, v: "Lúc này tín hiệu mới được xử lý: chết", n: "Trên đường trở về user space, kernel thấy SIGKILL đang chờ và cho task thoát.", term: [T("-> chet vi SIGKILL", "ok")] }),
+      c({ code: L_KILL, hl: 2, xong: null, st: "K", at: "bed", load: 1, v: "Đối chứng KILLABLE: cũng ngủ, cũng hiện D", n: "Cùng cảnh chờ, nhưng nơi gọi đã viết đường lùi nên ngủ kiểu TASK_KILLABLE, có thêm bit WAKEKILL. ps vẫn hiện D và load vẫn cộng.", term: [T("State: D (TASK_KILLABLE)", "p")] }),
+      c({ code: L_KILL, hl: -1, xong: null, st: "R", sig: "vao", ban: 1, tre: 1, good: 1, v: "Cùng SIGKILL đó: khớp mask, dậy ngay", n: "Lời gọi dậy của tín hiệu chết người mang bit WAKEKILL nên trùng với trạng thái. Task chạy đường thoát mà không cần chờ máy chủ.", term: [T("TASK_KILLABLE + kill -9 → dậy", "ok")] }),
+    ] },
+    { name: "Cả đàn", sub: "độc quyền", steps: [
+      c({ herd: [0, 0, 0, 0], n: "Bốn worker ngủ trên cùng một wait queue, chờ kết nối. Chưa ai tốn CPU.", term: [T("4 worker: chờ accept", "p")] }),
+      c({ herd: [1, 1, 1, 1], xong: 1, bell: 1, bad: 1, v: "wake_up không cờ độc quyền: cả bốn dậy", n: "Một kết nối tới, mọi mục thường đều được gọi. Bốn lần đưa vào runqueue, bốn lần tranh CPU.", term: [T("đánh thức: 4, kết nối: 1", "warn")] }),
+      c({ herd: [2, 0, 0, 0], xong: 0, bad: 1, v: "Một đứa lấy được, ba đứa dậy vô ích", n: "Ba worker kiểm điều kiện, thấy hết việc, ngủ lại. Vòng lặp giữ cho chúng đúng, nhưng công đánh thức đã phí.", term: [T("3 worker ngủ lại", "warn")] }),
+      c({ herd: [0, 0, 0, 0], excl: 1, n: "Giờ cả bốn vào hàng bằng prepare_to_wait_exclusive, mục nằm ở cuối theo thứ tự tới.", term: [T("WQ_FLAG_EXCLUSIVE", "p")] }),
+      c({ herd: [1, 0, 0, 0], excl: 1, xong: 1, bell: 1, good: 1, v: "wake_up dừng sau một mục độc quyền", n: "Kernel đi từ đầu hàng, đánh thức được một mục độc quyền thì dừng. Ba đứa còn lại không hề bị đụng.", term: [T("đánh thức: 1, kết nối: 1", "ok")] }),
+      c({ herd: [2, 0, 0, 0], excl: 1, xong: 0, good: 1, v: "Đúng một lần dậy cho đúng một việc", n: "Đây là cách accept chặn tránh đàn trâu. Với epoll phải xin thêm bằng EPOLLEXCLUSIVE.", term: [T("accept() → 1 worker", "ok")] }),
+    ] },
+  ],
+  draw(g, S) {
+    if (S.herd) {
+      g.slab("sn_rq", 300, RQ[1] + 36, 360, 38, { text: "RUNQUEUE (CPU 0)", tone: "mo" });
+      g.slab("sn_wq", 300, BED[1] + 36, 360, 38, { text: "WAIT QUEUE", tone: "mo" });
+    } else {
+      g.plate("be_rq", RQ[0], RQ[1], 105, { tone: "mo" });
+      g.plate("be_wq", BED[0], BED[1], 105, { tone: "mo" });
+      g.text("n_rq", RQ[0], 62, "RUNQUEUE (CPU 0)", { size: 17, weight: 800 });
+      g.text("n_wq", BED[0], BED[1] + 88, "WAIT QUEUE", { size: 17, weight: 800 });
+    }
+    g.orb("cpu1", 850, 112, { r: 30, on: S.bell, label: "CPU 1" });
+    g.slab("co", 750, 195, 195, 54, { text: S.herd ? "kết nối: " + S.xong : S.xong === null ? "đang chờ I/O" : "xong = " + S.xong, tone: S.xong ? "ok" : "kem" });
+    if (S.herd) {
+      const X = [345, 435, 525, 615];
+      S.herd.forEach((p, i) => g.block("t" + i, X[i], p ? RQ[1] + 4 : BED[1] + 4, { r: 32, h: 32, text: "W" + (i + 1), tone: p === 2 ? "ok" : "bo", lift: 0 }));
+      g.slab("ex", 20, 260, 250, 54, { text: S.excl ? "mục độc quyền" : "mục thường", tone: S.excl ? "coban" : "socola" });
+      if (S.bell) S.herd.forEach((p, i) => { if (!p) return; g.wire("w" + i, "cpu1:l", "t" + i + ":t", { tone: "coban" }); g.pulse("w" + i, { tone: "coban", at: [.05, .5] }); });
+      if (S.herd[0] === 2) { g.wire("kn", "co:l", "t0:r", { tone: "kem", dash: 1 }); g.pulse("kn", { text: "kết nối", tone: "kem", at: [.15, .75] }); }
+      return;
+    }
+    g.text("ten", 30, 42, "LỆNH CỦA NGƯỜI CHỜ", { align: "left", weight: 800, size: 17 });
+    S.code.forEach((s, i) => g.slab("l" + i + s, 20, 66 + i * 70, 260, 48, { text: s, tone: S.hl === i ? (S.bad ? "loi" : "bo") : "mo", left: 1 }));
+    const y = S.at === "bed" ? BED[1] : RQ[1];
+    if (!S.gone) g.block("t", 480, y - 10, { r: 50, text: "task", tone: S.frozen ? "loi" : "bo", lift: 0, at: S.tre ? [.5, .9] : [.25, .65] });
+    else g.text("het", 480, 150, "đã thoát", { tone: "mo", size: 18 });
+    if (S.inq) g.pill("muc", 480, BED[1] - 6, "mục chờ của task", { tone: "bo" });
+    [["R", 700], ["S", 790], ["D", 880]].forEach(([k, x]) => g.pill("st" + k, x, 330, k, { tone: (S.st === k || (S.st === "K" && k === "D")) ? (k === "R" ? "ok" : S.st === "K" ? "cam" : "bo") : "mo" }));
+    g.text("stt", 790, 290, S.st === "K" ? "D · killable" : "trạng thái", { size: 17, weight: 800 });
+    if (S.load) g.slab("ld", 750, 385, 195, 54, { text: "load +1", tone: "cam" });
+    if (S.sig) {
+      g.pill("kill", 615, S.at === "rq" ? 185 : 445, "SIGKILL", { tone: "loi" });
+      if (S.sig === "vao") g.shock("t", { tone: "ok", at: [.6, .95] });
+      else if (S.sig === "toi") g.shock("kill", { at: [.6, .95] });
+    }
+    if (S.ban) {
+      // "kill -9" bắn vào task: với D thì nảy lại (stop), với killable thì lọt tới nơi
+      g.slab("k9", 20, 420, 150, 54, { text: "kill -9", tone: "loi" });
+      g.wire("kw", "k9:r", [428, 410], { tone: "loi", dash: 1 });
+      const stop = S.sig === "vao" ? undefined : 0.8;
+      (S.ban === 2 ? [[.05, .45], [.5, .9]] : [[.05, S.tre ? .45 : .65]]).forEach(at => g.pulse("kw", { text: "9", tone: "loi", stop, at }));
+    }
+    if (S.doc) {
+      g.wire("rd", "co:l", "t:r", { tone: "kem", dash: 1 });
+      g.pulse("rd", { text: S.doc, tone: "kem", at: [.1, .7] });
+    }
+    if (S.bell) {
+      g.wire("wk", "cpu1:l", "t:r", { tone: "coban" });
+      g.pulse("wk", { text: "wake", tone: "coban", at: [.05, .55] });
+      if (S.miss) g.shock("t", { at: [.55, .9] });
+    }
+    if (S.frozen) g.shock("t", { at: [.2, .7] });
+  },
+});
+===start
+// Bản ngây thơ: kiểm một lần rồi ngủ. Hãy sửa cho đúng.
+function waitEvent(k, wq, dieuKien, cheDo) {
+  const e = k.newEntry(cheDo.exclusive);
+  if (!dieuKien()) {
+    k.addHead(wq, e);
+    k.setState(cheDo.state);
+    k.schedule();
+  }
+  k.remove(wq, e);
+  return 0;
+}
+
+function wakeUp(k, wq, n) {
+  for (const e of k.entries(wq)) k.wake(e);
+}
+===sol
+// Lời giải mẫu
+function waitEvent(k, wq, dieuKien, cheDo) {
+  const e = k.newEntry(cheDo.exclusive);
+  for (;;) {
+    // tín hiệu có "tính" hay không tùy bit của chế độ ngủ
+    const catNgang = ((cheDo.state & k.INTERRUPTIBLE) && k.signalPending())
+                  || ((cheDo.state & k.WAKEKILL) && k.fatalPending());
+    if (catNgang) {
+      k.remove(wq, e);                       // rời hàng TRƯỚC khi kiểm lần cuối
+    } else {
+      if (!k.queued(e)) cheDo.exclusive ? k.addTail(wq, e) : k.addHead(wq, e);
+      k.setState(cheDo.state);               // tuyên bố ngủ TRƯỚC khi kiểm
+    }
+    if (dieuKien()) break;
+    if (catNgang) return -k.ERESTARTSYS;      // nhánh này chưa đặt trạng thái ngủ
+    k.schedule();
+  }
+  k.setState(k.RUNNING);
+  k.remove(wq, e);
+  return 0;
+}
+
+function wakeUp(k, wq, n) {
+  let con = n;                               // n = 0: không bao giờ về 0 nữa
+  for (const e of k.entries(wq)) {
+    if (!k.wake(e)) continue;                // nó không ngủ: không tính
+    k.remove(wq, e);
+    if (e.exclusive && --con === 0) break;
+  }
+}
+===worker
+    const C = { RUNNING: 0, INTERRUPTIBLE: 1, UNINTERRUPTIBLE: 2, WAKEKILL: 0x100, KILLABLE: 0x102, ERESTARTSYS: 512 };
+    const S = { state: 1, ten: "S" }, D = { state: 2, ten: "D" }, K = { state: 0x102, ten: "killable" };
+    let tong = 0;
+    function makeEnv(code) {
+      const fns = load(code, ["waitEvent", "wakeUp"]);
+      // một thế giới: task hiện tại, một wait queue, một cờ đếm, và các sự kiện của "CPU khác"
+      function world(o = {}) {
+        const w = { cur: { state: 0, sig: false, fatal: false }, list: [], count: 0, events: [], p: 0, ops: 0, inEvent: false, slept: 0, lastRead: null, onSleep: null, sau: null, noi: o.noi || "" };
+        const fail = m => ok(false, m + (w.noi ? " (" + w.noi + ")" : ""));
+        const fire = () => { const ev = w.events.shift(); w.inEvent = true; try { ev.fn(w); } finally { w.inEvent = false; } };
+        const point = () => {
+          if (w.inEvent) return;
+          if (++w.ops > 300) fail("chạy mãi không ngủ, không về (vòng lặp bận?)");
+          w.p++;
+          while (w.events.length && w.events[0].at <= w.p) fire();
+        };
+        const has = e => w.list.includes(e);
+        const put = (wq, e, head) => {
+          point(); ok(e && e.task, "addHead/addTail cần mục lấy từ k.newEntry()");
+          if (has(e)) fail("thêm một mục đang ở trong hàng: danh sách hỏng");
+          head ? wq.list.unshift(e) : wq.list.push(e);
+          if (w.sau && e.task === w.cur) { wq.list.push(w.sau); w.sau = null; }
+        };
+        w.k = {
+          ...C,
+          newEntry: ex => ({ task: w.cur, exclusive: !!ex }),
+          addHead: (wq, e) => put(wq, e, true),
+          addTail: (wq, e) => put(wq, e, false),
+          remove: (wq, e) => { point(); const i = wq.list.indexOf(e); if (i >= 0) wq.list.splice(i, 1); },
+          queued: e => { point(); return has(e); },
+          entries: wq => { point(); return [...wq.list]; },
+          setState: s => { point(); ok([0, 1, 2, 0x102].includes(s), "setState nhận một trạng thái lạ: " + s); w.cur.state = s; },
+          signalPending: () => { point(); return w.cur.sig; },
+          fatalPending: () => { point(); return w.cur.fatal; },
+          wake: e => { point(); if (!(e.task.state & 3)) return false; e.task.state = 0; return true; },
+          schedule: () => {
+            point();
+            const c = w.cur, khop = () => ((c.state & 1) && c.sig) || ((c.state & 0x100) && c.fatal);
+            if (!c.state) return;
+            if (khop()) { c.state = 0; return; }
+            w.slept++;
+            if (w.onSleep) { const f = w.onSleep; w.onSleep = null; f(w); }
+            while (c.state) {
+              if (!w.events.length) fail("ngủ mãi: task ở trạng thái " + c.state + " mà không còn ai gọi dậy" + (w.count > 0 ? ", trong khi điều kiện ĐÃ đúng" : ""));
+              fire();
+            }
+          },
+        };
+        w.wq = { list: w.list };
+        w.cond = () => { point(); w.lastRead = w.count > 0; return w.lastRead; };
+        w.run = cheDo => {
+          tong++;
+          const r = fns.waitEvent(w.k, w.wq, w.cond, { state: cheDo.state, exclusive: !!cheDo.exclusive });
+          ok(r === 0 || r === -512, "waitEvent phải trả 0 hoặc -k.ERESTARTSYS, nhận " + r + (w.noi ? " (" + w.noi + ")" : ""));
+          if (w.cur.state !== 0) fail("trả về mà task chưa được đặt lại RUNNING");
+          if (w.list.some(e => e.task === w.cur)) fail("trả về mà mục chờ vẫn nằm trong hàng");
+          if (r === 0 && !w.lastRead) fail("trả 0 nhưng lần kiểm cuối điều kiện vẫn sai");
+          return r;
+        };
+        return w;
+      }
+      // wake_up tham chiếu, để lỗi ở wakeUp của bạn không che lỗi ở waitEvent
+      const chuan = (w, n) => { let c = n; for (const e of [...w.list]) { if (!(e.task.state & 3)) continue; e.task.state = 0; w.list.splice(w.list.indexOf(e), 1); if (e.exclusive && --c === 0) break; } };
+      const goi = cuaBan => (w, n) => (cuaBan ? fns.wakeUp(w.k, w.wq, n) : chuan(w, n));
+      return { world, chuan, goi, fns };
+    }
+    /* sự kiện */
+    const co = (wk, n = 1) => w => { w.count++; wk(w, n); };
+    const mat = wk => w => { w.count++; wk(w, 1); w.count--; };       // có hàng, người khác lấy mất ngay
+    const ho = w => { if (w.cur.state & 3) w.cur.state = 0; };          // đánh thức hờ
+    const sig = w => { w.cur.sig = true; if (w.cur.state & 1) w.cur.state = 0; };
+    const kill = w => { w.cur.sig = w.cur.fatal = true; if (w.cur.state & 0x101) w.cur.state = 0; };
+    const N = 16;
+    const che = [S, D, K].flatMap(m => [{ ...m, exclusive: false }, { ...m, exclusive: true }]);
+    const tenC = m => m.ten + (m.exclusive ? ", độc quyền" : "");
+    const chay = (e, m, evs, noi, chuanBi) => { const w = e.world({ noi: tenC(m) + "; " + noi }); w.events = evs.sort((a, b) => a.at - b.at); if (chuanBi) chuanBi(w); const r = w.run(m); return { w, r }; };
+    const ev = (at, fn) => ({ at, fn });
+    const TESTS = [
+      { name: "Điều kiện đúng sẵn", desc: "Trả 0, không ngủ, không để lại gì, ở cả sáu chế độ.",
+        run(e) { for (const m of che) { const { w, r } = chay(e, m, [], "cờ = 1 từ đầu", w => { w.count = 1; }); ok(r === 0 && w.slept === 0, tenC(m) + ": điều kiện đã đúng mà vẫn ngủ hoặc trả lỗi"); } } },
+      { name: "Đánh thức ở mọi điểm", desc: "CPU khác đặt cờ rồi wake_up, lần lượt trước từng lời gọi của bạn. Không lần nào được lỡ.",
+        run(e) { for (const m of che) for (let i = 1; i <= N; i++) { const { r } = chay(e, m, [ev(i, co(e.chuan))], "có hàng ở điểm " + i); ok(r === 0, tenC(m) + ": phải trả 0"); } } },
+      { name: "Đánh thức hờ", desc: "Task bị gọi dậy khi chưa có gì. Phải kiểm lại và ngủ tiếp.",
+        run(e) { for (const m of che) for (let i = 1; i <= N; i++) for (let j = i; j <= N; j++) { chay(e, m, [ev(i, ho), ev(j, co(e.chuan))], "hờ ở " + i + ", có hàng ở " + j); chay(e, m, [ev(i, ho), ev(999, co(e.chuan))], "hờ ở " + i + ", hàng tới rất muộn"); } } },
+      { name: "Dậy rồi mới biết mất lượt", desc: "Được đánh thức (mục đã bị gỡ khỏi hàng) nhưng người khác lấy mất. Lần sau vẫn phải gọi được.",
+        run(e) { for (const m of che) for (let i = 1; i <= N; i++) for (let j = i; j <= N; j++) chay(e, m, [ev(i, mat(e.chuan)), ev(j, co(e.chuan))], "mất lượt ở " + i + ", có hàng ở " + j); } },
+      { name: "Tín hiệu khớp chế độ", desc: "S bị cắt bởi mọi tín hiệu, killable chỉ bởi tín hiệu chết người: trả -ERESTARTSYS.",
+        run(e) { for (const [m, f, ten] of [[S, sig, "tín hiệu thường"], [S, kill, "SIGKILL"], [K, kill, "SIGKILL"]]) for (const ex of [false, true]) for (let i = 1; i <= N; i++) { const { r } = chay(e, { ...m, exclusive: ex }, [ev(i, f)], ten + " ở điểm " + i); ok(r === -512, m.ten + " gặp " + ten + " phải trả -ERESTARTSYS, nhận " + r); } } },
+      { name: "Tín hiệu không khớp", desc: "D lờ mọi tín hiệu, killable lờ tín hiệu thường: ngủ tiếp tới khi có hàng rồi trả 0.",
+        run(e) { for (const [m, f, ten] of [[D, sig, "tín hiệu thường"], [D, kill, "SIGKILL"], [K, sig, "tín hiệu thường"]]) for (let i = 1; i <= N; i++) for (let j = i; j <= N; j++) { const { r } = chay(e, { ...m, exclusive: false }, [ev(i, f), ev(j, co(e.chuan))], ten + " ở " + i + ", có hàng ở " + j); ok(r === 0, m.ten + " gặp " + ten + " vẫn phải chờ tới khi điều kiện đúng"); } } },
+      { name: "Điều kiện thắng tín hiệu", desc: "Cờ đã đúng và tín hiệu cũng đang chờ: trả 0.",
+        run(e) { for (const m of [S, K]) { const { r } = chay(e, m, [], "cờ và tín hiệu cùng có sẵn", w => { w.count = 1; kill(w); }); ok(r === 0, m.ten + ": điều kiện đã đúng thì phải trả 0, nhận " + r); } } },
+      { name: "Độc quyền bị cắt ngang", desc: "Hai người chờ độc quyền, một món hàng, một tín hiệu. Nếu bạn trả lỗi thì người kia phải được gọi dậy.",
+        run(e) { for (const [m, f] of [[S, sig], [K, kill]]) for (let i = 1; i <= N; i++) for (let j = 1; j <= N; j++) {
+          const B = { task: { state: 1 }, exclusive: true }; let coB = false;
+          const hang = w => { coB = w.list.includes(B); co(e.chuan)(w); };
+          const { r } = chay(e, { ...m, exclusive: true }, [ev(i, f), ev(j, hang)], "tín hiệu ở " + i + ", có hàng ở " + j, w => { w.sau = B; });
+          ok(r === 0 || !coB || B.task.state === 0, m.ten + ": bạn nhận lời đánh thức rồi trả lỗi, người chờ sau ngủ mãi dù có hàng (tín hiệu ở " + i + ", hàng ở " + j + ")"); } } },
+      { name: "Vị trí trong hàng", desc: "Mục thường ở đầu, mục độc quyền ở cuối.",
+        run(e) { for (const ex of [false, true]) { const N1 = { task: { state: 2 }, exclusive: false }, X = { task: { state: 2 }, exclusive: true }; chay(e, { ...D, exclusive: ex }, [], "hàng có sẵn hai mục", w => { w.list.push(N1, X); w.onSleep = w => { const i = w.list.findIndex(x => x.task === w.cur); ok(i >= 0, "đi ngủ mà không có mục nào trong hàng"); ok(ex ? i === w.list.length - 1 : i < w.list.indexOf(X), ex ? "mục độc quyền phải vào CUỐI hàng" : "mục thường phải đứng trước các mục độc quyền (thêm vào đầu)"); co(e.chuan, 0)(w); }; }); } } },
+      { name: "wakeUp đúng số", desc: "Mọi mục thường, tối đa n mục độc quyền đánh thức được; n = 0 là tất cả; mục đang RUNNING không tính và không bị gỡ.",
+        run(e) {
+          const dung = (mo, n, song) => { const w = e.world(); const es = mo.map(([ex, st]) => ({ task: { state: st }, exclusive: !!ex })); w.list.push(...es); e.fns.wakeUp(w.k, w.wq, n); const noi = "wakeUp(n=" + n + ") trên [" + mo.map(([ex, st]) => (ex ? "X" : "N") + st).join(" ") + "]"; es.forEach((x, i) => { const duoc = song[i]; ok(x.task.state === (duoc ? 0 : mo[i][1]), noi + ": mục " + i + (duoc ? " phải được đánh thức" : " không được đụng tới")); ok(w.list.includes(x) === !duoc, noi + ": mục " + i + (duoc ? " đánh thức rồi phải gỡ khỏi hàng" : " không đánh thức được thì phải ở lại hàng")); }); };
+          dung([[0, 2], [0, 1], [1, 2], [1, 2]], 1, [1, 1, 1, 0]);
+          dung([[1, 2], [1, 2], [1, 2]], 2, [1, 1, 0]);
+          dung([[0, 2], [1, 2], [1, 2], [1, 1]], 0, [1, 1, 1, 1]);
+          dung([[0, 2], [0, 2], [0, 2], [1, 2], [1, 2]], 1, [1, 1, 1, 1, 0]);
+          dung([[1, 0], [1, 2], [1, 2]], 1, [0, 1, 0]);
+          dung([[0, 0], [1, 2]], 1, [0, 1]);
+          dung([], 1, []);
+        } },
+      { name: "Ghép hai hàm của bạn", desc: "waitEvent và wakeUp của bạn chạy với nhau, chèn ở mọi điểm.",
+        run(e) { const wk = e.goi(true); for (const m of che) for (let i = 1; i <= N; i++) for (let j = i; j <= N; j++) chay(e, m, [ev(i, mat(wk)), ev(j, co(wk))], "mất lượt ở " + i + ", có hàng ở " + j); } },
+    ];
+    function metaOf() { return "đã chạy " + tong + " kịch bản chèn"; }

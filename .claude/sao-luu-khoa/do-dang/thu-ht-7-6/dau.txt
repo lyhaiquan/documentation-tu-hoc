@@ -1,0 +1,208 @@
+khoa: he-thong
+id: 7.6
+phan: IPC và mạng trong kernel
+file: sendfile-splice
+short: sendfile và splice
+lab: splice.js
+title: `sendfile` và `splice`: gửi file mà không chép qua user space
+lede: Server file tĩnh đốt CPU chỉ để chuyển những byte mà nó không hề đọc. Bỏ được hai lần chép đó bằng một syscall, nhưng cái giá là socket giữ chính trang của file: sửa file lúc đang gửi thì bên kia thấy.
+===html
+@1 Vấn đề
+Một server file tĩnh đẩy bản tải về 200 MB. CPU cao mà code không làm gì ngoài `read` rồi `write`. File đã nằm sẵn trong page cache, đĩa không liên quan. Chương trình `gui.c` (mục ⑥) gửi file đó 5 lần qua TCP loopback và đo CPU của từng bên bằng `getrusage`:
+```text
+$ ./gui rw64k f200 -n 5 -g 2 -r 4
+rw64k    gửi user 0.000 sys [[0.371]] | nhận user 0.000 sys 0.133 | 2.83 GB/s
+$ strace -f -c -e trace=read,write ./gui rw64k f200        (một lượt, đã lược)
+% time     seconds  usecs/call     calls  syscall
+ 70.36    0.128836          40      3202  write
+ 29.64    0.054271          16      3203  read
+$ ./gui sendfile f200 -n 5 -g 2 -r 4
+sendfile gửi user 0.000 sys [[0.033]] | nhận user 0.000 sys 0.136 | 7.71 GB/s
+```
+Đọc ba kết quả:
+- 1 GB qua `read` + `write` tốn bên gửi 371 ms CPU, toàn bộ là `sys`. Chương trình không xử lý byte nào, nhưng mỗi byte vẫn được CPU chép **hai lần**: từ page cache ra đệm của bạn, rồi từ đệm đó vào đệm socket.
+- Mỗi 64 KB là hai syscall (mỗi lượt 200 MB: khoảng 3.200 `read`, 3.200 `write`).
+- Cùng việc đó bằng `sendfile`: 33 ms, ít hơn khoảng 11 lần. CPU bên **nhận** không đổi: nó vẫn phải chép dữ liệu ra user space.
+
+Máy đo cho cả bài: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo; `-g 2 -r 4` là ghim bên gửi vào CPU 2, bên nhận vào CPU 4. Loopback không có card mạng, nên số tuyệt đối không đại diện cho máy thật.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu
+@@ Đệm to hơn
+Số syscall giảm thì phí vào ra kernel giảm. Nhưng hai lần chép còn nguyên:
+
+| khối đọc | syscall cho 200 MB | CPU bên gửi, 1 GB | tốc độ |
+| 4 KB | khoảng 102.400 | 536 ms | 1,96 GB/s |
+| 64 KB | khoảng 6.400 | 371 ms | 2,83 GB/s |
+| 1 MB | khoảng 400 | 243 ms | 4,31 GB/s |
+
+(Trung vị 3 lượt, TCP loopback, có ghim CPU. Không ghim thì số dao động hơn nhưng cùng thứ bậc.)
+
+@@ `mmap` + `write`: bớt một lần chép
+Map file rồi đưa con trỏ cho `write`: kernel chép thẳng từ page cache vào socket. Đo được 285 ms và 3,63 GB/s: hơn khối 64 KB, nhưng **không hơn** khối 1 MB (243 ms), vì đổi một lần chép lấy việc dựng và gỡ bảng trang.
+
+Cái giá lớn hơn là khi ai đó cắt file trong lúc bạn đang giữ map. `cat.c` map 64 KB rồi `ftruncate` còn 6.000 byte:
+```text
+$ ./cat
+write(sock, m, 65536)        = [[-1 Bad address]]
+write(sock, m + 8192, 4096)  = -1 Bad address
+tiến trình tự đọc m[8192]    : [[Bus error]]
+```
+Khi `write` là người chạm trang đã mất, kernel đang chép nên trả `EFAULT`. Khi **code của bạn** chạm (tính checksum, chẳng hạn), tiến trình nhận `SIGBUS` và mặc định là chết.
+
+@3 Giải pháp nâng cao
+@@ `sendfile`: một syscall, không chép
+```c
+off_t o = 0;
+while (o < size) {
+  ssize_t k = sendfile(sock, file, &o, size - o);  /* kernel tự dời o */
+  if (k < 0) { if (errno == EINTR) continue; break; }  /* EAGAIN: chờ epoll */
+  if (k == 0) break;                               /* file đã ngắn lại */
+}
+```
+`sendfile` **được phép trả thiếu** (socket đầy, tín hiệu, và mỗi lần tối đa khoảng 2 GiB), nên luôn lặp. Với socket `O_NONBLOCK` không ai đọc, đo trên Unix socket: lần gọi 1 MiB đầu trả 262.144, hai lần sau trả `EAGAIN`, `offset` đứng ở 262.144.
+
+| cách (1 GB) | syscall cho 200 MB | TCP: gửi / nhận | TCP: GB/s | Unix: gửi / nhận | Unix: GB/s |
+| rw 64 KB | 6.400 | 371 / 133 ms | 2,83 | 283 / 118 ms | 3,62 |
+| rw 1 MB | 400 | 243 / 95 ms | 4,31 | 225 / 100 ms | 4,46 |
+| mmap + write | 1 | 285 / 103 ms | 3,63 | 270 / 117 ms | 3,73 |
+| sendfile | **1** | **33** / 136 ms | **7,71** | **89** / 169 ms | **3,89** |
+| splice qua ống | 6.400 | 39 / 139 ms | 7,54 | 89 / 163 ms | 4,11 |
+
+Sách nói sendfile nhanh hơn. Trên **TCP loopback** đúng vậy. Trên **Unix socket** của máy này thì CPU bên gửi vẫn giảm nhiều, nhưng tổng thời gian lại **chậm hơn** `read`/`write` khối 1 MB một chút: phần tiết kiệm bị bù ở chỗ khác (suy ra: dữ liệu đi theo từng trang rời, bên nhận tốn hơn; bài không tách được). Đo trên đường của bạn trước khi tin.
+
+Bên nhận trên loopback chiếm phần lớn thời gian còn lại. Cho bên nhận vứt dữ liệu không chép (`recv(…, MSG_TRUNC)`, cờ `-t`), CPU của nó với sendfile giảm từ 136 còn khoảng 35 ms và tốc độ lên 9,6–10,9 GB/s, trong khi `rw64k` vẫn 2,5–2,7 GB/s.
+
+@@ `splice` và `tee`: nguồn và đích tùy ý
+`sendfile` cần nguồn là file đọc qua page cache. `splice` đòi **một đầu là ống**, đổi lại ghép được nhiều thứ hơn. Proxy chuyển byte giữa hai socket làm qua một ống:
+```c
+ssize_t n = splice(vao, NULL, ong[1], NULL, 65536, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+ssize_t w = splice(ong[0], NULL, ra, NULL, ongDangCo, SPLICE_F_MORE);
+```
+- `w` có thể nhỏ hơn số đang nằm trong ống. Phần còn lại **ở lại trong ống**, không ở đâu khác: đóng ống lúc này là mất dữ liệu.
+- `SPLICE_F_MORE` báo "còn nữa" (như `MSG_MORE`). `SPLICE_F_MOVE` hiện không có tác dụng: `fs/splice.c` của 6.6 không đọc cờ này. `SPLICE_F_NONBLOCK` chỉ nói về phần ống.
+- `tee(a, b)` cho ống `b` thấy cùng dữ liệu của ống `a` mà không tiêu thụ: ví dụ vừa chuyển tiếp vừa ghi log.
+
+@@ Họ hàng
+- `vmsplice`: đưa trang **của bạn** vào ống; chỉ an toàn nếu bạn không sửa chúng cho tới khi bên kia đọc xong.
+- `send(…, MSG_ZEROCOPY)`: dành cho dữ liệu nằm trong đệm user. Kernel ghim trang, báo đã xong qua error queue, chỉ đáng từ khoảng 10 KB (`msg_zerocopy.rst`). Trên loopback nó luôn bị chép: đo 2.000 lần `send` 64 KB, cả 2.000 thông báo mang cờ `SO_EE_CODE_ZEROCOPY_COPIED`.
+- `copy_file_range`: file sang file trong kernel; hệ thống file có reflink (XFS, Btrfs) chỉ cần cho hai file chung block. ext4 thì vẫn chép.
+- `io_uring` có `IORING_OP_SPLICE` và `IORING_OP_TEE` để làm các việc này không đồng bộ.
+
+Nginx có chỉ thị `sendfile`. Kafka phục vụ consumer bằng `sendfile`, và tài liệu thiết kế của nó nói bật SSL thì không dùng được.
+
+@@ Khi nào không dùng
+- Phải **biến đổi** dữ liệu: nén, chèn, mã hóa trong user space. TLS thư viện thuộc loại này. kTLS cho kernel mã hóa nên vẫn gọi `sendfile` được, nhưng bản phần mềm phải ghi bản mã ra chỗ mới; bỏ nốt lần đó cần card hỗ trợ và `TLS_TX_ZEROCOPY_RO` (`tls.rst`; bài không đo).
+- File bị **sửa tại chỗ** trong lúc phục vụ (mục ④).
+- File nhỏ: chi phí gói tin và syscall khác đã át phần chép (suy ra).
+- Nguồn không hỗ trợ: xem bảng cuối mục ④.
+
+@4 Cơ chế chi tiết
+Theo mã **kernel 6.6**.
+
+@@ Ống ẩn và slot trỏ trang
+`sendfile` vào socket không có đường riêng, nó là `splice` với một ống bạn không thấy:
+1. `do_sendfile` → `splice_direct_to_actor`. Lần đầu, tiến trình được cấp một ống giấu trong `current->splice_pipe`, 16 slot (bài 7.1), và giữ lại cho các lần sau.
+2. `filemap_splice_read` (ext4 gọi nó) tìm trang trong page cache, đọc đĩa nếu thiếu. `splice_folio_into_pipe` đặt vào slot bộ ba (trang, offset, len) và gọi `folio_get`: **tăng số tham chiếu, không chép**.
+3. `splice_to_socket` gom tối đa 16 slot thành một `msghdr` mang cờ `MSG_SPLICE_PAGES`. Cờ này thay cho phương thức `sendpage` cũ, bị bỏ ở 6.5.
+4. `tcp_sendmsg_locked` thấy đường đi hỗ trợ scatter-gather thì gọi `skb_splice_from_iter`: trang thành một **frag** của `sk_buff` (bài 7.4), tăng tham chiếu lần nữa.
+5. Ống trả tham chiếu của nó. Trang giờ được giữ bởi page cache và hàng gửi của socket. TCP giữ tới khi bên kia ACK, để còn truyền lại.
+6. Card có DMA scatter-gather đọc header từ một chỗ và thân gói thẳng từ page cache, và tự tính checksum TCP. (Đọc mã; máy đo không có card thật.)
+
+Socket đầy thì sao? `splice_direct_to_actor` nhận về ít hơn số đã đưa vào ống: nó **bỏ hết slot còn lại** và đặt vị trí file đúng sau byte cuối đã gửi. Không mất gì vì file đọc lại được. Đó là lý do nguồn của `sendfile` phải seek được, còn proxy socket → ống → socket phải giữ byte kẹt trong ống: socket không tua lại được.
+
+Splice cũng từng là chỗ sinh lỗ hổng Dirty Pipe: một slot dùng lại còn cờ "cho gộp", và `write` vào ống ghi thẳng vào page cache (bài 7.1).
+
+@@ Card không làm được thì vẫn chép
+"Zero-copy" là lời hứa có điều kiện. Dựng hai network namespace nối bằng veth, tắt từng khả năng của card bằng `ethtool -K`, gửi 600 MB, và lặp thêm thí nghiệm sửa file ở dưới:
+
+| veth bên gửi | CPU gửi: rw64k | sendfile | GB/s: rw64k | sendfile | sửa file sau khi gửi |
+| mặc định | 214–227 ms | **18 ms** | 2,7–2,9 | **7,9–8,2** | bên nhận thấy bản **mới** |
+| tắt TSO, GSO | 336–517 ms | 155–387 ms | 1,1–1,2 | 1,4–1,5 | bên nhận thấy bản **mới** |
+| tắt scatter-gather | 491–569 ms | 398–485 ms | 1,0–1,1 | 1,1–1,2 | bên nhận thấy bản **cũ** |
+
+- Tắt TSO/GSO: vẫn không chép (bản mới lộ ra), nhưng phải xử lý từng gói cỡ MTU, phần đó át luôn lợi ích. Số dao động mạnh.
+- Tắt SG: bên nhận thấy bản cũ, tức trang **đã bị chép**. Theo mã, TCP vẫn gắn trang vào `skb` (đường TCP luôn coi GSO phần mềm là sẵn có), rồi `validate_xmit_skb` chép lại ngay trước driver vì thiết bị không nhận được mảnh rời. Tắt checksum offload (`tx off`) cũng cho bản cũ.
+
+@@ Sửa file khi trang đang bay
+`bay.c` gửi 20.000 byte chữ `C`, bên nhận **chưa đọc**, rồi file bị sửa:
+```text
+$ ./bay write ghi            →  [0, 20000) = 'C'
+$ ./bay sendfile ghi         (pwrite 4096 byte 'M' tại offset 4096)
+  [0, 4096) = 'C'
+  [[[4096, 8192) = 'M']]
+  [8192, 20000) = 'C'
+$ ./bay sendfile cat0        (ftruncate còn 6000)
+  [0, 6000) = 'C'
+  [[[6000, 8192) = byte 0]]
+  [8192, 20000) = 'C'
+$ ./bay sendfile rename      (ghi file mới rồi rename đè)
+  [0, 20000) = 'C'
+```
+`sendfile` đã trả 20.000, chương trình tưởng đã gửi xong, mà nội dung trên dây vẫn chưa chốt. Sửa tại chỗ thì bên nhận thấy bản lai. Cắt file thì trang bị cắt dở được điền 0 tại chỗ, còn các trang bị bỏ trọn rời page cache nhưng `skb` vẫn giữ, nên còn nội dung cũ. **Cập nhật file đang được phục vụ bằng cách ghi file mới rồi `rename`**: inode cũ và trang của nó sống tới khi không còn ai giữ (bài 6.3).
+
+@@ Header và file trong cùng một gói
+Header đi bằng `send`, thân đi bằng `sendfile`. Đếm bằng `tcpdump` trên veth, `TCP_NODELAY` bật, header 100 byte, file 1.000 byte:
+
+| cách | gói có dữ liệu |
+| `send` rồi `sendfile` | 2 gói: 100 và 1000 byte |
+| `TCP_CORK` bật, gửi, rồi tắt | 1 gói 1100 byte |
+| `send(…, MSG_MORE)` rồi `sendfile` | 1 gói 1100 byte |
+
+@@ Ai bị từ chối
+`rb.c` thử trên máy đo:
+
+| lời gọi | kết quả | vì sao |
+| `sendfile(sock, /proc/meminfo)` | 1475 byte | được, nhưng qua `copy_splice_read`: có chép |
+| `sendfile(sock, /proc/self/maps)` | `EINVAL` | file này không có `splice_read` |
+| `sendfile(sock, sock)`, `(sock, pipe)` | `EINVAL` | nguồn không seek được |
+| `splice(sock, sock)` | `EINVAL` | không đầu nào là ống |
+| `sendfile` vào file mở `O_APPEND` | `EINVAL` | kernel cấm |
+
+Từ 2.6.33 đích của `sendfile` không bắt buộc là socket (sách TLPI in trước đó).
+
+@5 Lab: viết splice cho một kernel nhỏ
+Trang dài 8 byte, mỗi trang có `ref`. Ống là vòng slot được **dùng lại**. Bộ kiểm đếm tham chiếu sau mỗi bước (`ref` = page cache + slot đang dùng + mảnh `skb`), đếm byte bị chép, so page cache với file gốc, và bên nhận chỉ đọc trang **lúc nó gọi recv**.
+
+|api Hàm phải viết | Việc |
+| `spliceRead(k, file, pos, pipe, len)` | đặt tham chiếu trang vào ống; trả số byte, 0 ở cuối file |
+| `spliceWrite(k, pipe, sock, len)` | chuyển sang socket; trả số byte, `k.EAGAIN` nếu socket đầy |
+| `tee(k, src, dst, len)` | nhân tham chiếu, không tiêu thụ |
+| `sendfile(k, file, sock, pos, count)` | trả `[kết quả, vị trí mới]` |
+| `proxyStep(k, src, pipe, dst)` | một vòng proxy; `true` khi xong hẳn |
+
+<div id="ide"></div>
+
+?? Gợi ý: slot :: Mỗi slot có bốn trường `page, off, len, merge`. Slot được dùng lại, nên gán đủ cả bốn. `merge = true` nghĩa là `write` sau đó được nối vào trang này.
+?? Gợi ý: khi nào put :: Skb tự giữ tham chiếu của nó trong `sockPush`. Ống chỉ `put` khi slot đã gửi hết (`len` về 0).
+?? Gợi ý: sendfile trả thiếu :: Vị trí mới = vị trí cũ + số đã gửi. Trước khi trả về phải bỏ mọi slot còn lại của ống ẩn (và `put` chúng).
+?? Gợi ý: proxy :: Nguồn trả `0` là đã đóng, `EAGAIN` chỉ là chưa có. Xong khi nguồn đã đóng **và** ống cạn. Có dữ liệu trong ống thì ghi, dù lần này không đọc được gì.
+
+@@ Làm lại trên Linux thật (tùy chọn, 15 phút)
+<div class="lab">
+1. `gcc -O1 -Wall gui.c -o gui` (tương tự `bay`, `cat`, `rb`, `zc`, `dau`); `head -c 200M /dev/urandom > f200; cat f200 > /dev/null`
+2. `for c in rw4k rw64k rw1m mmap sendfile splice; do ./gui $c f200 -n 5; done`, rồi thêm `-u`. Đoán trước dòng nào thắng.
+3. `./bay sendfile ghi`, `./cat`, `./rb`, `./zc`
+4. Veth: `unshare -Urnm bash`, chạy `ns.sh`, rồi `ethtool -K v0 sg off` và `./bay sendfile ghi 10.0.0.2 /run/netns/nhan`.
+5. Xong thì `rm f200 thu.dat cat.dat app.log nho.dat`.
+</div>
+
+@6 Code
+```bash ns.sh · hai namespace nối bằng veth (chạy trong unshare -Urnm)
+mount -t tmpfs tmpfs /run            # chỉ trong mount namespace này
+ip netns add nhan; ip link set lo up
+ip link add v0 type veth peer name v1
+ip link set v1 netns nhan
+ip addr add 10.0.0.1/24 dev v0; ip link set v0 up
+ip -n nhan addr add 10.0.0.2/24 dev v1; ip -n nhan link set v1 up
+```
+__CODE__
+@@ Khép Phần 7
+Sáu bài đi cùng một đường. Ống, bộ nhớ chia sẻ, Unix socket, gói tin, `epoll` và `splice` đều trả lời một câu hỏi: byte nằm ở đâu, ai giữ tham chiếu, ai phải chờ. Nhanh hơn thường nghĩa là chép ít hơn và chia chung nhiều hơn, rồi phải tự lo phần mà bản chép từng lo hộ. Phần 8 đi vào chính kernel: viết module, nạp nó vào máy đang chạy (bài 8.1), và xem khi nó sai thì đọc gì.
+!! `sendfile` không gửi "nội dung file lúc gọi", nó gửi **các trang của file** vào một lúc nào đó sau đấy. Lặp cho đủ byte, thay file bằng `rename` chứ đừng sửa tại chỗ, và đo trên đúng đường mạng của bạn.
+===sach
+The Linux Programming Interface (Kerrisk).pdf|1305|TLPI · sendfile()|Hình so sánh đường đi có và không có sendfile. Sách nói đích phải là socket, đã lỗi thời.
+The Linux Programming Interface (Kerrisk).pdf|1306|TLPI · splice, vmsplice, tee, TCP_CORK|Vì sao header và file đi thành hai gói, và TCP_CORK.
+The Linux Programming Interface (Kerrisk).pdf|1307|TLPI · MSG_MORE so với TCP_CORK|Khác nhau giữa cork theo socket và theo từng lời gọi.
+Systems Performance 2nd Ed (Brendan Gregg).pdf|155|Systems Performance · splice trong lịch sử kernel|splice có từ 2.6.17; sendfile dựng trên nó.

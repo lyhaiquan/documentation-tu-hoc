@@ -1,0 +1,15 @@
+D=$(cd $(dirname $0); pwd); [ -z "$T9" ] && T9=1 exec unshare -Urnmpf --mount-proc --kill-child bash $0
+export LAB=$(getent passwd | awk -F: '$3>=1000&&$3<60000{print $6}' | while read h; do [ -d "$h/k8s-lab/bin" ] && echo "$h/k8s-lab/bin" && break; done); export PATH=$LAB:$PATH
+mount -t tmpfs t /tmp; mount -t tmpfs t /run; cd /tmp; ip link set lo up; ip link add br0 type bridge; ip link set br0 up
+j=0; for m in a b c; do j=$((j+1)); ip netns add $m; ip link add v$m type veth peer name e0 netns $m; ip link set v$m master br0 up; ip -n $m addr add 10.9.0.$j/24 dev e0; ip -n $m link set e0 up; ip -n $m link set lo up; done
+# trễ một chiều đặt ở cửa ra của từng vùng: từ a tới b là ra(a)+0, về là ra(b). Đặt cả RTT ở cửa ra của b và c
+tre(){ for x in "b $1" "c $2"; do set -- $x; ip netns exec $1 tc qdisc del dev e0 root 2>/dev/null; ip netns exec $1 tc qdisc add dev e0 root netem delay ${2}ms limit 100000; done; }
+cum(){ rm -rf e *.log; mkdir e; CL=a=http://10.9.0.1:2380,b=http://10.9.0.2:2380,c=http://10.9.0.3:2380; j=0; P=; for m in a b c; do j=$((j+1)); ip netns exec $m etcd --name $m --data-dir e/$m --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://10.9.0.$j:2379 --listen-peer-urls http://10.9.0.$j:2380 --initial-advertise-peer-urls http://10.9.0.$j:2380 --initial-cluster $CL --unsafe-no-fsync $1 > $m.log 2>&1 & P="$P $!"; done
+ A="ip netns exec a etcdctl --endpoints http://10.9.0.1:2379"; for i in $(seq 40); do $A endpoint health >/dev/null 2>&1 && break; sleep .5; done; id=$($A endpoint status -w json | python3 -c 'import json,sys;print("%x"%json.load(sys.stdin)[0]["Status"]["header"]["member_id"])'); for j in 1 2 3; do ip netns exec a etcdctl --endpoints http://10.9.0.$j:2379 move-leader $id >/dev/null 2>&1; done; sleep 1; $A endpoint status -w json | python3 -c 'import json,sys;s=json.load(sys.stdin)[0]["Status"];print("leader ở a:",s["leader"]==s["header"]["member_id"],end="  ")'; }
+tat(){ pkill -9 -x etcd; wait $P 2>/dev/null; }
+do1(){ tre $1 $2; cum "$4"; echo -n "[$3] RTT a-b $(ip netns exec a ping -c2 -q 10.9.0.2 | tail -1 | awk -F/ '{printf "%.0f", $5}') ms, a-c $(ip netns exec a ping -c2 -q 10.9.0.3 | tail -1 | awk -F/ '{printf "%.0f", $5}') ms:  "; ip netns exec a python3 $D/do.py et 2379 25; tat; }
+case ${1:-$PHAN} in *) ;; esac
+echo "== etcd ba thành viên, gọi từ vùng a"; do1 0 0 "một vùng"; do1 0 80 "a b gần, c xa"; do1 20 20 "ba vùng gần"; do1 80 80 "ba vùng xa"; echo "-- nhật ký lúc 80 ms ở b không có gì lạ? đếm bầu lại: $(cat *.log | grep -c 'became leader at term')"
+do1 250 250 "ba lục địa, mặc định"; echo "   số lần có leader mới: $(cat *.log | grep -c 'became leader at term')"
+echo "== bản sao ở vùng b, đường 80 ms"; tre 80 80; ip netns exec a tc qdisc add dev e0 root netem delay 40ms limit 100000; ip netns exec b tc qdisc change dev e0 root netem delay 40ms limit 100000
+R="ip netns exec a python3 $D/do.py rp"; $R async 3 200; $R sync 3 200; echo "-- đường hẹp 0,5 Mbit/s"; ip netns exec a tc qdisc change dev e0 root netem delay 40ms rate 500kbit limit 100000; $R async 3 200

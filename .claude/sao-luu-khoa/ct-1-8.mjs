@@ -1,0 +1,15 @@
+// Kiểm lab bài 1.8: chạy đúng HARNESS của tc-lab.js trên lab trong trang đã dựng
+import fs from "node:fs";
+const W = "D:/documentation-tu-hoc/.claude/worktrees/status-check-6b82d6/truc-quan";
+const lib = fs.readFileSync(W + "/thuc-chien/assets/tc-lab.js", "utf8");
+const harness = lib.slice(lib.indexOf("function HARNESS() {") + 20, lib.indexOf("const bodyOf")).trimEnd().replace(/\}$/, "");
+const page = fs.readFileSync(W + "/container/bai/1-8-multi-stage-buildkit.html", "utf8");
+let LAB; new Function("TC", page.slice(page.indexOf("const LAB_START"), page.lastIndexOf("</script>")))({ mountLab: o => (LAB = o) });
+const w = LAB.worker.toString(), body = w.slice(w.indexOf("{") + 1, w.lastIndexOf("}"));
+const run = code => new Promise(res => { const api = new Function("postMessage", "MessageChannel", "let onmessage;" + harness + "\n" + body + "\nreturn d => onmessage(d);"); api(d => res(d), MessageChannel)({ data: code }); });
+const hong = async c => { const r = await run(c); return r.fatal ? [r.fatal] : r.results.filter(x => !x.ok).map(x => x.name + ": " + x.msg); };
+const S = LAB.solution;
+const L = await hong(S); console.log("lời giải:", L.length ? L : "qua hết " + LAB.ntests + " bài"); console.log("ban đầu trượt:", (await hong(LAB.start)).length, "/", LAB.ntests);
+const bad = { "chạy mọi bước": ["di(dich);\n  return kq;", "Object.keys(g).forEach(di);\n  return kq;"], "không kiểm vòng": ['if (dang.has(id)) throw', 'if (dang.has(id)) return; if (0) throw'], "thứ tự ngược": ["for (const d of g[id].deps) di(d);\n    dang.delete(id);\n    xong.add(id);\n    kq.push(id);", "kq.push(id);\n    for (const d of g[id].deps) di(d);\n    dang.delete(id);\n    xong.add(id);"], "id thiếu im lặng": ['if (!g[id]) throw new Error("không có bước " + id);', "if (!g[id]) return;"], "không giới hạn": ["if (dang >= n) break;", ""], "vượt một": ["if (dang >= n) break;", "if (dang > n) break;"], "không gộp": ["if (can.has(id) && !viec.has(khoa(id)))", "if (can.has(id))\n      if (nho.set(id, id))"], "gộp theo lệnh": ["JSON.stringify([g[id].lenh, g[id].deps.map(khoa)])", "g[id].lenh"], "không đợi phụ thuộc": [" || !v.deps.every(d => xong.has(d))", ""], "hỏng vẫn khởi": ["if (!loi)\n", "if (true)\n"], "reject ngay": ["() => { loi = loi || Object.assign(new Error(\"hỏng \" + v.id), { buoc: v.id }); })", "() => { loi = loi || Object.assign(new Error(\"hỏng \" + v.id), { buoc: v.id }); hong(loi); })"], "không buoc": ["{ buoc: v.id }", "{}"], "resolve sớm": ["if (dang === 0) loi ? hong(loi) : ok();", "loi ? hong(loi) : ok();"], "ưu tiên ngược": ["for (const [k, v] of viec) {", "for (const [k, v] of [...viec].reverse()) {"], "đường dài = tổng": ["Math.max(0, ...g[id].deps.map(d => t[d]))", "g[id].deps.reduce((a, d) => a + t[d], 0)"] };
+let sot = 0; for (const [n, [x, y]] of Object.entries(bad)) { if (S.split(x).length !== 2) { console.log("KHÔNG KHỚP", n); sot++; continue; } const r = await hong(S.replace(x, () => y)); if (!r.length) sot++; console.log(r.length ? "bắt" : "LỌT", n, "|", (r[0] || "").slice(0, 100)); } console.log("bỏ sót:", sot);
+process.exit(0);

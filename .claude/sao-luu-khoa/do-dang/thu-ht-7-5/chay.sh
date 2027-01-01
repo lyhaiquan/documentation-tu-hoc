@@ -1,0 +1,2 @@
+W=D:/documentation-tu-hoc/.claude/worktrees/status-check-6b82d6/truc-quan
+cd $W/thuc-chien && python -X utf8 tao-bai.py D:/Temp/claude/s/808512082245/scratchpad/bai/ht-7-5.txt && cd $W && node he-thong/qa/kiem-trang.mjs 7-5-epoll-ben-trong.html D:/Temp/claude/s/808512082245/scratchpad/anh > D:/Temp/claude/s/808512082245/scratchpad/thu-ht-7-5/qa.txt 2>&1; echo exit $?; grep -v '^ *\]\|^ *\[\|^{\|^}' D:/Temp/claude/s/808512082245/scratchpad/thu-ht-7-5/qa.txt | sed 's/^ *//' | sort -u | head -40

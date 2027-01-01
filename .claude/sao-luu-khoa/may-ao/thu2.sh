@@ -1,0 +1,2 @@
+. "$(dirname "$0")/moi.sh"; which qemu-system-x86_64; qemu-system-x86_64 --version 2>&1 | head -3 | cat -A | cut -c1-300; ls $G/usr/share/seabios $G/usr/share/qemu | head -40 | tr '\n' ' '
+echo; grep -hE "CONFIG_(DEBUG_INFO_BTF|KASAN|CFS_BANDWIDTH|MEMCG|FUNCTION_GRAPH_TRACER|DEBUG_INFO_DWARF5|DEBUG_KERNEL)\b" $HT/dung-*/.config; for k in thuong kasan; do echo "$k $(wc -l < $HT/dung-$k/nhat-ky.txt)"; done

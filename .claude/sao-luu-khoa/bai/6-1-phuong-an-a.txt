@@ -1,0 +1,378 @@
+id: 6.1
+phan: Database bên trong
+file: index-b-tree-a
+short: Index B-tree
+lab: match-index.js
+title: Index B-tree: vì sao có index mà truy vấn vẫn quét cả bảng
+lede: Cột email có index. Truy vấn đăng nhập vẫn đọc hết 5 triệu dòng, mất gần một giây.
+===html
+@1 Vấn đề
+Bảng `users` có 5.000.000 dòng, mỗi trang 8 KB chứa 100 dòng: 50.000 trang, khoảng 390 MB. Index đã tạo từ lâu:
+```sql
+CREATE INDEX users_email_idx ON users (email);
+
+SELECT * FROM users WHERE lower(email) = 'an@example.com';
+```
+`EXPLAIN (ANALYZE, BUFFERS)` cho câu trên, sau khi tắt chạy song song cho dễ đọc bằng `SET max_parallel_workers_per_gather = 0` (các số thời gian là minh họa):
+```text
+Seq Scan on users  (cost=0.00..125000.00 rows=25000 width=48) (actual time=412.7..938.2 rows=1 loops=1)
+  Filter: (lower(email) = 'an@example.com'::text)
+  [[Rows Removed by Filter: 4999999]]
+  Buffers: shared hit=1210 read=48790
+```
+- **Đọc rồi vứt:** 4.999.999 dòng được đọc lên, tính `lower`, so sánh, rồi bỏ. Chỉ một dòng được trả về.
+- **Chi phí 125.000** = 50.000 trang × 1 + 5 triệu dòng × 0,01 + 5 triệu × 2 phép (`lower` và `=`) × 0,0025. Bài 6.2 nói kỹ về cách tính này.
+- **`rows=25000` là đoán mò:** database không có thống kê cho `lower(email)` nên lấy mức mặc định 0,5% của 5 triệu.
+Index nằm ngay đó mà planner không đụng tới. Vậy khi nào index dùng được, và khi nào có mà vô dụng?
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: để truy vấn khớp với thứ index lưu
+Index chỉ là một bản sao **đã sắp xếp** của giá trị cột, kèm địa chỉ dòng. `users_email_idx` sắp theo `email`, không sắp theo `lower(email)`. Truy vấn hỏi một thứ index không lưu thì index không trả lời được.
+| Cách viết | Vì sao hỏng | Sửa |
+| `lower(email) = …` | Index sắp theo chữ gốc | Index theo biểu thức `lower(email)`, rồi `ANALYZE users` |
+| `date(created_at) = '2026-03-01'` | Cột bị bọc trong hàm | Viết thành khoảng: `created_at >= '2026-03-01'` và `created_at < '2026-03-02'` |
+| `id + 1 = 100` | Database không tự chuyển vế | `id = 99` |
+| `email LIKE '%@example.com'` | Không biết chữ đầu nên không biết đi nhánh nào | `pg_trgm` (GIN), hoặc index trên `reverse(email)` |
+| `id = 123.0` với `id` kiểu `bigint` | Tham số là `numeric`, Postgres ép **cột** sang `numeric` | Truyền đúng kiểu |
+Lỗi lệch kiểu cũng có ở MySQL: so cột `VARCHAR` với một số là mất index. Với cách `reverse`, index cần `text_pattern_ops` (trừ khi collation là `C`) và truy vấn viết thành `reverse(email) LIKE 'moc.elpmaxe@%'`. Còn `LIKE 'an%'` thì dùng được B-tree, nếu collation là `C` hoặc index khai báo `text_pattern_ops`.
+Với truy vấn đăng nhập:
+```sql
+CREATE INDEX CONCURRENTLY users_lower_email_idx ON users (lower(email));
+ANALYZE users;   -- để có thống kê cho biểu thức lower(email)
+```
+```text
+Index Scan using users_lower_email_idx on users  (cost=0.43..8.45 rows=1 width=48) (actual time=0.031..0.032 rows=1 loops=1)
+  Index Cond: (lower(email) = 'an@example.com'::text)
+  [[Buffers: shared hit=4]]
+```
+Từ 50.000 trang còn 4 trang: 3 trang index và 1 trang bảng.
+!! Bảng đang chạy thì tạo bằng `CREATE INDEX CONCURRENTLY`: không chặn ghi, nhưng chạy lâu hơn và không đặt được trong transaction. Nếu hỏng giữa chừng, nó để lại một index `INVALID` mà bạn phải `DROP`.
+
+@3 Giải pháp nâng cao: thiết kế index theo truy vấn
+@@ a. Index nhiều cột: thứ tự cột quyết định
+Quy tắc: cột so sánh bằng đặt trước, rồi **một** cột khoảng. Sau cột khoảng, các cột còn lại không thu hẹp vùng quét nữa.
+Ví dụ `WHERE tenant_id = ? AND created_at >= ? ORDER BY created_at`:
+- `(tenant_id, created_at)` thu hẹp đúng vùng cần đọc, và dữ liệu đã đúng thứ tự nên không phải sort.
+- `(created_at, tenant_id)` phải đọc mọi tenant trong khoảng ngày đó.
+Index `(a, b)` thay được index `(a)`, không thay được index `(b)`. Postgres 18 có skip scan, đỡ được một phần khi cột đầu có ít giá trị khác nhau, nhưng đừng thiết kế dựa vào nó.
+@@ b. Index phủ: khỏi ra bảng
+```sql
+CREATE INDEX orders_tenant_created_idx ON orders (tenant_id, created_at) INCLUDE (total);
+
+SELECT created_at, total FROM orders WHERE tenant_id = 7 AND created_at >= '2026-03-01';
+```
+Mọi cột truy vấn cần đều nằm trong index, nên Postgres chạy được `Index Only Scan` và bỏ bước ra bảng. Điều kiện: visibility map phải cho biết mọi dòng trong trang đó ai cũng thấy được. Bảng vừa ghi nhiều mà chưa vacuum thì vẫn phải ra bảng, đếm ở dòng `Heap Fetches` (bài 6.4).
+@@ c. Index một phần: chỉ lưu dòng cần tìm
+```sql
+CREATE INDEX orders_pending_idx ON orders (created_at) WHERE status = 'pending';
+```
+Index nhỏ, ghi rẻ, vì đơn đã xong không nằm trong đó. Truy vấn phải chứa `status = 'pending'` (hoặc một điều kiện suy ra được nó) thì mới dùng được.
+@@ d. Index đúng mà planner không dùng, và planner đúng
+`WHERE status = …` mà dòng khớp nằm rải khắp bảng. Quét cả bảng luôn tốn 50.000 + 5 triệu × 0,01 + 5 triệu × 0,0025 = 112.500, lấy bao nhiêu dòng cũng vậy. Chi phí ước lượng với cấu hình mặc định:
+| Lấy | Index Scan | Quét bảng | Bitmap scan | Thắng |
+| 1 dòng | ~8 | 112.500 | không cần | Index Scan |
+| 5% (250.000 dòng) | thường > 200.000 | 112.500 | ~60.000 | Bitmap |
+| 60% (3 triệu dòng) | còn đắt hơn | 112.500 | ~170.000 | Quét bảng |
+Có hai điểm hòa vốn khác nhau:
+- **Index Scan thường** thua quét bảng từ khoảng **0,8%** (≈ 39.000 dòng). Planner coi các trang phải đọc là nằm rải rác, mỗi lần đọc ngẫu nhiên giá 4.
+- **Bitmap scan** thua quét bảng từ khoảng **30%**. Nó gom địa chỉ từ index, sắp theo số trang, rồi đọc mỗi trang một lần theo thứ tự, nên giá mỗi trang về gần 1. Đổi lại, kết quả mất thứ tự của index.
+!! Ổ SSD đọc ngẫu nhiên rẻ hơn nhiều, nên hạ `random_page_cost` về 1.1 là có căn cứ, và planner sẽ chọn index scan nhiều hơn. `SET enable_seqscan = off` chỉ để thử nghiệm, đừng đặt trên production.
+@@ e. Index không miễn phí
+Mỗi `INSERT` phải ghi thêm vào mọi index của bảng. `UPDATE` không đụng cột nào có index thì có thể tránh được phần này (HOT, bài 6.4).
+Tìm index không dùng bằng `pg_stat_user_indexes.idx_scan = 0`. Trước khi xóa: số liệu phải gom đủ lâu, xem cả trên replica, và đừng xóa index của `UNIQUE` hay `PRIMARY KEY`.
+
+@4 Cơ chế chi tiết
+@@ Cây thấp vì mỗi trang chứa nhiều khóa
+B-tree gồm các trang 8 KB. Trang nhánh chứa các cặp (khóa, con trỏ xuống trang con), khoảng 200 cặp một trang.
+| Số tầng | 2 | 3 | 4 |
+| Số khóa chứa được | 40.000 | 8 triệu | 1,6 tỉ |
+Bảng `users`: 25.000 trang lá, khoảng 125 trang nhánh, 1 gốc, tổng 3 tầng. Cây thường chỉ 3–4 tầng, và các tầng trên gần như luôn nằm sẵn trong RAM.
+@@ Lá nối nhau
+Các trang lá nối với nhau hai chiều. Quét khoảng là xuống cây một lần, rồi đi ngang. Vì vậy cùng một index phục vụ được `=`, `<`, `>=`, `BETWEEN` và `ORDER BY`.
+@@ Lá chỉ tới dòng
+Mỗi mục trong lá là khóa kèm `ctid` (số trang, vị trí trong trang). Có `ctid` rồi mới ra bảng lấy dòng. InnoDB thì khác: bảng chính là một cây theo khóa chính, index phụ lưu khóa chính, nên tra theo index phụ là đi qua hai cây.
+@@ Lá đầy thì tách đôi
+Chèn vào một lá đã đầy thì lá tách làm hai (page split). Khóa tăng dần chỉ tách ở mép phải. Khóa ngẫu nhiên như UUIDv4 ghi khắp cây: nhiều trang bẩn, cache kém. Cần khóa dạng UUID thì dùng UUIDv7 hoặc ULID.
+@@ Đọc EXPLAIN cho đúng
+Postgres in cả điều kiện thu hẹp vùng quét lẫn điều kiện chỉ được kiểm trong index vào chung dòng `Index Cond`. Muốn biết index có thu hẹp thật không thì so `Buffers` với số dòng trả về. Tên node không nói được điều đó.
+
+@5 Lab: index này giúp được gì cho truy vấn
+Viết `matchIndex(cols, q)` và `chooseIndex(indexes, q)`. `cols` là danh sách cột của index theo thứ tự. `q` mô tả truy vấn:
+```js
+q = { eq: ["tenant_id"], range: ["created_at"], order: ["created_at"] };
+// ba khóa luôn có, có thể là mảng rỗng; order luôn tăng dần; một cột không nằm ở cả eq và range
+```
+`matchIndex` trả `{ bound, filter, heap, sorted }`:
+1. `bound` (cột thu hẹp vùng quét): đi từ cột đầu của index. Cột có trong `eq` thì thêm vào, đi tiếp. Cột có trong `range` thì thêm vào rồi **dừng**. Cột không có điều kiện thì dừng.
+2. `filter`: các cột của index nằm sau chỗ dừng mà có điều kiện, theo thứ tự trong index. Kiểm được ngay trong index nhưng không thu hẹp vùng quét.
+3. `heap`: các cột có điều kiện mà index không có, theo thứ tự `eq` rồi `range`. Phải ra bảng mới kiểm được.
+4. `sorted`: bỏ các cột `eq` khỏi `order` và khỏi `cols`. Phần `order` còn lại phải là phần **đầu** của phần `cols` còn lại. `order` rỗng thì là `true`.
+`chooseIndex(indexes, q)` nhận `[{ name, cols }]` và trả `name`. Bỏ index có `bound` rỗng. Ưu tiên `bound` dài hơn, rồi `sorted`, rồi `heap` ít hơn, rồi index đứng trước. Không còn index nào thì trả `null`.
+!! Đây là luật rút gọn. Planner thật tính chi phí cho từng cách (bài 6.2).
+
+<div id="ide"></div>
+
+?? Gợi ý: một vòng for, một cờ :: Đi qua `cols` bằng một vòng `for` và giữ cờ `stopped`. Chưa dừng thì cột được xét vào `bound`. Dừng rồi thì cột có điều kiện đi vào `filter`.
+
+@@ Làm lại với hệ thống thật (tùy chọn, 15 phút)
+<div class="lab">
+Bảng ở đây chỉ có 1 triệu dòng nên mọi con số sẽ khác bài. Khởi động Postgres, chờ vài giây rồi vào `psql`:
+```sh
+docker run --name pg61 -e POSTGRES_PASSWORD=x -d postgres:17
+docker exec -it pg61 psql -U postgres
+```
+Trong `psql`, chạy từng câu và đọc kết quả:
+```sql
+SET max_parallel_workers_per_gather = 0;
+CREATE TABLE users (id bigserial PRIMARY KEY, email text NOT NULL, name text, score int, pad text);
+INSERT INTO users (email, name, score, pad)
+SELECT 'User' || i || '@example.com', 'name ' || i, floor(random() * 1000), repeat('x', 40)
+FROM generate_series(1, 1000000) AS i;
+CREATE INDEX users_email_idx ON users (email);
+ANALYZE users;
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM users WHERE lower(email) = 'user123456@example.com';
+
+CREATE INDEX users_lower_email_idx ON users (lower(email));
+ANALYZE users;
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM users WHERE lower(email) = 'user123456@example.com';
+
+CREATE INDEX users_score_idx ON users (score);
+ANALYZE users;
+EXPLAIN SELECT * FROM users WHERE score < 5;
+SET random_page_cost = 1.1;
+EXPLAIN SELECT * FROM users WHERE score < 5;
+```
+Ở hai lần cuối, so `cost` và tên node trước và sau khi hạ `random_page_cost`. Xong thì dọn: `docker rm -f pg61`.
+</div>
+
+@6 Code
+```sql index.sql · tạo trên bảng đang chạy, từng câu một, ngoài transaction
+-- đúng biểu thức trong WHERE thì mới khớp
+CREATE INDEX CONCURRENTLY users_lower_email_idx ON users (lower(email));
+ANALYZE users;                                 -- thống kê cho lower(email)
+
+-- tenant_id (so bằng) trước, created_at (khoảng, ORDER BY) sau; total đi kèm để khỏi ra bảng.
+-- Index này thay luôn index (tenant_id, created_at) không có INCLUDE.
+CREATE INDEX CONCURRENTLY orders_tenant_created_idx ON orders (tenant_id, created_at) INCLUDE (total);
+
+-- chỉ đơn đang chờ; created_at là khóa để lấy đơn cũ trước
+CREATE INDEX CONCURRENTLY orders_pending_idx ON orders (created_at) WHERE status = 'pending';
+```
+```sql kiem-index.sql · index không ai dùng và index hỏng
+SELECT s.relname, s.indexrelname, pg_size_pretty(pg_relation_size(s.indexrelid)) AS size
+FROM pg_stat_user_indexes s
+JOIN pg_index i ON i.indexrelid = s.indexrelid
+WHERE s.idx_scan = 0 AND NOT i.indisunique      -- giữ lại UNIQUE và PRIMARY KEY
+ORDER BY pg_relation_size(s.indexrelid) DESC;
+
+SELECT indexrelid::regclass, indrelid::regclass  -- CONCURRENTLY hỏng giữa chừng
+FROM pg_index WHERE NOT indisvalid;              -- kể cả index đang được tạo dở
+```
+```go repo.go · database tự hạ chữ, Go chỉ cắt khoảng trắng
+func (r *Repo) UserByEmail(ctx context.Context, email string) (User, error) {
+    var u User
+    // lower() ở cả hai vế: ToLower của Go và lower() của Postgres có thể khác nhau với chữ có dấu
+    err := r.pool.QueryRow(ctx,
+        `SELECT id, email, name FROM users WHERE lower(email) = lower($1)`,
+        strings.TrimSpace(email),                  // string đi với cột text, đúng kiểu
+    ).Scan(&u.ID, &u.Email, &u.Name)
+    if errors.Is(err, pgx.ErrNoRows) {
+        return User{}, ErrNotFound
+    }
+    return u, err
+}
+```
+===sach
+PostgreSQL 14 Internals (Egor Rogov).pdf|421|PostgreSQL 14 Internals · B-tree|Cấu trúc trang, tìm kiếm và tách trang trong Postgres.
+PostgreSQL 14 Internals (Egor Rogov).pdf|437|PostgreSQL 14 Internals · Index nhiều cột và thứ tự|Cột nào thu hẹp được vùng quét, sắp xếp theo index.
+PostgreSQL 14 Internals (Egor Rogov).pdf|330|PostgreSQL 14 Internals · Index scan và chi phí|Index scan, index only scan và cách ước lượng chi phí.
+Designing Data-Intensive Applications (Kleppmann).pdf|101|Designing Data-Intensive Applications · B-Trees|Bức tranh chung, so với LSM-tree.
+Database Internals - A Deep Dive (Alex Petrov).pdf|46|Database Internals · B-Tree basics|Vì sao cây nhiều nhánh hợp với đĩa.
+===anim
+const LX = i => 14 + i * 98, BC = [156, 450, 744];
+const EM = ["an", "bao", "binh", "chi", "dung", "giang", "hoa", "khoa", "linh"];
+const MT = ["1·A", "1·B", "1·C", "2·A", "2·B", "2·C", "3·A", "3·B", "3·C"];
+const TM = ["A·1", "A·2", "A·3", "B·1", "B·2", "B·3", "C·1", "C·2", "C·3"];
+const BR = ["an | bao | binh", "chi | dung | giang", "hoa | khoa | linh"];
+const st9 = (m, rest) => EM.map((_, i) => m[i] || rest);
+/* cây 3 tầng: gốc, 3 nhánh, 9 lá nối nhau, dải bảng ở dưới */
+function tree(g, S) {
+  const br = S.br || BR, leaf = S.leaf || EM, root = S.root || "an | chi | hoa";
+  for (let b = 0; b < 3; b++) {
+    g.line([450, 60], [BC[b], 110]);
+    for (let j = 0; j < 3; j++) g.line([BC[b], 156], [LX(b * 3 + j) + 44, 210]);
+  }
+  for (let i = 0; i < 8; i++) g.line([LX(i) + 88, 233], [LX(i + 1), 233], { width: 3 });
+  g.box(300, 14, 300, 46, { title: root, state: S.rs, center: true, ts: 15, key: "r" + root });
+  br.forEach((t, b) => g.box(BC[b] - 115, 110, 230, 46, { title: t, state: (S.bs || [])[b], center: true, ts: 15, key: "b" + b + t }));
+  leaf.forEach((t, i) => g.box(LX(i), 210, 88, 46, { title: t, state: (S.ls || [])[i], center: true, ts: 15, key: "l" + i + t }));
+  const [title, sub, state] = S.tbl;
+  g.box(14, 312, 872, 62, { title, sub, state, center: true, key: "t" + title });
+  if (S.go !== undefined) g.arrow([LX(S.go) + 44, 257], [LX(S.go) + 44, 310], "ctid", { lx: LX(S.go) + 80, ly: 290, key: "g" + S.go });
+  if (S.side) g.arrow([LX(3) + 20, 274], [LX(5) + 68, 274], "đi ngang", { ly: 298, key: "side" });
+  g.text(450, 418, S.cap, { anchor: "middle", size: 15, weight: 700, color: S.cc || "text", key: "c" + S.cap });
+}
+const TBL = ["bảng users: 50.000 trang", "dòng nằm không theo thứ tự email"];
+/* một ô index, 10 trang bảng, chi phí ba cách */
+const PX = i => 15 + i * 88;
+function pages(g, S) {
+  g.box(300, 12, 300, 46, { title: "index trên status", state: S.is, center: true, key: "ix" });
+  (S.ar || []).forEach(p => g.arrow([450 + (p - 4.5) * 26, 60], [PX(p) + 39, 148], "", { key: "a" + p + S.tag }));
+  for (let i = 0; i < 10; i++) {
+    const n = (S.ord || {})[i];
+    g.box(PX(i), 150, 78, 46, { title: n ? "lần " + n : "trang", state: (S.ps || [])[i], center: true, ts: 14, key: "p" + i + n });
+  }
+  if (S.seq) g.arrow([15, 212], [885, 212], "đọc liền một mạch", { ok: true, ly: 236, key: "seq" });
+  ["Index Scan", "Quét bảng", "Bitmap scan"].forEach((name, k) => {
+    const [cost, state] = S.cost[k];
+    g.box(30 + k * 285, 256, 270, 70, { title: name, sub: cost, state, center: true, key: "k" + k + cost });
+  });
+  g.text(450, 366, S.cap, { anchor: "middle", size: 15, weight: 700, color: S.cc || "text", key: "c" + S.cap });
+  g.text(450, 406, "mỗi ô là một phần của 50.000 trang", { anchor: "middle", size: 14, color: "mu", key: "note" });
+}
+const all = s => Array(10).fill(s);
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Đi trong cây B-tree: tìm một khóa, bọc hàm, sai thứ tự cột, lấy bao nhiêu dòng",
+  legend: [["hl", "đang xét"], ["ok", "đã qua / giữ lại"], ["fail", "đọc rồi vứt / tốn"], ["warn", "không chọn được / đọc nhảy"]],
+  term: true,
+  modes: [
+    { name: "Tìm một khóa", sub: "3 trang + 1", steps: [
+      { rs: "hl", tbl: TBL, cap: "tìm email 'dung': bắt đầu ở gốc", term: [T("WHERE email = 'dung'", "p")],
+        n: "Mỗi ô là một trang 8 KB. Gốc chứa khóa đầu của từng nhánh. 'dung' đứng sau 'chi' và trước 'hoa', nên chỉ nhánh giữa chứa được nó. Lá trên hình chỉ ghi một khóa cho gọn, thật ra chứa khoảng 200." },
+      { rs: "ok", bs: ["", "hl", ""], tbl: TBL, cap: "trang nhánh: chọn đúng một lá", term: [T("đọc 1: trang gốc", "ok")],
+        n: "Trang nhánh làm lại đúng việc đó ở phạm vi hẹp hơn. Vì khóa đã sắp xếp, mỗi tầng loại được gần hết phần còn lại của cây." },
+      { rs: "ok", bs: ["", "ok", ""], ls: st9({ 4: "hl" }), tbl: TBL, cap: "trang lá: thấy 'dung' và ctid của dòng", term: [T("đọc 2: trang nhánh", "ok"), T("đọc 3: trang lá", "ok")],
+        n: "Lá chứa khóa kèm ctid, tức số trang và vị trí của dòng trong bảng. Index chỉ lưu cột được đánh index, nên muốn lấy các cột khác phải ra bảng." },
+      { rs: "ok", bs: ["", "ok", ""], ls: st9({ 4: "ok" }), go: 4, tbl: ["1 trang của bảng: dòng của 'dung'", "tới thẳng nhờ ctid", "hl"], cap: "đọc đúng một trang bảng",
+        term: [T("đọc 4: trang bảng", "ok")],
+        n: "ctid cho biết chính xác trang nào, vị trí nào. Database không phải dò tìm gì trong bảng nữa." },
+      { rs: "ok", bs: ["", "ok", ""], ls: st9({ 4: "ok" }), go: 4, tbl: ["đã có dòng", "3 trang index + 1 trang bảng", "ok"], cap: "4 trang thay vì 50.000", cc: "ok",
+        term: [T("tổng: 4 trang", "ok")],
+        n: "Số trang phải đọc bằng chiều cao cây cộng một. Cây có 3 tầng là đủ cho 5 triệu dòng, và bảng to gấp nhiều lần cũng chỉ thêm một tầng." },
+      { ls: st9({ 3: "ok", 4: "ok", 5: "ok" }), side: true, tbl: ["sau đó ra bảng lấy từng dòng", "theo ctid ghi trong các lá"], cap: "email BETWEEN 'chi' AND 'giang'",
+        term: [T("WHERE email BETWEEN 'chi' AND 'giang'", "p")],
+        n: "Quét khoảng chỉ xuống cây một lần để tìm 'chi'. Sau đó đi ngang theo liên kết giữa các lá cho tới khi vượt 'giang'. Các khóa gần nhau nằm cạnh nhau nên không phải quay lại gốc." },
+    ] },
+    { name: "Bọc hàm", sub: "lower(email)", steps: [
+      { rs: "warn", tbl: TBL, cap: "'Dung', 'DUNG', 'dung' nằm ở lá nào?", term: [T("WHERE lower(email) = 'dung'", "p")],
+        n: "Cây sắp theo chữ gốc, còn câu hỏi là về chữ đã hạ thường. Tùy collation, 'Dung', 'DUNG' và 'dung' có thể nằm ở những chỗ khác nhau. Database không được phép đoán, nên gốc không chọn được nhánh." },
+      { rs: "ghost", bs: ["ghost", "ghost", "ghost"], ls: st9({}, "ghost"), tbl: ["quét cả bảng: 50.000 trang", "tính lower(email) cho từng dòng rồi mới so", "bad"],
+        cap: "4.999.999 dòng đọc rồi vứt", cc: "bad", term: [T("Seq Scan on users", "err")],
+        n: "Không dùng được cây thì chỉ còn cách đọc hết bảng. Mỗi dòng phải gọi lower một lần rồi so sánh, và gần như tất cả bị bỏ đi." },
+      { root: "an | chi | hoa", rs: "ok", bs: ["", "ok", ""], ls: st9({ 4: "ok" }), go: 4, tbl: ["1 trang của bảng", "index mới sắp theo lower(email)", "ok"],
+        cap: "đi thẳng: 3 trang index + 1 trang bảng", cc: "ok", term: [T("CREATE INDEX … ON users (lower(email))", "p"), T("Index Scan, shared hit=4", "ok")],
+        n: "Index theo biểu thức lưu sẵn kết quả lower(email) và sắp theo nó. Câu hỏi giờ khớp đúng thứ cây đang lưu, nên lại đi thẳng từ gốc xuống lá." },
+    ] },
+    { name: "Sai thứ tự cột", sub: "tenant, tháng", steps: [
+      { root: "(tháng, tenant)", br: ["tháng 1", "tháng 2", "tháng 3"], leaf: MT, bs: ["", "hl", "hl"], ls: ["", "", "", "hl", "hl", "hl", "hl", "hl", "hl"],
+        tbl: ["mỗi lá ở đây đại diện cho rất nhiều trang", "nhãn lá: tháng · tenant"], cap: "vùng quét: từ 2·A tới 3·C, 6 lá", term: [T("WHERE tenant = 'B' AND tháng > 1", "p")],
+        n: "Index xếp theo tháng trước, trong cùng tháng mới xếp theo tenant. Điều kiện tháng > 1 là một khoảng, nên mọi thứ từ tháng 2 trở đi đều phải đọc, của tenant nào cũng vậy." },
+      { root: "(tháng, tenant)", br: ["tháng 1", "tháng 2", "tháng 3"], leaf: MT, ls: ["", "", "", "bad", "ok", "bad", "bad", "ok", "bad"],
+        tbl: ["mỗi lá ở đây đại diện cho rất nhiều trang", "nhãn lá: tháng · tenant"], cap: "đọc 6 lá, giữ 2, vứt 4", cc: "bad", term: [T("(tháng, tenant): giữ 2 trong 6 lá", "err")],
+        n: "tenant = 'B' vẫn kiểm được ngay trong index, nhưng không giúp đọc ít hơn. Cột đứng sau một cột khoảng không thu hẹp vùng quét." },
+      { root: "(tenant, tháng)", br: ["tenant A", "tenant B", "tenant C"], leaf: TM, rs: "ok", bs: ["", "ok", ""], ls: ["", "", "", "", "ok", "ok"],
+        tbl: ["mỗi lá ở đây đại diện cho rất nhiều trang", "nhãn lá: tenant · tháng"], cap: "B·2 tới B·3: 2 lá, giữ cả 2, đã xếp theo tháng", cc: "ok", term: [T("(tenant, tháng): giữ 2 trong 2 lá", "ok")],
+        n: "Đặt cột so bằng lên trước thì mọi dòng của tenant B nằm liền nhau, trong đó lại xếp theo tháng. Vùng quét đúng bằng kết quả, và ORDER BY tháng không cần sort." },
+      { root: "(tenant, tháng)", br: ["tenant A", "tenant B", "tenant C"], leaf: TM, ls: ["bad", "ok", "bad", "bad", "ok", "bad", "bad", "ok", "bad"],
+        tbl: ["mỗi lá ở đây đại diện cho rất nhiều trang", "nhãn lá: tenant · tháng"], cap: "A·2, B·2, C·2 rải ba nơi: không thu hẹp được", cc: "bad", term: [T("WHERE tháng = 2", "p")],
+        n: "Cùng index đó nhưng không hỏi tenant. Tháng 2 nằm ở ba chỗ cách xa nhau, gốc không chỉ được một đường đi xuống. Vì vậy index (a, b) không thay được index (b)." },
+    ] },
+    { name: "Lấy bao nhiêu dòng", sub: "1 dòng · 5% · 60%", steps: [
+      { view: 1, tag: "s1", is: "ok", ar: [6], ord: { 6: 1 }, ps: ["", "", "", "", "", "", "hl"], cost: [["~8", "ok"], ["112.500"], ["không cần"]],
+        cap: "1 dòng: 1 trang, Index Scan thắng", cc: "ok", term: [T("1 dòng: index ~8, quét bảng 112.500", "ok")],
+        n: "Lấy một dòng thì index chỉ ra đúng một trang bảng. So với đọc cả 50.000 trang, chênh lệch quá lớn." },
+      { view: 1, tag: "s2", ar: [0, 2, 5, 7, 9], ord: { 0: 4, 2: 1, 5: 5, 7: 2, 9: 3 }, ps: all("warn"), cost: [["> 200.000", "bad"], ["112.500"], ["xem bước sau"]],
+        cap: "5%: nhảy lung tung giữa gần hết các trang", cc: "bad", term: [T("5% bằng Index Scan: > 200.000", "err")],
+        n: "250.000 dòng nằm rải khắp bảng nên chạm gần cả 50.000 trang. Planner thấy dòng khớp rải khắp bảng nên tính gần như mỗi trang là một lần đọc ngẫu nhiên, giá 4. Cộng lại thì thua cả quét bảng." },
+      { view: 1, tag: "s3", ar: [0, 2, 5, 7, 9], ord: { 0: 1, 2: 2, 5: 3, 7: 4, 9: 5 }, ps: all("hl"), cost: [["> 200.000", "bad"], ["112.500"], ["~60.000", "ok"]],
+        cap: "vẫn 5%: gom địa chỉ, sắp theo trang, đọc lần lượt", cc: "ok", term: [T("5% bằng Bitmap scan: ~60.000", "ok")],
+        n: "Bitmap scan đọc hết địa chỉ từ index trước, sắp theo số trang rồi mới ra bảng. Mỗi trang đọc đúng một lần, theo thứ tự, nên giá mỗi trang về gần 1. Đổi lại kết quả không còn theo thứ tự của index." },
+      { view: 1, tag: "s4", is: "ghost", seq: true, ps: all("ok"), cost: [["còn đắt hơn", "bad"], ["112.500", "ok"], ["~170.000", "bad"]],
+        cap: "60%: bỏ index là đúng", cc: "ok", term: [T("60%: bitmap ~170.000, quét bảng 112.500", "ok")],
+        n: "Đã phải đọc gần như mọi trang thì đi qua index chỉ tốn thêm công. Quét bảng đọc liền một mạch và không đụng tới index. Planner chọn Seq Scan ở đây là đúng." },
+    ] },
+  ],
+  draw(g, S) { if (S.view) pages(g, S); else tree(g, S); },
+});
+===start
+// q = { eq: [...], range: [...], order: [...] }
+function matchIndex(cols, q) {
+  // Sai: coi mọi cột có điều kiện đều thu hẹp được vùng quét, và không xét thứ tự. Hãy viết lại.
+  const bound = cols.filter(c => q.eq.includes(c) || q.range.includes(c));
+  const heap = [...q.eq, ...q.range].filter(c => !cols.includes(c));
+  return { bound, filter: [], heap, sorted: false };
+}
+
+function chooseIndex(indexes, q) {
+  // Sai: luôn lấy index đầu tiên.
+  return indexes.length ? indexes[0].name : null;
+}
+===sol
+// Lời giải mẫu
+function matchIndex(cols, q) {
+  const bound = [], filter = [];
+  let stopped = false;
+  for (const c of cols) {
+    const isEq = q.eq.includes(c), isRange = q.range.includes(c);
+    if (stopped) { if (isEq || isRange) filter.push(c); continue; }
+    if (isEq) bound.push(c);
+    else if (isRange) { bound.push(c); stopped = true; }   // sau cột khoảng: hết thu hẹp
+    else stopped = true;                                   // hổng một cột cũng vậy
+  }
+  const heap = [...q.eq, ...q.range].filter(c => !cols.includes(c));
+  // cột so bằng chỉ có một giá trị nên không ảnh hưởng thứ tự
+  const rest = cols.filter(c => !q.eq.includes(c));
+  const sorted = q.order.filter(c => !q.eq.includes(c)).every((c, i) => rest[i] === c);
+  return { bound, filter, heap, sorted };
+}
+
+function chooseIndex(indexes, q) {
+  let best = null;
+  for (const ix of indexes) {
+    const m = matchIndex(ix.cols, q);
+    if (!m.bound.length) continue;
+    const score = [m.bound.length, m.sorted ? 1 : 0, -m.heap.length];
+    const d = best ? score[0] - best.score[0] || score[1] - best.score[1] || score[2] - best.score[2] : 1;
+    if (d > 0) best = { name: ix.name, score };            // hòa thì giữ cái đứng trước
+  }
+  return best ? best.name : null;
+}
+===worker
+    let last = null;
+    function makeEnv(code) { return load(code, ["matchIndex", "chooseIndex"]); }
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const Q = (eqs = [], range = [], order = []) => ({ eq: eqs, range, order });
+    const R = (bound, filter, heap, sorted) => ({ bound, filter, heap, sorted });
+    const match = (e, cols, q, want) => { const g = e.matchIndex(cols, q) || {}; eq(R(g.bound, g.filter, g.heap, g.sorted), want, "index (" + cols.join(", ") + ")"); };
+    const I = (name, ...cols) => ({ name, cols });
+    const Q1 = Q(["tenant_id"], ["created_at"], ["created_at"]);
+    const TESTS = [
+      { name: "Bằng rồi khoảng", desc: "Index (tenant_id, created_at): cả hai cột thu hẹp, có sẵn thứ tự.",
+        run(e) { match(e, ["tenant_id", "created_at"], Q1, R(["tenant_id", "created_at"], [], [], true)); } },
+      { name: "Khoảng đứng trước", desc: "Index (created_at, tenant_id): tenant_id chỉ còn là filter.",
+        run(e) { match(e, ["created_at", "tenant_id"], Q1, R(["created_at"], ["tenant_id"], [], true)); } },
+      { name: "Thiếu cột đầu", desc: "Không có điều kiện trên cột đầu → bound rỗng, không có thứ tự.",
+        run(e) { match(e, ["tenant_id", "created_at"], Q([], ["created_at"], ["created_at"]), R([], ["created_at"], [], false)); } },
+      { name: "Hổng ở giữa", desc: "Index (a, b, c), hỏi a và c: chỉ a thu hẹp.",
+        run(e) { match(e, ["a", "b", "c"], Q(["a", "c"]), R(["a"], ["c"], [], true)); } },
+      { name: "Phải ra bảng", desc: "Cột có điều kiện mà index không có nằm trong heap.",
+        run(e) { match(e, ["tenant_id"], Q(["status", "tenant_id"], ["created_at"], ["created_at"]), R(["tenant_id"], [], ["status", "created_at"], false)); } },
+      { name: "Thứ tự có sẵn", desc: "Cột so bằng không ảnh hưởng thứ tự, ở cả ORDER BY lẫn index.",
+        run(e) { const c = ["a", "b", "c"];
+          match(e, c, Q(["b", "a"], [], ["b", "c"]), R(["a", "b"], [], [], true));
+          match(e, c, Q(["a"], [], ["c"]), R(["a"], [], [], false));
+          match(e, c, Q(["a"], ["b"], ["b", "c"]), R(["a", "b"], [], [], true)); } },
+      { name: "Chọn index", desc: "bound dài nhất thắng; bỏ nó đi thì còn hai index cùng bound.",
+        run(e) { const all = [I("i1", "created_at", "tenant_id"), I("i2", "tenant_id"), I("i3", "tenant_id", "created_at")];
+          eq(e.chooseIndex(all, Q1), "i3", "đủ ba index"); eq(e.chooseIndex(all.slice(0, 2), Q1), "i1", "bỏ i3"); } },
+      { name: "Sẵn thứ tự thắng ít ra bảng", desc: "bound bằng nhau: index cho đúng ORDER BY được chọn, dù còn một cột trong heap.",
+        run(e) { eq(e.chooseIndex([I("theo_tien", "tenant_id", "status", "amount"), I("theo_ngay", "tenant_id", "created_at")], Q(["tenant_id"], ["amount"], ["created_at"])), "theo_ngay", "index được chọn"); } },
+      { name: "Hòa, và không có index nào", desc: "heap ít hơn thắng; hòa hẳn lấy cái đứng trước; không index nào có bound → null.",
+        run(e) { const q = Q(["a", "b"]);
+          eq(e.chooseIndex([I("x", "a"), I("y", "a", "c", "b")], q), "y", "heap ít hơn");
+          eq(e.chooseIndex([I("p", "a", "c"), I("s", "a", "d")], q), "p", "hòa hẳn");
+          eq(e.chooseIndex([I("z", "c", "a")], q), null, "không index nào có bound");
+          eq(e.chooseIndex([], q), null, "danh sách rỗng"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }

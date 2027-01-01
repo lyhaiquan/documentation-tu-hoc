@@ -1,0 +1,672 @@
+khoa: container
+id: 4.2
+phan: Bên trong Kubernetes
+file: api-server
+short: API server
+lab: chuoi-tram.js
+title: API server: xác thực, phân quyền, admission, rồi mới được ghi
+lede: Cùng một tệp YAML, bốn người gửi nhận 401, 403, 422 và 409. Một pod chỉ khai tên và image thì đọc lại thấy thêm cả đoạn cấu hình. Bài này đi qua từng trạm của API server để biết ai từ chối và ai đã sửa.
+===html
+@1 Vấn đề
+Năm người cầm cùng một tệp `web.yaml`, một Deployment một bản sao, gửi vào cùng một cụm. Không ai sửa chữ nào trong tệp. Một người đã tạo được. Bốn người còn lại nhận bốn kiểu từ chối:
+| Người gửi | Khác ở đâu | Mã |
+| A | token đã hết dùng | 401 |
+| B (`lan`) | chưa được cấp quyền | 403 |
+| C | gửi vào namespace `shop-chat`, nơi có luật riêng | 422 |
+| D | gửi sau khi người khác đã tạo `web` | 409 |
+```text đo trên Kubernetes v1.37.4, kubelet giả lập
+$ kubectl --token=token-cu-het-han create -n shop -f web.yaml --validate=false
+error: You must be logged in to the server (error when creating "web.yaml": Unauthorized)
+
+$ kubectl create -n shop -f web.yaml --as=lan
+Error from server (Forbidden): error when creating "web.yaml": deployments.apps is forbidden: User "lan" cannot create resource "deployments" in API group "apps" in the namespace "shop"
+
+$ kubectl create -n shop-chat -f web.yaml
+The deployments "web" is invalid: : ValidatingAdmissionPolicy 'phai-co-limit' with binding 'phai-co-limit' denied request: [[moi container phai khai resources.limits]]
+
+$ kubectl create -n shop -f web.yaml
+Error from server (AlreadyExists): error when creating "web.yaml": deployments.apps "web" already exists
+```
+Chuyện thứ hai còn lạ hơn. Một pod chỉ khai tên và image. Hỏi server xem nó sẽ lưu gì:
+```text đo trên Kubernetes v1.37.4, kubectl create -f pod.yaml --dry-run=server -o yaml, đã cắt
+  priority: 0
+…
+  terminationGracePeriodSeconds: 30
+  tolerations:
+  - effect: NoExecute
+    key: node.kubernetes.io/not-ready
+    operator: Exists
+    tolerationSeconds: 300
+…
+  volumes:
+  - name: kube-api-access-5xq72
+```
+Không ai viết những dòng đó.
+
+Cả hai chuyện đều xảy ra trong **API server**, cửa duy nhất để đọc và ghi cụm (<a href="4-1-apply-toi-container.html">bài 4.1</a>). Object qua nhiều trạm trước khi được ghi. Trạm nào cũng có quyền từ chối, vài trạm được sửa. Cụm thử của bài chạy etcd, API server, controller và scheduler thật; kubelet là giả nên không có container nào chạy.
+<div id="demo"></div>
+@2 Giải pháp ban đầu: đọc mã lỗi để biết kẹt ở trạm nào
+Có ba câu hỏi lớn, hỏi theo đúng thứ tự:
+
+1. **Xác thực** (authentication): bạn là ai? Trả lời bằng chứng chỉ client (<a href="../../thuc-chien/bai/15-4-tls-va-mtls.html">bài 15.4 khóa Bên dưới lớp vỏ</a>), token, hoặc một dịch vụ đăng nhập bên ngoài. Sai thì `401`.
+2. **Phân quyền** (authorization): người đó được làm động từ này trên loại tài nguyên này, ở namespace này không? Thường là RBAC (bài 8.3). Không thì `403`.
+3. **Admission**: nội dung gửi lên có được nhận không, và cần điền thêm gì? Chỉ chạy khi ghi.
+
+Ngoài ra còn bước đọc hiểu tệp và kiểm mẫu. Đừng chỉ nhìn con số, hãy đọc cả `reason` và thông báo:
+| Mã và `reason` | Trạm | Sửa ở đâu |
+| `401 Unauthorized` | xác thực | token, chứng chỉ, context trong kubeconfig |
+| `403 Forbidden`, "cannot create resource" | phân quyền | Role và RoleBinding |
+| `400 BadRequest` | đọc hiểu request | cú pháp, tên trường, namespace |
+| `422 Invalid` | kiểm mẫu, hoặc một policy | giá trị trong tệp; đọc xem ai từ chối |
+| `403 Forbidden`, "exceeded quota" | ResourceQuota | hạn mức (<a href="3-5-namespace-quota.html">bài 3.5</a>) |
+| `409 AlreadyExists` | lúc ghi | dùng `apply`, hoặc đổi tên |
+| `409 Conflict` | lúc ghi | đọc bản mới rồi sửa lại (<a href="3-3-apply-gop-ba-ben.html">bài 3.3</a>) |
+| `500`, "failed calling webhook" | gọi webhook | webhook và pod của nó |
+| `429`, thân là chữ thường | xếp làn | giảm tốc độ gọi, chờ theo `Retry-After` |
+Hỏi trước về quyền mà không cần thử tạo:
+```text đo trên Kubernetes v1.37.4
+$ kubectl auth can-i create deployments.apps -n shop --as=lan
+no
+```
+Cần thân `Status` đầy đủ thì gọi API bằng `curl`. Đây là 422 của người C và 409 khi ai đó `PUT` lại một bản cũ:
+```text đo trên Kubernetes v1.37.4, thân Status đã rút còn bốn trường
+# 422: ValidatingAdmissionPolicy
+HTTP 422
+{'status': 'Failure', 'reason': 'Invalid', 'code': 422, 'message': 'deployments.apps "web" is forbidden: ValidatingAdmissionPolicy \'phai-co-limit\' with binding \'phai-co-limit\' denied request: moi container phai khai resources.limits'}
+
+# 409: PUT một bản cũ
+HTTP 409
+{'status': 'Failure', 'reason': 'Conflict', 'code': 409, 'message': 'Operation cannot be fulfilled on deployments.apps "web": the object has been modified; please apply your changes to the latest version and try again'}
+```
+Không gửi token nào thì không phải 401. Request được coi là của người dùng `system:anonymous`, và bị chặn ở trạm phân quyền bằng 403.
+
+@3 Giải pháp nâng cao: thêm luật, ghi sổ, chia làn
+@@ Luật của riêng bạn: ValidatingAdmissionPolicy
+Bắt mọi Deployment khai limit thì không cần viết chương trình. **ValidatingAdmissionPolicy** (ổn định từ 1.30) là một biểu thức CEL mà API server tự tính:
+```yaml vap.yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: phai-co-limit}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["deployments"]
+  validations:
+  - expression: "object.spec.template.spec.containers.all(c, has(c.resources) && has(c.resources.limits))"
+    message: "moi container phai khai resources.limits"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: phai-co-limit}
+spec:
+  policyName: phai-co-limit
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels: {kiem: chat}     # chỉ namespace có nhãn này
+```
+Policy là luật, binding nói áp ở đâu; thiếu binding thì luật không chạy. Muốn **sửa** object thì có **MutatingAdmissionPolicy**, ổn định từ 1.36. Một policy gắn nhãn `doi: shop` vào mọi ConfigMap mới cho kết quả ngay ở `--dry-run=server`:
+```text đo trên Kubernetes v1.37.4, đã cắt bớt
+$ kubectl create -n shop cm cau-hinh --from-literal=a=1 --dry-run=server -o yaml
+…
+  labels:
+    doi: shop
+  name: cau-hinh
+…
+```
+Khi luật phải hỏi bên ngoài (quét chữ ký image, tra hệ thống khác) thì mới cần **webhook**: API server gọi HTTPS tới một dịch vụ của bạn. Hai trường quyết định số phận của cụm khi dịch vụ đó hỏng: `failurePolicy` (mặc định `Fail`, từ chối request) và `timeoutSeconds` (mặc định 10 giây).
+
+@@ Audit log: ai đã làm gì
+API server có thể ghi mỗi request thành một dòng JSON. Bốn mức: `None` (bỏ qua), `Metadata` (ai, làm gì, lúc nào, kết quả), `Request` (thêm thân gửi lên), `RequestResponse` (thêm thân trả về). Mặc định không ghi gì; phải đưa cho API server một tệp chính sách. Tôi bật trên cụm thử với một chính sách chỉ ghi namespace `so-sach`:
+```text đo trên Kubernetes v1.37.4: mức, giai đoạn, người, động từ, loại, mã, quyết định phân quyền
+Request ResponseComplete quan-tri create configmaps 201 allow +requestObject
+Metadata ResponseComplete quan-tri create secrets 201 allow
+Request ResponseComplete quan-tri create configmaps 403 forbid
+Request ResponseStarted - create configmaps 401 -
+RequestResponse ResponseComplete quan-tri create pods 201 allow +requestObject +responseObject
+```
+Dòng 403 ghi người là `quan-tri` vì tôi giả làm `lan` bằng `--as`; tên `lan` nằm ở trường `impersonatedUser`. Dòng 401 không có tên ai. Đừng ghi Secret ở mức `Request` trở lên: nội dung bí mật sẽ nằm rõ trong log.
+
+@@ Priority and Fairness: một client ồn không kéo cả cụm
+**API Priority and Fairness** (ổn định từ 1.29) chia số request chạy cùng lúc thành nhiều làn. `FlowSchema` xếp request vào làn theo người gửi và loại việc. `PriorityLevelConfiguration` quy định làn được bao nhiêu chỗ, và hết chỗ thì xếp hàng hay từ chối. Cụm mới đã có sẵn:
+```text đo trên Kubernetes v1.37.4, bỏ bớt dòng và cột
+$ kubectl get flowschemas
+NAME                           PRIORITYLEVEL     MATCHINGPRECEDENCE   DISTINGUISHERMETHOD   AGE   MISSINGPL
+exempt                         exempt            1                    <none>                20s   False
+system-nodes                   system            500                  ByUser                20s   False
+kube-scheduler                 workload-high     800                  ByNamespace           20s   False
+service-accounts               workload-low      9000                 ByUser                20s   False
+global-default                 global-default    9900                 ByUser                20s   False
+catch-all                      catch-all         10000                ByUser                20s   False
+```
+Tôi dựng một làn hẹp, không cho xếp hàng, cho riêng người dùng `on-ao`:
+```yaml apf.yaml
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: PriorityLevelConfiguration
+metadata: {name: lan-hep}
+spec:
+  type: Limited
+  limited:
+    nominalConcurrencyShares: 1
+    lendablePercent: 0
+    borrowingLimitPercent: 0
+    limitResponse: {type: Reject}
+---
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: FlowSchema
+metadata: {name: script-on-ao}
+spec:
+  matchingPrecedence: 500
+  priorityLevelConfiguration: {name: lan-hep}
+  distinguisherMethod: {type: ByUser}
+  rules:
+  - subjects:
+    - kind: User
+      user: {name: on-ao}
+    resourceRules:
+    - apiGroups: ["*"]
+      resources: ["*"]
+      verbs: ["*"]
+      namespaces: ["*"]
+```
+Rồi cho `on-ao` bắn 200 lệnh list 150 ConfigMap, 50 luồng cùng lúc, trong khi người dùng `binh` vẫn gọi bình thường:
+```text đo trên Kubernetes v1.37.4
+on-ao: 200 request, 50 luong, tu 1004ms den 1653ms
+     27 200
+    173 429
+binh truoc: 12 request, ma ['200'], vi du gui 3ms xong 40ms
+binh trong luc: 3 request, ma ['200'], vi du gui 1046ms xong 1135ms
+binh sau: 16 request, ma ['200'], vi du gui 1715ms xong 1742ms
+apiserver_flowcontrol_rejected_requests_total{flow_schema="script-on-ao",priority_level="lan-hep",reason="concurrency-limit"} 173
+```
+Một câu trả lời bị từ chối, ở lần đo khác cùng cấu hình:
+```text đo trên Kubernetes v1.37.4, UID đã cắt
+HTTP/2 429 
+retry-after: 1
+x-kubernetes-pf-flowschema-uid: 5d84d521-…
+x-kubernetes-pf-prioritylevel-uid: 60262201-…
+than cua mot 429: Too many requests, please try again later.
+```
+`429` chỉ rơi vào làn của kẻ ồn. Đây là load shedding, xem <a href="../../thuc-chien/bai/11-5-load-shedding.html">bài 11.5 khóa Bên dưới lớp vỏ</a>. Người trong nhóm `system:masters` (chính là kubeconfig quản trị) đi làn `exempt`, không bao giờ bị chặn, nên đừng cho script dùng kubeconfig đó. Và `kubectl` cùng client-go tự thử lại khi gặp 429, nên bạn chỉ thấy lệnh chậm chứ không thấy lỗi.
+
+@4 Cơ chế chi tiết
+@@ Một request đi qua những lớp nào
+API server là một HTTP server. Mỗi request đi qua một chuỗi bộ lọc bọc lồng nhau, ghép trong hàm `DefaultBuildHandlerChain`. Đọc mã 1.37.4, thứ tự một request gặp là:
+```text thứ tự rút gọn, từ staging/src/k8s.io/apiserver/pkg/server/config.go
+nhận diện request (verb, resource, namespace), đặt thời hạn
+  → xác thực            hỏng: 401
+  → audit               từ đây request được ghi sổ
+  → impersonation       --as: đổi sang danh tính khác, nếu được phép
+  → Priority and Fairness   chờ chỗ, hoặc 429
+  → phân quyền          hỏng: 403
+  → handler của tài nguyên
+```
+Xác thực đứng **trước** audit; request xác thực hỏng được ghi bằng một đường riêng. APF đứng trước phân quyền, và đứng sau impersonation: vì vậy trong phép đo trên, `--as=on-ao` bị xếp vào làn của `on-ao`.
+
+@@ Đường ghi: sửa trước, kiểm sau
+Với `create`, handler làm lần lượt:
+
+1. **Đọc hiểu** thân request theo đúng group và version, đổi về bản nội bộ, điền giá trị mặc định của schema. JSON hỏng: `400`.
+2. **Mutating admission**: các plugin được phép sửa object.
+3. **Kiểm mẫu** của chính loại tài nguyên: `replicas` không âm, tên hợp lệ, request không lớn hơn limit. Gom lỗi rồi trả `422`.
+4. **Validating admission**: chỉ được nhận hoặc từ chối.
+5. **Ghi etcd** bằng một giao dịch có điều kiện, ở phiên bản lưu trữ của loại đó (<a href="3-2-kubectl-yaml-object.html">bài 3.2</a>). Tạo thì khóa phải chưa tồn tại. Sửa thì bản trong kho phải chưa đổi từ lúc bạn đọc.
+
+Thứ tự 3 và 4 quyết định bạn thấy lỗi nào. Gửi vào `shop-chat` một Deployment vừa có `replicas: -1` vừa thiếu limit:
+```text đo trên Kubernetes v1.37.4
+HTTP 422
+{'status': 'Failure', 'reason': 'Invalid', 'code': 422, 'message': 'Deployment.apps "web3" is invalid: spec.replicas: Invalid value: -1: must be greater than or equal to 0'}
+```
+Chỉ có lỗi `replicas`. Policy chưa được hỏi. Sửa xong lỗi này mới lộ ra lỗi kia. Tương tự, người không có quyền gửi JSON hỏng vẫn chỉ nhận 403, còn token sai thì 401: trạm trước chưa qua thì trạm sau không nhìn tới tệp của bạn.
+```text đo trên Kubernetes v1.37.4, thân request cố ý cụt
+# token sai
+HTTP 401
+{'status': 'Failure', 'reason': 'Unauthorized', 'code': 401, 'message': 'Unauthorized'}
+# người lan
+HTTP 403
+{'status': 'Failure', 'reason': 'Forbidden', 'code': 403, 'message': 'deployments.apps is forbidden: User "lan" cannot create resource "deployments" in API group "apps" in the namespace "shop"'}
+```
+@@ Vài trường lạ: ba cách xử
+Tham số `fieldValidation` quyết định việc này, có ba giá trị. `Strict` trả 400 `unknown field "spec.replicaz"`. `Warn`, mặc định khi gọi API, vẫn nhận object, bỏ trường lạ và kèm header `Warning`. `Ignore` bỏ trường lạ mà không báo. `kubectl` mặc định dùng `Strict`, còn code tự viết thì thường không. Một client gõ sai tên trường có thể chạy cả tháng mà cấu hình không hề có tác dụng.
+
+@@ Ai sửa pod của bạn
+Plugin admission chạy theo một danh sách cố định trong mã (`AllOrderedPlugins`), không theo thứ tự bạn bật. Trích phần liên quan:
+| Thứ tự | Plugin | Làm gì với pod `thu` |
+| sớm | `LimitRanger` | điền request, limit nếu namespace có LimitRange |
+| | `ServiceAccount` | gán `default`, gắn volume token |
+| | `Priority` | điền `priority: 0` |
+| | `DefaultTolerationSeconds` | thêm hai toleration 300 giây |
+| gần cuối | `MutatingAdmissionPolicy`, rồi `MutatingAdmissionWebhook` | luật của bạn |
+| | `ValidatingAdmissionPolicy`, rồi `ValidatingAdmissionWebhook` | luật của bạn |
+| cuối cùng | `ResourceQuota` | cộng vào sổ hạn mức |
+Đó là gốc các dòng lạ ở đầu bài. `imagePullPolicy` hay `dnsPolicy` thì đến từ bước điền mặc định.
+
+Sửa trước kiểm sau có lợi: luật được xét trên object đã đầy đủ. Tôi đặt một policy bắt mọi pod phải có limit. Pod không khai bị từ chối. Thêm một LimitRange có `default` rồi gửi lại **đúng tệp đó** thì qua, vì `LimitRanger` đã điền trước khi policy nhìn.
+
+Một webhook mutating thêm sidecar sau khi `LimitRanger` đã chạy thì sidecar chưa có limit. Để xử lý, khi webhook làm object đổi, API server chạy lại các plugin mutating sẵn có thêm một lượt. Webhook khác muốn được gọi lại thì đặt `reinvocationPolicy: IfNeeded`. Vì vậy webhook mutating phải chạy hai lần mà kết quả không đổi: đã có sidecar thì đừng thêm nữa.
+
+Ở chặng validating, các plugin chạy **lần lượt**. Riêng nhiều webhook validating thì được gọi **song song**, nên thêm webhook không cộng dồn thời gian chờ, và không webhook nào được dựa vào việc webhook kia đã chạy.
+
+Admission chỉ đứng trên đường ghi (và `connect` như `exec`). `get`, `list`, `watch` không qua đây. Muốn giấu dữ liệu thì làm ở phân quyền.
+
+@@ Quota bị tính cho một request thất bại
+`ResourceQuota` là plugin validating, nhưng nó có tác dụng phụ: cộng vào sổ **trước** bước ghi etcd. Nếu bước ghi hỏng thì sao?
+```text đo trên Kubernetes v1.37.4, controller đặt --resource-quota-sync-period=30s
+$ kubectl create -n q -f pod.yaml     # lần một, hạn mức pods: 5
+used=1
+$ kubectl create -n q -f pod.yaml     # lần hai
+Error from server (AlreadyExists): error when creating "pod.yaml": pods "thu" already exists
+used=2
+used=1 sau 6 giay
+```
+Chỉ có một pod, sổ ghi hai. Controller của quota phải đếm lại mới sửa được. Chu kỳ đếm lại mặc định là 5 phút; ở lần đo với chu kỳ mặc định, sau hơn một phút sổ vẫn là 2. Trong một namespace sát trần, một script cứ `create` thứ đã có có thể làm người khác bị `exceeded quota` trong vài phút.
+
+@@ Chỗ dễ hỏng: webhook chết khóa luôn chính nó
+Bạn đăng ký webhook kiểm mọi pod, `failurePolicy: Fail`. Pod của webhook cũng là pod. Một ngày cả hai bản mất (node hỏng), ReplicaSet tạo bản thay, API server đem bản thay đi hỏi webhook, mà webhook không còn ai nghe. Tôi dựng đúng thế bằng cách đăng ký webhook khi Deployment `gac` của nó chưa có pod nào:
+```text đo trên Kubernetes v1.37.4, kubelet giả lập
+$ kubectl run thu -n shop --image=nginx:1.29
+Error from server (InternalError): Internal error occurred: failed calling webhook "gac.example.com": failed to call webhook: Post "https://gac.hook.svc:443/kiem?timeout=5s": context deadline exceeded
+
+$ kubectl get deploy -A
+NAMESPACE   NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+hook        gac    0/1     0            0           20s
+shop        web    0/1     0            0           14s
+
+$ kubectl get events -n hook --field-selector reason=FailedCreate -o 'jsonpath={.items[-1:].message}'
+Error creating: Internal error occurred: failed calling webhook "gac.example.com": failed to call webhook: Post "https://gac.hook.svc:443/kiem?timeout=5s": context deadline exceeded
+```
+Lỗi ở đây là `context deadline exceeded` vì cụm thử không có kube-proxy, gói gửi tới Service mất hút cho đến hết 5 giây. Cụm thật có Service không endpoint thường báo lỗi nhanh hơn, với câu khác; tôi chưa đo được.
+
+`web` của đội khác cũng không tạo được pod. Pod đang chạy vẫn chạy, nhưng mất pod nào là không có bản thay. Nhận ra nó bằng ba dấu hiệu cùng lúc: nhiều Deployment thiếu bản ở nhiều namespace, `get pods` không thấy pod lỗi nào, và Event của ReplicaSet ghi `failed calling webhook`.
+
+Đường thoát vẫn mở vì cấu hình webhook không đi qua webhook. Đổi `failurePolicy` thành `Ignore` (hoặc xóa cấu hình), đợi pod của webhook lên, rồi đặt lại:
+```text đo trên Kubernetes v1.37.4
+$ kubectl patch validatingwebhookconfiguration gac-cong --type=json -p '[{"op":"replace","path":"/webhooks/0/failurePolicy","value":"Ignore"}]'
+validatingwebhookconfiguration.admissionregistration.k8s.io/gac-cong patched
+…
+deployment "gac" successfully rolled out
+…
+deployment "web" successfully rolled out
+hai deployment du pod sau 9 giay
+```
+Phòng từ đầu: loại namespace của webhook và `kube-system` ra bằng `namespaceSelector`, chạy ít nhất hai bản ở hai node, đặt `timeoutSeconds` ngắn. Nếu luật viết được bằng CEL thì dùng policy trong API server, không có dịch vụ nào để chết.
+
+@5 Lab: viết chuỗi trạm của API server
+Bạn viết `xuLy(req, cum)`. `req` là `{ token, verb, resource, ns, obj: { ten, rv?, … } }`, `verb` là `"create"` hoặc `"update"`. Trả về `{ code, reason, msg, obj }`.
+|api Trong `cum` | Ý nghĩa |
+| `tokens` | token → tên người dùng |
+| `luat` | `{ user, verb, resource, ns }` |
+| `mutators` | hàm nhận object, trả object |
+| `schema` | hàm trả câu lỗi hoặc `null` |
+| `validators` | `{ ten, failurePolicy, goi }` |
+| `quota` | `{ shop: { hard, used } }` |
+| `kho`, `rv` | khóa → object, số phiên bản |
+Luật chơi, đúng theo thứ tự:
+
+- Token không có trong `tokens`: `401 Unauthorized`.
+- Không luật nào khớp cả bốn trường (`"*"` khớp mọi giá trị): `403 Forbidden`.
+- Chạy `mutators` lần lượt trên **bản sao** của `obj`. Nếu sau lượt đó object khác lúc đầu (so bằng `JSON.stringify`) thì chạy thêm đúng một lượt.
+- Chạy hết `schema`. Có lỗi: `422 Invalid`, `msg` gồm mọi câu lỗi.
+- Gọi `validators` lần lượt với một bản sao. `goi` trả câu lý do: `422 Invalid`, `msg` là `"ten: lý do"`. `goi` văng lỗi: `Ignore` thì sang validator sau, `Fail` thì `500 InternalError`, `msg` có tên.
+- Chỉ khi `create` một `pods`: namespace có quota và `used + 1 > hard` thì `403 Forbidden`.
+- Khóa trong kho là `resource/ns/ten`. `create` khóa đã có: `409 AlreadyExists`. `update` khóa chưa có: `404 NotFound`. `update` kèm `obj.rv` khác `rv` trong kho: `409 Conflict`; không kèm thì ghi đè.
+- Ghi: tăng `cum.rv`, lưu object kèm `rv` mới, trả `201 Created` hoặc `200 OK`.
+- Bị từ chối thì `kho`, `rv`, `quota` phải nguyên. Lab đòi chặt hơn cụm thật: chỉ cộng quota khi đã ghi xong.
+<div id="ide"></div>
+?? Gợi ý 1: viết theo trạm :: Mỗi trạm là một khối ngắn, từ chối thì `return` ngay. Đừng ghi gì vào `cum` trước dòng cuối cùng.
+?? Gợi ý 2: bản sao :: `JSON.parse(JSON.stringify(x))` đủ dùng. Mutator có thể sửa thẳng object nó nhận, validator cũng vậy.
+?? Gợi ý 3: token :: `cum.tokens["constructor"]` trả về một thứ không phải `undefined`. Dùng `Object.hasOwn`.
+@@ Làm lại trên máy thật
+Cần một cụm thử (kind, minikube) từ 1.30 trở lên và quyền quản trị, vì policy và làn là object của cả cụm. Lưu `web.yaml` ở dưới, `vap.yaml` và `apf.yaml` ở trên.
+```sh
+kubectl create namespace thu-4-2
+kubectl create namespace thu-4-2-chat
+kubectl label namespace thu-4-2-chat kiem=chat
+kubectl apply -f vap.yaml
+sleep 5
+kubectl create -n thu-4-2 -f web.yaml
+kubectl create -n thu-4-2 -f web.yaml                     # 409
+kubectl create -n thu-4-2 -f web.yaml --as=lan            # 403
+kubectl create -n thu-4-2-chat -f web.yaml                # 422
+kubectl --token=token-sai create -n thu-4-2 -f web.yaml --validate=false
+kubectl run thu -n thu-4-2 --image=nginx:1.29 --dry-run=server -o yaml
+
+kubectl apply -f apf.yaml
+kubectl get flowschemas script-on-ao
+kubectl get --raw /debug/api_priority_and_fairness/dump_priority_levels
+
+# dọn
+kubectl delete -f apf.yaml -f vap.yaml
+kubectl delete namespace thu-4-2 thu-4-2-chat --timeout=90s
+```
+Mọi lệnh trên, trừ hai lệnh dọn, đã chạy trên cụm thử. Hai lệnh dọn chưa chạy vì cụm thử bị tắt cả khối sau mỗi lần đo. Nếu kubeconfig của bạn đăng nhập bằng chứng chỉ client thì cờ `--token` không có tác dụng và lệnh đó sẽ báo `AlreadyExists`; hãy thử 401 bằng `curl`.
+
+@6 Code
+```yaml web.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.29
+```
+Gọi thẳng API để thấy mã và thân `Status`. Giữ token trong biến, đừng dùng `curl -v` vì nó in cả header `Authorization`:
+```sh goi-api.sh
+API=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+TOKEN=$(kubectl create token default -n thu-4-2)      # ServiceAccount chưa có quyền gì
+curl -sk -H "Authorization: Bearer $TOKEN" $API/api/v1/namespaces/thu-4-2/pods      # 403
+curl -sk -H "Authorization: Bearer sai" $API/api/v1/namespaces/thu-4-2/pods         # 401
+```
+Webhook nên được khai sao cho không thể khóa chính mình:
+```yaml webhook-an-toan.yaml
+webhooks:
+- name: gac.example.com
+  failurePolicy: Fail
+  timeoutSeconds: 3
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: NotIn
+      values: ["kube-system", "he-thong-gac"]   # namespace của webhook
+```
+Đoạn này là phần thân, chưa chạy: điền thêm `clientConfig`, `rules`, `sideEffects`, `admissionReviewVersions`.
+!! **Nhớ ba điều.** Đọc cả mã lẫn `reason` để biết trạm nào từ chối. Admission sửa trước, kiểm sau, và chỉ đứng trên đường ghi. Webhook `Fail` không loại trừ chính nó thì có ngày khóa cả cụm.
+===sach
+Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf | 252 | Kubernetes: Up and Running, tr. 252 | Đường đi của request qua admission. Sách chỉ nói webhook, chưa có policy bằng CEL.
+Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf | 215 | Kubernetes: Up and Running, tr. 215 | Client lấy thông tin xác thực từ kubeconfig hoặc từ ServiceAccount của pod.
+Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf | 228 | Cloud Native DevOps with Kubernetes, tr. 228–231 | Người dùng, Role, RoleBinding và cách đọc lỗi 403.
+===anim
+const khoi = [
+  ["u1", 0, 100, 32, 130, 38, "bạn", "Người gửi request.", "vien"],
+  ["u2", 0, 260, 32, 130, 38, "lan", "Người chưa được cấp quyền.", "vien"],
+  ["u3", 0, 420, 32, 130, 38, "người C", "Người gửi vào namespace có luật riêng.", "vien"],
+  ["u4", 0, 580, 32, 130, 38, "người D", "Người gửi sau khi object đã có.", "vien"],
+  ["rs", 0, 745, 32, 140, 38, "ReplicaSet", "Controller tạo pod. Nó cũng phải đi qua mọi trạm.", "rang"],
+  ["authn", 1, 150, 34, 140, 46, "Xác thực", "Bạn là ai? Token, chứng chỉ.", "khien"],
+  ["apf", 1, 420, 34, 170, 46, "Xếp làn", "API Priority and Fairness: chia chỗ xử lý thành nhiều làn.", "thoi"],
+  ["authz", 1, 690, 34, 140, 46, "Phân quyền", "Người này được làm việc này không?", "khien"],
+  ["mut", 2, 100, 35, 140, 46, "Sửa", "Mutating admission: được phép sửa object.", "rang"],
+  ["val", 2, 320, 35, 140, 46, "Kiểm mẫu", "Kiểm hợp lệ của chính loại tài nguyên.", "tep"],
+  ["vad", 2, 540, 35, 140, 46, "Validating", "Policy và webhook chỉ được nhận hoặc từ chối.", "khien"],
+  ["quota", 2, 760, 35, 130, 46, "Quota", "ResourceQuota xét cuối cùng.", "khien"],
+  ["etcd", 3, 330, 45, 130, 48, "etcd", "Kho lưu. Chỉ API server nói chuyện với nó.", "tru"],
+];
+const pod = [["gac", 3, 890, 45, "gac", "kiểm pod", "Pod của webhook kiểm mọi pod mới."]];
+const duong = {
+  "u1>authn": {}, "u2>authn": {}, "u3>authn": { l: -6 }, "u4>authn": { l: 6 }, "rs>authn": {},
+  "authn>apf": {}, "apf>authz": {}, "authz>mut": {}, "mut>val": {}, "val>vad": {}, "vad>quota": {},
+  "quota>etcd": { l: -10 }, "authz>etcd": { cx: 645 }, "vad>gac": { l: 14 },
+};
+const DUNG = ["mut", "val", "vad", "quota"];
+const QUA = [["authn>apf"], ["apf>authz"], ["authz>mut"], ["mut>val"], ["val>vad"]];
+CT.scene({
+  el: "#demo", cao: 590,
+  tang: [
+    { ten: "Người gửi", d: 64, o: [[20, 980]], nhan: [868, 32] },
+    { ten: "Cổng vào", d: 68, o: [[20, 980]], nhan: [800, 34] },
+    { ten: "Đường ghi", d: 70, o: [[20, 980]], nhan: [868, 35] },
+    { ten: "", con: ["kho", "webhook"], d: 90, o: [[20, 640], [660, 980]], nhan: [30, 45] },
+  ],
+  khoi, pod, duong,
+  modes: [
+    { ten: "Một request đi hết", phu: "object dày thêm ở trạm sửa", mau: "coban", hinh: "thu", giau: ["3.1"], steps: [
+      { t: "Gửi một pod chỉ có tên và image", n: "Request là một HTTP POST kèm token. Chưa trạm nào xem nội dung: trước hết phải biết ai gửi.",
+        mat: ["u2", "u3", "u4", "rs", "gac"], d: [["u1>authn", "POST"]], bang: { ten: "pod thu", h: [["trong tệp", "name, image"], ["tolerations", "không có"]] } },
+      { t: "Xác thực, rồi xếp làn", n: "Token khớp một người dùng. Audit bắt đầu ghi. APF chọn làn theo người và loại việc, rồi giữ một chỗ xử lý.",
+        mat: ["u2", "u3", "u4", "rs", "gac"], d: [["u1>authn"], ["authn>apf"]], nhan: { authn: "quan-tri", apf: "làn exempt" }, bang: { ten: "request", h: [["người", "quan-tri"], ["làn", "exempt", "duoc"]] } },
+      { t: "Phân quyền", n: "Chỉ xét động từ, loại tài nguyên, namespace và người gửi. Nội dung tệp vẫn chưa được đọc.",
+        mat: ["u2", "u3", "u4", "rs", "gac"], d: [["apf>authz"]], nhan: { authn: "quan-tri", authz: "cho phép" }, bang: { ten: "câu hỏi", h: [["verb", "create"], ["resource", "pods"], ["namespace", "shop"]] } },
+      { t: "Trạm sửa điền thêm", n: "Giải mã và điền mặc định, rồi các plugin mutating thêm ServiceAccount, volume token và hai toleration.",
+        mat: ["u2", "u3", "u4", "rs", "gac"], mau: "vang", d: [["authz>mut"]], nhan: { mut: "+ nhiều dòng" }, bang: { ten: "object đang dày lên", h: [["serviceAccountName", ["không", "default"], "duoc"], ["tolerations", ["0", "2"], "duoc"], ["priority", ["không", "0"]], ["volumes", ["0", "1 token"]]] } },
+      { t: "Kiểm mẫu, validating, quota", n: "Từ đây không ai sửa nữa. Object đã đầy đủ được kiểm hợp lệ, hỏi các policy, rồi cộng vào sổ hạn mức.",
+        mat: ["u2", "u3", "u4", "rs", "gac"], d: [["mut>val"], ["val>vad"], ["vad>quota"]], nhan: { val: "hợp lệ", vad: "đồng ý", quota: "còn chỗ" }, bang: { ten: "kết quả", h: [["kiểm mẫu", "qua", "duoc"], ["validating", "qua", "duoc"], ["quota", "qua", "duoc"]] } },
+      { t: "Ghi etcd, trả 201", n: "Giao dịch chỉ thành công nếu khóa chưa tồn tại. Lúc này object mới thật sự có. Controller và scheduler sẽ thấy nó.",
+        mat: ["u2", "u3", "u4", "rs", "gac"], mau: "xanh", d: [["quota>etcd", "ghi"]], nhan: { etcd: "có pod thu" }, mauK: { etcd: "xanh" }, bang: { ten: "trả lời", h: [["mã", "201 Created", "duoc"]] } },
+    ] },
+    { ten: "Bốn mã lỗi", phu: "cùng một tệp web.yaml", mau: "coban", hinh: "thu", giau: ["3.1"], steps: [
+      { t: "Bốn người, một tệp", n: "Deployment web trong tệp không đổi. Khác nhau ở người gửi, namespace đích và thời điểm gửi.",
+        mat: ["rs", "gac"], d: [["u1>authn", "web.yaml"], ["u2>authn", "", { ss: 1 }], ["u3>authn", "", { ss: 1 }], ["u4>authn", "", { ss: 1 }]], tenK: { u1: "người A" }, bang: { ten: "web.yaml", h: [["kind", "Deployment"], ["replicas", "1"], ["limits", "không khai"]] } },
+      { t: "A: token đã hết dùng", n: "Dừng ở trạm đầu. API server không biết A là ai nên không xét gì tiếp, kể cả tệp có hỏng hay không.",
+        mat: ["rs", "gac"], mau: "do", d: [["u1>authn", "401", { loi: 1 }]], tenK: { u1: "người A" }, mauK: { authn: "do" }, bang: { ten: "người A", h: [["mã", "401", "loi"], ["reason", "Unauthorized"]] } },
+      { t: "lan: chưa được cấp quyền", n: "Xác thực qua, vì API server biết đây là lan. Nhưng không luật RBAC nào cho lan tạo Deployment.",
+        mat: ["rs", "gac"], mau: "do", d: [["u2>authn"], ["authn>apf"], ["apf>authz", "403", { loi: 1 }]], tenK: { u1: "người A" }, mauK: { authz: "do" }, bang: { ten: "lan", h: [["mã", "403", "loi"], ["reason", "Forbidden"], ["cannot create", "deployments"]] } },
+      { t: "C: phạm luật của namespace", n: "Có quyền, tệp đúng mẫu. Policy của shop-chat đòi mọi container khai limit, nên bị chặn ở trạm validating.",
+        mat: ["rs", "gac"], mau: "do", d: [["u3>authn"], ...QUA.slice(0, 4), ["val>vad", "422", { loi: 1 }]], tenK: { u1: "người A" }, mauK: { vad: "do" }, bang: { ten: "người C", h: [["mã", "422", "loi"], ["reason", "Invalid"], ["ai chặn", "phai-co-limit"]] } },
+      { t: "Sai hai chỗ: trạm trước trả lời", n: "Nếu tệp còn có replicas: -1 thì request dừng ở bước kiểm mẫu. Policy chưa được hỏi, lỗi limit chưa lộ ra.",
+        mat: ["rs", "gac"], mau: "vang", d: [["u3>authn"], ...QUA.slice(0, 3), ["mut>val", "422", { loi: 1 }]], tenK: { u1: "người A" }, mauK: { val: "do" }, bang: { ten: "replicas -1", h: [["mã", "422", "loi"], ["lỗi báo", "spec.replicas", "loi"], ["limit", "chưa xét"]] } },
+      { t: "D: gửi sau, tên đã có", n: "Qua hết các trạm. Đến lúc ghi, khóa của web đã tồn tại. Giao dịch của etcd không thành.",
+        mat: ["rs", "gac"], mau: "do", d: [["u4>authn"], ...QUA, ["vad>quota"], ["quota>etcd", "409", { loi: 1 }]], tenK: { u1: "người A" }, mauK: { etcd: "do" }, bang: { ten: "người D", h: [["mã", "409", "loi"], ["reason", "AlreadyExists"]] } },
+    ] },
+    { ten: "Webhook chết", phu: "khóa cả cụm", mau: "coban", hinh: "thu", steps: [
+      { t: "Bình thường: hỏi webhook", co: ["gac"], n: "Mỗi pod mới được gửi tới pod gac để hỏi. gac đồng ý thì request đi tiếp. failurePolicy đang là Fail.",
+        mat: ["u2", "u3", "u4"], d: [["u1>authn"], ...QUA, ["vad>gac", "cho không?"], ["vad>quota"], ["quota>etcd"]], nhan: { vad: "hỏi gac" }, bang: { ten: "gac-cong", h: [["failurePolicy", "Fail"], ["timeoutSeconds", "5"]] } },
+      { t: "Pod của gac biến mất", n: "Node hỏng hay deploy lỗi đều được. Cấu hình webhook vẫn nằm trong cụm và vẫn bắt mọi pod phải qua gac.",
+        mat: ["u2", "u3", "u4"], an: ["gac"], mau: "vang", d: [["vad>gac", "mất liên lạc", { loi: 1 }]], nhan: { vad: "vẫn hỏi gac" }, bang: { ten: "Deployment", h: [["hook/gac", "0/1", "loi"]] } },
+      { t: "Tạo pod nào cũng 500", n: "Gọi gac không được (trên cụm thử là hết 5 giây), và Fail nghĩa là từ chối. Đội shop không liên quan gì tới gac cũng không tạo được pod.",
+        mat: ["u2", "u3", "u4"], an: ["gac"], mau: "do", d: [["u1>authn"], ...QUA, ["vad>gac", "timeout 5s", { loi: 1 }]], mauK: { vad: "do" }, bang: { ten: "run thu", h: [["mã", "500", "loi"], ["reason", "InternalError"], ["webhook", "gac.example.com"]] } },
+      { t: "Bản thay của gac cũng bị chặn", n: "ReplicaSet tạo lại pod gac. Đó cũng là tạo pod, nên cũng phải hỏi gac, mà gac chưa có. Vòng kẹt khép kín.",
+        mat: ["u2", "u3", "u4"], an: ["gac"], mau: "do", d: [["rs>authn", "tạo gac"], ...QUA, ["vad>gac", "không ai", { loi: 1 }]], mauK: { vad: "do", rs: "do" }, bang: { ten: "đo được", h: [["hook/gac", "0/1", "loi"], ["shop/web", "0/1", "loi"]] } },
+      { t: "Thoát: sửa cấu hình webhook", n: "Request sửa ValidatingWebhookConfiguration không đi qua webhook. Đổi failurePolicy thành Ignore, hoặc xóa nó.",
+        mat: ["u2", "u3", "u4"], an: ["gac"], mau: "vang", d: [["u1>authn", "patch"], ...QUA, ["vad>quota"], ["quota>etcd", "Ignore"]], bang: { ten: "gac-cong", h: [["failurePolicy", ["Fail", "Ignore"], "duoc"]] } },
+      { t: "gac sống lại", co: ["gac"], n: "Gọi webhook vẫn lỗi nhưng được bỏ qua, nên pod của gac được tạo. Lên rồi thì đặt lại Fail. Đo: 9 giây.",
+        mat: ["u2", "u3", "u4"], mau: "xanh", d: [["rs>authn"], ...QUA, ["vad>quota"], ["quota>etcd", "pod gac"]], nhan: { gac: "đã lên" }, bang: { ten: "rollout", h: [["hook/gac", ["0/1", "1/1"], "duoc"], ["shop/web", ["0/1", "1/1"], "duoc"]] } },
+    ] },
+    { ten: "Client ồn ào", phu: "429 đúng làn đó", mau: "coban", hinh: "thu", giau: ["3.1"], steps: [
+      { t: "on-ao bắn 200 lệnh list", n: "50 lệnh chạy cùng lúc. FlowSchema xếp chúng vào làn lan-hep, làn chỉ được 3 chỗ và không cho xếp hàng.",
+        mat: ["u3", "u4", "rs", "gac"], tenK: { u1: "on-ao", u2: "binh", apf: "lan-hep" }, mau: "vang", d: [["u1>authn", "200 lệnh"], ["authn>apf"]], nhan: { apf: "3 chỗ" }, bang: { ten: "làn lan-hep", h: [["số chỗ", "3"], ["hết chỗ thì", "Reject"]] } },
+      { t: "Hết chỗ: 429 ngay", n: "Request không tới phân quyền hay etcd. Trả lời có header Retry-After: 1 và cho biết làn nào đã từ chối.",
+        mat: ["u3", "u4", "rs", "gac"], tenK: { u1: "on-ao", u2: "binh", apf: "lan-hep" }, mau: "do", d: [["u1>authn"], ["authn>apf", "429", { loi: 1 }]], mauK: { apf: "do" }, nhan: { apf: "đầy 3/3" }, bang: { ten: "200 lệnh của on-ao", h: [["200", "27", "duoc"], ["429", "173", "loi"], ["Retry-After", "1"]] } },
+      { t: "binh không bị ảnh hưởng", n: "binh đi làn khác nên vẫn còn chỗ. Lệnh list không qua admission: sau phân quyền là đọc từ kho (hoặc bộ đệm của nó).",
+        mat: ["u3", "u4", "rs", "gac"], tenK: { u1: "on-ao", u2: "binh" }, mau: "xanh", d: [["u2>authn", "list"], ["authn>apf"], ["apf>authz"], ["authz>etcd", "đọc"]], nhan: { apf: "làn khác" }, bang: { ten: "cùng lúc đó", h: [["binh trong đợt", "3 lần đều 200", "duoc"]] } },
+      { t: "Quản trị đi làn exempt", n: "Người thuộc system:masters không bị giới hạn. Script chạy bằng kubeconfig quản trị thì làn hẹp không giữ được nó.",
+        mat: ["u3", "u4", "rs", "gac"], tenK: { u1: "quan-tri", u2: "binh" }, mau: "vang", d: [["u1>authn"], ["authn>apf"], ["apf>authz"], ["authz>etcd"]], nhan: { apf: "exempt" }, bang: { ten: "làn exempt", h: [["giới hạn", "không"], ["429", "không bao giờ", "loi"]] } },
+    ] },
+  ],
+});
+===start
+// req: { token, verb: "create" | "update", resource, ns, obj: { ten, rv?, ... } }
+// cum: { tokens, luat, mutators, schema, validators, quota, kho, rv }
+function xuLy(req, cum) {                 // trả { code, reason, msg, obj }
+  const user = cum.tokens[req.token] || "an-danh";
+  const khoa = req.resource + "/" + req.ns + "/" + req.obj.ten;
+
+  // viết vội: sửa, ghi ngay, rồi mới kiểm
+  const obj = req.obj;
+  for (const sua of cum.mutators) Object.assign(obj, sua(obj));
+  cum.kho[khoa] = { ...obj, rv: ++cum.rv };
+
+  if (!cum.luat.some(l => l.user === user))
+    return { code: 403, reason: "Forbidden", msg: user };
+
+  for (const v of cum.validators) {
+    const loi = v.goi(obj);
+    if (loi) return { code: 422, reason: "Invalid", msg: loi };
+  }
+  return { code: 201, reason: "Created", obj: cum.kho[khoa] };
+}
+===sol
+// req: { token, verb: "create" | "update", resource, ns, obj: { ten, rv?, ... } }
+// cum: { tokens, luat, mutators, schema, validators, quota, kho, rv }
+const sao = x => JSON.parse(JSON.stringify(x));
+const loi = (code, reason, msg) => ({ code, reason, msg });
+const khop = (mau, v) => mau === "*" || mau === v;
+
+function xuLy(req, cum) {                 // trả { code, reason, msg, obj }
+  // 1. Ai đây?
+  if (!Object.hasOwn(cum.tokens, req.token)) return loi(401, "Unauthorized", "Unauthorized");
+  const user = cum.tokens[req.token];
+
+  // 2. Được làm việc này không?
+  const duoc = cum.luat.some(l => l.user === user && khop(l.verb, req.verb)
+    && khop(l.resource, req.resource) && khop(l.ns, req.ns));
+  if (!duoc) return loi(403, "Forbidden", `${user} không được ${req.verb} ${req.resource} trong ${req.ns}`);
+
+  // 3. Sửa trên bản sao, có đổi thì chạy thêm đúng một lượt
+  let obj = sao(req.obj);
+  const truoc = JSON.stringify(obj);
+  for (const sua of cum.mutators) obj = sua(obj);
+  if (JSON.stringify(obj) !== truoc)
+    for (const sua of cum.mutators) obj = sua(obj);
+
+  // 4. Đúng mẫu không? gom hết lỗi
+  const sai = cum.schema.map(f => f(obj)).filter(Boolean);
+  if (sai.length) return loi(422, "Invalid", sai.join("; "));
+
+  // 5. Chỗ chặn: chỉ được xem, không được sửa
+  for (const v of cum.validators) {
+    let lyDo;
+    try {
+      lyDo = v.goi(sao(obj));
+    } catch (e) {
+      if (v.failurePolicy === "Ignore") continue;
+      return loi(500, "InternalError", `failed calling ${v.ten}: ${e.message}`);
+    }
+    if (lyDo) return loi(422, "Invalid", `${v.ten}: ${lyDo}`);
+  }
+
+  // 6. Hạn mức, xét cuối cùng
+  const tao = req.verb === "create";
+  const q = tao && req.resource === "pods" ? cum.quota[req.ns] : undefined;
+  if (q && q.used + 1 > q.hard) return loi(403, "Forbidden", `exceeded quota: pods=${q.used}/${q.hard}`);
+
+  // 7. Ghi có điều kiện
+  const khoa = `${req.resource}/${req.ns}/${obj.ten}`;
+  const cu = cum.kho[khoa];
+  if (tao && cu) return loi(409, "AlreadyExists", `${obj.ten} đã có`);
+  if (!tao && !cu) return loi(404, "NotFound", `${obj.ten} không có`);
+  if (!tao && obj.rv !== undefined && obj.rv !== cu.rv)
+    return loi(409, "Conflict", `rv gửi ${obj.rv}, trong kho ${cu.rv}`);
+
+  cum.kho[khoa] = { ...obj, rv: ++cum.rv };
+  if (q) q.used++;                        // chỉ tính khi đã ghi xong
+  return { code: tao ? 201 : 200, reason: tao ? "Created" : "OK", obj: sao(cum.kho[khoa]) };
+}
+===worker
+const chep = x => JSON.parse(JSON.stringify(x));
+// cụm mặc định: tok-an được mọi việc trong shop, tok-lan chỉ create configmaps trong shop
+function cum(them) {
+  return Object.assign({
+    tokens: { "tok-an": "an", "tok-lan": "lan" },
+    luat: [{ user: "an", verb: "*", resource: "*", ns: "shop" }, { user: "lan", verb: "create", resource: "configmaps", ns: "*" }],
+    mutators: [], schema: [], validators: [], quota: {}, kho: {}, rv: 100,
+  }, them);
+}
+const req = (obj, them) => Object.assign({ token: "tok-an", verb: "create", resource: "pods", ns: "shop", obj }, them);
+function makeEnv(code) {
+  const f = load(code, ["xuLy"]); ok(f.xuLy, "Chưa có hàm xuLy.");
+  const tom = r => r ? `${r.code} ${r.reason}${r.msg ? " (" + r.msg + ")" : ""}` : String(r);
+  // gọi và so mã, reason; bị từ chối thì cụm phải còn nguyên
+  const gui = (nhan, rq, c, ma, reason) => {
+    const goc = JSON.stringify(rq), truoc = JSON.stringify([c.kho, c.rv, c.quota]);
+    const r = f.xuLy(rq, c);
+    ok(r && r.code === ma, `${nhan}: cần mã ${ma} ${reason}, nhận ${tom(r)}.`);
+    ok(r.reason === reason, `${nhan}: cần reason ${reason}, nhận ${r.reason}.`);
+    ok(JSON.stringify(rq) === goc, `${nhan}: xuLy đã sửa req đưa vào.`);
+    if (ma >= 400) ok(JSON.stringify([c.kho, c.rv, c.quota]) === truoc, `${nhan}: bị từ chối ${ma} mà kho, rv hoặc quota đã đổi.`);
+    return r;
+  };
+  return { gui };
+}
+const metaOf = () => "";
+const TESTS = [
+  { name: "Request hợp lệ", desc: "201, object vào kho với rv mới, không đụng req.", run(e) {
+    const c = cum();
+    const r = e.gui("Pod hợp lệ", req({ ten: "web" }), c, 201, "Created");
+    ok(c.kho["pods/shop/web"] && c.kho["pods/shop/web"].rv === 101, `Kho phải có khóa pods/shop/web với rv 101, nhận ${JSON.stringify(c.kho)}.`);
+    ok(r.obj && r.obj.rv === 101, "Trả về obj đã ghi, kèm rv."); } },
+  { name: "Ai đây", desc: "Token không có trong cum.tokens: 401.", run(e) {
+    e.gui("Token sai", req({ ten: "web" }, { token: "tok-cu" }), cum(), 401, "Unauthorized");
+    e.gui("Không gửi token", req({ ten: "web" }, { token: undefined }), cum(), 401, "Unauthorized");
+    e.gui('Token tên "constructor"', req({ ten: "web" }, { token: "constructor" }), cum(), 401, "Unauthorized"); } },
+  { name: "Được phép không", desc: "Luật khớp đủ user, verb, resource, ns.", run(e) {
+    const lan = x => req({ ten: "c" }, Object.assign({ token: "tok-lan", resource: "configmaps" }, x));
+    e.gui("lan create configmaps", lan(), cum(), 201, "Created");
+    e.gui("lan create configmaps ở ns kho", lan({ ns: "kho" }), cum(), 201, "Created");
+    e.gui("lan create pods", lan({ resource: "pods" }), cum(), 403, "Forbidden");
+    e.gui("lan update configmaps", lan({ verb: "update" }), cum(), 403, "Forbidden");
+    e.gui("an create pods ở ns kho", req({ ten: "c" }, { ns: "kho" }), cum(), 403, "Forbidden"); } },
+  { name: "Sửa rồi mới kiểm", desc: "Mutator điền mặc định trước khi schema và validator xem.", run(e) {
+    const dien = o => ({ ...o, limit: o.limit || "200m" });
+    const c = cum({ mutators: [dien], schema: [o => o.limit ? null : "thiếu limit"], validators: [{ ten: "co-limit", failurePolicy: "Fail", goi: o => o.limit ? null : "phải có limit" }] });
+    e.gui("Pod không khai limit", req({ ten: "web" }), c, 201, "Created");
+    ok(c.kho["pods/shop/web"].limit === "200m", `Bản trong kho phải mang limit đã điền, nhận ${JSON.stringify(c.kho["pods/shop/web"])}.`);
+    e.gui("Mutator sửa thẳng object nó nhận", req({ ten: "w2" }), cum({ mutators: [o => { o.nhan = "shop"; return o; }] }), 201, "Created"); } },
+  { name: "Mutator chạy lại khi có thay đổi", desc: "Lượt một đổi object thì chạy thêm đúng một lượt; không đổi thì thôi.", run(e) {
+    let n = 0;
+    const gan = o => { n++; return o.phu && !o.phuLimit ? { ...o, phuLimit: "50m" } : o; };
+    const them = o => o.phu ? o : { ...o, phu: "log" };
+    const c = cum({ mutators: [gan, them] });
+    e.gui("Mutator sau thêm sidecar", req({ ten: "web" }), c, 201, "Created");
+    ok(c.kho["pods/shop/web"].phuLimit === "50m", "Mutator đứng trước không thấy sidecar do mutator sau thêm: thiếu lượt chạy lại.");
+    ok(n === 2, `Có thay đổi thì mỗi mutator chạy đúng 2 lần, nhận ${n}.`);
+    n = 0; e.gui("Không có gì đổi", req({ ten: "w2", phu: "log", phuLimit: "1" }), cum({ mutators: [gan, them] }), 201, "Created");
+    ok(n === 1, `Không có gì đổi thì mỗi mutator chạy 1 lần, nhận ${n}.`);
+    let m = 0; const luon = o => ({ ...o, dem: (o.dem || 0) + 1 });
+    const c3 = cum({ mutators: [luon] }); e.gui("Mutator lần nào cũng đổi", req({ ten: "w3" }), c3, 201, "Created");
+    m = c3.kho["pods/shop/w3"].dem; ok(m === 2, `Chỉ thêm đúng một lượt: dem cần 2, nhận ${m}.`); } },
+  { name: "Schema gom mọi lỗi", desc: "422 và msg nêu đủ, trước cả validator.", run(e) {
+    let goi = 0;
+    const c = cum({ schema: [o => o.replicas >= 0 ? null : "replicas âm", o => o.image ? null : "thiếu image"], validators: [{ ten: "v", failurePolicy: "Fail", goi: () => { goi++; return "cấm"; } }] });
+    const r = e.gui("replicas -1, không image", req({ ten: "web", replicas: -1 }), c, 422, "Invalid");
+    ok(r.msg.includes("replicas âm") && r.msg.includes("thiếu image"), `msg phải có cả hai lỗi, nhận "${r.msg}".`);
+    ok(goi === 0, "Object sai mẫu thì không gọi validator."); } },
+  { name: "Validator từ chối", desc: "422 kèm tên validator; validator không sửa được object.", run(e) {
+    const pha = { ten: "pha", failurePolicy: "Fail", goi: o => { o.image = "bi-sua"; return null; } };
+    const c = cum({ validators: [pha] });
+    e.gui("Validator thử sửa", req({ ten: "web", image: "nginx:1.29" }), c, 201, "Created");
+    ok(c.kho["pods/shop/web"].image === "nginx:1.29", "Validator đã sửa được object. Đưa cho nó bản sao.");
+    const cam = { ten: "cam-latest", failurePolicy: "Ignore", goi: o => o.image.endsWith(":latest") ? "cấm :latest" : null };
+    const r = e.gui("image :latest (từ chối rõ ràng, dù Ignore)", req({ ten: "w2", image: "nginx:latest" }), cum({ validators: [pha, cam] }), 422, "Invalid");
+    ok(r.msg.includes("cam-latest"), `msg phải nêu tên cam-latest, nhận "${r.msg}".`); } },
+  { name: "Webhook chết", desc: "goi() văng lỗi: Fail thì 500, Ignore thì đi tiếp.", run(e) {
+    const chet = p => ({ ten: "gac", failurePolicy: p, goi: () => { throw new Error("no endpoints"); } });
+    const r = e.gui("Fail", req({ ten: "web" }), cum({ validators: [chet("Fail")] }), 500, "InternalError");
+    ok(r.msg.includes("gac"), `msg phải nêu tên webhook, nhận "${r.msg}".`);
+    e.gui("Ignore", req({ ten: "web" }), cum({ validators: [chet("Ignore")] }), 201, "Created");
+    e.gui("Ignore rồi vẫn xét validator sau", req({ ten: "web" }), cum({ validators: [chet("Ignore"), { ten: "cam", failurePolicy: "Fail", goi: () => "cấm" }] }), 422, "Invalid"); } },
+  { name: "Hạn mức", desc: "Chỉ pod mới; đầy thì 403; ghi xong mới cộng.", run(e) {
+    const c = cum({ quota: { shop: { hard: 2, used: 1 } } });
+    e.gui("Pod thứ 2", req({ ten: "a" }), c, 201, "Created");
+    ok(c.quota.shop.used === 2, `used cần 2, nhận ${c.quota.shop.used}.`);
+    e.gui("Pod thứ 3", req({ ten: "b" }), c, 403, "Forbidden");
+    e.gui("ConfigMap khi quota đầy", req({ ten: "c" }, { resource: "configmaps" }), c, 201, "Created");
+    e.gui("Update pod khi quota đầy", req({ ten: "a" }, { verb: "update" }), c, 200, "OK");
+    ok(c.quota.shop.used === 2, "update và configmap không được cộng vào quota."); } },
+  { name: "Đã có: 409, quota không bị trừ", desc: "AlreadyExists khác Conflict, dù cùng mã.", run(e) {
+    const c = cum({ quota: { shop: { hard: 5, used: 0 } } });
+    e.gui("Tạo lần đầu", req({ ten: "web" }), c, 201, "Created");
+    e.gui("Tạo lại", req({ ten: "web" }), c, 409, "AlreadyExists");
+    ok(c.quota.shop.used === 1, `used cần giữ 1, nhận ${c.quota.shop.used}.`); } },
+  { name: "Ghi có điều kiện", desc: "update với rv cũ: 409 Conflict. Không có: 404.", run(e) {
+    const c = cum();
+    e.gui("Tạo", req({ ten: "web", replicas: 1 }), c, 201, "Created");
+    e.gui("Người thứ nhất sửa", req({ ten: "web", replicas: 2, rv: 101 }, { verb: "update" }), c, 200, "OK");
+    e.gui("Người thứ hai cầm rv cũ", req({ ten: "web", replicas: 3, rv: 101 }, { verb: "update" }), c, 409, "Conflict");
+    ok(c.kho["pods/shop/web"].replicas === 2, "Bản của người thứ nhất đã bị đè.");
+    e.gui("update không kèm rv: ghi không điều kiện", req({ ten: "web", replicas: 4 }, { verb: "update" }), c, 200, "OK");
+    e.gui("update thứ không có", req({ ten: "ma" }, { verb: "update" }), c, 404, "NotFound"); } },
+  { name: "Sai nhiều chỗ: trạm đứng trước trả lời", desc: "Thứ tự quyết định mã lỗi người gửi thấy.", run(e) {
+    const sai = () => cum({ schema: [() => "sai mẫu"], validators: [{ ten: "v", failurePolicy: "Fail", goi: () => "cấm" }], quota: { shop: { hard: 0, used: 0 } }, kho: { "pods/shop/web": { ten: "web", rv: 1 } } });
+    e.gui("token sai, sai cả những thứ khác", req({ ten: "web" }, { token: "x" }), sai(), 401, "Unauthorized");
+    e.gui("không có quyền, object sai mẫu", req({ ten: "web" }, { token: "tok-lan" }), sai(), 403, "Forbidden");
+    const c = sai(); c.schema = [];
+    const r = e.gui("validator cấm, quota đầy, tên đã có", req({ ten: "web" }), c, 422, "Invalid");
+    ok(r.msg.startsWith("v:"), `Cần lỗi của validator v, nhận "${r.msg}".`);
+    c.validators = [];
+    e.gui("quota đầy, tên đã có", req({ ten: "web" }), c, 403, "Forbidden");
+    let chay = 0; e.gui("không có quyền thì mutator không chạy", req({ ten: "web" }, { token: "tok-lan" }), cum({ mutators: [o => (chay++, o)] }), 403, "Forbidden");
+    ok(chay === 0, "Mutator đã chạy cho request bị từ chối ở trạm phân quyền."); } },
+];

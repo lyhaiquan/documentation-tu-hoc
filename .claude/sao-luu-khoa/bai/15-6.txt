@@ -1,0 +1,509 @@
+id: 15.6
+phan: Bảo mật thực chiến
+file: rate-limiting
+short: Rate limiting
+lab: limiter.js
+title: Rate limiting: token bucket, sliding window, rate limit phân tán
+lede: Một địa chỉ IP gọi `POST /otp/send` 29 lần mỗi giây. Nhà cung cấp SMS chỉ nhận 10 tin mỗi giây. Trong 600 người thật cần mã, 400 người không nhận được, còn bạn trả tiền cho 6.000 tin nhắn.
+===html
+@1 Vấn đề
+`shop.example` đăng nhập bằng mã OTP gửi qua SMS. Giả định cho cả bài: mỗi tin giá **500 đ**, nhà cung cấp nhận tối đa **10 tin/giây**, quá thì từ chối. Đây là log tổng hợp 10 phút của một đợt gọi dồn (số minh họa):
+```text
+POST /otp/send · 10 phút · TRƯỚC
+  request tới API                  18.000      ← 30/giây
+    từ 203.0.113.7                 17.400      [[← một nguồn]]
+    từ người dùng khác                600      ← 1/giây
+  nhà cung cấp SMS nhận             6.000      ← trần 10/giây × 600 giây
+  người thật nhận được mã       200 / 600      [[← chỉ 1/3]]
+  tiền SMS                    3.000.000 đ
+```
+Đọc từng số. API gửi đi 30 tin mỗi giây nhưng chỉ 10 tin lọt, nên mỗi request có cơ hội 1/3, bất kể của ai. Người thật chiếm 600 trong 18.000 request và chỉ được 200 tin. **Một nguồn đã dùng hết phần của mọi người.** Server không hề quá tải: CPU thấp, không có lỗi `500`.
+Sau khi đặt hạn mức theo IP cho endpoint này (token bucket: dồn tối đa 5, hồi 1 lượt mỗi phút, cơ chế ở mục ③):
+```text
+POST /otp/send · 10 phút · SAU
+  request tới API                  18.000
+  trả 429                          17.385      ← đều của 203.0.113.7
+  SMS gửi đi                          615      ← 15 của nguồn đó + 600
+  người thật nhận được mã       600 / 600      [[← đủ]]
+  tiền SMS                      307.500 đ
+```
+Nguồn đó được đúng 15 tin: 5 lượt có sẵn, cộng 10 lượt hồi trong 10 phút. 615 tin trong 600 giây là khoảng 1 tin/giây, xa trần của nhà cung cấp. Con số “600/600” giả định không người thật nào xin quá 5 mã từ cùng một IP trong 10 phút.
+!! Hạn mức theo IP chỉ chặn được một nguồn. Đợt gọi từ hàng nghìn IP sẽ đi qua. OTP cần thêm hạn mức theo **số điện thoại nhận** (ví dụ 3 mã mỗi 10 phút) và một **trần tiền SMS toàn hệ** có cảnh báo.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: cửa sổ cố định
+Cách ai cũng viết đầu tiên: mỗi khóa một bộ đếm cho mỗi phút. Ví dụ từ đây dùng hạn mức **10 request mỗi 60 giây**.
+```js
+const win = Math.floor(Date.now() / 60000);
+const n = await redis.incr(`rl:${user}:${win}`);      // tăng và trả giá trị mới
+if (n === 1) await redis.expire(`rl:${user}:${win}`, 120);
+if (n > 10) return res.writeHead(429, { "Retry-After": "60" }).end();
+```
+Rẻ: một số nguyên cho mỗi khách. Lỗi nằm ở biên. Bộ đếm về 0 đúng lúc sang phút mới, nên 10 request ở giây 59 và 10 request ở giây 61 đều được nhận: **20 request trong 2 giây**, gấp đôi hạn mức. Kẻ dò mật khẩu chỉ cần canh đầu phút. `Retry-After: 60` cũng sai: từ giây 59 chỉ cần chờ 1 giây.
+
+@3 Giải pháp nâng cao: ba cách đếm
+@@ a. Sliding log: chính xác, tốn bộ nhớ
+Lưu mốc giờ của từng request đã nhận. Khi có request mới, bỏ các mốc cũ hơn 60 giây rồi đếm phần còn lại. Không còn lỗi biên.
+Giá phải trả là bộ nhớ tỉ lệ với hạn mức. Ví dụ 100.000 khách đang hoạt động, hạn mức 1.000 request mỗi giờ:
+- Chỉ tính mốc giờ 8 byte: 100.000 × 1.000 × 8 = **800 MB**.
+- Trong Redis dùng sorted set, mỗi mục còn kèm con trỏ và chỉ mục. Ước lượng cỡ 100 byte một mục thì thành khoảng **10 GB**. Số này tùy bản Redis và độ dài member, hãy đo bằng `MEMORY USAGE` (mục ⑤).
+@@ b. Sliding window counter: ước lượng bằng hai bộ đếm
+Chỉ giữ số đếm của cửa sổ trước và cửa sổ này. Cửa sổ trượt 60 giây còn chồng lên cửa sổ trước bao nhiêu phần thì tính bấy nhiêu phần số đếm cũ:
+```text
+ước lượng = trước × (1 − phần đã trôi) + này
+cho qua khi ước lượng + 1 ≤ hạn mức
+
+hạn mức 10, phút trước 8, phút này 3, đã trôi 15/60 = 25%
+  8 × 0,75 + 3 = 9      → 9 + 1 = 10 ≤ 10    cho qua
+  8 × 0,75 + 4 = 10     → 10 + 1 = 11 > 10   từ chối
+```
+Công thức **giả định** request của phút trước rải đều. Không đều thì sai. 10 request dồn ở giây 59, tới giây 75 ước lượng còn 7,5 và cho thêm 2. Đếm thật trong 60 giây gần nhất là 12. Request dồn đầu phút thì ngược lại: bị từ chối oan. Đổi lại chỉ tốn hai số mỗi khách: cỡ chục MB cho 100.000 khách thay vì hàng GB.
+@@ c. Token bucket: cho dồn, giới hạn tốc độ dài hạn
+Mỗi khóa có một xô chứa tối đa `b` token, hồi `r` token mỗi giây. Request lấy 1 token, hết thì từ chối. Hai số chỉnh hai thứ khác nhau: `b` là đợt dồn cho phép, `r` là tốc độ lâu dài. Trong khoảng thời gian `t` bất kỳ, số request lọt tối đa là:
+```text
+b + r × t
+OTP:  b = 5, r = 1/60, t = 600 giây   →  5 + 10 = 15 tin
+```
+!! `b = 10, r = 10/60` **không** phải “10 request mỗi phút”. Trong một phút bất kỳ nó cho lọt tới 10 + 10 = 20. Cần trần chặt theo phút thì chọn `b` và `r` sao cho `b + r × 60` bằng con số đó.
+Không cần timer nạp token cho hàng triệu xô. **Tính lười**: chỉ lưu `(tokens, ts)`, khi có request mới tính phần đã hồi từ lần trước:
+```js
+tokens = Math.min(b, tokens + (now - ts) / 1000 * r);
+```
+| Cách | Trạng thái mỗi khóa | Cho dồn | Sai số | Hợp với |
+| Cửa sổ cố định | 1 số | Gần 2 lần ở biên | Lớn ở biên | Quota thô theo ngày, tháng |
+| Sliding log | 1 mốc mỗi request | Đúng hạn mức | Không | Hạn mức nhỏ, cần chính xác |
+| Sliding window counter | 2 số | Gần đúng | Do giả định đều | API công khai |
+| Token bucket | 2 số | Đúng `b` | Không (theo định nghĩa của nó) | API cho phép dồn, OTP |
+
+@4 Cơ chế chi tiết
+@@ Nhiều máy: mỗi máy đếm riêng là nhân hạn mức lên
+Bốn máy sau load balancer, mỗi máy giữ bộ đếm trong RAM với hạn mức 10: một khách được tới **40**. Autoscale lên 8 máy thì thành 80. Cách sửa thường dùng là đếm chung ở Redis.
+@@ Đọc rồi ghi là đua
+```text
+máy A: GET n → 9          máy B: GET n → 9
+máy A: 9 < 10, cho qua    máy B: 9 < 10, cho qua
+máy A: SET n 10           máy B: SET n 10          [[← 11 request lọt, bộ đếm ghi 10]]
+```
+Phép kiểm và phép ghi phải là **một thao tác** ở phía Redis. Cửa sổ cố định dùng được `INCR`, vì nó tăng và trả giá trị mới trong một bước. Nhưng `INCR` rồi `EXPIRE` là hai lệnh: tiến trình chết ở giữa thì key **không có TTL**. Key có số cửa sổ trong tên thì chỉ rác bộ nhớ. Key không có số cửa sổ (`rl:user:42`) thì tệ hơn: bộ đếm không bao giờ về 0, khách bị chặn mãi. Gộp hai lệnh bằng Lua script, hoặc bằng `MULTI` với `EXPIRE … NX` (từ Redis 7): thiếu `NX` thì mỗi request lại gia hạn TTL, và khách gọi đều sẽ bị chặn mãi.
+Token bucket phải đọc, tính, ghi, nên dùng Lua script (mục ⑥). Redis chạy trọn script rồi mới nhận lệnh khác. Script lấy giờ bằng `TIME` của Redis, không lấy giờ máy gọi: các máy lệch đồng hồ vài giây là đủ làm xô tự đầy thêm.
+@@ Giá của đếm chung, và khi Redis chết
+Mỗi request thêm một lượt đi về tới Redis, cỡ 1 ms trong cùng vùng mạng (minh họa, hãy đo). Đặt timeout ngắn cho lời gọi này (ví dụ 20 ms), nếu không Redis chậm kéo cả API chậm theo. Khi timeout hoặc lỗi thì chọn theo endpoint:
+| Endpoint | Khi Redis hỏng | Vì sao |
+| Xem sản phẩm | **Mở** (cho qua) | Chặn khách thật hại hơn lọt vài request |
+| Gửi OTP | **Đóng** (từ chối) | Mỗi request lọt là tiền |
+| Đăng nhập | Hạ xuống đếm tại máy | Không được mất lớp chống dò, cũng không nên khóa cửa |
+**Đếm tại máy theo phần chia:** mỗi máy nhận `hạn mức / N`. Không tốn lượt mạng, không phụ thuộc Redis. Nhưng nó giả định load balancer chia đều và N biết trước. Kết nối keep-alive dồn một khách vào một máy thì khách đó chỉ được 1/N hạn mức.
+!! Timeout không hủy được lệnh đã gửi. Script có thể vẫn chạy và trừ token sau khi bạn đã bỏ cuộc.
+@@ Đếm theo khóa gì
+| Khóa | Được | Coi chừng |
+| IP | Có ngay, không cần đăng nhập | Cả công ty hoặc cả mạng di động chung một IP (NAT). IPv6 nên gom theo `/64` |
+| Tài khoản | Công bằng giữa khách | Chỉ có sau đăng nhập |
+| API key | Gắn được với gói trả phí | Một khách có thể tạo nhiều key, nên đếm cả theo khách |
+**`X-Forwarded-For` là do client gửi**, giả được. Proxy chuẩn **nối thêm** địa chỉ nó thấy vào cuối. Vậy đọc từ **phải sang trái**, bỏ các địa chỉ là proxy của chính mình, lấy địa chỉ đầu tiên còn lại. Request không tới từ proxy của mình thì bỏ qua header, dùng địa chỉ kết nối.
+**Đăng nhập phải đếm cả hai chiều.** Chỉ theo IP thì một tài khoản bị dò từ nhiều nguồn. Chỉ theo tài khoản thì ai cũng khóa được tài khoản người khác bằng cách gõ sai liên tục. Một cách làm:
+1. Theo IP: token bucket, chặn một nguồn thử nhiều tài khoản.
+2. Theo cặp (tài khoản, IP): hạn mức chặt cho số lần **sai**.
+3. Theo tài khoản, tính mọi nguồn: quá ngưỡng thì **đòi thêm bước xác minh** (mã qua email, CAPTCHA) cho thiết bị lạ, không khóa hẳn. Thiết bị đã từng đăng nhập thành công vẫn vào được.
+NIST SP 800-63B yêu cầu giới hạn số lần đăng nhập sai trên mỗi tài khoản; con số cụ thể đổi theo phiên bản tài liệu.
+@@ Trả lời khi từ chối
+Trả `429 Too Many Requests` (RFC 6585) kèm `Retry-After` tính bằng giây, **làm tròn lên**, từ trạng thái thật: token bucket là `(1 − tokens) / r`. Client chờ ít nhất chừng đó, cộng jitter và có giới hạn số lần thử (bài 11.2).
+@@ Khác load shedding
+| | Rate limit | Load shedding (bài 11.5) |
+| Câu hỏi | Khách **này** đã dùng quá phần chưa? | Hệ còn sức làm việc này không? |
+| Kích hoạt | Kể cả khi server rảnh | Chỉ khi quá tải |
+| Mã trả về | `429` | `503` |
+Cần cả hai: 1.000 khách đều đúng hạn mức vẫn có thể cùng nhau làm sập server.
+
+@5 Lab: viết bộ giới hạn chạy trên nhiều máy
+Đồng hồ ảo, thời gian tính bằng mili giây. Viết ba hàm.
+|api Hàm | Phải làm gì |
+| `bucketStep` | Đối số `(state, now, {r, b}, cost)`. Token bucket tính lười. `r` là token mỗi giây |
+| `windowStep` | Đối số `(state, now, {limit, windowMs})`. Sliding window counter, mỗi request tốn 1 |
+| `makeLimiter` | Đối số `(store, {r, b, onError, timeoutMs})`. Trả về hàm `async check(key)` ra `{allowed, retryAfter}` |
+Hai hàm đầu trả về `{ state, allowed, retryAfter }`. `state` lần đầu là `undefined`, hình dạng của nó bạn tự chọn. `retryAfter` là số ms **ít nhất** phải chờ để request đó qua được (0 khi cho qua). Request bị từ chối không tính vào số đếm. Đồng hồ có thể lùi: không được vì thế mà xô đầy thêm.
+`store` là kho dùng chung giả, mỗi lệnh đều mất vài ms:
+|api Lệnh | Ý nghĩa |
+| `get`, `set` | Đọc, ghi một khóa. Hai lệnh rời nhau |
+| `eval` | Đối số `(key, fn)`. Kho gọi `fn(cũ, giờ_của_kho)` một cách nguyên tử, `fn` trả `[mới, kết_quả]`, lệnh trả `kết_quả` |
+Kho có thể ném lỗi hoặc không bao giờ trả lời. Khi đó, sau tối đa `timeoutMs`, `check` trả theo `onError`: `"open"` cho qua, `"closed"` từ chối với `retryAfter` lớn hơn 0. Có sẵn `sleep(ms)` và `now()`. `now()` là đồng hồ của **máy này** và có thể lệch.
+
+<div id="ide"></div>
+
+?? Gợi ý: số thực không tròn :: Cộng 0,1 mười lần ra 0,9999999999999999. So `tokens >= cost - 1e-9`, và khi làm tròn lên thời gian chờ thì trừ 1e-6 trước `Math.ceil`.
+?? Gợi ý: retryAfter của cửa sổ trượt :: Hai trường hợp. Còn chỗ trong cửa sổ này (`cur + 1 <= limit`): chờ tới khi phần của cửa sổ trước đủ nhỏ, giải `prev × (1 − f) + cur + 1 = limit` tìm `f`. Hết chỗ (`cur >= limit`): chờ sang cửa sổ sau, lúc đó `cur` thành `prev`, giải tiếp `cur × (1 − f) + 1 = limit`.
+?? Gợi ý: timeout :: `Promise.race([store.eval(...), sleep(timeoutMs).then(() => { throw new Error("timeout"); })])`, bọc trong `try/catch`.
+
+@@ Làm lại với hệ thống thật (tùy chọn, 20 phút)
+<div class="lab">
+Cần Docker đang chạy. Lưu `bucket.lua` ở mục ⑥ vào thư mục hiện tại. Lệnh viết cho bash.
+1. Chạy Redis: `docker run -d --name rl redis:7`, rồi chờ sẵn sàng: `until docker exec rl redis-cli ping; do sleep 1; done`
+2. Chép script vào: `docker cp bucket.lua rl:/bucket.lua`
+3. Gọi 6 lần liền: `for i in 1 2 3 4 5 6; do docker exec rl sh -c 'redis-cli --eval /bucket.lua rl:otp:ip:203.0.113.7 , 0.0166667 5 1'; done`. Mỗi lần ra hai số: cho qua hay không, và số ms phải chờ. Năm lần đầu là `1 0`, lần sáu là `0` kèm gần 60000.
+4. Đo sliding log: `docker exec rl redis-cli eval "for i=1,1000 do redis.call('ZADD', KEYS[1], i, i) end return 1" 1 log:u1`, rồi `docker exec rl redis-cli memory usage log:u1`. Chia cho 1.000 để ra byte mỗi mục.
+5. So với một bộ đếm: `docker exec rl redis-cli incr c:u1`, rồi `docker exec rl redis-cli memory usage c:u1`
+6. Dọn: `docker rm -f rl`
+</div>
+
+@6 Code
+```sql bucket.lua · token bucket nguyên tử trong Redis
+-- KEYS[1] = khóa.  ARGV: r (token/giây), b (sức chứa), cost (không lớn hơn b)
+local r, b, cost = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+local t = redis.call('TIME')                          -- giờ của Redis: {giây, micro giây}
+local now = t[1] * 1000 + math.floor(t[2] / 1000)     -- mili giây
+
+local s = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(s[1]) or b                    -- chưa có khóa: xô đầy
+local ts = tonumber(s[2]) or now
+tokens = math.min(b, tokens + math.max(0, now - ts) * r / 1000)
+
+local allowed, retry = 0, 0
+if tokens >= cost - 1e-9 then
+  tokens = tokens - cost
+  allowed = 1
+else
+  retry = math.ceil((cost - tokens) * 1000 / r - 1e-6)
+end
+
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', math.max(ts, now))
+redis.call('PEXPIRE', KEYS[1], math.ceil(b * 1000 / r))  -- sau ngần này xô đã đầy, xóa được
+return { allowed, retry }
+```
+```go limit.go · middleware: IP thật, timeout, mở hay đóng, 429
+package limit
+
+import (
+    "context"
+    "net"
+    "net/http"
+    "net/netip"
+    "strconv"
+    "strings"
+    "time"
+)
+
+// Eval chạy bucket.lua bằng client Redis của bạn.
+type Eval func(ctx context.Context, key string) (allowed bool, retryMs int64, err error)
+
+// ClientIP chỉ tin X-Forwarded-For khi request tới từ proxy của mình.
+func ClientIP(r *http.Request, trusted []netip.Prefix) string {
+    ours := func(s string) bool {
+        a, err := netip.ParseAddr(s)
+        if err != nil {
+            return false
+        }
+        for _, p := range trusted {
+            if p.Contains(a.Unmap()) {
+                return true
+            }
+        }
+        return false
+    }
+    ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+    hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+    for i := len(hops) - 1; i >= 0 && ours(ip); i-- { // từ phải sang trái
+        h := strings.TrimSpace(hops[i])
+        if _, err := netip.ParseAddr(h); err != nil {
+            break
+        }
+        ip = h
+    }
+    return ip
+}
+
+func Limit(next http.Handler, eval Eval, key func(*http.Request) string, failOpen bool) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        ctx, cancel := context.WithTimeout(r.Context(), 20*time.Millisecond)
+        defer cancel()
+        ok, retryMs, err := eval(ctx, key(r))
+        if err != nil { // Redis hỏng hoặc chậm: nhớ đếm metric ở đây
+            ok, retryMs = failOpen, 1000
+        }
+        if !ok {
+            w.Header().Set("Retry-After", strconv.FormatInt((retryMs+999)/1000, 10))
+            http.Error(w, "too many requests", http.StatusTooManyRequests)
+            return
+        }
+        next.ServeHTTP(w, r)
+    })
+}
+```
+!! `ClientIP` trả địa chỉ đầy đủ. Muốn gom IPv6 theo `/64` thì cắt trước khi ghép vào khóa. Với đăng nhập, “đếm tại máy khi Redis hỏng” cần thêm một bộ đếm trong RAM thay cho `failOpen`.
+===sach
+System Design Interview Vol 1 2nd Ed (Alex Xu).pdf|55|System Design Interview · Token bucket|Cơ chế xô token và cách chọn số xô cho từng loại giới hạn.
+System Design Interview Vol 1 2nd Ed (Alex Xu).pdf|59|System Design Interview · Cửa sổ cố định|Hình minh họa lỗi dồn ở biên, rồi tới sliding log và sliding window counter.
+System Design Interview Vol 1 2nd Ed (Alex Xu).pdf|66|System Design Interview · Rate limiter phân tán|Đua đọc rồi ghi, Lua script, đồng bộ giữa các máy.
+Network Security 3rd Ed (Kaufman, Perlman, Speciner, Perlner).pdf|257|Network Security · On-line password guessing|Vì sao phải hạn chế số lần thử, và khóa tài khoản gây ra chuyện gì.
+Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf|108|Cloud Native Go · Throttle|Token bucket viết bằng Go, gọn trong một hàm.
+===anim
+const head = (g, t, key) => g.text(450, 30, t, { anchor: "middle", size: 17, weight: 700, color: "acc", key: "hd" + key });
+const foot = (g, S) => S.v && g.text(450, 340, S.v, { anchor: "middle", size: 16, weight: 700, color: S.good ? "ok" : "bad" });
+const two = (g, x, y, w, title, sub, state, key) => g.box(x, y, w, 68, { title, sub, state, center: true, key: key + title });
+TC.stepper({
+  el: "#demo", vb: [900, 360], aria: "Cửa sổ cố định, cửa sổ trượt, token bucket, đếm chung và khi kho đếm hỏng",
+  legend: [["ok", "cho qua"], ["warn", "sát giới hạn"], ["fail", "từ chối hoặc lọt quá"]],
+  term: true,
+  modes: [
+    { name: "Cửa sổ cố định", sub: "lỗi ở biên", steps: [
+      { a: "đếm 0 / 10", b: "chưa mở", t: "hạn mức 10 request / 60 giây",
+        n: "Mỗi phút một bộ đếm riêng. Request làm bộ đếm tăng, quá 10 thì bị từ chối. Đơn giản và chỉ tốn một số nguyên cho mỗi khách.",
+        term: [T("limit = 10 / 60s", "p")] },
+      { a: "đếm 10 / 10", b: "chưa mở", sa: "warn", l: "ok", t: "giây 59: khách gửi 10 request",
+        n: "Cả phút đầu khách im lặng rồi gửi 10 request ở giây cuối. Đúng hạn mức nên nhận hết.",
+        term: [T("t=59s  10 × 200  (cửa sổ 1: 10/10)", "ok")] },
+      { a: "đã đóng", b: "đếm 0 / 10", sb: "hl", l: "ok", t: "giây 60: sang phút mới",
+        n: "Bộ đếm mới bắt đầu từ 0. Nó không nhớ gì về 10 request vừa xảy ra một giây trước.",
+        term: [T("t=60s  cửa sổ 2: 0/10", "p")] },
+      { a: "đã đóng", b: "đếm 10 / 10", sb: "warn", l: "bad", r: "bad", t: "giây 61: thêm 10 request", v: "20 request trong 2 giây, cả hai bộ đếm đều hợp lệ",
+        n: "Nhìn từng phút thì không phút nào vi phạm. Nhìn khoảng 60 giây bất kỳ quanh biên thì khách được gấp đôi. Đó là điều cần sửa.",
+        term: [T("t=61s  10 × 200  → 20 trong 2 giây", "err")] },
+    ] },
+    { name: "Cửa sổ trượt", sub: "ước lượng", steps: [
+      { p: "10", c: "0", w: "100%", est: "10", real: "10", t: "giây 60: vừa sang phút mới", d: "từ chối", sd: "bad",
+        n: "Phút trước có 10 request dồn ở giây 59. Cửa sổ trượt vẫn chồng 100% lên phút trước, nên ước lượng 10. Thêm một nữa là 11, bị từ chối. Lỗi biên đã hết.",
+        term: [T("10 × 1,00 + 0 = 10 → 429", "err")] },
+      { p: "10", c: "2", w: "75%", est: "9,5", real: "12", t: "giây 75: gửi 3 request", d: "nhận 2", sd: "warn",
+        n: "Đã trôi 25% phút mới, nên chỉ tính 75% số cũ, tức 7,5. Nhận được 2 request, cái thứ ba làm vượt 10. Nhưng cả 10 request cũ vẫn nằm trong 60 giây gần nhất: đếm thật là 12.",
+        term: [T("7,5 + 2 = 9,5; request thứ 3 → 429", "warn")] },
+      { p: "10", c: "2", w: "70%", est: "9", real: "12", t: "giây 78: thử lại", d: "nhận được", sd: "ok",
+        n: "Từ giây 75 chỉ phải chờ 3 giây: tới giây 78 phần cũ còn 7, cộng 2 đã nhận và 1 mới là 10. Retry-After tính từ trạng thái thật, không phải một số cố định.",
+        term: [T("Retry-After: 3 → t=78s: 7 + 2 + 1 = 10 → 200", "ok")] },
+      { p: "10", c: "3", w: "70%", est: "10", real: "13", t: "giá của sự gọn nhẹ", d: "đếm thật: 13", sd: "bad", v: "Giả định request cũ rải đều; ở đây chúng dồn một chỗ",
+        n: "Sliding log sẽ từ chối tới giây 119, khi 10 mốc cũ rời khỏi cửa sổ. Bản ước lượng đổi độ chính xác đó lấy việc chỉ lưu hai con số.",
+        term: [T("log: còn phải chờ tới t=119s", "p")] },
+    ] },
+    { name: "Token bucket", sub: "b = 5, r = 0,5/s", steps: [
+      { k: 5, t: "giây 0: xô đầy 5 token", i: "chưa có request", out: "",
+        n: "Khóa mới bắt đầu với xô đầy, nên khách được dồn ngay b request. Trạng thái lưu chỉ gồm số token và mốc giờ lần tính cuối.",
+        term: [T("tokens=5 ts=0", "p")] },
+      { k: 0, t: "giây 0: 8 request cùng lúc", i: "5 cho qua, 3 từ chối", out: "chờ 2 giây", s: "warn",
+        n: "Năm request lấy năm token. Ba request còn lại gặp xô rỗng. Cần 1 token, hồi 0,5 mỗi giây, nên Retry-After là 2.",
+        term: [T("5 × 200, 3 × 429 Retry-After: 2", "warn")] },
+      { k: 0.5, t: "giây 1: thử sớm", i: "từ chối", out: "chờ thêm 1 giây", s: "bad",
+        n: "Một giây hồi nửa token. Chưa đủ 1 nên vẫn từ chối. Phần lẻ phải được giữ lại, nếu làm tròn xuống rồi cập nhật mốc giờ thì xô không bao giờ đầy.",
+        term: [T("tokens = 0 + 1s × 0,5 = 0,5 → 429", "err")] },
+      { k: 0, t: "giây 2: đủ 1 token", i: "cho qua", out: "tokens còn 0", s: "ok",
+        n: "Đủ một token, request đi qua. Không có timer nào chạy giữa hai request: số token được tính ra lúc cần.",
+        term: [T("tokens = 1 → 200, còn 0", "ok")] },
+      { k: 5, t: "giây 20: khách quay lại", i: "xô đầy lại", out: "5, không phải 9", s: "ok", v: "Trong t giây lọt tối đa b + r × t", good: 1,
+        n: "18 giây hồi 9 token nhưng xô chỉ chứa 5, phần dư bỏ đi. Khách nghỉ lâu không tích được một đợt dồn khổng lồ.",
+        term: [T("min(5, 0 + 18 × 0,5) = 5", "ok")] },
+    ] },
+    { name: "Bốn máy", sub: "đếm chung", steps: [
+      { m: ["10 / 10", "10 / 10", "10 / 10", "10 / 10"], sm: "warn", r: null, v: "Một khách được 40 request, không phải 10",
+        n: "Mỗi máy tự đếm trong RAM. Load balancer chia request cho bốn máy, máy nào cũng thấy khách còn trong hạn mức.",
+        term: [T("4 máy × 10 = 40", "err")] },
+      { m: ["đọc 9", "đọc 9", "rảnh", "rảnh"], sm: "hl", r: "n = 9", v: "",
+        n: "Chuyển bộ đếm sang Redis. Máy A và B cùng đọc được 9 trước khi ai kịp ghi.",
+        term: [T("A: GET → 9    B: GET → 9", "p")] },
+      { m: ["ghi 10", "ghi 10", "rảnh", "rảnh"], sm: "bad", r: "n = 10", v: "11 request lọt mà bộ đếm ghi 10",
+        n: "Cả hai kết luận còn chỗ, cả hai cho qua, cả hai ghi 10. Kho chung mà đọc và ghi rời nhau thì vẫn sai khi có đồng thời.",
+        term: [T("A: SET 10     B: SET 10", "err")] },
+      { m: ["được, 10", "429", "rảnh", "rảnh"], sm: "", r: "script: kiểm + ghi", good: 1, v: "Kiểm và ghi là một thao tác trong Redis",
+        n: "Lua script chạy trọn vẹn trước khi Redis nhận lệnh khác. A lấy chỗ cuối, B nhìn thấy kết quả của A. Giờ cũng lấy từ Redis nên đồng hồ các máy lệch nhau không ảnh hưởng.",
+        term: [T("A: EVAL → {1, 0}   B: EVAL → {0, chờ}", "ok")] },
+    ] },
+    { name: "Redis hỏng", sub: "mở hay đóng", steps: [
+      { r: "trả lời ~1 ms", p: ["đếm chung", "đếm chung", "đếm chung"], sp: ["ok", "ok", "ok"],
+        n: "Bình thường mỗi request tốn thêm một lượt đi về tới Redis. Đó là giá của việc đếm chung.",
+        term: [T("EVAL: ~1 ms (minh họa)", "ok")] },
+      { r: "không trả lời", sr: "bad", p: ["chờ…", "chờ…", "chờ…"], sp: ["warn", "warn", "warn"],
+        n: "Redis treo. Không có timeout thì mọi request đứng chờ và API chết theo một thứ chỉ để bảo vệ nó. Đặt trần 20 ms rồi tự quyết.",
+        term: [T("context deadline exceeded sau 20 ms", "err")] },
+      { r: "không trả lời", sr: "bad", p: ["mở: cho qua", "đóng: 429", "đếm tại máy"], sp: ["ok", "bad", "warn"], good: 1, v: "Chọn theo cái giá của một request lọt",
+        n: "Xem sản phẩm thì cho qua. OTP thì từ chối vì mỗi request lọt là tiền. Đăng nhập hạ xuống đếm trong RAM với phần chia của máy, kém chính xác nhưng vẫn chặn được dò dồn dập.",
+        term: [T("products: open · otp: closed · login: limit/N mỗi máy", "warn")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m === 0) {
+      head(g, S.t, S.t);
+      two(g, 40, 56, 370, "phút thứ nhất", S.a, S.sa || "", "wa" + S.a);
+      two(g, 490, 56, 370, "phút thứ hai", S.b, S.sb || "", "wb" + S.b);
+      g.line([40, 220], [860, 220], { width: 3 });
+      g.line([450, 150], [450, 244], { color: "acc", width: 3, dash: "6 4" });
+      g.text(450, 276, "giây 60", { anchor: "middle", size: 14, color: "mu" });
+      if (S.l) g.box(260, 164, 170, 46, { title: "10 request", center: true, state: S.l, key: "rl" });
+      if (S.r) g.box(470, 164, 170, 46, { title: "10 request", center: true, state: S.r, key: "rr" });
+      foot(g, S);
+    } else if (m === 1) {
+      head(g, S.t, S.t);
+      two(g, 40, 56, 250, "phút trước", S.p + " request", "", "p" + S.p);
+      two(g, 325, 56, 250, "còn tính", S.w, "hl", "w" + S.w);
+      two(g, 610, 56, 250, "phút này", S.c + " đã nhận", "", "c" + S.c);
+      two(g, 130, 170, 290, "ước lượng", S.est + " / 10", "ok", "e" + S.est);
+      two(g, 480, 170, 290, "đếm thật 60s", S.real + " / 10", +S.real > 10 ? "bad" : "", "x" + S.real);
+      g.box(300, 262, 300, 46, { title: S.d, center: true, state: S.sd, key: "d" + S.d });
+      foot(g, S);
+    } else if (m === 2) {
+      head(g, S.t, S.t);
+      for (let k = 0; k < 5; k++) {
+        const full = S.k >= k + 1, part = !full && S.k > k;
+        g.box(150 + k * 122, 64, 112, 68, { title: full ? "token" : part ? "½" : "rỗng", center: true, state: full ? "ok" : part ? "warn" : "ghost", key: "tk" + k });
+      }
+      g.text(450, 168, "xô chứa tối đa 5, hồi 0,5 token mỗi giây", { anchor: "middle", size: 14, color: "mu" });
+      g.box(200, 200, 500, 68, { title: S.i, sub: S.out || " ", center: true, state: S.s || "", key: "i" + S.i + S.t });
+      foot(g, S);
+    } else if (m === 3) {
+      S.m.forEach((t, k) => {
+        const st = k > 1 && S.r ? "ghost" : k === 1 && t === "429" ? "bad" : S.sm || (t === "rảnh" ? "" : "ok");
+        two(g, 25 + k * 218, 40, 196, "máy " + "ABCD"[k], t, st, "m" + t);
+        if (S.r && k < 2) g.arrow([123 + k * 218, 110], [350 + k * 90, 218], "", { key: "a" + k + S.r });
+      });
+      if (S.r) two(g, 260, 220, 380, "Redis", S.r, "hl", "rd" + S.r);
+      foot(g, S);
+    } else {
+      two(g, 300, 30, 300, "Redis", S.r, S.sr || "ok", "r" + S.r);
+      ["xem sản phẩm", "gửi OTP", "đăng nhập"].forEach((t, k) => {
+        g.line([450, 100], [170 + k * 280, 200], { dash: "5 5", color: S.sr ? "bad" : "line" });
+        two(g, 45 + k * 280, 200, 250, t, S.p[k], S.sp[k], "ep" + S.p[k]);
+      });
+      foot(g, S);
+    }
+  },
+});
+===start
+// Chạy được nhưng sai nhiều chỗ. Tìm và sửa.
+function bucketStep(state, now, { r, b }, cost = 1) {
+  const s = state || { tokens: b, ts: now };
+  const tokens = s.tokens + Math.floor((now - s.ts) / 1000 * r);
+  const allowed = tokens >= cost;
+  return {
+    state: { tokens: allowed ? tokens - cost : tokens, ts: now },
+    allowed,
+    retryAfter: allowed ? 0 : 1000,
+  };
+}
+
+// Đang là cửa sổ cố định. Đổi thành sliding window counter.
+function windowStep(state, now, { limit, windowMs }) {
+  const win = Math.floor(now / windowMs);
+  const cur = state && state.win === win ? state.cur : 0;
+  const allowed = cur < limit;
+  return {
+    state: { win, cur: cur + 1 },
+    allowed,
+    retryAfter: allowed ? 0 : windowMs,
+  };
+}
+
+// Đọc rồi ghi, dùng giờ của máy, không lo kho hỏng.
+function makeLimiter(store, opt) {
+  return async function check(key) {
+    const old = await store.get(key);
+    const res = bucketStep(old, now(), opt);
+    await store.set(key, res.state);
+    return { allowed: res.allowed, retryAfter: res.retryAfter };
+  };
+}
+===sol
+// Lời giải mẫu
+const EPS = 1e-9;
+
+function bucketStep(state, now, { r, b }, cost = 1) {
+  const s = state || { tokens: b, ts: now };
+  // hồi tính lười, chặn ở sức chứa, đồng hồ lùi thì không hồi
+  const tokens = Math.min(b, s.tokens + Math.max(0, now - s.ts) * r / 1000);
+  const allowed = tokens >= cost - EPS;
+  return {
+    state: { tokens: allowed ? tokens - cost : tokens, ts: Math.max(s.ts, now) },
+    allowed,
+    retryAfter: allowed ? 0 : Math.ceil((cost - tokens) * 1000 / r - 1e-6),
+  };
+}
+
+function windowStep(state, now, { limit, windowMs: W }) {
+  const win = Math.floor(now / W);
+  let prev = 0, cur = 0;
+  if (state && state.win === win) ({ prev, cur } = state);
+  else if (state && state.win === win - 1) prev = state.cur;   // cách 2 cửa sổ trở lên: quên hết
+
+  const elapsed = now - win * W;
+  const allowed = prev * (1 - elapsed / W) + cur + 1 <= limit + EPS;
+  let retryAfter = 0;
+  if (!allowed) {
+    const wait = cur + 1 <= limit
+      ? (1 - (limit - cur - 1) / prev) * W - elapsed           // chờ phần cũ nhỏ lại
+      : W - elapsed + (1 - (limit - 1) / cur) * W;             // chờ sang cửa sổ sau
+    retryAfter = Math.ceil(wait - 1e-6);
+  }
+  return { state: { win, prev, cur: cur + (allowed ? 1 : 0) }, allowed, retryAfter };
+}
+
+function makeLimiter(store, opt) {
+  return async function check(key) {
+    try {
+      const call = store.eval(key, (old, storeNow) => {        // giờ của kho, không phải của máy
+        const res = bucketStep(old, storeNow, opt);
+        return [res.state, { allowed: res.allowed, retryAfter: res.retryAfter }];
+      });
+      const late = sleep(opt.timeoutMs).then(() => { throw new Error("timeout"); });
+      return await Promise.race([call, late]);
+    } catch (e) {
+      return opt.onError === "open" ? { allowed: true, retryAfter: 0 } : { allowed: false, retryAfter: 1000 };
+    }
+  };
+}
+===worker
+    let note = "";
+    const EPOCH = 6000000;
+    function makeStore() {
+      const data = new Map();
+      const copy = v => v === undefined ? v : JSON.parse(JSON.stringify(v));
+      const s = {
+        mode: "ok", lat: 4,
+        async gate() { if (s.mode === "hang") await new Promise(() => {}); await sleep(s.lat / 2); if (s.mode === "down") throw new Error("kho hỏng"); },
+        async get(k) { await s.gate(); const v = copy(data.get(k)); await sleep(s.lat / 2); return v; },
+        async set(k, v) { await s.gate(); data.set(k, copy(v)); await sleep(s.lat / 2); },
+        async eval(k, fn) { await s.gate(); const [v, res] = fn(copy(data.get(k)), EPOCH + now()); data.set(k, copy(v)); await sleep(s.lat / 2); return res; },
+      };
+      return s;
+    }
+    const NAMES = ["bucketStep", "windowStep", "makeLimiter"];
+    const machine = (code, skew = 0) => load(code, NAMES, { sleep, now: () => EPOCH + now() + skew });
+    function makeEnv(code) { note = ""; const f = machine(code); return { f, code }; }
+    const shape = r => { ok(r && typeof r.allowed === "boolean" && typeof r.retryAfter === "number", "kết quả phải là { allowed: true/false, retryAfter: số, … }, nhận " + JSON.stringify(r)); return r; };
+    // một khóa: gọi liên tiếp, tự mang state theo
+    const bucket = (e, opt) => { let st; return (t, cost) => { const r = shape(e.f.bucketStep(st, t, opt, cost)); st = r.state; return r; }; };
+    const win = e => { let st; return t => { const r = shape(e.f.windowStep(st, t, { limit: 10, windowMs: 60000 })); st = r.state; return r; }; };
+    const times = (n, f) => { let c = 0; for (let i = 0; i < n; i++) if (f(i).allowed) c++; return c; };
+    const eq = (got, want, what) => ok(got === want, what + ": nhận " + got + ", phải là " + want);
+    const at = (r, allowed, what) => ok(r.allowed === allowed, what + ": phải " + (allowed ? "cho qua" : "từ chối"));
+    const near = (got, want, what) => ok(got >= want && got <= want + 1, what + ": retryAfter phải là " + want + " ms, nhận " + got);
+    const OPT = { r: 0.01, b: 5, timeoutMs: 20, onError: "closed" };
+    const many = async (checks, n, key = "k") => (await Promise.all([...Array(n)].map((_, i) => checks[i % checks.length](key)))).map(shape);
+    const count = rs => rs.filter(r => r.allowed).length;
+    const TESTS = [
+      { name: "Dồn một lúc", desc: "Xô mới đầy: 8 request cùng lúc với b = 5 thì 5 qua, 3 bị từ chối.",
+        run(e) { const q = bucket(e, { r: 1, b: 5 }); eq(times(8, () => q(1000)), 5, "số request lọt"); eq(q(1000).retryAfter, 1000, "retryAfter khi xô rỗng"); } },
+      { name: "Nạp lại phần lẻ", desc: "Gọi dày hơn tốc độ hồi vẫn phải hồi được: phần lẻ không được mất.",
+        run(e) { const q = bucket(e, { r: 1, b: 1 }); at(q(0), true, "request đầu"); for (let t = 100; t <= 900; t += 100) at(q(t), false, "giây " + t / 1000); at(q(999), false, "999 ms"); at(q(1000), true, "1000 ms, đã hồi đủ 1 token"); at(q(1000), false, "request thứ hai cùng lúc"); } },
+      { name: "b + r·t", desc: "Nghỉ một giờ vẫn chỉ có b token; gõ liên tục 10 giây lọt đúng b + r × t.",
+        run(e) { let q = bucket(e, { r: 1, b: 5 }); q(0); eq(times(20, () => q(3600000)), 5, "sau một giờ nghỉ"); q = bucket(e, { r: 2, b: 5 }); eq(times(201, i => q(i * 50)), 25, "r = 2, b = 5, t = 10 s"); } },
+      { name: "retryAfter của xô", desc: "Tính từ phần token còn thiếu, kể cả khi request tốn nhiều token.",
+        run(e) { let q = bucket(e, { r: 0.5, b: 5 }); times(5, () => q(0)); let r = q(500); at(r, false, "lúc 500 ms"); near(r.retryAfter, 1500, "đang có 0,25 token"); at(q(1999), false, "sớm 1 ms"); at(q(2000), true, "chờ đúng retryAfter"); q = bucket(e, { r: 0.5, b: 5 }); at(q(0, 3), true, "cost 3 trên xô đầy"); r = q(0, 3); at(r, false, "cost 3 khi còn 2"); near(r.retryAfter, 2000, "cost 3 khi còn 2"); at(q(0, 2), true, "cost 2 vẫn đủ"); at(q(2000, 3), false, "cost 3 sau 2 s"); at(q(6000, 3), true, "cost 3 sau 6 s"); } },
+      { name: "Đồng hồ lùi", desc: "now nhỏ hơn lần trước không làm token âm, cũng không cho hồi hai lần.",
+        run(e) { const q = bucket(e, { r: 1, b: 5 }); times(3, () => q(10000)); at(q(4000), true, "lùi 6 s, xô còn 2 token"); at(q(4000), true, "lùi 6 s, token cuối"); at(q(4000), false, "xô rỗng"); at(q(10000), false, "đồng hồ trở lại"); at(q(11000), true, "1 giây sau đó"); } },
+      { name: "Dồn ở biên", desc: "10 request ở giây 59 rồi sang phút mới: giây 61 không lọt thêm, giây 75 chỉ lọt 2.",
+        run(e) { const q = win(e); eq(times(10, () => q(59000)), 10, "giây 59"); eq(times(10, () => q(61000)), 0, "giây 61"); eq(times(5, () => q(75000)), 2, "giây 75"); } },
+      { name: "Tỉ lệ, từ chối, quãng nghỉ", desc: "Phần cũ giảm theo thời gian, request bị từ chối không được đếm, cách hai cửa sổ thì quên hết.",
+        run(e) { let q = win(e); eq(times(8, () => q(0)), 8, "phút đầu"); eq(times(10, () => q(75000)), 4, "8 cũ, đã trôi 25%"); q = win(e); times(10, () => q(1000)); eq(times(50, () => q(2000)), 0, "hết chỗ"); eq(times(10, () => q(90000)), 5, "giây 90: chỉ tính nửa của 10, không tính 50 request bị từ chối"); q = win(e); times(10, () => q(1000)); eq(times(12, () => q(125000)), 10, "nghỉ qua trọn một phút"); q = win(e); times(10, () => q(59000)); eq(times(12, () => q(120000)), 10, "đúng đầu cửa sổ thứ ba");  let st; const big = t => { const r = shape(e.f.windowStep(st, t, { limit: 100, windowMs: 60000 })); st = r.state; return r; }; eq(times(99, () => big(0)), 99, "hạn mức 100, phút đầu"); eq(times(40, () => big(80000)), 34, "99 cũ còn tính 66 (coi chừng sai số số thực)"); } },
+      { name: "retryAfter của cửa sổ", desc: "Chờ ít hơn 1 ms thì vẫn bị từ chối, chờ đúng thì qua. Cả khi phải sang cửa sổ sau.",
+        run(e) { const probe = (q, t, wait, what) => { const r = q(t); at(r, false, what); near(r.retryAfter, wait, what); at(q(t + wait - 1), false, what + ", sớm 1 ms"); at(q(t + wait), true, what + ", đúng hạn"); };
+          let q = win(e); times(10, () => q(59000)); probe(q, 60000, 6000, "vừa sang phút mới");
+          q = win(e); times(10, () => q(15000)); probe(q, 30000, 36000, "cửa sổ này đã đầy");
+          q = win(e); times(10, () => q(59000)); times(2, () => q(75000)); probe(q, 75000, 3000, "phút này đã có 2"); } },
+      { name: "Hai máy đồng thời", desc: "12 request cùng lúc chia cho hai máy, xô 5: đúng 5 request lọt.",
+        async run(e) { const s = makeStore(); const A = machine(e.code).makeLimiter(s, OPT), B = machine(e.code).makeLimiter(s, OPT); const n = count(await many([A, B], 12)); note = "lọt " + n + "/12"; eq(n, 5, "số request lọt"); const r = shape(await A("k")); at(r, false, "sau đó"); ok(r.retryAfter > 90000 && r.retryAfter <= 100000, "retryAfter từ check phải gần 100000 ms, nhận " + r.retryAfter); } },
+      { name: "Khóa tách nhau", desc: "Một khách hết hạn mức không ảnh hưởng khách khác.",
+        async run(e) { const s = makeStore(); const A = machine(e.code).makeLimiter(s, OPT); eq(count(await many([A], 8, "a")), 5, "khách a"); eq(count(await many([A], 8, "b")), 5, "khách b"); } },
+      { name: "Máy lệch đồng hồ", desc: "Một máy chạy nhanh một giờ không được làm xô đầy lại.",
+        async run(e) { for (const skew of [3600000, -3600000]) { const s = makeStore(); const A = machine(e.code).makeLimiter(s, OPT), B = machine(e.code, skew).makeLimiter(s, OPT); await many([A], 5); eq(count(await many([B], 5)), 0, "máy B lệch " + skew / 1000 + " s"); eq(count(await many([A], 5)), 0, "máy A gọi lại"); } } },
+      { name: "Kho báo lỗi", desc: "onError = open thì cho qua, closed thì từ chối kèm retryAfter.",
+        async run(e) { const s = makeStore(); s.mode = "down"; const o = shape(await machine(e.code).makeLimiter(s, { ...OPT, onError: "open" })("k")); at(o, true, "open"); eq(o.retryAfter, 0, "open: retryAfter"); const c = shape(await machine(e.code).makeLimiter(s, OPT)("k")); at(c, false, "closed"); ok(c.retryAfter > 0, "closed: retryAfter phải lớn hơn 0"); } },
+      { name: "Kho treo hoặc chậm", desc: "Treo thì quyết định trong timeoutMs; chậm nhưng kịp thì vẫn dùng câu trả lời thật.",
+        async run(e) { for (const onError of ["open", "closed"]) { const s = makeStore(); s.mode = "hang"; const t = now(); const r = shape(await machine(e.code).makeLimiter(s, { ...OPT, onError })("k")); at(r, onError === "open", "kho treo, " + onError); ok(now() - t <= 25, "kho treo: phải trả lời sau khoảng 20 ms, mất " + (now() - t)); }
+          const s = makeStore(); s.lat = 12; const A = machine(e.code).makeLimiter(s, { ...OPT, onError: "open" }); for (let i = 0; i < 5; i++) at(shape(await A("k")), true, "kho chậm 12 ms"); at(shape(await A("k")), false, "kho chậm nhưng kịp, xô đã rỗng");
+          const s2 = makeStore(); s2.lat = 30; const B = machine(e.code).makeLimiter(s2, { ...OPT, timeoutMs: 100 }); at(shape(await B("k")), true, "kho 30 ms với timeoutMs = 100"); } },
+    ];
+    function metaOf() { return note; }

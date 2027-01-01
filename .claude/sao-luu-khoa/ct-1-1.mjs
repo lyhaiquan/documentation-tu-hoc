@@ -1,0 +1,14 @@
+import fs from "node:fs"; import vm from "node:vm";
+const src = fs.readFileSync(new URL("../bai/ct-1-1.txt", import.meta.url), "utf8").replace(/\r/g, ""), a = src.split(/^===(\w+)\n/m), sec = {}; for (let i = 1; i < a.length; i += 2) sec[a[i]] = a[i + 1];
+const PRE = `const ok=(c,m)=>{if(!c)throw{fail:m}};const load=(code,names)=>new Function('"use strict";\\n'+code+"\\n;return {"+names.map(n=>n+": typeof "+n+' === "function" ? '+n+" : null").join(",")+"};")();\n`;
+const ctx = vm.createContext({}); vm.runInContext(PRE + sec.worker + `;globalThis.N=TESTS.length;globalThis.mot=(c,i)=>{const e=makeEnv(c);try{TESTS[i].run(e);return null}catch(x){return (i+1)+". "+(x.fail||x.message)}}`, ctx);
+const run = c => { ctx.C = c; return Array.from({ length: ctx.N }, (_, i) => { try { return vm.runInContext(`mot(C,${i})`, ctx, { timeout: 3000 }); } catch (x) { return i + 1 + ". " + x.message; } }).filter(Boolean); };
+const L = run(sec.sol); console.log("lời giải:", L.length ? L : "qua hết"); console.log("ban đầu trượt:", run(sec.start).length, "/", ctx.N);
+const bad = {
+  "bỏ env": ["...may.env, ", ""], "runpath trước env": ["...may.env, ...(may.fs[boi].runpath || []), ", "...(may.fs[boi].runpath || []), ...may.env, "], "mặc định trước runpath": ["...(may.fs[boi].runpath || []), ...may.dirs", "...may.dirs, ...(may.fs[boi].runpath || [])"],
+  "runpath của app cho mọi file": ["timThuVien(may, ten, hang[i])", "timThuVien(may, ten, app)"], "duyệt sâu": ["hang.push(p);", "hang.splice(i + 1, 0, p);"], "tìm lại tên đã nạp": ["if (daNap.has(ten)) continue;", "if (hang.includes(timThuVien(may, ten, hang[i]))) continue;"],
+  "không soát phiên bản": ["for (const v of nhan)", "for (const v of [])"], "chỉ soát của app": ["for (const file of hang)", "for (const file of [app])"], "required by app": ["(required by ${file})", "(required by ${app})"],
+  "soát phiên bản ngay lúc nạp": ["daNap.set(ten, p);", "daNap.set(ten, p); for (const [t, n] of may.fs[hang[i]].can) if (t === ten) for (const v of n) if (!may.fs[p].cung.includes(v)) return { loi: `${app}: ${p}: version \\`${v}' not found (required by ${hang[i]})` };"],
+  "bỏ interp": ["if (interp && !may.fs[interp])", "if (false)"], "tĩnh cũng đòi interp": ["if (interp && !may.fs[interp])", "if (!may.fs[interp])"], "trả cả app": ["hang.slice(1)", "hang"],
+  "tiền tố thiếu gạch": ['p.startsWith(goc + "/")', "p.startsWith(goc)"], "giữ env": ["fs, env: []", "fs, env: may.env"], "giữ file máy": ["const fs = {};", "const fs = { ...may.fs };"] };
+let sot = 0; for (const [n, [x, y]] of Object.entries(bad)) { if (sec.sol.split(x).length !== 2) { console.log("KHÔNG KHỚP", n); sot++; continue; } const r = run(sec.sol.replace(x, () => y)); if (!r.length) sot++; console.log(r.length ? "bắt" : "LỌT", n, "|", (r[0] || "").slice(0, 110)); } console.log("bỏ sót:", sot);

@@ -1,0 +1,540 @@
+khoa: he-thong
+id: 1.5
+phan: Vào kernel: syscall, ngắt và thời gian
+file: nua-tren-nua-duoi
+short: nửa trên, nửa dưới và ksoftirqd
+lab: softirq.js
+title: Nửa trên và nửa dưới: vì sao `ksoftirqd` ăn hết một CPU
+lede: Máy 8 CPU, tải trung bình thấp, mà request bắt đầu trễ. `top` cho thấy một CPU kín vì `ksoftirqd/0`, bảy CPU kia gần như ngồi không. `ksoftirqd` không phải thủ phạm: nó là chỗ việc bị dồn về khi một CPU nhận nhiều hơn mức được phép làm xen ngang.
+===html
+@1 Vấn đề
+Một máy chuyển tiếp gói (load balancer, proxy, thu log qua UDP) bắt đầu rớt gói và trễ. Bấm `1` trong `top` để xem từng CPU:
+```text
+%Cpu0 :  0.0 us,  0.3 sy,  0.0 id, [[99.7 si]]        ← minh họa, không phải số đo
+%Cpu1 :  2.1 us,  1.0 sy, 96.6 id,  0.3 si
+…                                          (CPU 2–7 tương tự CPU 1)
+  PID USER      S  %CPU  COMMAND
+   14 root      R  [[98.7]]  ksoftirqd/0
+```
+`si` là thời gian CPU chạy **softirq**: phần việc kernel để lại sau khi ngắt phần cứng đã trả lời xong. `ksoftirqd/0` là thread kernel của CPU 0 chuyên chạy phần việc đó. Ba nơi đọc thêm (đầu ra minh họa, đã cắt cột):
+```text
+$ grep -E 'CPU|NET_RX' /proc/softirqs
+                  CPU0        CPU1        CPU2
+      NET_RX: [[912834411]]      10233        9871
+$ head -1 /proc/net/softnet_stat     ← hệ 16: đã xử lý, rớt, time_squeeze
+3a9f1c22 00000000 [[0001b7e4]] …
+```
+- Dòng `NET_RX` là số lần handler nhận gói được chạy trên mỗi CPU. Nó dồn vào CPU 0.
+- `time_squeeze` là số lần một lượt nhận gói phải dừng vì hết **ngân sách** dù còn việc. Số này tăng liên tục nghĩa là CPU 0 không làm kịp.
+
+@@ Đo thật: softirq chạy trên CPU nào?
+Chương trình `udpbom.c` (mục ⑥) ghim bên gửi vào một CPU, bên nhận vào CPU khác, bắn gói UDP 32 byte qua loopback 3 giây, rồi lấy hiệu các bộ đếm trước và sau. Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo.
+```text
+gui o CPU 2, nhan o CPU 5: 2079000 goi trong 3.0 s (692903 goi/s)
+CPU   NET_RX(lan)  goi xu ly  rot  time_squeeze  %si
+  2       [[2079000]]    2079000    0             0   33
+  5             0          0    0             0    0
+```
+- **Toàn bộ việc nhận gói chạy ở CPU của bên gửi.** CPU 5, nơi ứng dụng gọi `recv`, không chạy NET_RX lần nào.
+- Số lần NET_RX bằng đúng số gói: loopback không gom. Mỗi `sendto` xếp một gói rồi chạy luôn softirq ngay trong lời gọi đó, khi kernel bật lại softirq (`local_bh_enable`). Ở đây không có ngắt phần cứng nào, tức không có nửa trên.
+- `%si` khoảng 33–36 qua ba lần đo. Kernel này không bật `CONFIG_IRQ_TIME_ACCOUNTING`, nên cột này lấy mẫu theo tick 250 Hz, chỉ nên đọc gần đúng.
+
+Sau đó chạy **bốn** cặp cùng lúc, bên gửi ở CPU 2, 4, 6, 8:
+```text
+CPU    goi xu ly trong 3 s    %si
+  2            1807000         35
+  4            1890000         34
+  6            1778000         37
+  8            1798000         37      tổng khoảng 2,4 triệu gói/s, so với 0,69 triệu
+```
+Việc đi theo luồng gói: bốn nguồn trên bốn CPU thì softirq trải ra bốn CPU. Đó là ý của cách sửa ở mục ③.
+
+!! Lần đo này **không tái hiện được** `ksoftirqd` 100%. Bên gửi qua loopback tự làm luôn phần nhận, nên nó không thể bắn nhanh hơn mức mình xử lý. Ngoài ra bản phân phối WSL2 chạy trong PID namespace riêng: `ps` và `top` không thấy thread kernel nào. Vì vậy phần `top` ở trên là minh họa.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: làm hết ngay, hoặc làm tới khi hết
+Card mạng ngắt CPU (bài 1.4). Cách đơn giản nhất là xử lý trọn gói ngay trong handler ngắt: bóc header, dò bảng định tuyến, đưa vào socket. Nhưng khi handler cứng đang chạy, ngắt đó (và trên Linux là cả các ngắt khác trên CPU này) phải chờ. Gói tới dồn trong vòng đệm của card. Vòng đệm hết ô trống thì card phải bỏ gói mới tới.
+
+Nên việc được chia đôi:
+- **Nửa trên** (top half, handler ngắt): làm ít nhất có thể. Trả lời thiết bị, ghi nhận "có việc", thoát.
+- **Nửa dưới** (bottom half): làm phần còn lại sau đó, lúc ngắt đã mở lại.
+
+Nhưng nửa dưới chạy tới khi nào? Hai câu trả lời ngây thơ đều hỏng:
+| Cách | Được | Hỏng |
+| Làm tới khi không còn việc | Gói được xử lý ngay | Gói tới liên tục thì vòng lặp không bao giờ dứt, ứng dụng trên CPU đó đói |
+| Làm một lượt, việc mới để lần ngắt sau | Ứng dụng được chạy | Trên máy đang rảnh, việc có thể nằm chờ rất lâu |
+
+@3 Giải pháp nâng cao: làm xen ngang có hạn, phần dư giao cho một thread
+Linux chọn đường giữa. Softirq chạy ngay, được làm lại vài vòng nếu có việc mới, nhưng có **hạn mức**. Hết hạn mức mà còn việc thì đánh thức `ksoftirqd/N`. Đó là một thread bình thường, nên bộ lập lịch chia CPU giữa nó và ứng dụng.
+
+Vì thế `ksoftirqd` ăn CPU là **triệu chứng**. Chuỗi nhân quả của câu chuyện mở bài:
+1. Card một hàng đợi, ngắt của nó luôn vào CPU 0.
+2. Softirq NET_RX chạy trên đúng CPU đã nhận ngắt.
+3. Gói tới nhanh hơn CPU 0 xử lý: hết ngân sách mà vòng đệm còn gói, NET_RX tự đánh dấu chạy tiếp.
+4. Hết hạn mức của vòng softirq, việc dồn sang `ksoftirqd/0`.
+5. `ksoftirqd/0` bị buộc vào CPU 0. Bảy CPU rảnh không giúp được.
+
+Nó chỉ lên gần 100% khi không còn ai tranh CPU 0, như mẫu `top` ở trên (`us` bằng 0). Một ứng dụng bị ghim vào CPU 0 và luôn có việc thì sẽ chia thời gian với `ksoftirqd`, mỗi bên một phần.
+
+@@ Cách sửa thật: chia việc ra, rồi mới chỉnh ngân sách
+Xem trước đã, không đổi gì:
+```sh
+mpstat -P ALL 1                        # %soft dồn vào CPU nào
+grep eth0 /proc/interrupts             # mấy hàng đợi, ngắt vào CPU nào
+ethtool -l eth0                        # card hỗ trợ tối đa mấy hàng đợi
+ethtool -S eth0 | grep -i drop         # card có rớt gói không
+```
+Các lệnh sửa dưới đây cần quyền root trên máy Linux thật. Tôi chưa chạy chúng trên máy đo, và card ảo hoặc driver có thể từ chối.
+| Cách | Lệnh mẫu | Dùng khi | Giới hạn |
+| RSS: card chia gói ra nhiều hàng đợi | `ethtool -L eth0 combined 8` | Card có nhiều hàng đợi mà đang dùng một | Chia theo hash của luồng |
+| RPS: kernel chia phần xử lý sang CPU khác | `echo fe > /sys/class/net/eth0/queues/rx-0/rps_cpus` | Card một hàng đợi. `fe` là CPU 1–7 | CPU 0 vẫn phải lấy gói khỏi card |
+| Gộp ngắt: card đợi thêm rồi mới ngắt | `ethtool -C eth0 rx-usecs 50` | Số ngắt mỗi giây rất cao | Đổi độ trễ lấy CPU |
+| Tăng ngân sách | `sysctl -w net.core.netdev_budget=600` | `time_squeeze` tăng nhưng CPU chưa kín | Không thêm sức cho CPU đã 100% |
+
+Hai điều hay bị quên:
+- RSS và RPS giữ gói của **một luồng** trên một CPU để không đảo thứ tự. Một kết nối khổng lồ (một đường hầm, một nguồn đẩy log) vẫn làm kín một CPU. Phải tách luồng ở phía gửi.
+- `ksoftirqd` 100% ở CPU này trong khi CPU khác rảnh: `renice` chỉ đổi người chịu đói. Ghim ứng dụng sang CPU khác giúp ứng dụng, nhưng không bớt việc cho `ksoftirqd`.
+
+@4 Cơ chế chi tiết
+@@ Nửa trên chỉ bật một bit
+Mỗi CPU có một từ `pending`, mỗi bit là một loại softirq. Trong 6.6 có mười loại, chỉ số nhỏ chạy trước: `HI`, `TIMER`, `NET_TX`, `NET_RX`, `BLOCK`, `IRQ_POLL`, `TASKLET`, `SCHED`, `HRTIMER`, `RCU`. Đó cũng là mười dòng của `/proc/softirqs`.
+
+`raise_softirq(NET_RX_SOFTIRQ)` chỉ bật bit số 3 của CPU đang chạy. Chưa có việc nào được làm. Nếu gọi ngoài ngữ cảnh ngắt, nó đánh thức `ksoftirqd` để có người chạy.
+
+@@ Ba nơi softirq được chạy
+| Chỗ | Khi nào |
+| Thoát ngắt phần cứng (`irq_exit`) | Handler cứng vừa xong, ngắt đã nhả |
+| `local_bh_enable()` | Code kernel mở lại softirq sau một đoạn đã chặn. Đây là đường của loopback |
+| `ksoftirqd/N` | Khi được đánh thức, như một thread |
+
+Ở hai chỗ đầu, softirq mượn thời gian của bất cứ tiến trình nào đang đứng trên CPU. Trong 6.6, việc `ksoftirqd` đã được đánh thức không chặn softirq tiếp tục chạy lúc thoát ngắt. Vì vậy `top` có thể cùng lúc hiện `si` cao và `ksoftirqd` cao.
+
+@@ Vòng xử lý và ba cái phanh
+Trên 6.6.87 của máy đo, vòng này là `handle_softirqs()` trong `kernel/softirq.c`; `__do_softirq()` gọi vào nó. Sách và nhiều tài liệu vẫn gọi là `__do_softirq`. Rút gọn:
+```c
+end = jiffies + MAX_SOFTIRQ_TIME;          // msecs_to_jiffies(2)
+max_restart = MAX_SOFTIRQ_RESTART;         // 10
+pending = local_softirq_pending();
+restart:
+  set_softirq_pending(0);                  // chụp rồi XÓA, trước khi chạy
+  local_irq_enable();
+  for (mỗi bit trong pending) h->action(h);
+  local_irq_disable();
+  pending = local_softirq_pending();       // việc mới tới trong lúc chạy
+  if (pending) {
+    if (time_before(jiffies, end) && !need_resched() && --max_restart)
+      goto restart;
+    wakeup_softirqd();                     // bit pending để nguyên cho nó
+  }
+```
+- **Xóa trước khi chạy.** Trong lúc handler chạy, ngắt vẫn mở và có thể bật lại đúng bit đó. Nếu xóa sau, lần bật ấy bị xóa theo.
+- **Tối đa 10 vòng** tính cả vòng đầu.
+- **2 ms chỉ là danh nghĩa.** Máy đo có `HZ=250`, một tick 4 ms, nên `msecs_to_jiffies(2)` làm tròn thành 1 tick. Giới hạn thật là từ 0 tới 4 ms, tùy lúc bắt đầu.
+- **`need_resched()`**: bộ lập lịch đã đánh dấu rằng CPU này phải chuyển sang tiến trình khác thì không làm thêm vòng nào. Tiến trình vừa bị ngắt chen ngang vẫn đang là tiến trình hiện tại, riêng việc bị chen không bật cờ này.
+- Cả ba chỉ được hỏi **giữa hai vòng**. Một handler đang chạy không bị cắt.
+
+Phanh thời gian và `need_resched` được thêm ở 3.9. Bản 2.6.34 mà sách LKD mô tả chỉ có 10 vòng.
+
+@@ NAPI: ngắt một lần rồi tự đi lấy
+Ngắt mỗi gói thì ở tốc độ cao CPU chỉ lo vào ra ngắt. Với **NAPI**, handler cứng tắt ngắt nhận của card, xếp card vào danh sách cần thăm, rồi raise `NET_RX`. Softirq (`net_rx_action`) gọi hàm `poll` của driver để lấy từng mẻ. Vòng đệm cạn thì driver báo xong và bật ngắt lại. Đường đi chi tiết của gói thuộc bài 7.4.
+
+Một lần chạy `net_rx_action` có ngân sách riêng: `net.core.netdev_budget` gói (máy đo: 300) hoặc `netdev_budget_usecs` (máy đo: 8000 µs). Hết một trong hai mà còn gói thì `time_squeeze` tăng và `NET_RX` được raise lại. Một lượt này có thể dài hơn giới hạn thời gian của vòng softirq, khi đó vòng ngoài giao ngay cho `ksoftirqd`.
+
+`softnet_stat` cột 2 (`rớt`) là gói bị bỏ vì hàng đợi backlog của CPU đầy (`netdev_max_backlog`, dùng cho loopback và RPS). Gói rớt ở vòng đệm của card xem bằng `ethtool -S`; rớt ở bộ đệm socket xem `RcvbufErrors` trong `/proc/net/snmp`.
+
+@@ Softirq, tasklet, workqueue: chọn cái nào
+| Cơ chế | Chạy ở đâu | Được ngủ | Chạy song song |
+| softirq | Ngữ cảnh softirq | Không | Cùng một loại chạy đồng thời trên nhiều CPU, phải tự khóa hoặc dùng dữ liệu riêng từng CPU |
+| tasklet | Trên softirq `HI`, `TASKLET` | Không | Một tasklet không chạy đồng thời với chính nó |
+| workqueue (thường) | Thread `kworker` | Được | Theo cấu hình của queue |
+| workqueue `WQ_BH` (từ 6.9) | Ngữ cảnh softirq | Không | Trên CPU đã xếp việc |
+| threaded IRQ | Thread riêng cho ngắt | Được | Một thread mỗi đăng ký ngắt |
+
+- Softirq khai báo cố định lúc biên dịch kernel. Driver của bạn gần như không bao giờ thêm loại mới.
+- Tasklet đang bị thay dần: chú thích trong `interrupt.h` ghi API này đã lỗi thời và gợi ý dùng threaded IRQ; `WQ_BH` được thêm ở 6.9 với mục tiêu cuối cùng là thay hẳn tasklet.
+- Cần `mutex`, `GFP_KERNEL`, đọc ghi file: phải ở ngữ cảnh tiến trình, tức workqueue thường hoặc threaded IRQ.
+- Sách LKD khuyên driver chọn tasklet thay vì softirq. Đó là lời khuyên của thời 2.6. Sách cũng ghi `ksoftirqd` chạy ở nice 19; trong `kernel/softirq.c` của 2.6.34 và 6.6 tôi không thấy chỗ nào đặt nice như vậy.
+
+@5 Lab: viết vòng softirq có phanh
+Bạn viết hai hàm trên một CPU mô phỏng. Đồng hồ là ảo: chỉ handler làm nó chạy.
+|api Có sẵn | Ý nghĩa |
+| `k.pending` | Số nguyên, bit `nr` bật là softirq `nr` đang chờ. Bạn được đọc và ghi |
+| `k.run(nr)` | Chạy handler của softirq `nr`. Trong lúc chạy, `k.pending` có thể được bật thêm bit |
+| `k.now()` | Thời gian hiện tại, ms |
+| `k.MAX_TIME`, `k.MAX_RESTART` | 2 (ms) và 10 (vòng) |
+| `k.needResched()` | `true` khi có tiến trình đợi CPU |
+| `k.wakeKsoftirqd()` | Đánh thức thread |
+| `k.condResched()` | Nhường CPU cho ứng dụng một lát |
+1. `handleSoftirqs(k)`: chạy các bit đang chờ, bit nhỏ trước. Bit được bật trong lúc chạy (kể cả bit đang chạy, kể cả bit nhỏ hơn) thuộc về **vòng sau**. Được làm vòng nữa chỉ khi `k.now()` còn trước `end = lúc bắt đầu + MAX_TIME`, không có ai đợi CPU, và chưa đủ `MAX_RESTART` vòng. Không được mà còn việc thì đánh thức `ksoftirqd`, để nguyên các bit.
+2. `ksoftirqd(k)`: thân thread sau khi được đánh thức. Còn việc thì gọi `handleSoftirqs`, **sau mỗi lần** nhường CPU bằng `condResched`.
+
+Code ban đầu là cách "làm tới khi hết".
+
+<div id="ide"></div>
+
+?? Gợi ý: xóa bit lúc nào :: Chụp `k.pending` vào một biến, đặt `k.pending = 0`, rồi mới chạy theo biến đó. Sau vòng, đọc `k.pending` lại: đó là việc mới.
+?? Gợi ý: ba điều kiện :: Chỉ xét khi còn việc. Viết thành một biểu thức: `k.now() < end && !k.needResched() && --restart > 0`.
+
+@@ Làm lại trên Linux thật (tùy chọn, 10 phút)
+Cần Linux và `gcc`, máy từ 10 CPU trở lên cho bước 3 (ít hơn thì đổi số CPU). Trên Windows dùng WSL2.
+<div class="lab">
+1. Lưu `udpbom.c` ở mục ⑥, rồi `gcc -O1 -Wall udpbom.c -o udpbom && ./udpbom 2 5 3`. Ba đối số: CPU gửi, CPU nhận, số giây.
+2. Đổi CPU gửi: `./udpbom 7 5 3`. Dòng có NET_RX phải đi theo bên gửi.
+3. Bốn luồng: `for i in 0 1 2 3; do ./udpbom $((2+2*i)) $((3+2*i)) 3 $((9001+i)) > u$i.txt & done; wait; cat u?.txt`. Đối số thứ tư là cổng.
+4. Trên máy không phải WSL2, mở `top` rồi bấm `1` trong lúc chạy để xem `si`. Đừng mong thấy `ksoftirqd` cao với loopback.
+</div>
+
+@6 Code
+```c udpbom.c · bắn UDP qua loopback và đọc bộ đếm softirq
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define NCPU 64
+struct anh {                       // một lần chụp các bộ đếm
+  long rx[NCPU];                   // /proc/softirqs, dòng NET_RX
+  long si[NCPU], tong[NCPU];       // /proc/stat, cột softirq và tổng (tick)
+  long goi[NCPU], rot[NCPU], het[NCPU];  // softnet_stat: processed, dropped, time_squeeze
+};
+
+static void chup(struct anh *a) {
+  static char line[4096];
+  memset(a, 0, sizeof *a);
+  FILE *f = fopen("/proc/softirqs", "r");
+  if (!f) { perror("softirqs"); exit(1); }
+  while (fgets(line, sizeof line, f)) {
+    char *p = strstr(line, "NET_RX:");
+    if (!p) continue;
+    p += 7;
+    for (int c = 0; c < NCPU; c++) {
+      char *q;
+      long v = strtol(p, &q, 10);
+      if (q == p) break;
+      a->rx[c] = v;
+      p = q;
+    }
+  }
+  fclose(f);
+  f = fopen("/proc/stat", "r");
+  if (!f) { perror("stat"); exit(1); }
+  while (fgets(line, sizeof line, f)) {
+    int c;
+    long v[8];
+    if (sscanf(line, "cpu%d %ld %ld %ld %ld %ld %ld %ld %ld", &c, &v[0], &v[1], &v[2],
+               &v[3], &v[4], &v[5], &v[6], &v[7]) != 9 || c >= NCPU) continue;
+    a->si[c] = v[6];
+    for (int i = 0; i < 8; i++) a->tong[c] += v[i];
+  }
+  fclose(f);
+  f = fopen("/proc/net/softnet_stat", "r");
+  if (!f) { perror("softnet_stat"); exit(1); }
+  while (fgets(line, sizeof line, f)) {
+    unsigned v[13];
+    if (sscanf(line, "%x %x %x %x %x %x %x %x %x %x %x %x %x", &v[0], &v[1], &v[2], &v[3],
+               &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11], &v[12]) != 13) continue;
+    if (v[12] >= NCPU) continue;            // cột 13 là số CPU
+    a->goi[v[12]] = v[0];
+    a->rot[v[12]] = v[1];
+    a->het[v[12]] = v[2];
+  }
+  fclose(f);
+}
+
+static void ghim(int cpu) {
+  cpu_set_t s;
+  CPU_ZERO(&s);
+  CPU_SET(cpu, &s);
+  if (sched_setaffinity(0, sizeof s, &s)) { perror("sched_setaffinity"); exit(1); }
+}
+
+static double giay(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+int main(int argc, char **argv) {
+  int cpu_gui = argc > 1 ? atoi(argv[1]) : 2;
+  int cpu_nhan = argc > 2 ? atoi(argv[2]) : 5;
+  int giu = argc > 3 ? atoi(argv[3]) : 3;
+  int cong = argc > 4 ? atoi(argv[4]) : 9999;
+  struct sockaddr_in dc = { .sin_family = AF_INET };
+  dc.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  dc.sin_port = htons(cong);
+  int rx = socket(AF_INET, SOCK_DGRAM, 0);
+  if (rx < 0 || bind(rx, (struct sockaddr *)&dc, sizeof dc)) { perror("bind"); return 1; }
+
+  pid_t nhan = fork();
+  if (nhan < 0) { perror("fork"); return 1; }
+  if (nhan == 0) {                                   // bên nhận: đọc rồi bỏ
+    ghim(cpu_nhan);
+    char b[64];
+    for (;;)
+      if (recv(rx, b, sizeof b, 0) < 0) _exit(1);
+  }
+  ghim(cpu_gui);
+  int tx = socket(AF_INET, SOCK_DGRAM, 0);
+  if (tx < 0) { perror("socket"); return 1; }
+
+  static struct anh a, b;
+  char goi[32] = "x";
+  long gui = 0;
+  chup(&a);
+  double t0 = giay(), t;
+  do {
+    for (int i = 0; i < 1000; i++)
+      if (sendto(tx, goi, sizeof goi, 0, (struct sockaddr *)&dc, sizeof dc) > 0) gui++;
+    t = giay() - t0;
+  } while (t < giu);
+  chup(&b);
+  kill(nhan, SIGKILL);
+  waitpid(nhan, NULL, 0);
+
+  printf("gui o CPU %d, nhan o CPU %d: %ld goi trong %.1f s (%.0f goi/s)\n",
+         cpu_gui, cpu_nhan, gui, t, gui / t);
+  printf("CPU   NET_RX(lan)  goi xu ly  rot  time_squeeze  %%si\n");
+  for (int c = 0; c < NCPU; c++) {
+    long tong = b.tong[c] - a.tong[c];
+    if (c != cpu_gui && c != cpu_nhan && b.rx[c] - a.rx[c] < 1000) continue;
+    printf("%3d  %12ld %10ld %4ld %13ld %4.0f\n", c, b.rx[c] - a.rx[c], b.goi[c] - a.goi[c],
+           b.rot[c] - a.rot[c], b.het[c] - a.het[c],
+           tong ? 100.0 * (b.si[c] - a.si[c]) / tong : 0.0);
+  }
+  return 0;
+}
+```
+!! Trên production: theo dõi `%soft` **theo từng CPU**, không theo trung bình cả máy. Một CPU kín trong 8 CPU chỉ làm trung bình tăng 12,5 điểm và rất dễ bị bỏ qua.
+===sach
+Linux Kernel Development 3rd Ed (Robert Love).pdf|173|Linux Kernel Development · ksoftirqd|Thế khó: xử lý ngay hay nhường ứng dụng. Sách viết cho 2.6.34.
+Linux Kernel Development 3rd Ed (Robert Love).pdf|166|Linux Kernel Development · Executing Softirqs|Vòng quét bit pending dạng rút gọn, và vì sao phải xóa mặt nạ trước khi chạy.
+Linux Kernel Development 3rd Ed (Robert Love).pdf|183|Linux Kernel Development · Which Bottom Half Should I Use?|So softirq, tasklet, workqueue. Lời khuyên về tasklet nay đã cũ.
+Linux Kernel Programming Part 2 (Kaiwan Billimoria).pdf|226|Linux Kernel Programming Part 2 · Softirqs and concurrency|Cùng một softirq chạy song song trên nhiều CPU, tasklet thì không.
+Systems Performance 2nd Ed (Brendan Gregg).pdf|561|Systems Performance · CPU Scaling|RSS, RPS, RFS, và dấu hiệu một CPU bị ngắt mạng làm kín.
+===anim
+/* chế độ 1–3: ring {id: ô}, xong [id đã vào socket], cpu "app"|"si"|"kso", cho: vật đang chờ CPU */
+const R = (...ids) => Object.fromEntries(ids.map((id, i) => [id, i]));
+HT.scene({
+  el: "#demo", vb: [960, 590], aria: "Vòng đệm nhận của card, nửa trên, softirq, ksoftirqd và ứng dụng tranh nhau CPU 0; chế độ cuối chia gói ra bốn CPU",
+  legend: [["bo", "softirq / ksoftirqd"], ["coban", "ứng dụng"], ["kem", "gói tin"], ["loi", "lỗi hoặc quá tải"]],
+  term: true, chong: [["p", "p"], ["p", "so"]],
+  modes: [
+    { name: "Một gói", sub: "đường bình thường", steps: [
+      { ring: {}, cpu: "app", pend: 0, got: 0, v: "Ứng dụng đang chạy trên CPU 0",
+        n: "Chưa có gói nào. CPU 0 đang chạy code của ứng dụng, card mạng làm việc riêng của nó.",
+        term: [T("CPU 0: ứng dụng đang chạy", "p")] },
+      { ring: R(1), cpu: "app", pend: 0, got: 0, v: "Card ghi gói vào vòng đệm, CPU chưa biết",
+        n: "Card tự chép gói vào một ô trong RAM bằng DMA. CPU không tham gia bước này.",
+        term: [T("card: DMA 1 gói vào RX ring", "p")] },
+      { ring: R(1), cpu: "app", pend: 1, got: 0, irq: 1, v: "Nửa trên: gõ chuông, bật bit NET_RX, thoát",
+        n: "Ngắt phần cứng chen ngang ứng dụng. Handler cứng chỉ tắt ngắt nhận của card và raise NET_RX. Nó ngắn vì trong lúc này ngắt khác phải chờ.",
+        term: [T("irq: napi_schedule → raise NET_RX", "warn")] },
+      { ring: {}, xong: [1], cpu: "si", cho: "app", pend: 0, got: 1, f: .15, v: "Thoát ngắt: softirq chạy, ứng dụng đứng chờ",
+        n: "Trên đường thoát ngắt, kernel thấy bit pending, xóa nó rồi gọi net_rx_action. Softirq lấy gói và đưa lên socket, trên thời gian của ứng dụng bị ngắt.",
+        term: [T("softirq NET_RX: poll 1 gói → socket", "p")] },
+      { ring: {}, xong: [1], cpu: "app", pend: 0, got: 1, good: 1, v: "Không còn việc: trả CPU cho ứng dụng",
+        n: "Vòng đệm cạn, card được bật ngắt lại. Ít gói thì mọi thứ xong ngay lúc thoát ngắt, ksoftirqd không cần thức dậy.",
+        term: [T("card bật ngắt lại, ksoftirqd vẫn ngủ", "ok")] },
+    ] },
+    { name: "Bão gói", sub: "ksoftirqd vào việc", steps: [
+      { ring: R(1, 2, 3, 4, 5), cpu: "app", pend: 1, got: 0, irq: 1, v: "Gói tới dồn dập, ngắt đầu tiên nổ",
+        n: "Vòng đệm đầy lên nhanh. Nửa trên vẫn chỉ làm chừng đó: tắt ngắt card và bật bit. Từ giờ card không ngắt thêm cho tới khi có người lấy hết gói.",
+        term: [T("irq: tắt ngắt RX, raise NET_RX", "warn")] },
+      { ring: { 3: 0, 4: 1, 5: 2, 6: 3, 7: 4 }, xong: [1, 2], cpu: "si", cho: "app", pend: 1, got: 2, f: .5, v: "Hết ngân sách mà còn gói: NET_RX tự raise lại",
+        n: "net_rx_action chỉ được lấy tới 300 gói hoặc 8 ms mỗi lượt. Gói mới vẫn tới, nên nó đếm time_squeeze và bật lại bit của chính mình. Vòng softirq làm thêm vòng nữa nếu còn hạn mức.",
+        term: [T("time_squeeze +1, pending NET_RX = 1", "warn")] },
+      { ring: { 5: 0, 6: 1, 7: 2, 8: 3, 9: 4 }, xong: [1, 2, 3, 4], cpu: "si", cho: "app", pend: 1, got: 4, f: 1, bad: 1, v: "Chạm hạn mức: 10 vòng, hết tick, hoặc có người đợi",
+        n: "Ở đây vòng dừng vì đã qua tick hoặc đủ 10 vòng. Phanh thứ ba là need_resched: bộ lập lịch muốn đổi CPU sang tiến trình khác. Kernel không làm xen ngang thêm nữa, dù vòng đệm còn đầy.",
+        term: [T("hết hạn mức, còn pending", "err")] },
+      { ring: { 5: 0, 6: 1, 7: 2, 8: 3, 9: 4 }, xong: [1, 2, 3, 4], cpu: "app", cho: "kso", pend: 1, got: 4, v: "Đánh thức ksoftirqd/0, trả CPU cho ứng dụng",
+        n: "Phần việc còn lại giờ thuộc một thread. Nó phải xếp hàng như mọi thread khác, nên ứng dụng được chạy xen kẽ.",
+        term: [T("wakeup_softirqd(): ksoftirqd/0 sẵn sàng", "p")] },
+      { ring: { 7: 0, 8: 1, 9: 2, 10: 3, 11: 4 }, xong: [1, 2, 3, 4, 5, 6], cpu: "kso", cho: "app", pend: 1, got: 6, v: "Bộ lập lịch cho ksoftirqd chạy",
+        n: "ksoftirqd chạy đúng vòng xử lý đó, rồi gọi cond_resched để nhường. Gói vẫn tới nhanh hơn mức nó lấy đi.",
+        term: [T("ksoftirqd/0 chạy NET_RX", "p")] },
+      { ring: { 10: 0, 11: 1, 12: 2, 13: 3, 14: 4 }, xong: [1, 2, 3, 4, 5, 6, 7, 8, 9], cpu: "kso", pend: 1, got: 9, hot: 1, bad: 1, v: "Lũ không dứt: ksoftirqd/0 gần 100%",
+        n: "Ứng dụng đã ngủ hoặc chạy sang CPU khác, không còn ai tranh CPU 0 nên ksoftirqd lấy gần hết. Nó chỉ chạy được trên CPU 0, nơi ngắt đã đến, nên các CPU khác rảnh cũng không giúp.",
+        term: [T("top: ksoftirqd/0 gần 100% (minh họa)", "err")] },
+    ] },
+    { name: "Hai lỗi", sub: "vòng viết sai", steps: [
+      { ring: R(1), cpu: "si", cho: "app", pend: 1, got: 0, f: .15, v: "Bản sai 1: chạy trước, xóa bit sau",
+        n: "Giả sử vòng xử lý giữ nguyên bit pending trong lúc chạy, định xóa khi xong. Softirq đang xử lý gói 1.",
+        term: [T("pending = 1, đang chạy handler", "p")] },
+      { ring: { 2: 0 }, xong: [1], cpu: "si", cho: "app", pend: 1, got: 1, irq: 1, f: .3, v: "Gói 2 tới giữa chừng và raise lại",
+        n: "Ngắt vẫn mở khi softirq chạy. Nửa trên bật bit NET_RX, nhưng bit đang bật sẵn nên không để lại dấu vết gì mới.",
+        term: [T("raise NET_RX lần 2 khi bit còn bật", "warn")] },
+      { ring: { 2: 0 }, xong: [1], cpu: "app", pend: 0, got: 1, bad: 1, v: "Xóa sau: lời báo của gói 2 mất",
+        n: "Lệnh xóa cuối vòng xóa luôn lần raise mới. Gói 2 nằm trong vòng đệm, không ai biết. Vì vậy kernel chụp mặt nạ và xóa trước khi chạy.",
+        term: [T("pending = 0 nhưng ring còn 1 gói", "err")] },
+      { ring: R(2, 3, 4, 5, 6), xong: [1], cpu: "si", cho: "app", pend: 1, got: 1, f: 1, over: 1, v: "Bản sai 2: cứ còn bit là chạy tiếp",
+        n: "Giờ giả sử xóa đúng chỗ nhưng bỏ hết hạn mức. Gói tới không ngừng thì vòng goto không có lối ra.",
+        term: [T("while (pending) … không hạn mức", "warn")] },
+      { ring: { 5: 0, 6: 1, 7: 2, 8: 3, 9: 4 }, xong: [1, 2, 3, 4], cpu: "si", cho: "app", pend: 1, got: 4, f: 1, over: 1, bad: 1, v: "Ứng dụng không bao giờ được chạy lại",
+        n: "Softirq không phải thread nên bộ lập lịch không chen vào được giữa vòng. Ứng dụng đứng yên chừng nào gói còn tới.",
+        term: [T("ứng dụng đói CPU", "err")] },
+    ] },
+    { name: "Chia tải", sub: "RSS và RPS", steps: [
+      { q: [[0, 1, 2, 3]], load: [100, 0, 0, 0], who: ["kso"], bad: 1, v: "Một hàng đợi: mọi luồng dồn vào CPU 0",
+        n: "Bốn luồng A, B, C, D cùng đi một hàng đợi, hàng đợi đó ngắt CPU 0. Ba CPU còn lại không có gì để làm.",
+        term: [T("NET_RX chỉ tăng ở CPU0", "err")] },
+      { q: [[0], [1], [2], [3]], load: [25, 25, 25, 25], who: ["si", "si", "si", "si"], good: 1, v: "RSS: card hash từng luồng sang một hàng đợi",
+        n: "Mỗi hàng đợi có ngắt riêng vào một CPU, nên mỗi CPU chạy softirq cho phần của mình. Hình lý tưởng: bốn luồng rơi đều bốn hàng.",
+        term: [T("ethtool -L eth0 combined 4", "ok")] },
+      { q: [[0, 0, 0, 0], [], [], []], flow: "A", load: [100, 0, 0, 0], who: ["kso"], bad: 1, v: "Một luồng khổng lồ: hash vẫn ra một hàng",
+        n: "Gói của cùng một luồng phải giữ thứ tự nên luôn hash về cùng chỗ. Thêm hàng đợi không cắt được một luồng ra.",
+        term: [T("1 luồng → 1 CPU, RSS và RPS như nhau", "warn")] },
+      { q: [[0], [1], [2], [3]], rps: 1, load: [30, 25, 25, 25], who: ["si", "si", "si", "si"], good: 1, v: "RPS: CPU 0 lấy gói, việc xử lý được chia ra",
+        n: "Card chỉ có một hàng đợi thì không có RSS. Khi đó kernel hash luồng rồi đặt gói vào hàng đợi backlog của CPU khác. Phần giao thức được chia, phần poll card vẫn ở CPU 0. Mức tải trong hình là minh họa.",
+        term: [T("echo f > …/rx-0/rps_cpus", "ok")] },
+    ] },
+  ],
+  draw(g, S, M, i) {
+    if (S.q) {
+      const X = i => 135 + i * 230, D = [[0, -30], [-46, 0], [46, 0], [0, 30]];
+      for (let i = 0; i < 4; i++) {
+        const coHang = S.q.length > 1 || i === 0;
+        g.text("qt" + i, X(i), 40, S.rps ? (i ? "backlog CPU " + i : "hàng của card") : coHang ? "hàng đợi " + i : "không có", { weight: 700 });
+        g.plate("qp" + i, X(i), 160, 92);
+        const st = S.load[i];
+        g.plate("cp" + i, X(i), 395, 92);
+        g.block("w" + i, X(i), 383, { r: 52, h: st ? 40 : 14, text: st ? S.who[i] : "", tone: st >= 100 ? "loi" : st ? "bo" : "mo", ghost: !st });
+        g.text("cn" + i, X(i), 480, "CPU " + i, { weight: 800 });
+        g.text("cl" + i, X(i), 512, st ? "si " + st + "%" : "rảnh", { tone: st >= 100 ? "loi" : st ? "bo" : "socola" });
+        if (st && coHang) g.wire("qw" + i, [X(i), 222], "w" + i + ":t", { tone: st >= 100 ? "loi" : "bo" });
+      }
+      S.q.forEach((ds, i) => ds.forEach((f, k) => { const d = ds.length > 1 ? D[k] : [0, 0]; g.block("h" + (S.flow ? k : f), X(i) + d[0], 160 + d[1], { r: 27, h: 22, text: S.flow || "ABCD"[f], tone: "kem", lift: (S.flow ? [0, 85, 85, -30] : [70, 0, 45, -20])[S.flow ? k : f], at: S.flow ? [[0, .2], [.05, .4], [.3, .65], [.55, .9]][k] : [.05, .7] }); }));
+      for (let i = 0; i < 4; i++) if (S.load[i] && (S.q.length > 1 || !i)) g.pulse("qw" + i, { tone: S.load[i] >= 100 ? "loi" : "bo", at: [.3, .95] });
+      return;
+    }
+    const X = i => 80 + i * 105, SEAT = 190, WAIT = 540;
+    g.text("tr", 290, 45, "vòng đệm nhận của card", { weight: 700 });
+    for (let i = 0; i < 5; i++) g.plate("o" + i, X(i), 170, 46);
+    const truoc = (i && M.steps[i - 1].ring) || {};
+    Object.entries(S.ring).forEach(([id, o]) => g.block("p" + id, X(o), 158, { r: 34, h: 30, text: id, tone: "kem", lift: 0, at: !Object.keys(S.ring).some(k => truoc[k] !== undefined) ? [0, .35] : truoc[id] === undefined ? [.6, .9] : [.2, .55] }));
+    (S.xong || []).forEach(id => g.block("p" + id, SEAT, 350, { r: 24, h: 20, tone: "kem", al: 0, lift: -20, at: !Object.keys(S.ring).length ? [.6, .98] : [0, .7] }));
+    g.orb("chuong", 665, 140, { label: "NỬA TRÊN", on: !!S.irq });
+    g.pill("pend", 850, 140, "NET_RX: " + (S.pend ? "chờ" : "0"), { tone: S.pend ? "bo" : "socola" });
+    g.plate("cpu", SEAT, 400, 102);
+    g.plate("cho", WAIT, 400, 92);
+    g.text("cpun", SEAT, 486, "CPU 0", { weight: 800 });
+    g.text("chon", WAIT, 486, "chờ CPU", { weight: 800, tone: "socola" });
+    const AI = { app: ["app", "coban", "ứng dụng"], si: ["softirq", "bo", "net_rx_action"], kso: ["kso", "bo", "ksoftirqd/0"] };
+    const tr0 = (i && M.steps[i - 1]) || {}, vaoMoi = a => a !== tr0.cpu && a !== tr0.cho;
+    [[S.cpu, SEAT], [S.cho, WAIT]].forEach(([a, x]) => {
+      if (!a) return;
+      const [text, tone, name] = AI[a];
+      g.block(a, x, 388, { r: 63, h: 46, text, name, tone: S.hot && a === "kso" ? "loi" : tone, lift: a === "app" ? 0 : 128, at: !i ? [0, .3] : vaoMoi(a) ? [.45, .8] : [0, .5] });
+    });
+    g.clock("hm", 712, 292, 40, S.f || 0, { name: S.over ? "bỏ hạn mức" : "hạn mức" });
+    g.disk("so", 850, 390, { r: 62, h: 62, name: "socket", sub: "đã nhận " + S.got });
+    if (S.irq) { g.shock("chuong", { at: [.25, .7], tone: "bo" }); g.bolt("chuong", S.cpu, { at: [.45, .9] }); }
+    if (S.bad) g.shock(S.cho || S.cpu, { at: [.45, .9] });
+  },
+});
+===start
+// Cách "làm tới khi hết": không có hạn mức nào.
+function handleSoftirqs(k) {
+  while (k.pending) {
+    for (let nr = 0; nr < 10; nr++) {
+      if (k.pending & (1 << nr)) {
+        k.run(nr);
+        k.pending &= ~(1 << nr);
+      }
+    }
+  }
+}
+
+// Thân thread ksoftirqd sau khi được đánh thức.
+function ksoftirqd(k) {
+  handleSoftirqs(k);
+}
+===sol
+// Lời giải mẫu
+function handleSoftirqs(k) {
+  const end = k.now() + k.MAX_TIME;
+  let restart = k.MAX_RESTART;
+  let pending = k.pending;
+  while (pending) {
+    k.pending = 0;                       // xóa TRƯỚC khi chạy
+    for (let nr = 0; nr < 10; nr++) {
+      if (pending & (1 << nr)) k.run(nr);
+    }
+    pending = k.pending;                 // việc mới tới trong lúc chạy
+    if (pending && !(k.now() < end && !k.needResched() && --restart > 0)) {
+      k.wakeKsoftirqd();                 // để nguyên bit cho thread
+      break;
+    }
+  }
+}
+
+function ksoftirqd(k) {
+  while (k.pending) {
+    handleSoftirqs(k);
+    k.condResched();
+  }
+}
+===worker
+    let last = null;
+    const TIMER = 1, NET_TX = 2, NET_RX = 3, TASKLET = 6;
+    function makeEnv(code) {
+      const fns = load(code, ["handleSoftirqs", "ksoftirqd"]);
+      function boot(o = {}) {
+        let t = o.t0 ?? 100, resched = false, steps = 0;
+        const st = { log: [], wakes: 0, turns: [], sinceTurn: 0 };
+        const fuse = () => ok(++steps < 3000, "vòng lặp không dừng (hơn 3000 lần gọi): thiếu hạn mức hoặc bit không được xóa");
+        const h = o.handlers || {}, count = {};
+        const k = {
+          pending: 0, MAX_TIME: 2, MAX_RESTART: 10,
+          now() { fuse(); return t; },
+          needResched() { fuse(); return resched; },
+          raise(nr) { this.pending |= 1 << nr; },
+          wakeKsoftirqd() { fuse(); st.wakes++; },
+          condResched() { fuse(); resched = false; st.turns.push(st.sinceTurn); st.sinceTurn = 0; },
+          run(nr) {
+            fuse(); st.log.push(nr); st.sinceTurn++; last = st;
+            count[nr] = (count[nr] || 0) + 1;
+            t += o.cost || 0;
+            if (h[nr]) h[nr](k, count[nr], () => (resched = true));
+          },
+        };
+        return { k, st, run: () => fns.handleSoftirqs(k), thread: () => fns.ksoftirqd(k) };
+      }
+      return { boot };
+    }
+    const bit = (...n) => n.reduce((m, x) => m | (1 << x), 0);
+    const flood = (k, c) => k.raise(NET_RX);
+    const times = n => (k, c) => { if (c < n) k.raise(NET_RX); };
+    const same = (m, want, what) => ok(m.st.log.join() === want.join(), what + ": thứ tự chạy là [" + m.st.log + "], phải là [" + want + "]");
+    const TESTS = [
+      { name: "Không có việc thì không làm gì", desc: "pending = 0: không chạy handler nào, không đánh thức ai.",
+        run(e) { const m = e.boot(); m.run(); ok(!m.st.log.length && !m.st.wakes, "pending = 0 mà vẫn chạy hoặc đánh thức"); m.thread(); ok(!m.st.log.length, "ksoftirqd chạy handler khi không có việc"); } },
+      { name: "Bit nhỏ trước, mỗi bit một lần", desc: "Ba bit đang chờ: chạy đúng thứ tự, xong pending = 0, không đánh thức.",
+        run(e) { const m = e.boot(); m.k.pending = bit(TASKLET, TIMER, NET_RX); m.run(); same(m, [TIMER, NET_RX, TASKLET], "ba softirq"); ok(m.k.pending === 0, "xong mà pending còn " + m.k.pending); ok(m.st.wakes === 0, "hết việc thì không đánh thức ksoftirqd"); } },
+      { name: "Raise lại trong lúc chạy không mất", desc: "NET_RX tự bật lại bit của mình: phải chạy thêm một vòng.",
+        run(e) { const m = e.boot({ handlers: { [NET_RX]: times(2) } }); m.k.pending = bit(NET_RX); m.run(); same(m, [NET_RX, NET_RX], "raise lại"); ok(m.k.pending === 0 && !m.st.wakes, "phải xử lý xong ngay, không cần ksoftirqd"); } },
+      { name: "Việc mới đợi vòng sau", desc: "NET_RX bật TIMER (bit nhỏ hơn) và TASKLET đang chờ: TIMER chạy sau TASKLET.",
+        run(e) { const m = e.boot({ handlers: { [NET_RX]: k => k.raise(TIMER) } }); m.k.pending = bit(NET_RX, TASKLET); m.run(); same(m, [NET_RX, TASKLET, TIMER], "raise bit nhỏ hơn"); const n = e.boot({ handlers: { [TIMER]: (k, c) => { if (c < 2) k.raise(NET_RX); } } }); n.k.pending = bit(TIMER); n.run(); same(n, [TIMER, NET_RX], "raise bit lớn hơn"); ok(n.k.pending === 0, "còn bit chưa xử lý"); const p = e.boot({ handlers: { [TIMER]: (k, c) => { if (c < 2) k.raise(NET_RX); } } }); p.k.pending = bit(TIMER, TASKLET); p.run(); same(p, [TIMER, TASKLET, NET_RX], "bit bật trong vòng phải để vòng sau"); } },
+      { name: "Tối đa 10 vòng", desc: "Đồng hồ đứng yên, NET_RX raise mãi: chạy đúng 10 lần, để lại bit, đánh thức một lần.",
+        run(e) { const m = e.boot({ handlers: { [NET_RX]: flood } }); m.k.pending = bit(NET_RX); m.run(); ok(m.st.log.length === 10, "chạy " + m.st.log.length + " vòng, phải đúng 10"); ok(m.k.pending === bit(NET_RX), "bit NET_RX phải còn nguyên cho ksoftirqd"); ok(m.st.wakes === 1, "phải đánh thức ksoftirqd đúng 1 lần, là " + m.st.wakes); } },
+      { name: "Đủ 10 vòng mà hết việc", desc: "Raise đúng 9 lần nữa: xong trong 10 vòng, không đánh thức.",
+        run(e) { const m = e.boot({ handlers: { [NET_RX]: times(10) } }); m.k.pending = bit(NET_RX); m.run(); ok(m.st.log.length === 10 && m.k.pending === 0, "phải xử lý đủ 10 lần"); ok(m.st.wakes === 0, "không còn việc mà vẫn đánh thức ksoftirqd"); } },
+      { name: "Hết giờ thì dừng", desc: "Mỗi lần chạy tốn 1 ms: tới đúng end là hết hạn, chỉ 2 vòng.",
+        run(e) { const m = e.boot({ cost: 1, t0: 5000, handlers: { [NET_RX]: flood } }); m.k.pending = bit(NET_RX); m.run(); ok(m.st.log.length === 2, "chạy " + m.st.log.length + " vòng, phải là 2 (đúng end thì không chạy thêm)"); ok(m.st.wakes === 1 && m.k.pending === bit(NET_RX), "phải giao phần dư cho ksoftirqd"); } },
+      { name: "Hạn giờ tính từ lúc bắt đầu", desc: "Mỗi lần chạy 0,5 ms: được đúng 4 vòng.",
+        run(e) { const m = e.boot({ cost: .5, handlers: { [NET_RX]: flood } }); m.k.pending = bit(NET_RX); m.run(); ok(m.st.log.length === 4, "chạy " + m.st.log.length + " vòng, phải là 4"); ok(m.st.wakes === 1, "phải đánh thức ksoftirqd"); } },
+      { name: "Có người đợi CPU", desc: "need_resched bật giữa vòng: vòng đang chạy làm nốt, không làm vòng mới.",
+        run(e) { const m = e.boot({ handlers: { [NET_RX]: (k, c, want) => { want(); k.raise(NET_RX); } } }); m.k.pending = bit(NET_RX, TASKLET); m.run(); same(m, [NET_RX, TASKLET], "need_resched giữa vòng"); ok(m.st.wakes === 1 && m.k.pending === bit(NET_RX), "phải còn bit NET_RX và đánh thức"); const n = e.boot({ handlers: { [NET_RX]: (k, c, want) => want() } }); n.k.pending = bit(NET_RX); n.run(); ok(n.st.wakes === 0, "có người đợi nhưng không còn việc: không cần đánh thức"); } },
+      { name: "ksoftirqd làm hết, có nhường", desc: "35 lượt việc: thread làm đủ, mỗi mẻ tối đa 10 lượt rồi nhường CPU.",
+        run(e) { const m = e.boot({ handlers: { [NET_RX]: times(35) } }); m.k.pending = bit(NET_RX); m.thread(); ok(m.st.log.length === 35, "ksoftirqd mới xử lý " + m.st.log.length + "/35 lượt"); ok(m.k.pending === 0, "còn việc mà thread đã nghỉ"); ok(m.st.turns.length >= 4 && m.st.sinceTurn === 0 && m.st.turns.every(n => n <= 10), "phải gọi condResched sau mỗi mẻ, các mẻ là [" + m.st.turns + "]"); } },
+      { name: "Một softirq ồn không nuốt softirq khác", desc: "NET_RX raise mãi, TASKLET bị raise ở vòng cuối: phải còn nguyên rồi được thread chạy.",
+        run(e) { const m = e.boot({ handlers: { [NET_RX]: (k, c) => { if (c < 12) k.raise(NET_RX); if (c === 10) k.raise(TASKLET); } } }); m.k.pending = bit(NET_RX); m.run(); ok(m.k.pending === bit(NET_RX, TASKLET), "sau 10 vòng phải còn cả NET_RX và TASKLET"); m.thread(); same(m, [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 6, 3], "thread làm nốt"); ok(m.k.pending === 0, "còn việc bỏ lại"); } },
+    ];
+    function metaOf() { return last ? "lượt handler: " + last.log.length + " · số lần đánh thức ksoftirqd: " + last.wakes : ""; }

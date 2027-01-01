@@ -1,0 +1,7 @@
+import k from "./chung7.mjs"; k("7-1", {
+"lấy route đầu": [".sort((a, b) => rong(b) - rong(a))", ""], "dải rộng nhất": ["rong(b) - rong(a)", "rong(a) - rong(b)"], "so dải như chữ": ['+r.dai.split("/")[1]', 'r.dai.split("/")[1].charCodeAt(0)'],
+"không trừ ttl": ["ttl: goi.ttl - 1", "ttl: goi.ttl"], "sửa gói gốc": ["const sau = { ...goi, ttl: goi.ttl - 1 };", "goi.ttl--; const sau = goi;"], "ttl 2 cũng bỏ": ["goi.ttl <= 1", "goi.ttl <= 2"], "không xét ttl": ['if (goi.ttl <= 1) return { loi: "hết ttl" };', ""],
+"không giao tại chỗ": ["if (node.pod.includes(goi.den)) return { pod: goi.den, goi: sau };", ""], "gateway xét cả khi bọc": ['kieu === "thang" && !node.noi', "!node.noi"], "không xét gateway": ['if (kieu === "thang" && !node.noi.some(d => trongDai(r.qua, d))) return { loi: "gateway không tới được" };', ""],
+"mtu >=": ["byte > node.mtu", "byte >= node.mtu"], "mtu trước khi bọc": ["byte > node.mtu", "goi.byte > node.mtu"], "báo mtu của node": ["mtu: node.mtu - THEM[kieu]", "mtu: node.mtu"], "ngoài ghi IP pod": ["tu: node.ip", "tu: goi.tu"],
+"nhận mọi phong bì": ['if (kieu !== "thang" && khung.ngoai.den !== node.ip) return { loi: "không phải của tôi" };', ""], "không xét pod": ['if (!node.pod.includes(g.den)) return { loi: "không có pod" };', ""], "nhận không trừ ttl": ["ttl: g.ttl - 1", "ttl: g.ttl"],
+"quên 40": ["THEM[kieu] - 40))", "THEM[kieu]))"], "quên Ethernet": [" + 14)", ")"], "làm tròn xuống": ["Math.ceil(n / (mtu", "Math.floor(n / (mtu"] });

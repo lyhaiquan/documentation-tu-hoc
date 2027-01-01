@@ -1,0 +1,953 @@
+khoa: he-thong
+id: 5.7
+phan: Đồng bộ
+file: rcu
+short: RCU
+lab: rcu.js
+title: RCU: đọc không cần khóa, xóa phải đợi
+lede: Bảng cấu hình đọc hàng triệu lần mỗi giây, vài phút mới sửa một lần. Dùng khóa đọc-ghi, thêm thread đọc thì tổng số lần đọc lại giảm, kể cả khi không ai ghi.
+===html
+@1 Vấn đề
+Một dịch vụ giữ bảng định tuyến trong bộ nhớ: mỗi request tra một lần, vài phút người vận hành mới sửa một dòng. Người đọc không đụng nhau, nên `pthread_rwlock` có vẻ vừa khít: bao nhiêu người đọc cũng được vào cùng lúc. `bang.c` (mục ⑥) đo đúng cảnh đó, mỗi lần chạy 300 ms:
+```text
+$ ./bang
+không ai ghi: triệu lần tra mỗi giây, cả tiến trình
+thread          1        2        4        8
+rwlock         48   [[    14       10        9]]
+rcu-rao       106      218      422      695
+qsbr          492     1191     2667     3743
+```
+Một thread thì chưa ai tranh ai, khoảng cách ở cột đầu là giá của lệnh nguyên tử và rào. `qsbr` rẻ nhất vì cứ 1024 lần tra mới báo một lần.
+
+Tám thread với rwlock làm được **ít việc hơn một thread**, dù không có lần ghi nào. Hai dòng dưới là hai kiểu đọc theo lối **RCU** (read-copy-update) viết ở user space: thêm thread thì thông lượng tăng theo.
+
+Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo. Qua nhiều lượt, từng con số xê dịch vài chục phần trăm, nhưng hình dạng giữ nguyên. WSL2 là máy ảo: CPU ảo có thể bị dời giữa các lõi thật, nên đừng lấy con số tuyệt đối làm chuẩn cho máy khác.
+
+Vì sao đọc mà cũng nghẽn? `pthread_rwlock_rdlock` phải **ghi**: nó tăng số người đọc nằm trong chính biến khóa, `unlock` lại giảm. Mỗi lần ghi, CPU phải giành độc quyền dòng cache chứa biến đó (bài 5.1). Tám CPU chuyền tay nhau một dòng, lần lượt từng người.
+
+<div id="demo"></div>
+
+Đổi sang RCU thì người đọc không ghi vào chỗ chung nữa. Cái giá chuyển sang người ghi, và nó nằm ở một câu hỏi: **khi nào được `free` bản cũ?**
+
+@2 Giải pháp ban đầu
+Bỏ khóa đọc. Người ghi tạo bản mới, đổi con trỏ bằng một lệnh nguyên tử, rồi `free` bản cũ. Người đọc thấy hoặc bản cũ, hoặc bản mới, không bao giờ thấy bản viết dở.
+
+Thiếu đúng một điều: người đọc đã lấy con trỏ cũ **trước** lúc đổi vẫn đang dùng nó. `som.c` ép lịch đó bằng semaphore, biên dịch với AddressSanitizer:
+```text
+$ gcc -O1 -g -Wall -pthread -fsanitize=address som.c -o som && ./som
+ghi: đã free bản 1
+==226==ERROR: AddressSanitizer: [[heap-use-after-free]] on address 0x504000000010 ...
+READ of size 4 at 0x504000000010 thread T1
+    #0 0x601dd2042591 in doc som.c:21
+freed by thread T0 here:
+    #1 0x601dd2042847 in main som.c:41
+previously allocated by thread T0 here:
+    #1 0x601dd20425b4 in tao som.c:27
+```
+(Đã lược và rút đường dẫn.) Không có ASan thì thường chẳng báo gì: ô nhớ được cấp lại (bài 4.5) và người đọc nhận dữ liệu của người khác.
+
+Đếm số người đang giữ từng bản (refcount) chưa đủ: giữa lúc lấy con trỏ và lúc tăng đếm, người ghi có thể đã free bản đó. Muốn lấy tham chiếu an toàn vẫn cần khóa, hoặc RCU kèm “chỉ tăng nếu khác 0”. Lại còn người đọc phải ghi vào một ô chung, đúng thứ vừa làm rwlock nghẽn. Đây cũng là chỗ bài 5.1 để ngỏ với **ABA**: chừng nào còn ai giữ con trỏ cũ thì ô đó chưa được dùng lại.
+
+@3 Giải pháp nâng cao: đổi ngay, free sau
+RCU tách việc sửa thành ba vai:
+1. **Người đọc** đánh dấu đầu và cuối đoạn đọc (`rcu_read_lock`, `rcu_read_unlock`), lấy con trỏ bằng `rcu_dereference`.
+2. **Người ghi** không sửa tại chỗ. Nó chép ra bản mới, sửa bản mới, rồi xuất bản bằng `rcu_assign_pointer`.
+3. **Đợi một grace period** rồi mới giải phóng bản cũ: `synchronize_rcu()` (đứng đợi), hoặc `call_rcu()` / `kfree_rcu()` (hẹn rồi đi tiếp).
+
+**Grace period** là khoảng đủ dài để mọi đoạn đọc **đã bắt đầu trước đó** đều kết thúc. Đoạn đọc bắt đầu sau không cần đợi: lúc nó lấy con trỏ thì bản cũ đã không còn ai trỏ tới. Nhờ vậy người đọc mới tới liên tục cũng không làm người ghi chờ mãi.
+
+Trong kernel, ba vai đó trông như sau (code để đọc, **chưa biên dịch**; module chỉ chạy trong máy ảo riêng, không nạp trên máy thật):
+```c
+/* người đọc */
+rcu_read_lock();
+c = rcu_dereference(hien_hanh);
+dich = c->cong[i];                    /* chỉ dùng c ở trong đoạn này */
+rcu_read_unlock();
+
+/* người ghi */
+moi = kmalloc(sizeof(*moi), GFP_KERNEL);   /* xin TRƯỚC khi khóa: có thể ngủ */
+if (!moi)
+        return -ENOMEM;
+spin_lock(&khoa_ghi);                 /* người ghi vẫn phải khóa với nhau */
+cu = rcu_dereference_protected(hien_hanh, lockdep_is_held(&khoa_ghi));
+*moi = *cu;                           /* chép */
+moi->cong[i] = dich_moi;              /* sửa bản chép */
+rcu_assign_pointer(hien_hanh, moi);   /* xuất bản */
+spin_unlock(&khoa_ghi);
+synchronize_rcu();                    /* được ngủ ở đây */
+kfree(cu);
+```
+Hai điều phải chấp nhận. Người đọc có thể **thấy bản cũ**: đoạn đọc đã lấy bản cũ dùng nó tới khi kết thúc, đoạn bắt đầu sau thấy bản mới. Và RCU chỉ giúp người đọc; người ghi vẫn cần khóa với nhau như thường.
+
+@4 Cơ chế chi tiết
+Mục này đọc theo mã nguồn **kernel 6.6**.
+
+@@ Xuất bản và đăng ký
+`rcu_assign_pointer(p, v)` là `smp_store_release` (riêng gán `NULL` thì chỉ cần ghi thường): mọi lần ghi vào nội dung bản mới phải được CPU khác thấy **trước** con trỏ. `rcu_dereference(p)` là `READ_ONCE` cộng việc dựa vào phụ thuộc địa chỉ, và thêm kiểm lỗi khi bật lockdep. Vì sao cần cặp này là chuyện của rào bộ nhớ (bài 5.6).
+
+@@ Vì sao rcu_read_lock gần như miễn phí
+Nó không nói cho ai biết gì cả. Người ghi suy ra "đã xong" từ những việc hệ thống vốn làm.
+
+| kernel | `rcu_read_lock()` làm gì |
+| không preempt được | chỉ `preempt_disable()`; nếu kernel không đếm preempt thì còn mỗi `barrier()` cho trình biên dịch |
+| `CONFIG_PREEMPT_RCU` | tăng `current->rcu_read_lock_nesting`, một biến riêng của task |
+
+Máy đo thuộc loại nào? `/proc/config.gz` cho:
+```text
+CONFIG_PREEMPT_NONE=y
+CONFIG_PREEMPT_DYNAMIC=y
+CONFIG_PREEMPT_RCU=y
+CONFIG_TREE_RCU=y
+CONFIG_HZ=250
+```
+Mặc định không preempt, nhưng `PREEMPT_DYNAMIC` (đổi kiểu preempt lúc khởi động) kéo theo `PREEMPT_RCU`. Vậy ở đây `rcu_read_lock` **không rỗng**: nó đếm số tầng lồng. `unlock` trừ đi, và chỉ khi về 0 mà có cờ đặc biệt mới đi đường chậm.
+
+@@ Trạng thái tĩnh: CPU chứng minh nó không còn đọc
+**Trạng thái tĩnh** (quiescent state) là thời điểm một CPU chắc chắn không ở trong đoạn đọc nào đã có từ trước.
+- Với kernel không preempt được, đoạn đọc không thể bị đổi ra. Nên chỉ cần CPU **chuyển ngữ cảnh**, về **user**, hay vào **idle** là đủ.
+- Với `PREEMPT_RCU`, task đang đọc có thể bị chiếm CPU. Lúc đó `rcu_note_context_switch` ghi task vào danh sách của `rcu_node`: CPU coi như đã tĩnh, còn **task** tiếp tục giữ grace period cho tới khi nó `unlock`.
+- Ngắt đồng hồ cũng kiểm: không ở trong đoạn đọc, không đang tắt preempt hay softirq thì báo tĩnh.
+- CPU đang idle không bị đánh thức: luồng quản lý đọc bộ đếm dyntick của nó và báo thay. CPU chạy code user thì báo qua ngắt đồng hồ, trừ CPU `nohz_full` được theo dõi giống idle.
+
+@@ Tree RCU: gom báo cáo
+Nếu mọi CPU cùng khóa một biến để báo "xong rồi" thì lại nghẽn như rwlock. Kernel xếp các `struct rcu_node` thành cây. Mỗi CPU báo vào node lá của nhóm mình (mặc định 16 CPU một lá); CPU cuối cùng của nhóm mới báo lên tầng trên. Máy 256 CPU (minh họa) có 16 lá và 1 gốc. Máy đo 16 CPU thì vừa đúng một node (suy ra).
+
+Mỗi grace period có số thứ tự `gp_seq`. Một luồng kernel riêng (theo mã nguồn, tên là `rcu_preempt`, hoặc `rcu_sched` khi không có `PREEMPT_RCU`) mở grace period, đợi, và đi quét những CPU im lặng (`force_qs_rnp`). Callback của `call_rcu` chạy trong softirq `RCU_SOFTIRQ`, hoặc trong luồng `rcuc/N` khi `use_softirq=0`. Máy đo dùng softirq:
+```text
+$ cat /sys/module/rcutree/parameters/use_softirq
+Y
+$ grep RCU /proc/softirqs
+         RCU:        571        447        830        183        601   ...
+```
+
+@@ Giá của người ghi, đo từ user space
+`synchronize_rcu` là hàm trong kernel, nhưng `membarrier(MEMBARRIER_CMD_GLOBAL)` trong `kernel/sched/membarrier.c` gọi thẳng nó khi máy có hơn một CPU. Nên đo thời gian syscall này là đo một grace period, không cần root:
+```text
+$ ./doi
+1 thread,  40 lần gọi: ít nhất  11.8  giữa  [[16.0]]  nhiều nhất  23.7 ms | cả đợt  626 ms
+8 thread, 320 lần gọi: ít nhất  11.8  giữa  [[23.9]]  nhiều nhất  55.9 ms | cả đợt 1023 ms
+```
+Một lần đợi tốn cỡ chục mili giây, gấp hàng triệu lần một lần đọc. Các số dồn quanh bội của 4 ms, một jiffy ở `HZ=250` (suy ra: kernel đợi và quét theo nhịp đó). Tám thread gọi gấp **8 lần** mà cả đợt chỉ lâu hơn khoảng 1,6 lần: những lời gọi đang chờ **dùng chung một grace period**. Vì vậy:
+- Đừng `synchronize_rcu` từng phần tử trong vòng lặp. Gỡ cả lô rồi đợi một lần.
+- Không được ngủ hay không muốn đợi thì dùng `call_rcu` hoặc `kfree_rcu`.
+- `synchronize_rcu_expedited` nhanh hơn nhiều vì gửi ngắt liên CPU (IPI) đi hỏi, đổi lại làm phiền mọi CPU. Chỉ dành cho việc hiếm.
+
+`call_rcu` không hứa thứ tự: tài liệu `checklist.rst` dặn đừng giả định callback chạy theo thứ tự xếp, kể cả trên cùng một CPU. Module phải gọi `rcu_barrier()` để đợi hết callback của mình trước khi gỡ.
+
+@@ Danh sách: vì sao nút bị gỡ vẫn giữ next
+`list_add_rcu` điền `next`, `prev` của nút mới **trước**, rồi mới `rcu_assign_pointer` từ nút đứng trước. `list_del_rcu` nối nút trước sang nút sau, chỉ đầu độc `prev`, **để nguyên `next`**. Người đọc chỉ đi theo `next`; ai đang đứng ở nút vừa gỡ vẫn bước tiếp về danh sách được. Xóa `next` thì họ đi lạc. `hlist_del_rcu` cho bảng băm cũng theo nguyên tắc này.
+
+@@ Luật trong đoạn đọc
+- **Không được ngủ** (`msleep`, mutex, `GFP_KERNEL`). Ngủ được thì dùng **SRCU**, loại có miền riêng nên người đọc chậm chỉ làm chậm người ghi cùng miền.
+- Con trỏ lấy ra **chỉ sống trong đoạn đọc**. Muốn giữ lâu hơn thì tăng refcount trước khi `unlock`.
+- Cache tạo với `SLAB_TYPESAFE_BY_RCU` (bài 4.5) là trường hợp khác: ô nhớ được dùng lại ngay, RCU chỉ giữ cho **trang** chưa bị trả. Người đọc phải tự kiểm lại object.
+
+@@ Khi grace period không chịu kết thúc
+Một CPU quay vòng mãi trong đoạn đọc, hay không chịu nhường, sẽ chặn mọi grace period, callback dồn lại và ăn RAM. Sau một ngưỡng (mã nguồn gốc mặc định 21 giây, máy đo đặt 60) kernel cảnh báo. Đầu ra dưới đây là **minh họa**, dựng theo chuỗi định dạng trong `tree_stall.h`, không phải log bắt được:
+```text
+rcu: [[INFO: rcu_preempt self-detected stall on CPU]]
+rcu:     3-....: (15000 ticks this GP) idle=…/1/0x4000000000000000 softirq=…/… fqs=…
+rcu:     (t=15002 jiffies g=8841 q=1290 ncpus=16)
+```
+`3-` là CPU số 3, `t` là tuổi grace period tính bằng jiffy, `q` là số callback đang chờ. Ngay sau đó là stack của thủ phạm.
+
+@@ Chọn công cụ nào
+
+| công cụ | người đọc trả | khi có người ghi | hợp khi |
+| `rwlock` | ghi vào ô chung | người đọc phải đợi | đoạn đọc dài, ghi không hiếm |
+| seqlock | đọc số hai lần, không ghi | người đọc làm lại | dữ liệu nhỏ, chép được, không có con trỏ bị free |
+| refcount | ghi vào ô của object; cần cách lấy tham chiếu an toàn | không ai đợi | cần giữ object lâu, được ngủ |
+| hazard pointer | công bố con trỏ đang giữ, kèm rào | chỉ hoãn đúng object đó | user space, cần chặn trên bộ nhớ chờ free |
+| RCU | gần như không | không chặn người đọc; đợi mới free | đọc rất nhiều, ghi hiếm, chấp nhận bản cũ |
+
+@@ Kernel dùng ở đâu
+- **Tra đường dẫn** (dcache): `filename_lookup` thử trước với `LOOKUP_RCU`, không lấy refcount của từng thư mục; không xong thì trả `-ECHILD` và đi lại theo đường có khóa.
+- **Mạng**: tra bảng định tuyến (`fib_table_lookup`) chạy dưới `rcu_read_lock` của bên gọi.
+- **VMA**: `lock_vma_under_rcu` (bài 4.2, 4.3) dò maple tree dưới RCU rồi khóa riêng VMA tìm được, kiểm xem nó đã bị tách ra chưa. `vm_area_free` giải phóng VMA qua `call_rcu`.
+
+@5 Lab: viết RCU của bạn
+Mô hình chạy **từng lệnh một**; bộ lập lịch của lab thử các cách xen kẽ (vét cạn khi số lần cắt ngang nhỏ, cộng ngẫu nhiên có hạt giống). Đây là kiểu RCU user space **theo pha**, không phải Tree RCU: mỗi CPU có một ô ghi số tầng lồng và pha nó thấy lúc bắt đầu.
+
+|api Có sẵn | Ý nghĩa |
+| `yield m.load(o)` | đọc ô `o` |
+| `yield m.store(o, v)` | ghi thường |
+| `yield m.storeRelease(o, v)` | ghi kiểu release, dùng để xuất bản |
+| `yield m.doiDen(o, dk)` | ngủ tới khi `dk(giá trị ô o)` đúng |
+| `m.khoa()`, `m.mo()` | khóa của grace period (cần `yield`) |
+| `m.xep(n)`, `m.layHet()` | xếp và chốt hàng callback (cần `yield`) |
+| `yield m.giaiPhong(n)` | free nút `n` |
+| `m.soCpu` | số ô người đọc |
+| `goi(long, pha)` | gói giá trị một ô |
+| `soLong(v)`, `phaCua(v)` | mở gói |
+
+Ô của CPU `c` tên `"doc" + c`, pha chung là `"pha"` (0 hoặc 1). Danh sách: `"next0"` là đầu, nút `n` có `"next" + n` và `"val" + n`; ban đầu là A → B → C.
+
+1. `docBatDau`, `docKetThuc`: lồng được. Chỉ lần mở ngoài cùng đọc pha.
+2. `gan`, `themSau(truoc, n, val)`, `go(truoc, n)`.
+3. `dongBo`: đợi mọi đoạn đọc có từ trước, **không** đợi đoạn bắt đầu sau.
+4. `goiSau(n)` về ngay; `xuLy` xử lý một lô trong hàng rồi free theo thứ tự xếp (luật của lab, kernel không hứa).
+
+Lab chạy trên mô hình nhất quán tuần tự: nó bắt được lỗi **thứ tự việc làm**, không bắt được thiếu rào bộ nhớ (bài 5.6). Riêng việc xuất bản nút mới bằng `store` thường thì lab từ chối.
+
+<div id="ide"></div>
+
+?? Gợi ý: đợi ai :: Lật `pha` sang giá trị mới, rồi với mỗi CPU đợi tới khi ô của nó nghỉ (`soLong = 0`) **hoặc** mang pha mới. Đợi "nghỉ" không thôi thì người đọc mới làm bạn chờ mãi.
+?? Gợi ý: một lần lật chưa đủ :: Người đọc có thể đọc `pha` rồi bị cắt ngang trước khi ghi ô. Nó ghi một pha cũ vào sau khi bạn đã quét xong. Lật và đợi hai lần, và giữ khóa suốt cả hai.
+?? Gợi ý: lô callback :: Chốt lô **trước** khi gọi `dongBo`. Callback xếp vào trong lúc đang đợi phải chờ grace period sau.
+
+Vì sao `rcunho.h` ở mục ⑥ chỉ cần đợi một lần? Số kỳ của nó chỉ **tăng**: người đọc ghi muộn một số cũ thì số đó vẫn nhỏ hơn mọi mốc về sau, không bao giờ bị tưởng là mới. Pha một bit thì quay vòng.
+
+@@ Làm lại trên Linux thật (tùy chọn, 10 phút)
+Cần `gcc`, không cần root, đặt bốn file ở mục ⑥ cùng thư mục.
+<div class="lab">
+1. `gcc -O1 -Wall -pthread bang.c -o bang && ./bang && ./bang ghi`
+2. `gcc -O1 -g -Wall -pthread -fsanitize=address som.c -o som && ./som ; ./som doi`
+3. `gcc -O1 -Wall -pthread doi.c -o doi && ./doi`
+4. `zcat /proc/config.gz | grep -E "PREEMPT|RCU"` (nếu kernel có file này; không thì xem `/boot/config-$(uname -r)`).
+5. Trong `bang.c`, đổi `1024` thành `1` rồi đo lại dòng `qsbr`. Đoán trước: người đọc trả thêm gì ở mỗi lần tra?
+</div>
+
+@6 Code
+`rcunho.h` là kiểu **QSBR** (quiescent-state based reclamation): người đọc không đánh dấu từng đoạn, chỉ thỉnh thoảng báo "giờ tôi không giữ gì". Trong `bang.c`, `rcu-rao` ghi ô riêng và đặt rào ở **mỗi** lần tra; `qsbr` báo một lần mỗi 1024 lần tra nên gần như là trần trên. Máy đo không có liburcu và không cài thêm; dự án thật nên dùng liburcu.
+```c rcunho.h · RCU thu nhỏ, kiểu QSBR
+/* rcunho.h: RCU thu nhỏ ở user space (kiểu QSBR). Đồ chơi để học, không thay liburcu. */
+#include <sched.h>
+#include <stdatomic.h>
+
+#define TOI_DA 16
+
+static atomic_ulong ky = 1;                      /* số kỳ, chỉ tăng */
+static struct { _Alignas(64) atomic_ulong thay; } nguoi_doc[TOI_DA];  /* 0 = nghỉ */
+
+/* Người đọc gọi khi KHÔNG còn giữ con trỏ nào: "tôi đã thấy tới kỳ này". */
+static inline void tinh_lang(int toi) {
+  atomic_thread_fence(memory_order_seq_cst);     /* các lần đọc trước phải xong */
+  atomic_store_explicit(&nguoi_doc[toi].thay,
+      atomic_load_explicit(&ky, memory_order_relaxed), memory_order_relaxed);
+  atomic_thread_fence(memory_order_seq_cst);     /* rồi mới đọc tiếp */
+}
+static inline void nghi(int toi) {
+  atomic_store_explicit(&nguoi_doc[toi].thay, 0, memory_order_release);
+}
+/* Đợi một grace period: ai đang đọc từ trước lúc gọi đều đã tĩnh lặng. */
+static void dong_bo(void) {
+  atomic_thread_fence(memory_order_seq_cst);
+  unsigned long moc = atomic_fetch_add(&ky, 1) + 1;
+  for (int i = 0; i < TOI_DA; i++)
+    for (;;) {
+      unsigned long c = atomic_load_explicit(&nguoi_doc[i].thay, memory_order_acquire);
+      if (c == 0 || c >= moc) break;             /* nghỉ, hoặc đã qua kỳ mới */
+      sched_yield();
+    }
+  atomic_thread_fence(memory_order_seq_cst);
+}
+```
+```c bang.c · rwlock đối đầu hai kiểu RCU
+/* bang.c: bảng định tuyến đọc liên tục. ./bang: không ai ghi; ./bang ghi: sửa mỗi 100 ms. */
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+#include "rcunho.h"
+
+struct bang { int phienban; int cong[64]; };
+
+static struct bang *_Atomic hien_hanh;
+static pthread_rwlock_t khoa = PTHREAD_RWLOCK_INITIALIZER;
+static atomic_int dung, san_sang;
+static int co_ghi;
+static int cach;                                   /* 0 rwlock, 1 fence mỗi lần, 2 QSBR */
+static struct { _Alignas(64) long lan; long tong; } kq[TOI_DA];
+
+static void *doc(void *p) {
+  int toi = (int)(long)p;
+  long n = 0, tong = 0;
+  unsigned k = toi * 7919u;
+  if (cach == 2) tinh_lang(toi);                   /* đăng ký trước khi đọc */
+  atomic_fetch_add(&san_sang, 1);
+  while (!atomic_load_explicit(&dung, memory_order_relaxed)) {
+    for (int i = 0; i < 1024; i++, n++) {
+      k = k * 1103515245u + 12345;
+      if (cach == 0) pthread_rwlock_rdlock(&khoa);
+      if (cach == 1) {                             /* rcu_read_lock: ghi ô của mình + rào */
+        atomic_store_explicit(&nguoi_doc[toi].thay,
+            atomic_load_explicit(&ky, memory_order_relaxed), memory_order_relaxed);
+        atomic_thread_fence(memory_order_seq_cst);
+      }
+      struct bang *b = atomic_load_explicit(&hien_hanh, memory_order_acquire);
+      tong += b->cong[(k >> 16) & 63] + b->phienban;
+      if (cach == 1) nghi(toi);                    /* rcu_read_unlock */
+      if (cach == 0) pthread_rwlock_unlock(&khoa);
+    }
+    if (cach == 2) tinh_lang(toi);                 /* mỗi 1024 lần tra mới báo một lần */
+  }
+  nghi(toi);
+  kq[toi].lan = n; kq[toi].tong = tong;
+  return NULL;
+}
+
+static struct bang *tao(int v) {
+  struct bang *b = malloc(sizeof *b);
+  b->phienban = v;
+  for (int i = 0; i < 64; i++) b->cong[i] = i + v;
+  return b;
+}
+static double giay(void) {
+  struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec * 1e-9;
+}
+static double do_mot(int n) {
+  pthread_t t[TOI_DA];
+  atomic_store(&dung, 0); atomic_store(&san_sang, 0);
+  atomic_store(&hien_hanh, tao(0));
+  for (long i = 0; i < n; i++) pthread_create(&t[i], NULL, doc, (void *)i);
+  while (atomic_load(&san_sang) < n) sched_yield();
+  double t0 = giay();
+  for (int v = 1; v <= 3; v++) {                   /* chạy 300 ms */
+    usleep(100000);
+    if (!co_ghi) continue;
+    struct bang *moi = tao(v), *cu;
+    if (cach == 0) {
+      pthread_rwlock_wrlock(&khoa);
+      cu = atomic_exchange(&hien_hanh, moi);
+      pthread_rwlock_unlock(&khoa);
+    } else {
+      cu = atomic_exchange(&hien_hanh, moi);       /* xuất bản bản mới */
+      dong_bo();                                   /* đợi người đọc cũ */
+    }
+    free(cu);
+  }
+  atomic_store(&dung, 1);
+  double t1 = giay();
+  long lan = 0;
+  for (int i = 0; i < n; i++) { pthread_join(t[i], NULL); lan += kq[i].lan; }
+  free(atomic_load(&hien_hanh));
+  return lan / (t1 - t0) / 1e6;
+}
+int main(int argc, char **argv) {
+  (void)argv;
+  co_ghi = argc > 1;
+  const char *ten[] = {"rwlock", "rcu-rao", "qsbr"};
+  printf("%s: triệu lần tra mỗi giây, cả tiến trình\n%-8s %8s %8s %8s %8s\n", co_ghi ? "có ghi" : "không ai ghi", "thread", "1", "2", "4", "8");
+  for (cach = 0; cach < 3; cach++) {
+    printf("%-8s", ten[cach]);
+    for (int n = 1; n <= 8; n *= 2) { printf(" %8.0f", do_mot(n)); fflush(stdout); }
+    putchar('\n');
+  }
+  return 0;
+}
+```
+```c som.c · dùng sau khi giải phóng, và bản đã đợi
+/* som.c: thay con trỏ rồi free. ./som: free ngay. ./som doi: đợi grace period. */
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "rcunho.h"
+
+struct cauhinh { int phienban; char may_dich[32]; };
+
+static struct cauhinh *_Atomic hien_hanh;
+static sem_t da_cam;                        /* ép đúng lịch: người đọc cầm con trỏ xong */
+
+static void *doc(void *p) {
+  (void)p;
+  tinh_lang(0);
+  struct cauhinh *c = atomic_load_explicit(&hien_hanh, memory_order_acquire);
+  sem_post(&da_cam);
+  usleep(50000);                            /* đang xử lý dở một request */
+  printf("đọc: bản %d, %s\n", c->phienban, c->may_dich);
+  fflush(stdout);
+  nghi(0);                                  /* xong, không giữ gì nữa */
+  return NULL;
+}
+static struct cauhinh *tao(int v, const char *dich) {
+  struct cauhinh *c = malloc(sizeof *c);
+  c->phienban = v;
+  snprintf(c->may_dich, sizeof c->may_dich, "%s", dich);
+  return c;
+}
+int main(int argc, char **argv) {
+  int doi = argc > 1 && !strcmp(argv[1], "doi");
+  pthread_t t;
+  sem_init(&da_cam, 0, 0);
+  atomic_store(&hien_hanh, tao(1, "10.0.0.1"));
+  pthread_create(&t, NULL, doc, NULL);
+  sem_wait(&da_cam);
+  struct cauhinh *cu = atomic_exchange(&hien_hanh, tao(2, "10.0.0.2"));
+  if (doi) { dong_bo(); puts("ghi: grace period xong"); }
+  free(cu);
+  puts("ghi: đã free bản 1");
+  fflush(stdout);
+  pthread_join(t, NULL);
+  free(atomic_load(&hien_hanh));
+  return 0;
+}
+```
+```c doi.c · đo grace period bằng membarrier
+/* doi.c: đo phía GHI. MEMBARRIER_CMD_GLOBAL trong kernel 6.6 gọi synchronize_rcu(). */
+#define _GNU_SOURCE
+#include <linux/membarrier.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+#define LAN 40
+
+static double ms(void) {
+  struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1e3 + t.tv_nsec * 1e-6;
+}
+static int cho_gp(void) { return syscall(SYS_membarrier, MEMBARRIER_CMD_GLOBAL, 0, 0); }
+static int so_sanh(const void *a, const void *b) {
+  double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
+}
+static void *goi(void *p) {
+  double *d = p;
+  for (int i = 0; i < LAN; i++) {
+    double t0 = ms();
+    if (cho_gp()) { perror("membarrier"); exit(1); }
+    d[i] = ms() - t0;
+  }
+  return NULL;
+}
+static void do_voi(int n) {
+  static double d[8 * LAN];
+  pthread_t t[8];
+  double t0 = ms();
+  for (int i = 0; i < n; i++) pthread_create(&t[i], NULL, goi, d + i * LAN);
+  for (int i = 0; i < n; i++) pthread_join(t[i], NULL);
+  double tong = ms() - t0;
+  qsort(d, n * LAN, sizeof *d, so_sanh);
+  printf("%d thread, %3d lần gọi: ít nhất %5.1f  giữa %5.1f  nhiều nhất %5.1f ms | cả đợt %4.0f ms\n",
+         n, n * LAN, d[0], d[n * LAN / 2], d[n * LAN - 1], tong);
+}
+int main(void) {
+  do_voi(1);
+  do_voi(8);
+  return 0;
+}
+```
+!! Câu cần hỏi trước mỗi `kfree` của dữ liệu có người đọc không khóa: con trỏ đã bị gỡ khỏi mọi chỗ người đọc mới tìm thấy chưa, và đã đợi một grace period **sau** lúc gỡ chưa?
+===sach
+Linux Kernel Programming 2nd Ed (Kaiwan Billimoria).pdf|1105|Linux Kernel Programming · RCU nhập môn|Vì sao khóa đọc-ghi không mở rộng được khi nhiều lõi, và RCU ra đời để thay nó (kernel 6.1).
+Linux Kernel Programming 2nd Ed (Kaiwan Billimoria).pdf|1107|Linux Kernel Programming · người đọc, người ghi, bản cũ và mới|Các bước của hai vai và vì sao cả bản cũ lẫn bản mới đều đúng.
+Linux Kernel Programming 2nd Ed (Kaiwan Billimoria).pdf|1109|Linux Kernel Programming · luật trong đoạn đọc|Hình minh họa người đọc trước và sau, cùng luật không được chặn trong đoạn đọc.
+Linux Kernel Programming 2nd Ed (Kaiwan Billimoria).pdf|1112|Linux Kernel Programming · rcu_dereference|Đăng ký con trỏ ở phía đọc, và vì sao không có rcu_write_lock.
+Operating Systems - Three Easy Pieces.pdf|371|OSTEP · Reader-Writer Lock|Code rwlock từ semaphore: thấy rõ người đọc cũng phải ghi vào biến chung.
+===anim
+/* Sân khấu: con trỏ và phiên bản là khối nối dây; người đọc là khối nhỏ đứng trên bệ; CPU là đĩa.
+   Bốn chế độ: rwlock giật dòng cache; thay con trỏ rồi đợi; free ngay; gỡ nút khỏi danh sách. */
+const TR = (s, k) => [s, k || "p"];
+const XCPU = [135, 365, 595, 825];
+HT.scene({
+  el: "#demo", vb: [960, 600], aria: "Người đọc và người ghi: rwlock làm một dòng cache chạy giữa các CPU; RCU thay con trỏ, đợi người đọc cũ rồi mới giải phóng bản cũ",
+  legend: [["kem", "dữ liệu"], ["bo", "người đọc cũ"], ["coban", "người đọc mới, người ghi"], ["loi", "lỗi"], ["ok", "an toàn"]],
+  term: true,
+  modes: [
+    { name: "rwlock", sub: "đọc mà vẫn ghi", kind: "khoa", steps: [
+      { o: -1, v: "Bốn CPU chỉ muốn đọc bảng", n: "Bảng nằm yên, không ai sửa. Nhưng trước khi đọc, mỗi CPU phải lấy khóa đọc, và khóa là một biến trong bộ nhớ.", term: [TR("pthread_rwlock_rdlock(&khoa);")] },
+      { o: 0, v: "CPU 0 giành dòng cache để tăng số người đọc", n: "Tăng bộ đếm là một lần ghi. CPU 0 phải giữ độc quyền dòng cache chứa khóa, bản ở các CPU khác bị vô hiệu.", term: [TR("CPU0: số người đọc 0 → 1")] },
+      { o: 2, v: "CPU 2 kéo dòng sang: CPU 0 mất bản", n: "CPU 2 cũng chỉ đọc bảng, nhưng muốn tăng bộ đếm thì dòng phải chạy sang nó. Chuyến đi giữa các lõi đắt hơn nhiều so với đọc cache của chính mình.", term: [TR("CPU2: số người đọc 1 → 2", "warn")] },
+      { o: 1, v: "Rồi CPU 1: mỗi người một lượt", n: "Lúc unlock lại ghi thêm một lần nữa. Càng đông người đọc, dòng này càng bị giật qua lại và họ xếp hàng sau nhau.", term: [TR("CPU1: số người đọc 2 → 3", "warn")] },
+      { o: 3, bad: 1, v: "8 thread: 9 triệu lần/s. 1 thread: 48", n: "Số đo ở đầu bài: thêm thread làm tổng việc giảm, dù không có người ghi nào. Nghẽn nằm ở khóa chứ không ở dữ liệu.", term: [TR("rwlock 8 thread:  9 triệu/s", "err"), TR("rwlock 1 thread: 48 triệu/s")] },
+      { o: -2, good: 1, v: "RCU: mỗi CPU chỉ ghi vào ô của riêng nó", n: "Không còn ô chung để giành. Dòng của ai nằm yên ở CPU đó, còn bảng được mọi CPU giữ bản đọc cùng lúc.", term: [TR("rcu-rao 8 thread: 695 triệu/s", "ok"), TR("qsbr    8 thread: 3743 triệu/s", "ok")] },
+    ] },
+    { name: "Thay rồi đợi", sub: "grace period", kind: "thay", steps: [
+      { p: 1, r1: 1, v: "Người đọc cũ đang dùng bản 1", n: "Con trỏ hiện hành trỏ tới bản 1. Người đọc cũ đã gọi rcu_read_lock và lấy con trỏ, nên nó đang cầm địa chỉ của bản 1.", term: [TR("c = rcu_dereference(hien_hanh);")] },
+      { p: 1, r1: 1, v2: 1, w: "chép rồi sửa", v: "Người ghi chép ra bản 2 và sửa bản chép", n: "Không sửa tại chỗ, vì người đang đọc sẽ thấy dữ liệu nửa cũ nửa mới. Bản 2 chưa ai thấy nên sửa thoải mái.", term: [TR("*moi = *cu; moi->cong[i] = x;")] },
+      { p: 2, r1: 1, v2: 1, w: "xuất bản", v: "Đổi con trỏ: một lần ghi kiểu release", n: "rcu_assign_pointer bảo đảm nội dung bản 2 tới trước con trỏ. Người đọc cũ không bị ảnh hưởng: nó vẫn cầm địa chỉ bản 1.", term: [TR("rcu_assign_pointer(hien_hanh, moi);")] },
+      { p: 2, r1: 1, v2: 1, r2: 1, w: "đang đợi", gp: ["đợi người đọc cũ", "bo", .45], v: "synchronize_rcu: đợi người đọc cũ thôi", n: "Người đọc mới tới sau nên chỉ có thể thấy bản 2. Grace period không cần quan tâm tới nó, vì thế dòng người mới không làm người ghi chờ mãi.", term: [TR("synchronize_rcu();   // ngủ", "warn")] },
+      { p: 2, v2: 1, r2: 1, w: "được đi tiếp", gp: ["grace period xong", "ok", 1], good: 1, v: "Người đọc cũ unlock: grace period xong", n: "Mọi đoạn đọc bắt đầu trước lúc đợi đã kết thúc. Người đọc mới vẫn còn ở trong đoạn đọc của nó, và điều đó không sao.", term: [TR("rcu_read_unlock();   // người đọc cũ"), TR("synchronize_rcu() trả về", "ok")] },
+      { p: 2, v2: 1, r2: 1, w: "kfree", gp: ["grace period xong", "ok", 1], free: 1, good: 1, v: "Giờ mới free bản 1", n: "Không còn đường nào tới bản 1: con trỏ hiện hành đã đổi, người từng cầm nó đã đi. Ô nhớ được trả cho slab.", term: [TR("kfree(cu);", "ok")] },
+    ] },
+    { name: "Free ngay", sub: "thiếu grace period", kind: "thay", steps: [
+      { p: 1, r1: 1, v: "Người đọc cũ đang xử lý dở một request", n: "Giống chế độ trước: người đọc đã cầm địa chỉ bản 1 và chưa dùng xong.", term: [TR("người đọc: c = bản 1")] },
+      { p: 2, r1: 1, v2: 1, w: "đổi con trỏ", v: "Người ghi đổi sang bản 2", n: "Đổi con trỏ là đúng. Người đọc mới từ giờ sẽ thấy bản 2.", term: [TR("atomic_exchange(&hien_hanh, moi);")] },
+      { p: 2, r1: 1, v2: 1, w: "free(cu)", free: 1, bad: 1, v: "free ngay: người đọc đứng trên ô đã trả", n: "Không ai hỏi xem còn người cầm bản 1 không. Đổi con trỏ chỉ chặn người đến sau, không thu hồi được địa chỉ người đến trước đang giữ.", term: [TR("free(cu);   // quá sớm", "err")] },
+      { p: 2, r1: 1, v2: 1, free: 1, rac: 1, bad: 1, v: "Ô nhớ được cấp cho việc khác", n: "Bộ cấp phát phát lại ô vừa trả cho lần xin kế tiếp. Nội dung giờ là của người khác.", term: [TR("malloc() → đúng ô của bản 1", "warn")] },
+      { p: 2, r1: 1, v2: 1, free: 1, rac: 1, doc: 1, bad: 1, v: "Đọc qua con trỏ cũ: use-after-free", n: "Người đọc nhận dữ liệu rác hoặc làm sập tiến trình. Không có ASan thì lỗi này thường im lặng và chỉ hiện ra lâu sau.", term: [TR("ERROR: AddressSanitizer:", "err"), TR("heap-use-after-free  som.c:21", "err")] },
+    ] },
+    { name: "Gỡ khỏi list", sub: "list_del_rcu", kind: "ds", steps: [
+      { cu: 1, v: "Người đọc cũ đang đứng ở nút B", n: "Danh sách A, B, C. Người đọc đi theo next, hiện đứng tại B. Người ghi muốn xóa B.", term: [TR("list_for_each_entry_rcu(p, &ds, lk)")] },
+      { cu: 1, noi: 1, v: "Nối A sang C; next của B vẫn trỏ C", n: "Chỉ một con trỏ đổi: next của A. B đã rời danh sách nhưng còn nguyên, và đường từ B về C vẫn đó.", term: [TR("list_del_rcu(&b->lk);")] },
+      { cu: 1, noi: 1, moi: 0, hong: 1, bad: 1, v: "Cách sai: xóa luôn next của B", n: "Nếu người ghi dọn next của B, người đang đứng ở đó thấy hết danh sách và bỏ sót C, dù C chưa từng bị xóa.", term: [TR("b->next = NULL;   // đừng làm thế", "err")] },
+      { cu: 2, noi: 1, moi: 0, v: "Đúng: người cũ bước tiếp từ B sang C", n: "Giữ nguyên next nên người đọc cũ đi hết được danh sách. Nó thấy B thêm một lần, điều RCU chấp nhận.", term: [TR("người đọc cũ: B → C", "ok")] },
+      { cu: 2, noi: 1, moi: 1, gp: ["đợi người đọc cũ", "bo", .5], v: "Người đọc mới đi thẳng A → C", n: "Người đến sau không còn đường nào tới B. Người ghi chỉ cần đợi những người đến trước.", term: [TR("synchronize_rcu();", "warn"), TR("người đọc mới: A → C")] },
+      { noi: 1, moi: 2, gp: ["grace period xong", "ok", 1], free: 1, good: 1, v: "Người cũ đi khỏi: free B", n: "Grace period xong dù người đọc mới vẫn đang đọc. Lúc này B mới được giải phóng.", term: [TR("kfree_rcu(b, rcu);", "ok")] },
+    ] },
+  ],
+  draw(g, S, M) {
+    if (M.kind === "khoa") return veKhoa(g, S);
+    if (M.kind === "thay") return veThay(g, S);
+    return veDs(g, S);
+  },
+});
+function veKhoa(g, S) {
+  const rcu = S.o === -2;
+  XCPU.forEach((x, i) => {
+    g.text("t" + i, x, 38, "CPU " + i, { size: 20, weight: 800 });
+    g.disk("cpu" + i, x, 108, { r: 44, h: 32, tone: S.o === i ? "bo" : rcu ? "coban" : "socola" });
+    g.plate("p" + i, x, 270, 74);
+  });
+  g.plate("bang", 480, 438, 110);
+  g.block("bangk", 480, 426, { r: 72, h: 34, text: "bảng", ts: 22, tone: "kem" });
+  if (rcu) {
+    XCPU.forEach((x, i) => {
+      g.block("o" + i, x, 258, { r: 40, h: 30, text: "ô " + i, tone: "coban", from: "dong", lift: 30 });
+      g.wire("d" + i, "bang:t", "o" + i + ":b", { tone: "kem", dash: 1 });
+      g.pulse("d" + i, { tone: "kem", at: [.35, .85] });
+    });
+  } else {
+    const x = S.o < 0 ? 480 : XCPU[S.o];
+    g.block("dong", x, S.o < 0 ? 205 : 258, { r: 52, h: 44, text: "khóa", tone: S.bad ? "loi" : "bo", lift: 70 });
+    if (S.o >= 0) {
+      g.wire("len", "dong:t", "cpu" + S.o + ":b", { tone: "bo" });
+      g.pulse("len", { tone: "bo", at: [.55, .95] });
+      g.text("giu" + S.o, x, 345, "giữ dòng cache", { size: 18, weight: 700, tone: "bo", at: [.5, .8] });
+    }
+    if (S.bad) g.shock("dong", { at: [.55, .95] });
+  }
+  g.text("tb", 480, 532, rcu ? "mọi CPU cùng giữ bản đọc" : "không ai sửa bảng", { size: 18, weight: 700 });
+}
+function veThay(g, S) {
+  g.text("tw", 480, 36, "người ghi", { size: 19, weight: 800, tone: "coban" });
+  g.disk("w", 480, 100, { r: 42, h: 30, tone: "coban" });
+  if (S.w) g.pill("wv", 480, 162, S.w, { tone: S.bad ? "loi" : "coban" });
+  g.plate("p1", 250, 305, 92);
+  g.plate("p2", 710, 305, 92);
+  g.text("t1", 130, 215, "bản 1", { size: 19, weight: 800 });
+  g.text("t2", 830, 215, "bản 2", { size: 19, weight: 800 });
+  g.block("v1", 250, 293, { r: 62, h: 52, text: S.rac ? "rác" : S.free && !S.bad ? "đã free" : "cũ", ts: 22, tone: S.bad && S.free ? "loi" : "kem", ghost: S.free && !S.rac && !S.bad });
+  if (S.v2) g.block("v2", 710, 293, { r: 62, h: 52, text: "mới", ts: 22, tone: "coban", from: "v1", lift: 80, thu: .35 });
+  g.pill("ptr", 480, 245, "hiện hành", { tone: "mo" });
+  g.wire("tro", S.p === 1 ? "ptr:l" : "ptr:r", S.p === 1 ? "v1:r" : "v2:l", { tone: "kem" });
+  if (S.r1) {
+    g.block("r1", 250, 470, { r: 46, h: 34, text: "cũ", tone: "bo" });
+    g.wire("c1", "r1:t", "v1:b", { tone: S.doc ? "loi" : "bo" });
+    if (S.doc) { g.pulse("c1", { tone: "loi", at: [.1, .6] }); g.shock("v1", { at: [.55, .95] }); }
+    else g.pulse("c1", { tone: "bo" });
+    g.text("tr1", 250, 530, "người đọc cũ", { size: 18, weight: 700, tone: "bo" });
+  }
+  if (S.r2) {
+    g.block("r2", 710, 470, { r: 46, h: 34, text: "mới", tone: "coban" });
+    g.wire("c2", "r2:t", "v2:b", { tone: "coban" });
+    g.pulse("c2", { tone: "coban" });
+    g.text("tr2", 710, 530, "người đọc mới", { size: 18, weight: 700, tone: "coban" });
+  }
+  if (S.rac && !S.doc) g.slab("xin", 340, 430, 280, 54, { text: "lần xin mới lấy ô này", tone: "loi" });
+  if (S.free && S.bad && !S.rac) g.shock("v1", { at: [.4, .9] });
+  if (S.gp) {
+    g.clock("dh", 480, 345, 40, S.gp[2]);
+    g.slab("gp", 355, 412, 250, 54, { text: S.gp[0], tone: S.gp[1] });
+  }
+}
+function veDs(g, S) {
+  const X = { A: 170, B: 480, C: 790 };
+  ["A", "B", "C"].forEach(k => g.plate("p" + k, X[k], 270, 80));
+  g.block("A", X.A, 258, { r: 54, h: 46, text: "A", ts: 24, tone: "kem" });
+  g.block("B", X.B, 258, { r: 54, h: 46, text: "B", ts: 24, tone: S.hong ? "loi" : S.noi ? "socola" : "kem", ghost: S.free });
+  g.block("C", X.C, 258, { r: 54, h: 46, text: "C", ts: 24, tone: "kem" });
+  if (S.noi) {
+    g.wire("ac", "A:t", "C:t", { tone: "coban" });
+    g.text("tac", 480, 75, "next của A", { size: 17, weight: 700, tone: "coban" });
+  } else g.wire("ab", "A:r", "B:l", { tone: "kem" });
+  if (!S.free && !S.hong) g.wire("bc", "B:r", "C:l", { tone: "kem" });
+  if (S.hong) { g.text("cut", 635, 236, "NULL", { size: 20, weight: 800, tone: "loi" }); g.shock("B", { at: [.4, .9] }); }
+  if (S.free) g.text("tf", 480, 140, "đã free", { size: 19, weight: 800, tone: "ok" });
+  if (S.cu) {
+    const x = S.cu === 1 ? X.B : X.C;
+    g.block("cu", x - (S.cu === 2 && S.moi ? 65 : 0), 418, { r: 44, h: 34, text: "cũ", tone: "bo", lift: 20 });
+    g.wire("wc", "cu:t", (S.cu === 1 ? "B" : "C") + ":b", { tone: "bo" });
+    g.pulse("wc", { tone: "bo" });
+  }
+  if (S.moi !== undefined && S.moi > 0) {
+    const x = S.moi === 1 ? X.A : X.C;
+    g.block("moi", x, 418, { r: 44, h: 34, text: "mới", tone: "coban", lift: 20 });
+    g.wire("wm", "moi:t", (S.moi === 1 ? "A" : "C") + ":b", { tone: "coban" });
+    g.pulse("wm", { tone: "coban" });
+    if (S.moi === 1) g.pulse("ac", { tone: "coban", at: [.3, .9] });
+  }
+  if (S.gp) g.slab("gp", 330, 478, 300, 54, { text: S.gp[0], tone: S.gp[1] });
+}
+===start
+// Máy chạy từng lệnh. LUÔN viết yield trước mỗi lệnh m.…
+//   m.load(o), m.store(o, v), m.storeRelease(o, v), m.doiDen(o, v => điều_kiện)
+//   m.khoa(), m.mo()          khóa của grace period
+//   m.xep(n), m.layHet()      hàng đợi callback; m.giaiPhong(n) trả nút n
+// Ô của CPU c: "doc" + c = goi(số tầng lồng, pha). Đọc lại bằng soLong(v), phaCua(v).
+// Pha chung: "pha". Danh sách: "next0" là đầu; nút n có "next" + n, "val" + n.
+// Bản này chạy đúng khi không ai đọc trong lúc người khác sửa.
+
+function* docBatDau(m, cpu) {}
+
+function* docKetThuc(m, cpu) {}
+
+function* gan(m, o, n) {
+  yield m.store(o, n);
+}
+
+function* dongBo(m) {}
+
+function* goiSau(m, n) {
+  yield m.giaiPhong(n);
+}
+
+function* xuLy(m) {}
+
+function* themSau(m, truoc, n, val) {
+  const sau = yield m.load("next" + truoc);
+  yield* gan(m, "next" + truoc, n);
+  yield m.store("val" + n, val);
+  yield m.store("next" + n, sau);
+}
+
+function* go(m, truoc, n) {
+  yield m.store("next" + truoc, yield m.load("next" + n));
+  yield m.store("next" + n, 0);
+}
+===sol
+// Ô của CPU c: m.load("doc" + c), giá trị = goi(số tầng lồng, pha)
+// Pha chung: "pha" (0 hoặc 1). Danh sách: "next0" là đầu, nút n có "next" + n và "val" + n.
+
+function* docBatDau(m, cpu) {                       // rcu_read_lock
+  const v = yield m.load("doc" + cpu);
+  if (soLong(v) > 0) {
+    yield m.store("doc" + cpu, goi(soLong(v) + 1, phaCua(v)));   // lồng: giữ pha cũ
+  } else {
+    const p = yield m.load("pha");
+    yield m.store("doc" + cpu, goi(1, p));
+  }
+}
+
+function* docKetThuc(m, cpu) {                      // rcu_read_unlock
+  const v = yield m.load("doc" + cpu);
+  yield m.store("doc" + cpu, goi(soLong(v) - 1, phaCua(v)));
+}
+
+function* gan(m, o, n) {                            // rcu_assign_pointer
+  yield m.storeRelease(o, n);
+}
+
+function* dongBo(m) {                               // synchronize_rcu
+  yield m.khoa();                                   // mỗi lúc một grace period
+  for (let lan = 0; lan < 2; lan++) {               // phải lật HAI lần
+    const moi = 1 - (yield m.load("pha"));
+    yield m.store("pha", moi);
+    for (let c = 0; c < m.soCpu; c++)
+      yield m.doiDen("doc" + c, v => soLong(v) === 0 || phaCua(v) === moi);
+  }
+  yield m.mo();
+}
+
+function* goiSau(m, n) {                            // call_rcu: xếp hàng rồi về ngay
+  yield m.xep(n);
+}
+
+function* xuLy(m) {                                 // luồng RCU xử lý một lô
+  const lo = yield m.layHet();                      // chốt lô TRƯỚC khi đợi
+  if (lo.length === 0) return;
+  yield* dongBo(m);
+  for (const n of lo) yield m.giaiPhong(n);
+}
+
+function* themSau(m, truoc, n, val) {               // list_add_rcu
+  yield m.store("val" + n, val);
+  yield m.store("next" + n, yield m.load("next" + truoc));
+  yield* gan(m, "next" + truoc, n);                 // xuất bản SAU CÙNG
+}
+
+function* go(m, truoc, n) {                         // list_del_rcu
+  yield m.store("next" + truoc, yield m.load("next" + n));
+  // next của n giữ nguyên: người đang đứng ở n còn đi tiếp được
+}
+===worker
+    let soLich = 0;
+    const goi = (l, p) => l * 2 + p, soLong = v => Math.floor(v / 2), phaCua = v => ((v % 2) + 2) % 2;
+    const TEN = ["∅", "A", "B", "C", "D", "E"];
+    const GIA = [0, 10, 20, 30, 40, 50];
+    const NAMES = ["docBatDau", "docKetThuc", "gan", "dongBo", "goiSau", "xuLy", "themSau", "go"];
+
+    function makeEnv(code) { return { fns: load(code, NAMES, { goi, soLong, phaCua }) }; }
+
+    /* ---------- máy: mỗi lệnh là một "phiếu", bộ lập lịch mới thật sự chạy nó ---------- */
+    function mayMoi(soCpu, ds) {
+      const mem = new Map([["pha", 0]]), cho = [];
+      for (let c = 0; c < soCpu; c++) mem.set("doc" + c, 0);
+      let t = 0;
+      for (const n of [...ds, 0]) { mem.set("next" + t, n); if (n) mem.set("val" + n, GIA[n]); t = n; }
+      const laO = o => ok(typeof o === "string" && /^(pha|doc\d|next\d|val\d)$/.test(o), "không có ô tên " + String(o));
+      const laSo = (v, gi) => ok(typeof v === "number" && Number.isFinite(v), gi + " phải là số, đang là " + (v && v.op ? "một lệnh chưa yield" : String(v)));
+      const p = x => { x.phieu = 1; cho.push(x); return x; };
+      const m = {
+        soCpu,
+        load: o => (laO(o), p({ op: "load", o })),
+        store: (o, v) => (laO(o), laSo(v, "giá trị ghi vào " + o), p({ op: "store", o, v })),
+        storeRelease: (o, v) => (laO(o), laSo(v, "giá trị ghi vào " + o), p({ op: "release", o, v })),
+        doiDen: (o, dk) => (laO(o), ok(typeof dk === "function", "doiDen cần một hàm điều kiện"), p({ op: "doi", o, dk })),
+        khoa: () => p({ op: "khoa" }), mo: () => p({ op: "mo" }),
+        xep: n => (laSo(n, "callback"), p({ op: "xep", n })),
+        layHet: () => p({ op: "lay" }),
+        giaiPhong: n => (laSo(n, "nút cần giải phóng"), p({ op: "free", n })),
+        choViec: () => p({ op: "viec" }),
+      };
+      return { m, mem, cho, chu: -1, hang: [], da: [], phong: new Set(), cong: new Set(ds) };
+    }
+    const tenO = o => (/^next0$/.test(o) ? "đầu" : /^(next|val)/.test(o) ? o.replace(/\d/, "[" + TEN[+o.slice(-1)] + "]") : o);
+    const hienO = (o, v) => (/^doc/.test(o) ? "lồng " + soLong(v) + " pha " + phaCua(v) : /^next/.test(o) ? TEN[v] || String(v) : String(v));
+    const danhSach = may => { const ds = []; for (let n = may.mem.get("next0"); n && ds.length < 8; n = may.mem.get("next" + n)) ds.push(n); return ds; };
+
+    function chayDuoc(st, c) {
+      const p = c.cho, may = st.may;
+      if (p.op === "doi") return !!p.dk(may.mem.get(p.o) || 0);
+      if (p.op === "khoa") return may.chu < 0;
+      if (p.op === "viec") return may.hang.length > 0 || st.conViet() === false;
+      return true;
+    }
+    function thucHien(st, c) {
+      const may = st.may, p = c.cho, bao = st.bao;
+      const ghi = s => st.log.push(c.ten + " " + s);
+      const nut = o => (/^(next|val)[1-9]$/.test(o) ? +o.slice(-1) : 0);
+      if (p.op === "load" || p.op === "doi") {
+        const n = nut(p.o);
+        if (n && may.phong.has(n)) bao("dùng sau giải phóng: " + c.ten + " đọc " + tenO(p.o) + " khi nút " + TEN[n] + " đã free");
+        if (n && !may.mem.has(p.o)) bao(c.ten + " thấy nút " + TEN[n] + " nhưng nó CHƯA khởi tạo xong (" + tenO(p.o) + " còn là rác)");
+        const v = may.mem.get(p.o) || 0;
+        ghi((p.op === "doi" ? "đợi xong " : "đọc ") + tenO(p.o) + " = " + hienO(p.o, v));
+        return v;
+      }
+      if (p.op === "store" || p.op === "release") {
+        const n = nut(p.o);
+        if (n && may.phong.has(n)) bao(c.ten + " ghi vào nút " + TEN[n] + " đã free");
+        if (/^next/.test(p.o) && p.v && !may.cong.has(p.v)) {
+          if (p.op === "store") bao("con trỏ tới nút mới " + TEN[p.v] + " được ghi bằng store thường: CPU khác được phép thấy con trỏ trước dữ liệu (bài 5.6). Dùng storeRelease");
+          may.cong.add(p.v);
+        }
+        may.mem.set(p.o, p.v);
+        ghi((p.op === "release" ? "xuất bản " : "ghi ") + tenO(p.o) + " = " + hienO(p.o, p.v));
+        return;
+      }
+      if (p.op === "khoa") { may.chu = c.id; ghi("lấy khóa grace period"); return; }
+      if (p.op === "mo") { if (may.chu !== c.id) bao(c.ten + " mở khóa mà nó không giữ"); may.chu = -1; ghi("nhả khóa"); return; }
+      if (p.op === "xep") { may.hang.push(p.n); ghi("call_rcu(" + TEN[p.n] + ")"); return; }
+      if (p.op === "lay") { const lo = may.hang.splice(0); ghi("chốt lô [" + lo.map(n => TEN[n]).join(" ") + "]"); return lo; }
+      if (p.op === "viec") { return may.hang.length > 0; }
+      if (p.op === "free") {
+        if (may.phong.has(p.n)) bao("nút " + TEN[p.n] + " bị giải phóng hai lần");
+        if (danhSach(may).includes(p.n)) bao("free nút " + TEN[p.n] + " khi nó còn nằm trong danh sách");
+        may.phong.add(p.n); may.da.push(p.n); ghi("free(" + TEN[p.n] + ")");
+      }
+    }
+
+    /* Một lượt chạy. chon(i, dsChayDuoc, truoc, st) trả số luồng chạy bước i. */
+    function motLan(kb, chon) {
+      const may = mayMoi(kb.soCpu || 1, kb.ds || [1, 2, 3]), st = { may, log: [], conLai: new Set(kb.ds || [1, 2, 3]), cpus: [] };
+      st.bao = msg => ok(false, msg + (st.log.length ? " || Lịch gây lỗi: " + st.log.slice(-34).join(" · ") : ""));
+      st.conViet = () => st.cpus.some(c => c.viet && !c.xong);
+      const tienToi = (c, gui) => {
+        let r;
+        try { r = c.g.next(gui); }
+        catch (x) { if (x && x.fail) st.bao(x.fail); throw x; }
+        if (may.cho.length !== (r.done ? 0 : 1) || (!r.done && may.cho[0] !== r.value))
+          st.bao("có lệnh m.… được gọi mà không yield, hoặc yield thứ không phải lệnh");
+        may.cho.length = 0;
+        if (r.done) c.xong = true; else c.cho = r.value;
+      };
+      try {
+        st.trong = new Set();
+        kb.luong.forEach((l, id) => st.cpus.push({ id, ten: l.ten, viet: l.viet, voTan: l.voTan, g: l.f(may.m, st, id), xong: false }));
+        for (const c of st.cpus) { ok(c.g && typeof c.g.next === "function", "mọi hàm trong lab phải khai báo bằng function*"); tienToi(c); }
+        let truoc = -1;
+        for (let i = 0; ; i++) {
+          if (st.cpus.every(c => c.xong || c.voTan)) break;
+          const ds = st.cpus.filter(c => !c.xong && chayDuoc(st, c)).map(c => c.id);
+          if (!ds.length) st.bao("chờ mãi: " + st.cpus.filter(c => !c.xong).map(c => c.ten).join(", ") + " đều đứng đợi nhau, không ai chạy được");
+          if (i >= (kb.tran || 250)) st.bao(kb.quaTran || "chạy quá lâu mà không xong: có vòng lặp chờ?");
+          const id = chon(i, ds, truoc, st), c = st.cpus[id];
+          truoc = id;
+          const v = thucHien(st, c);
+          tienToi(c, v);
+        }
+        const e = kb.kiem && kb.kiem(st);
+        if (e) st.bao(e);
+      } catch (x) {
+        if (x && x.fail) throw x;
+        st.bao("lỗi khi chạy: " + ((x && x.message) || x));
+      }
+    }
+
+    /* Thử mọi cách xen kẽ có tối đa `muc` lần cắt ngang một luồng đang chạy được. */
+    function moiLich(kb, muc) {
+      for (let tran = 0; tran <= muc; tran++) {
+        let tien = [], dem = 0;
+        for (;;) {
+          const nhanh = [];
+          let cat = 0;
+          motLan(kb, (i, ds, truoc) => {
+            const con = ds.includes(truoc);
+            const xep = !con ? ds : cat >= tran ? [truoc] : [truoc, ...ds.filter(x => x !== truoc)];
+            const k = i < tien.length ? tien[i] : 0;
+            nhanh.push([k, xep.length]);
+            if (con && xep[k] !== truoc) cat++;
+            return xep[k];
+          });
+          soLich++;
+          ok(++dem < 60000, "quá nhiều cách xen kẽ: code có thao tác thừa?");
+          let j = nhanh.length - 1;
+          while (j >= 0 && nhanh[j][0] + 1 >= nhanh[j][1]) j--;
+          if (j < 0) break;
+          tien = nhanh.slice(0, j).map(x => x[0]).concat(nhanh[j][0] + 1);
+        }
+      }
+    }
+    function nhieuLich(kb, lan, hat) {
+      let s = hat;
+      const R = n => ((s = (Math.imul(s, 1103515245) + 12345) >>> 0) >>> 16) % n;
+      for (let i = 0; i < lan; i++) {
+        let cur = -1;
+        motLan(kb, (j, ds) => { if (!ds.includes(cur) || R(4) === 0) cur = ds[R(ds.length)]; return cur; });
+        soLich++;
+      }
+    }
+    const tuanTu = kb => { motLan(kb, (i, ds) => ds[0]); soLich++; };
+
+    /* ---------- các vai ---------- */
+    function* duyet(e, m, st, cpu, ten, long) {         // một phiên đọc: đi hết danh sách
+      yield* e.fns.docBatDau(m, cpu);
+      const phai = [...st.conLai], thay = [];       // những nút phải thấy, trừ nút bị gỡ giữa chừng
+      let n = yield m.load("next0");
+      for (let buoc = 0; n; buoc++) {
+        ok(buoc < 8 && TEN[n], "danh sách bị vòng hoặc trỏ lung tung");
+        for (let k = 0; k < +(long || 0); k++) { yield* e.fns.docBatDau(m, cpu); yield* e.fns.docKetThuc(m, cpu); }
+        const v = yield m.load("val" + n);
+        ok(v === GIA[n], ten + " đọc val của nút " + TEN[n] + " ra " + v + ", đúng là " + GIA[n]);
+        thay.push(n);
+        n = yield m.load("next" + n);
+      }
+      const thieu = phai.filter(x => st.conLai.has(x) && !thay.includes(x));
+      ok(!thieu.length, ten + " bỏ sót nút " + thieu.map(x => TEN[x]).join(" ") + " dù nút đó nằm trong danh sách suốt phiên đọc");
+      yield* e.fns.docKetThuc(m, cpu);
+    }
+    const nguoiDoc = (e, cpu, o = {}) => ({
+      ten: "đọc" + cpu,
+      f: function* (m, st) { for (let i = 0; i < (o.lan || 1); i++) yield* duyet(e, m, st, cpu, "đọc" + cpu, o.long); },
+    });
+    const nguoiGhi = (e, ten, viec) => ({                // viec: ["go",0,1] ["them",1,4] ["doi"] ["free",1] ["goi",1]
+      ten, viet: true,
+      f: function* (m, st) {
+        for (const [v, a, b] of viec) {
+          if (v === "go") { st.conLai.delete(b); yield* e.fns.go(m, a, b); }
+          if (v === "them") yield* e.fns.themSau(m, a, b, GIA[b]);
+          if (v === "doi") yield* e.fns.dongBo(m);
+          if (v === "free") yield m.giaiPhong(a);
+          if (v === "goi") yield* e.fns.goiSau(m, a);
+        }
+      },
+    });
+    const luongRCU = e => ({ ten: "rcu", f: function* (m) { while (yield m.choViec()) yield* e.fns.xuLy(m); } });
+    const dsCuoi = can => st => { const s = danhSach(st.may).map(n => TEN[n]).join(""); return s === can ? "" : "cuối cùng danh sách phải là " + can + ", đang là " + (s || "rỗng"); };
+    const daFree = can => st => { const s = st.may.da.map(n => TEN[n]).join(""); return s === can ? "" : "phải giải phóng đúng " + (can || "không nút nào") + " (theo thứ tự xếp hàng, luật của lab), đang là " + (s || "không nút nào"); };
+    const ca = (...f) => st => { for (const g of f) { const x = g(st); if (x) return x; } return ""; };
+
+    /* Người đọc mới tới liên tục: người ghi chỉ được chạy lúc MỌI người đọc đang ở trong một phiên. */
+    function khongDoiMai(e, soCpu) {
+      const docMai = cpu => ({ ten: "đọc" + cpu, voTan: true, f: function* (m, st) {
+        for (;;) {
+          yield* e.fns.docBatDau(m, cpu);
+          st.trong.add(cpu);
+          yield m.load("next0");
+          st.trong.delete(cpu);
+          yield* e.fns.docKetThuc(m, cpu);
+        }
+      } });
+      let xoay = 0;
+      motLan({
+        soCpu, tran: 600,
+        quaTran: "chờ mãi: người đọc mới cứ tới và dongBo không bao giờ xong. Chỉ được đợi người đọc bắt đầu từ trước",
+        luong: [...Array.from({ length: soCpu }, (_, c) => docMai(c)), nguoiGhi(e, "ghi", [["go", 0, 1], ["doi"], ["free", 1], ["go", 0, 2], ["doi"], ["free", 2]])],
+        kiem: daFree("AB"),
+      }, (i, ds, truoc, st) => {
+        for (let c = 0; c < soCpu; c++) if (!st.trong.has(c)) return c;
+        return ds.includes(soCpu) ? soCpu : xoay++ % soCpu;
+      });
+      soLich++;
+    }
+
+    const xoa = (n, truoc = 0) => [["go", truoc, n], ["doi"], ["free", n]];
+    function metaOf() { return soLich ? "đã thử " + soLich + " lịch chạy (cộng dồn)" : ""; }
+
+    const TESTS = [
+      { name: "một luồng: đọc, thêm, gỡ", desc: "Không ai chen. themSau nối nút sau nút cho trước; go bỏ nút khỏi danh sách.",
+        run(e) {
+          const kb = { luong: [nguoiDoc(e, 0), nguoiGhi(e, "ghi", [["them", 1, 4], ["go", 1, 4], ["go", 1, 2], ["them", 0, 5]])], kiem: dsCuoi("EAC") };
+          tuanTu(kb);
+        } },
+      { name: "themSau đối đầu người đọc", desc: "Người đọc không bao giờ được thấy nút mới khi nó chưa khởi tạo xong.",
+        run(e) {
+          moiLich({ luong: [nguoiDoc(e, 0), nguoiGhi(e, "ghi", [["them", 1, 4]])], kiem: dsCuoi("ADBC") }, 3);
+          moiLich({ luong: [nguoiDoc(e, 0), nguoiGhi(e, "ghi", [["them", 0, 4]])], kiem: dsCuoi("DABC") }, 2);
+        } },
+      { name: "go đối đầu người đọc", desc: "Người đang đứng ở nút bị gỡ vẫn phải đi tiếp tới hết danh sách.",
+        run(e) {
+          moiLich({ luong: [nguoiDoc(e, 0), nguoiGhi(e, "ghi", [["go", 1, 2]])], kiem: dsCuoi("AC") }, 3);
+          moiLich({ luong: [nguoiDoc(e, 0), nguoiGhi(e, "ghi", [["go", 0, 1]])], kiem: dsCuoi("BC") }, 2);
+        } },
+      { name: "gỡ, đợi, free: một người đọc", desc: "dongBo xong thì không ai còn giữ nút đã gỡ.",
+        run(e) {
+          moiLich({ luong: [nguoiDoc(e, 0), nguoiGhi(e, "ghi", xoa(2, 1))], kiem: ca(dsCuoi("AC"), daFree("B")) }, 3);
+          moiLich({ luong: [nguoiDoc(e, 0), nguoiGhi(e, "ghi", xoa(1))], kiem: daFree("A") }, 3);
+        } },
+      { name: "hai người đọc, hai CPU", desc: "Phải đợi ô của MỌI CPU, không chỉ CPU đầu.",
+        run(e) {
+          moiLich({ soCpu: 2, luong: [nguoiDoc(e, 0), nguoiDoc(e, 1), nguoiGhi(e, "ghi", xoa(1))], kiem: daFree("A") }, 2);
+        } },
+      { name: "hai grace period liên tiếp", desc: "Một người đọc bị cắt ngang ngay trong docBatDau, người ghi xóa hai nút nối tiếp.",
+        run(e) {
+          moiLich({ luong: [nguoiDoc(e, 0), nguoiGhi(e, "ghi", [...xoa(1), ...xoa(2)])], kiem: ca(dsCuoi("C"), daFree("AB")) }, 3);
+        } },
+      { name: "phiên đọc lồng nhau", desc: "rcu_read_lock gọi lồng: chỉ lần mở ngoài cùng quyết định, chỉ lần đóng ngoài cùng kết thúc.",
+        run(e) {
+          moiLich({ luong: [nguoiDoc(e, 0, { long: true }), nguoiGhi(e, "ghi", xoa(1))], kiem: daFree("A") }, 3);
+          nhieuLich({ luong: [nguoiDoc(e, 0, { long: 2 }), nguoiGhi(e, "ghi", [...xoa(1), ...xoa(2)])], kiem: daFree("AB") }, 3000, 11);
+        } },
+      { name: "người đọc mới tới liên tục", desc: "Người đọc bắt đầu SAU dongBo không được làm nó chờ mãi.",
+        run(e) { khongDoiMai(e, 1); khongDoiMai(e, 2); } },
+      { name: "hai người cùng gọi dongBo", desc: "Hai grace period lật chung một biến pha thì phải xếp hàng.",
+        run(e) {
+          const kb = { luong: [nguoiDoc(e, 0), nguoiGhi(e, "ghi1", xoa(1)), nguoiGhi(e, "ghi2", [["doi"], ["doi"]])], kiem: daFree("A"), tran: 500 };
+          moiLich(kb, 2);
+          nhieuLich(kb, 4000, 1);
+        } },
+      { name: "goiSau trong phiên đọc", desc: "call_rcu chỉ xếp hàng rồi về ngay; không được đợi.",
+        run(e) {
+          const v = { ten: "đọc0", viet: true, f: function* (m) {
+            yield* e.fns.docBatDau(m, 0);
+            yield* e.fns.go(m, 0, 1);
+            yield* e.fns.goiSau(m, 1);
+            yield m.load("val1");                  // vẫn đang trong phiên: A phải còn
+            yield* e.fns.docKetThuc(m, 0);
+          } };
+          moiLich({ luong: [v, luongRCU(e)], kiem: daFree("A") }, 3);
+        } },
+      { name: "call_rcu: thứ tự, không sót, không sớm", desc: "Callback chạy đúng một lần, theo thứ tự xếp hàng, và chỉ sau grace period bắt đầu SAU lúc xếp.",
+        run(e) {
+          const kb = { luong: [nguoiDoc(e, 0), nguoiGhi(e, "ghi", [["go", 0, 1], ["goi", 1], ["go", 0, 2], ["goi", 2], ["go", 0, 3], ["goi", 3]]), luongRCU(e)], kiem: ca(daFree("ABC"), st => (st.may.hang.length ? "còn callback nằm trong hàng" : "")) };
+          tuanTu(kb);
+          moiLich(kb, 2);
+          nhieuLich(kb, 2500, 23);
+        } },
+      { name: "trộn ngẫu nhiên", desc: "Hai người đọc (một lồng), một người thêm và gỡ, một luồng RCU: 2500 lịch có hạt giống.",
+        run(e) {
+          nhieuLich({ soCpu: 2, luong: [nguoiDoc(e, 0, { lan: 2 }), nguoiDoc(e, 1, { long: true }),
+            nguoiGhi(e, "ghi", [["them", 1, 4], ["go", 4, 2], ["goi", 2], ["go", 0, 1], ["goi", 1], ["them", 0, 5]]), luongRCU(e)],
+            kiem: ca(dsCuoi("EDC"), daFree("BA")) }, 2500, 2026);
+        } },
+    ];

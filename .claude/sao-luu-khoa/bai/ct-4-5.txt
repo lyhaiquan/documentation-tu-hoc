@@ -1,0 +1,519 @@
+khoa: container
+id: 4.5
+phan: Bên trong Kubernetes
+file: vong-reconcile
+short: Vòng reconcile
+lab: reconcile.js
+title: Vòng reconcile: controller không nhớ mình đã làm gì
+lede: Một controller tự viết được giao giữ 3 pod. Bộ đệm của nó trễ 2 giây, và nó tạo ra 30. Bài này đo xem ReplicaSet controller thật tránh chuyện đó bằng cách nào, khi API từ chối thì nó làm gì, và khi nó chết thì bao lâu có bản thay.
+===html
+@1 Vấn đề
+Đội bạn cần giữ đúng 3 pod của một worker không chạy qua Deployment, nên có người viết một controller nhỏ: đếm pod, thiếu bao nhiêu thì tạo bấy nhiêu, lặp lại. Để khỏi hỏi API server liên tục, nó đọc từ một bộ đệm. Nó chạy êm cả tuần. Một hôm API server chậm, bộ đệm trễ vài giây, và số pod nhảy lên hàng chục.
+
+Tôi dựng lại chuyện đó: controller Python quét mỗi 0,2 giây, bộ đệm cố ý trễ 2 giây. Cụm thử chạy etcd, API server, controller-manager và scheduler thật; kubelet là **giả**, nên "pod" trong bài là object pod, không có container nào chạy.
+```text đo trên Kubernetes v1.37.4, kubelet giả lập
+$ python3 giu3.py cu
+vòng  1: bộ đệm thấy  0, tạo thêm 3
+vòng  2: bộ đệm thấy  0, tạo thêm 3
+vòng  3: bộ đệm thấy  0, tạo thêm 3
+…
+vòng 20: bộ đệm thấy 27, tạo thêm 0
+sau 8 giây: 37 vòng, tạo được [[30 pod]], gặp 409 0 lần
+```
+Muốn 3, được **30**, và nó đứng ở 30 vì bản viết vội này chỉ biết tạo thêm, không biết bớt. Không có lỗi nào in ra. Từng vòng đều "đúng": thấy 0 thì tạo 3. Sai ở chỗ nó tin con số mình đọc được là con số **bây giờ**.
+
+Controller trong Kubernetes cũng đọc từ bộ đệm, cũng không giữ nhật ký việc đã làm. Vậy vì sao ReplicaSet của bạn không đẻ ra 30 pod? Bài này viết một controller cho đúng. Khai báo so với ra lệnh, và chuyện lỡ sự kiện, đã đo ở <a href="3-1-vi-sao-kubernetes.html">bài 3.1</a>. Bốn thẻ dưới đây: một lần sửa 3 thành 5, bộ đệm cũ, API từ chối, và hai bản controller.
+<div id="demo"></div>
+@2 Giải pháp ban đầu: một hàm chỉ nhận cái tên
+Khung của gần như mọi controller có ba bước, chạy đi chạy lại:
+
+1. Đọc mong muốn (`spec`).
+2. Đọc thực tế.
+3. Làm phần lệch, rồi ghi lại điều mình thấy vào `status`.
+
+Ba bước gói trong một hàm (mẫu này cũng được giải thích ở <a href="../../phan-tan/ch13-kv-nhan-ban.html">chương dịch vụ KV, khóa Hệ phân tán</a>), thường gọi là `reconcile(key)`. `key` là chuỗi `namespace/tên`, không có gì khác. Hàm **không nhận sự kiện**. Nó không biết vừa có pod bị xóa hay `replicas` vừa đổi, và cũng không cần biết.
+| Nhận sự kiện | Nhận tên |
+| "một pod vừa bị xóa" → tạo 1 | "xem lại shop/web" → đếm, rồi tạo hoặc xóa |
+| lỡ một tin là lệch mãi | lỡ tin thì lần xem sau vẫn đúng |
+| tin đến hai lần là tạo thừa | xem hai lần cho cùng kết quả |
+Tính chất ở dòng cuối gọi là **idempotent**: chạy một lần hay mười lần, kết quả như nhau. Controller ở mục ① đã nhận tên mà vẫn hỏng, vì idempotent chỉ đúng khi thực tế nó đọc theo kịp việc nó vừa làm.
+
+Cũng vì vậy `status` là thứ tính lại được. Thử ghi đè nó:
+```text đo trên Kubernetes v1.37.4, kubelet giả lập
+$ kubectl patch replicaset.apps/web-689b9bdbdd --type=merge -p '{"status":{"replicas":99}}'
+replicaset.apps/web-689b9bdbdd patched [[(no change)]]
+$ kubectl patch replicaset.apps/web-689b9bdbdd --subresource=status --type=merge -p '{"status":{"replicas":99}}'
+replicaset.apps/web-689b9bdbdd patched
+generation=2 observedGeneration=2 spec.replicas=5 status.replicas=[[5]]
+```
+Ghi vào object chính thì phần `status` bị bỏ qua. Phải ghi qua **subresource** `status`, một đường dẫn riêng có quyền riêng. Ghi được rồi thì hai giây sau controller đã tính lại và trả về 5.
+
+@3 Giải pháp nâng cao: hàng đợi, giãn cách, dọn dẹp
+Gọi thẳng `reconcile` mỗi khi có tin thì 100 pod đổi cùng lúc thành 100 lần gọi chồng nhau. Thư viện `client-go` đặt một **workqueue** ở giữa, với ba luật:
+
+- **Khử trùng.** Tên đã nằm trong hàng thì thêm lần nữa không có tác dụng. 100 tin thành một lần xem.
+- **Không chạy song song cùng một tên.** Đang xử lý `shop/web` mà có tin mới thì tên đó được đánh dấu, xử lý xong mới vào hàng lại. Hai tên khác nhau vẫn chạy song song.
+- **Giãn cách khi lỗi.** `reconcile` trả lỗi thì tên quay lại sau một khoảng, khoảng đó gấp đôi sau mỗi lần lỗi của chính nó. Thành công thì gọi `Forget` để đếm lại từ đầu.
+
+Bộ giãn cách mặc định đi từ **5 ms** tới trần **1000 giây** cho từng tên. Nó kèm một thùng token chung cho cả hàng: 10 lần một giây, dồn được tối đa 100, chỉ áp cho việc thử lại.
+
+Vì sao cần: tôi đặt hạn mức `pods=0` rồi cho hai vòng lặp cùng tạo pod trong 10 giây.
+```text đo trên Kubernetes v1.37.4, kubelet giả lập
+thử lại ngay: [[1808]] lần POST trong 10 giây, lần nào cũng 403 Forbidden
+giãn cách: [[11]] lần POST trong 10 giây, lần nào cũng 403 Forbidden
+```
+Cả hai đều không tạo được pod nào. Vòng thứ nhất còn bắt API server trả lời thêm gần 1.800 lần, và một controller hỏng như thế chạy suốt đêm.
+
+Hai việc nữa controller thật phải lo. Object nó tạo ra mang `ownerReferences` để nhận ra "con của tôi" và để được dọn khi cha bị xóa (<a href="3-4-label-selector.html">bài 3.4</a>). Thứ nằm **ngoài** cụm, như một bản ghi DNS hay một ổ đĩa đám mây, thì không có ai dọn hộ: đặt **finalizer** lên object để chặn việc xóa cho tới khi controller dọn xong (<a href="3-5-namespace-quota.html">bài 3.5</a> đã cho thấy namespace kẹt vì nó).
+
+@4 Cơ chế chi tiết
+@@ Bộ đệm luôn chậm hơn một chút
+Controller liệt kê một lần, rồi **watch** để nhận thay đổi, và giữ bản sao trong bộ nhớ (<a href="4-4-watch-informer.html">bài 4.4</a>). Đọc bản sao thì rẻ, nhưng ngay sau khi tạo pod, bản sao chưa có pod đó: tin còn đang trên đường.
+
+Bản hỏng ở mục ① và hai cách sửa, đo cùng điều kiện:
+| Cách | Pod sau 8 giây | Hai bản chạy cùng lúc |
+| không nhớ gì | 30 | chưa đo |
+| sổ việc đang chờ | 3 | **6** |
+| tên tất định `dem-0`, `dem-1`, `dem-2` | 3 | 3 |
+Con số 6 là do mỗi tiến trình có sổ riêng, không bản nào thấy sổ của bản kia. Đó là lý do cần Lease ở dưới. Tên tất định thì để API server làm trọng tài: trùng tên trả `409 AlreadyExists`, controller coi là "có rồi". Bản chạy của tôi gặp 409 27 lần mà vẫn đúng 3. StatefulSet đặt tên theo số thứ tự nên được lợi này. ReplicaSet thì tên pod do server sinh ngẫu nhiên, nên phải dùng cách thứ hai.
+
+@@ Expectations: cuốn sổ cố ý chóng quên
+Trước khi tạo, ReplicaSet controller ghi "tôi đang chờ thấy N pod mới". Mỗi pod mới hiện ra trong watch thì gạch một. Sổ còn nợ thì lần xem đó **không tạo, không xóa**, chỉ cập nhật `status`. Với lệnh xóa, nó ghi tên từng pod đang chờ biến mất.
+
+Vậy có mâu thuẫn với tiêu đề không? Sổ này không phải nhật ký để làm tiếp. Nó chỉ trả lời: **bộ đệm đã đủ mới để tin chưa**. Nó nằm trong RAM. Controller khởi động lại thì mất sổ, nhưng cũng liệt kê lại toàn bộ trước khi làm việc, nên bộ đệm lúc đó đã mới. Sổ hết hạn sau **5 phút**: nếu một tin bị mất thì controller chậm 5 phút chứ không đứng mãi.
+
+Lệnh tạo bị từ chối thì sẽ không bao giờ có pod nào hiện ra, nên controller phải tự trừ số đó khỏi sổ.
+
+Từ 1.36, ReplicaSet controller còn một lớp nữa, ở mức Beta và bật sẵn (`StaleControllerConsistencyReplicaSet`): nó nhớ `resourceVersion` của lần mình ghi gần nhất, bộ đệm chưa tới mốc đó thì hoãn lần xem này. Tôi mới đọc mã, chưa đo.
+
+@@ Slow start: thử một trước khi thử cả loạt
+Cần tạo 20 pod, controller gửi 1 lệnh, được thì 2, rồi 4, rồi 8. Đợt nào có lỗi là dừng, mỗi lần xem tối đa 500 pod. Đặt hạn mức 5 pod, tạo ReplicaSet muốn 20, rồi đọc audit log:
+```text đo trên Kubernetes v1.37.4, giây tính từ lệnh tạo đầu tiên
+    0.000 s  201
+    0.013 s  201
+    0.014 s  201
+    0.026 s  201
+    0.026 s  [[403]]
+    0.026 s  [[403]]
+    0.026 s  201
+…
+tổng 17 lần POST, 5 lần 201, 12 lần 403
+```
+Đợt 1 có một lệnh, đợt 2 hai lệnh, đợt 3 bốn lệnh: lọt hai, rớt hai. Mười ba pod còn lại không được gửi. Các dòng 403 sau đó là những lần thử lại, mỗi lần một lệnh.
+
+Đặt hạn mức 0 thì nhìn rõ giãn cách của hàng đợi:
+```text đo trên Kubernetes v1.37.4, cột phải là mã HTTP
+…
+    0.085 s  403
+    0.169 s  403
+    0.333 s  403
+    0.656 s  403
+    1.304 s  403
+    2.590 s  403
+    5.154 s  403
+   10.278 s  403
+   20.524 s  403
+```
+Khoảng cách gấp đôi đều đặn, tới 10 giây: 5 ms nhân lũy thừa của 2. Nên khi nới hạn mức xong, pod có thể **chưa lên ngay** vì lần thử kế đã hẹn khá xa, trừ khi có sự kiện khác đưa tên đó vào hàng sớm hơn.
+
+@@ generation và observedGeneration
+API server tăng `metadata.generation` khi mong muốn đổi. Controller chép số nó vừa xử lý vào `status.observedGeneration`.
+| Thao tác | Deployment | ReplicaSet |
+| sửa `spec` (scale) | tăng | tăng |
+| gắn label | không đổi | chưa đo |
+| thêm annotation | **tăng** | không đổi |
+| ghi `status` | không đổi (theo mã) | không đổi |
+Luật nằm trong mã của từng loại, đừng suy từ loại này sang loại khác.
+
+Tắt controller-manager rồi scale từ 5 về 3:
+```text đo trên Kubernetes v1.37.4, controller-manager đã tắt
+generation=4 observedGeneration=[[3]] spec.replicas=3 status.replicas=5
+$ kubectl get deploy web
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    [[5/3]]     5            5           32s
+$ kubectl rollout status deploy/web --timeout=5s
+Waiting for deployment spec update to be observed...
+error: timed out waiting for the condition
+```
+`rollout status` so hai số trước khi tin bất cứ trường nào trong `status`. Script deploy tự viết phải làm y vậy, nếu không sẽ đọc `status` cũ và báo xong cho bản chưa ai xem.
+
+`observedGeneration` bằng `generation` chỉ có nghĩa là **đã xem**, không phải đã xong. ReplicaSet bị hạn mức chặn ở trên có 5 trên 20 pod mà vẫn `generation=1 observedGeneration=1`. Muốn biết vướng gì thì đọc condition:
+```text đo trên Kubernetes v1.37.4
+ReplicaFailure=True FailedCreate: pods "dong-ckhgx" is forbidden: exceeded quota: q, requested: pods=1, used: pods=5, limited: pods=5
+```
+
+@@ Hai bản controller, một Lease
+Control plane có vài máy thì chạy vài bản controller-manager, chỉ một bản làm việc, chọn qua một object `Lease` trong `kube-system`: ai giữ thì ghi tên vào `holderIdentity` và gia hạn `renewTime`. Ba con số mặc định: Lease dài **15 giây**, người giữ phải gia hạn được trong **10 giây**, các bản thử lại mỗi **2 giây**.
+
+Tôi chạy hai bản, giết hoặc treo bản đang giữ, và xóa một pod ngay lúc đó:
+| Chuyện xảy ra với bản đang giữ | Bản kia giữ Lease sau | Pod được bù sau |
+| `SIGKILL` | 15,5 giây | 17,7 giây |
+| `SIGTERM` | 17,6 giây | 19,9 giây |
+| `SIGSTOP` 25 giây | trong lúc đang treo | chưa đo |
+"Pod được bù" nghĩa là object pod đã có lại. Tắt tử tế cũng không nhanh hơn. Ở 1.37 controller-manager mặc định **không nhả Lease** khi thoát: việc đó nằm sau cờ `ControllerManagerReleaseLeaderElectionLockOnExit`, còn Alpha. Trong khoảng trống này không có ai sửa lệch.
+
+Bản bị treo, khi tỉnh lại, thử gia hạn không được và tự thoát sau 10,1 giây, trong lúc bản kia đã giữ Lease:
+```text đo trên Kubernetes v1.37.4, log của bản bị treo, lược giờ
+I leaderelection.go:304] "Failed to renew lease" lock="kube-system/kube-controller-manager" err="context deadline exceeded"
+E controllermanager.go:413] "[[leaderelection lost/stopped]]"
+```
+@@ Chỗ dễ hỏng: tin Lease là khóa tuyệt đối
+Mã bầu leader của `client-go` tự ghi rằng nó không bảo đảm chỉ có một leader. Theo mã, controller của bản cũ chỉ bị hủy sau khi việc gia hạn thất bại hẳn, nên trong khoảng 10 giây kia **cả hai bản cùng chạy**. Tôi chưa đo bản cũ có ghi gì không. Không có **fencing token**: API server không kiểm người ghi có đang giữ Lease không (xem <a href="../../phan-tan/ch05-bau-lanh-dao.html">lease và fencing ở khóa Hệ phân tán</a>). Kubernetes chịu được nhờ hai thứ khác: ghi đè dựa trên `resourceVersion` cũ thì nhận 409, và `reconcile` đọc lại nên tạo thừa sẽ được bớt ở lần xem sau. 409 không chặn được việc **tạo** trùng. Controller của bạn làm việc **ngoài** cụm (gọi API thanh toán, gửi thư) thì không có hai lớp đó, phải tự chống lặp.
+
+@@ Chỗ dễ hỏng thứ hai: hai bên cùng giữ một trường
+Autoscaler đặt `replicas` 5, pipeline apply tệp có `replicas: 3`, cứ thế luân phiên. Ai cũng làm đúng việc của mình nên không có lỗi nào. Tôi giả lập bằng hai lệnh `patch` mang hai tên `--field-manager` khác nhau, thay nhau 5 vòng:
+```text đo trên Kubernetes v1.37.4, giả lập, không phải HPA thật
+generation=4 observedGeneration=4 spec.replicas=3 status.replicas=3
+generation=[[14]] observedGeneration=14 spec.replicas=3 status.replicas=3
+```
+Dấu vết là `generation` tăng mãi dù không ai deploy. `kubectl get deploy web -o yaml --show-managed-fields` cho biết ai ghi `replicas` lần cuối; xem vài lần, tên đổi qua lại là đang tranh nhau. Cách sửa: bỏ `replicas` khỏi tệp khi đã có autoscaler, cẩn thận theo cách ở <a href="3-3-apply-gop-ba-ben.html">bài 3.3</a>.
+
+@5 Lab: viết controller ReplicaSet chịu được bộ đệm cũ
+Bạn viết hai thứ. `taoHangDoi(gio)` là workqueue, `gio()` trả giờ tính bằng mili giây. `taoController(api)` trả về hàm `dongBo(key)`.
+|api Bạn viết hoặc gọi | Ý nghĩa |
+| `them(key)` | đưa vào hàng, trùng thì gộp |
+| `themSau(key, ms)` | đưa vào sau `ms` |
+| `lay()` | lấy tên kế, hết thì `undefined` |
+| `xong(key)` | báo đã làm xong |
+| `loi(key)` | hẹn lại, trả số ms |
+| `quen(key)` | xóa số lần lỗi |
+| `api.rs(key)` | từ bộ đệm, có thể `undefined` |
+| `api.pods(key)` | từ bộ đệm: `{ten, dangXoa}` |
+| `api.tao(key)` | tạo pod, trả tên, có thể ném |
+| `api.xoa(ten)` | xóa, pod không có thì ném 404 |
+| `api.ghiStatus(key, st)` | `{replicas, observedGeneration}` |
+| `api.gio()` | giờ hiện tại |
+Luật chơi:
+
+- Pod `dangXoa` không được tính và không xóa lại.
+- Đã tạo hoặc xóa mà bộ đệm chưa phản ánh thì **không** tạo hay xóa thêm cho key đó. Chờ quá 300000 ms thì thôi chờ.
+- `tao` ném lỗi: dừng ngay, không tính pod đó vào sổ chờ, vẫn ghi `status`, rồi ném lỗi ra ngoài.
+- `status.replicas` là số pod sống thấy trong bộ đệm. `observedGeneration` là `generation` đã đọc lúc đầu lần này. Chỉ ghi khi một trong hai khác bản đang có.
+- ReplicaSet không còn thì quên sổ và quay về, không xóa pod.
+- Hàng đợi: tên đang được làm không được đưa ra lần nữa trước `xong`; có `them` trong lúc làm thì sau `xong` ra lại đúng một lần. Lỗi thứ n hẹn `5 × 2^(n-1)` ms, trần 1000000.
+<div id="ide"></div>
+?? Gợi ý 1: hàng đợi cần ba chỗ :: Một mảng giữ thứ tự, một tập "cần làm", một tập "đang làm". `them` luôn ghi vào tập cần làm, chỉ đẩy vào mảng khi tên không nằm trong tập đang làm. `xong` kiểm lại tập cần làm.
+?? Gợi ý 2: sổ chờ :: Mỗi key một cặp Set: tên đã tạo, tên đã xóa. Đầu mỗi lần gọi, gạch tên đã tạo nào xuất hiện trong `api.pods`, gạch tên đã xóa nào không còn sống. Còn sót thì bỏ qua phần tạo xóa.
+?? Gợi ý 3: thứ tự trong dongBo :: Đọc `rs` một lần và giữ nó. Gạch sổ, làm phần lệch trong `try`, rồi ghi status, cuối cùng mới ném lại lỗi đã bắt.
+@@ Làm lại trên cụm thật
+Cần một cụm bất kỳ, `kubectl` và Python 3. Lưu đoạn `giu3.py` ở mục ⑥. Các lệnh dưới đã chạy trên cụm thử:
+```sh lam-lai.sh
+kubectl create namespace thu-4-5
+kubectl config set-context --current --namespace=thu-4-5
+kubectl create deployment web --image=nginx:1.29 --replicas=3
+kubectl rollout status deployment/web --timeout=90s
+kubectl get deploy web -o jsonpath='{.metadata.generation} {.status.observedGeneration}{"\n"}'
+kubectl label deploy web doi=thu
+kubectl get deploy web -o jsonpath='{.metadata.generation} {.status.observedGeneration}{"\n"}'
+kubectl annotate deploy web ghi-chu=thu
+kubectl get deploy web -o jsonpath='{.metadata.generation} {.status.observedGeneration}{"\n"}'
+
+# cụm một máy (kind, minikube) vẫn có Lease; cụm quản lý sẵn có thể không cho đọc
+kubectl get lease kube-controller-manager -n kube-system -o jsonpath='{.spec.leaseDurationSeconds} {.spec.leaseTransitions}{"\n"}'
+
+kubectl create quota q --hard=pods=5
+sleep 2
+kubectl scale deploy web --replicas=20
+sleep 8
+kubectl get rs
+kubectl get events --field-selector reason=FailedCreate -o custom-columns=LY_DO:.reason,SO_LAN:.count --no-headers | head -3
+kubectl delete quota q
+kubectl scale deploy web --replicas=0
+kubectl rollout status deployment/web --timeout=90s
+
+kubectl proxy >/dev/null &          # controller thử nói chuyện qua cổng này
+sleep 2
+NS=thu-4-5 python3 giu3.py cu       # không nhớ gì: hàng chục pod
+kubectl get pods -l app=dem --no-headers | wc -l
+kubectl delete pod -l app=dem --wait=false >/dev/null
+NS=thu-4-5 python3 giu3.py nho      # có sổ chờ: 3 pod
+
+# dọn
+kill %1
+kubectl config set-context --current --namespace=default
+kubectl delete namespace thu-4-5 --timeout=60s
+```
+Phần hai bản controller tôi làm bằng cách chạy thêm một `kube-controller-manager` trên cụm thử. Đừng làm trên cụm người khác đang dùng.
+
+@6 Code
+Controller dùng để đo, đủ ba kiểu:
+```python giu3.py
+#!/usr/bin/env python3
+# Controller tí hon: giữ 3 pod nhãn app=dem. Dùng: giu3.py cu|ten|nho [giây]
+import collections, json, os, sys, time, urllib.error, urllib.request
+kieu, giay = sys.argv[1], float(sys.argv[2]) if len(sys.argv) > 2 else 8
+# chạy `kubectl proxy &` trước: nó lo địa chỉ và xác thực, mã không đụng tới token
+MAY = "http://127.0.0.1:8001"
+PODS = "/api/v1/namespaces/%s/pods" % os.environ.get("NS", "shop")
+
+def goi(method, path, body=None):
+    r = urllib.request.Request(MAY + path, method=method, data=json.dumps(body).encode() if body else None,
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r) as x:
+        return json.load(x)
+
+def liet_ke():
+    return [p["metadata"]["name"] for p in goi("GET", PODS + "?labelSelector=app%3Ddem")["items"]]
+
+lich_su = collections.deque()                  # (giờ, ảnh chụp)
+def doc_bo_dem(tre=2.0):                       # trả ảnh chụp đã cũ ít nhất `tre` giây
+    bay_gio = time.time()
+    lich_su.append((bay_gio, liet_ke()))
+    while len(lich_su) > 1 and lich_su[1][0] <= bay_gio - tre:
+        lich_su.popleft()
+    t, anh = lich_su[0]
+    return anh if t <= bay_gio - tre else []
+
+cho = set()                                    # tên đã tạo mà bộ đệm chưa thấy
+het, vong, tao, da_co = time.time() + giay, 0, 0, 0
+while time.time() < het:
+    vong += 1
+    thay = doc_bo_dem()
+    cho -= set(thay)
+    thieu = 3 - len(thay)
+    lam = 0
+    if thieu > 0 and not (kieu == "nho" and cho):
+        for i in range(3 if kieu == "ten" else thieu):
+            meta = {"name": "dem-%d" % i} if kieu == "ten" else {"generateName": "dem-"}
+            if kieu == "ten" and meta["name"] in thay:
+                continue
+            meta["labels"] = {"app": "dem"}
+            try:
+                p = goi("POST", PODS, {"metadata": meta, "spec": {"containers": [{"name": "c", "image": "nginx:1.29"}]}})
+                cho.add(p["metadata"]["name"]); tao += 1; lam += 1
+            except urllib.error.HTTPError as e:
+                if e.code != 409: raise
+                da_co += 1                     # 409 AlreadyExists: đã có rồi, thế là được
+    if vong <= 3 or (vong % 10 == 0 and vong <= 20):
+        print("vòng %2d: bộ đệm thấy %2d, tạo thêm %d" % (vong, len(thay), lam))
+    time.sleep(0.2)
+print("sau %d giây: %d vòng, tạo được %d pod, gặp 409 %d lần" % (giay, vong, tao, da_co))
+```
+Đây chỉ là đồ để học. Controller thật nên dùng `controller-runtime` hoặc `client-go`: hàng đợi, giãn cách, bộ đệm và bầu leader đã có sẵn. Phần bạn phải tự giữ đúng là hàm `reconcile`.
+!! **Nhớ ba điều.** `reconcile` chỉ nhận tên và đọc lại từ đầu, nên chạy lại bao nhiêu lần cũng được. Bộ đệm luôn chậm hơn thực tế: chặn tạo thừa bằng tên tất định hoặc sổ chờ có hạn. `observedGeneration` bằng `generation` là đã xem, chưa phải đã xong.
+===sach
+Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf | 126 | Kubernetes: Up and Running, chương ReplicaSets, tr. 126 | Vòng reconcile: trạng thái mong muốn và trạng thái quan sát được.
+Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf | 127 | Kubernetes: Up and Running, chương ReplicaSets, tr. 127 | Quan hệ lỏng giữa ReplicaSet và pod. Sách viết ReplicaSet không sở hữu pod; nay pod mang ownerReferences trỏ về nó.
+Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf | 84 | Cloud Native DevOps with Kubernetes, tr. 84–85 | Vòng reconcile: xóa pod và xem nó được dựng lại.
+===anim
+const PX = [110, 260, 410, 560, 710, 860];
+const P = (i, x, mo) => ["p" + i, 3, x, 52, "web", "", mo];
+const pod = PX.map((x, i) => P(i + 1, x, "Một pod của web. Controller chỉ thấy nó qua API server."));
+const duong = { "ban>api": {}, "api>rs": {}, "api>q": {}, "q>a": {}, "bd>a": {}, "api>bd": {}, "a>so": {},
+  "api>a": { cx: 305 }, "api>b": { cx: 668 }, "api>lease": { xa: 10, l: -10 } };
+pod.forEach(p => { duong["api>" + p[0]] = { cx: 668 }; });
+const BO = ["b", "lease"];
+CT.scene({
+  el: "#demo", cao: 590,
+  tang: [
+    { ten: "", con: ["API"], d: 66, o: [[20, 980]], nhan: [[718, 14]] },
+    { ten: "", con: ["trong bộ nhớ"], d: 66, o: [[20, 980]], nhan: [[850, 33]] },
+    { ten: "", con: ["controller"], d: 74, o: [[20, 980]], nhan: [[958, 64]] },
+    { ten: "", con: ["pod"], d: 92, o: [[20, 980]], nhan: [[945, 80]] },
+  ],
+  khoi: [
+    ["ban", 0, 90, 33, 100, 38, "Bạn", "Người sửa mong muốn.", "vien"],
+    ["api", 0, 300, 33, 170, 40, "API server", "Cửa duy nhất. Mọi object nằm sau nó, trong etcd.", "luc"],
+    ["rs", 0, 560, 33, 220, 48, "ReplicaSet web", "spec là mong muốn. status do controller ghi lại.", "tep"],
+    ["lease", 0, 860, 33, 180, 48, "Lease", "Một object ghi ai đang làm việc và lần gia hạn cuối.", "so"],
+    ["bd", 1, 150, 33, 180, 48, "bộ đệm", "Bản sao trong bộ nhớ, được cập nhật bằng watch. Có thể cũ.", "so"],
+    ["q", 1, 470, 33, 190, 40, "hàng đợi", "Chỉ chứa tên object cần xem lại. Trùng thì gộp.", "pheu"],
+    ["a", 2, 180, 37, 180, 48, "controller A", "Chạy hàm reconcile(key).", "rang"],
+    ["so", 2, 500, 37, 170, 48, "sổ chờ", "Expectations: tôi đã xin tạo hoặc xóa gì mà bộ đệm chưa thấy.", "so"],
+    ["b", 2, 810, 37, 180, 48, "controller B", "Bản dự phòng. Không làm gì khi không giữ Lease.", "rang"],
+  ],
+  pod, duong,
+  modes: [
+    { ten: "Sửa 3 thành 5", phu: "rồi xóa tay một pod", mau: "coban", hinh: "thu", co: ["p1", "p2", "p3"], steps: [
+      { t: "Đang yên: muốn 3, có 3", n: "Controller không chạy lệnh gì. status khớp spec, observedGeneration bằng generation.", mat: [...BO, "so"], d: [["api>bd", "watch"]], nhan: { rs: "spec 3 · gen 1", bd: "thấy 3 pod" }, bang: { ten: "ReplicaSet web", h: [["spec.replicas", "3"], ["generation", "1"], ["observedGeneration", "1"]] } },
+      { t: "Bạn sửa spec thành 5", n: "API server ghi spec mới và tự tăng generation. Chưa controller nào xem bản này, nên observedGeneration còn là 1.", mat: [...BO, "so"], d: [["ban>api", "replicas: 5"], ["api>rs"]], nhan: { rs: "spec 5 · gen 2", bd: "thấy 3 pod" }, bang: { ten: "ReplicaSet web", h: [["spec.replicas", ["3", "5"]], ["generation", ["1", "2"]], ["observedGeneration", "1", "loi"]] } },
+      { t: "Hàng đợi chỉ nhận cái tên", n: "Watch báo có thay đổi. Bộ đệm cập nhật, còn hàng đợi chỉ nhận chuỗi shop/web. Chuyện gì vừa đổi bị bỏ đi.", mat: [...BO, "so"], d: [["api>bd", "watch", { ss: 1 }], ["api>q", "shop/web", { ss: 1 }]], nhan: { rs: "spec 5 · gen 2", bd: "thấy 3 pod" }, tenK: { q: "shop/web" }, mauK: { q: "xanh" }, bang: { ten: "Hàng đợi", h: [["mục", "shop/web"], ["kèm sự kiện", "không"]] } },
+      { t: "reconcile đọc lại từ đầu", n: "A lấy tên ra, đọc spec và đếm pod trong bộ đệm: muốn 5, thấy 3, thiếu 2. Không cần biết trước đó là 3 hay 7.", mat: [...BO, "so"], d: [["q>a", "shop/web"], ["bd>a", "5 và 3 pod"]], nhan: { rs: "spec 5 · gen 2", bd: "thấy 3 pod", a: "thiếu 2" }, bang: { ten: "reconcile", h: [["muốn", "5"], ["thấy", "3"], ["làm", "tạo 2"]] } },
+      { t: "Tạo phần thiếu", n: "A gửi hai lệnh tạo pod. Pod mới có ownerReferences trỏ về ReplicaSet, nên lần sau đếm được.", mat: BO, co: ["p1", "p2", "p3", "p4", "p5"], sang: ["p4", "p5"], d: [["api>a", "POST ×2", { ve: 1 }], ["api>p4", "", { ss: 1 }], ["api>p5", "", { ss: 1 }]], nhan: { rs: "spec 5 · gen 2", a: "tạo 2", p4: "mới", p5: "mới", so: "chờ 2" }, bang: { ten: "Pod", h: [["web", ["3", "5"], "duoc"]] } },
+      { t: "Ghi status: đã xem gen 2", n: "Cuối lần xem đó, A ghi status qua subresource. replicas vẫn là 3 vì bộ đệm chưa thấy pod mới, nhưng observedGeneration đã là 2: đã xem, chưa xong.", mat: BO, mau: "xanh", co: ["p1", "p2", "p3", "p4", "p5"], d: [["api>a", "status", { ve: 1 }], ["api>rs"]], nhan: { rs: "status 3 · 2", a: "đã xem" }, mauK: { rs: "xanh" }, bang: { ten: "ReplicaSet web", h: [["status.replicas", "3"], ["observedGeneration", ["1", "2"], "duoc"]] } },
+      { t: "Xóa tay một pod", n: "Trước đó status đã lên 5. Cùng một tên lại vào hàng, hàm chạy y như cũ: muốn 5, thấy 4, tạo 1. Không có nhánh riêng cho sự kiện xóa.", mat: BO, co: ["p1", "p3", "p4", "p5", "p6"], sang: ["p6"], d: [["ban>api", "xóa 1 pod"], ["api>q", "shop/web"], ["q>a"], ["api>a", "POST ×1", { ve: 1 }], ["api>p6", "bù"]], nhan: { rs: "status 5 · 2", a: "thiếu 1", p6: "mới" }, bang: { ten: "reconcile", h: [["muốn", "5"], ["thấy", "4"], ["làm", "tạo 1"]] } },
+    ] },
+    { ten: "Bộ đệm cũ", phu: "tạo thừa và cách chặn", mau: "coban", hinh: "thu", co: [], steps: [
+      { t: "Muốn 3, chưa có pod nào", n: "Controller viết vội, không có sổ chờ. Nó đọc bộ đệm thấy 0 và xin tạo 3 pod.", mat: [...BO, "so"], co: ["p1", "p2", "p3"], d: [["bd>a", "thấy 0"], ["api>a", "POST ×3", { ve: 1 }], ["api>p1", "", { ss: 1 }], ["api>p2", "", { ss: 1 }], ["api>p3", "", { ss: 1 }]], nhan: { bd: "thấy 0 pod", rs: "spec 3" }, bang: { ten: "Sự thật và bộ đệm", h: [["pod thật", ["0", "3"]], ["bộ đệm thấy", "0"]] } },
+      { t: "Được gọi lại khi đệm còn cũ", n: "Tin về 3 pod mới chưa tới bộ đệm. Hàm đọc lại vẫn thấy 0, và làm đúng điều nó được viết: tạo thêm 3.", mat: [...BO, "so"], mau: "do", co: ["p1", "p2", "p3", "p4", "p5", "p6"], sang: ["p4", "p5", "p6"], d: [["bd>a", "vẫn 0"], ["api>a", "POST ×3", { ve: 1 }], ["api>p4", "", { ss: 1 }], ["api>p5", "", { ss: 1 }], ["api>p6", "", { ss: 1 }]], nhan: { bd: "thấy 0 pod", rs: "spec 3", p4: "thừa", p5: "thừa", p6: "thừa" }, mauK: { bd: "do" }, bang: { ten: "Sự thật và bộ đệm", h: [["pod thật", ["3", "6"], "loi"], ["bộ đệm thấy", "0", "loi"]] } },
+      { t: "Đo thật: 30 pod", n: "Controller Python của tôi quét mỗi 0,2 giây, bộ đệm trễ 2 giây. Hết 2 giây đầu nó đã tạo 30 pod cho một mong muốn là 3.", mat: [...BO, "so"], mau: "do", co: ["p1", "p2", "p3", "p4", "p5", "p6"], d: [["api>bd", "tới muộn"], ["bd>a", "thấy 30"]], nhan: { bd: "thấy 30 pod", a: "muộn rồi", rs: "spec 3", p6: "+24 nữa" }, bang: { ten: "Đo sau 8 giây", h: [["muốn", "3"], ["pod thật", "30", "loi"]] } },
+      { t: "Sửa: ghi sổ việc đang chờ", n: "Làm lại từ đầu. Trước khi tạo, A ghi vào sổ: đang chờ thấy 3 pod. Sổ này chỉ nằm trong bộ nhớ.", mat: BO, co: ["p1", "p2", "p3"], d: [["a>so", "chờ 3"], ["api>a", "POST ×3", { ve: 1 }], ["api>p1", "", { ss: 1 }], ["api>p2", "", { ss: 1 }], ["api>p3", "", { ss: 1 }]], nhan: { bd: "thấy 0 pod", so: "chờ 3", rs: "spec 3" }, mauK: { so: "xanh" }, bang: { ten: "Sổ chờ", h: [["đã xin tạo", "3"], ["đệm đã thấy", "0"]] } },
+      { t: "Sổ còn nợ thì không làm", n: "Được gọi lại, bộ đệm vẫn báo 0. Nhưng sổ còn 3 việc chưa thấy kết quả, nên A không tạo thêm gì.", mat: BO, co: ["p1", "p2", "p3"], d: [["q>a", "shop/web"], ["a>so", "còn nợ"]], nhan: { bd: "thấy 0 pod", so: "chờ 3", a: "đứng chờ", rs: "spec 3" }, mauK: { so: "vang" }, bang: { ten: "Sổ chờ", h: [["còn chờ", "3"], ["tạo thêm", "0", "duoc"]] } },
+      { t: "Đệm thấy thì gạch sổ", n: "Watch đưa 3 pod về bộ đệm, sổ được gạch hết. Quá 5 phút mà không thấy thì sổ tự hết hạn, để controller khỏi đứng mãi.", mat: BO, mau: "xanh", co: ["p1", "p2", "p3"], d: [["api>bd", "watch"], ["bd>a", "thấy 3"], ["a>so", "gạch"]], nhan: { bd: "thấy 3 pod", so: "trống", a: "đủ", rs: "spec 3" }, mauK: { bd: "xanh" }, bang: { ten: "Sổ chờ", h: [["còn chờ", ["3", "0"], "duoc"], ["pod thật", "3", "duoc"]] } },
+      { t: "Khởi động lại: sổ mất, vẫn đúng", n: "Sổ biến mất cùng tiến trình. Bản mới liệt kê lại toàn bộ trước khi làm, nên bộ đệm của nó đã có 3 pod.", mat: BO, co: ["p1", "p2", "p3"], d: [["api>bd", "list lại"], ["bd>a", "thấy 3"]], nhan: { bd: "thấy 3 pod", so: "trống", a: "mới bật", rs: "spec 3" }, bang: { ten: "Sau khi bật lại", h: [["sổ chờ", "trống"], ["tạo thêm", "0", "duoc"]] } },
+    ] },
+    { ten: "API từ chối", phu: "slow start và giãn cách", mau: "coban", hinh: "thu", co: [], steps: [
+      { t: "Hạn mức 5, muốn 20", n: "ReplicaSet controller không bắn 20 lệnh một lúc. Nó gửi 1 lệnh trước, thành công thì gửi 2.", mat: [...BO, "so", "bd"], co: ["p1", "p2", "p3"], d: [["api>a", "1 rồi 2", { ve: 1 }], ["api>p1"], ["api>p2", "", { ss: 1 }], ["api>p3", "", { ss: 1 }]], nhan: { rs: "spec 20" }, bang: { ten: "Đợt", h: [["đợt 1", "1 lệnh, được", "duoc"], ["đợt 2", "2 lệnh, được", "duoc"]] } },
+      { t: "Đợt 3 (4 lệnh): hai lọt, hai rớt", n: "Đợt có lỗi là đợt cuối của lần này. 13 pod còn lại không được gửi đi, nên API server không bị dội 15 lỗi.", mat: [...BO, "so", "bd"], mau: "do", co: ["p1", "p2", "p3", "p4", "p5"], sang: ["p4", "p5"], d: [["api>a", "4 lệnh", { ve: 1, o: .2 }], ["api>p4", "", { ss: 1 }], ["api>p5", "", { ss: 1 }], ["api>a", "403 ×2", { mau: "do", o: .8 }]], nhan: { rs: "spec 20", a: "dừng đợt" }, mauK: { a: "do" }, bang: { ten: "Lần này", h: [["POST", "7"], ["lọt", "5", "duoc"], ["bị 403", "2", "loi"], ["chưa gửi", "13"]] } },
+      { t: "Trả key về, hẹn giờ", n: "reconcile trả lỗi. Hàng đợi đặt shop/web vào lại sau 5 ms, lần sau 10 ms, rồi 20 ms, gấp đôi mãi tới trần 1000 giây.", mat: [...BO, "so", "bd"], mau: "vang", co: ["p1", "p2", "p3", "p4", "p5"], d: [["q>a", "sau 5 ms"], ["api>a", "1 lệnh", { ve: 1, o: .2 }], ["api>a", "403", { mau: "do", o: .8 }], ["q>a", ""]], nhan: { rs: "spec 20" }, tenK: { q: "shop/web ⏱" }, mauK: { q: "vang" }, bang: { ten: "Chờ trước lần sau", h: [["lỗi 1", "5 ms"], ["lỗi 2", "10 ms"], ["lỗi 3", "20 ms"], ["trần", "1000 s"]] } },
+      { t: "Cách sai: thử lại ngay", n: "Vòng lặp thử lại không chờ của tôi gửi 1808 lệnh tạo trong 10 giây, lần nào cũng 403. Giãn cách gấp đôi chỉ gửi 11.", mat: [...BO, "so", "bd"], mau: "do", co: ["p1", "p2", "p3", "p4", "p5"], d: [["api>a", "POST liên tục", { ve: 1, loi: 1, o: .4 }]], nhan: { rs: "spec 20", a: "không chờ" }, mauK: { a: "do", api: "do" }, bang: { ten: "Đo trong 10 giây", h: [["thử lại ngay", "1808 lệnh", "loi"], ["giãn cách", "11 lệnh", "duoc"]] } },
+    ] },
+    { ten: "Hai bản, một Lease", phu: "chỉ một bản làm", mau: "coban", hinh: "thu", giau: ["1.0"], co: ["p1", "p2", "p3"], steps: [
+      { t: "A giữ Lease, B đứng chờ", n: "Cả hai tiến trình đều chạy. A ghi tên mình vào Lease và gia hạn đều. B chỉ đọc Lease, không chạy controller nào.", mat: ["so", "bd", "q", "rs"], d: [["api>a", "gia hạn", { ve: 1, ss: 1 }], ["api>b", "đọc", { ve: 1, ss: 1 }], ["api>lease"]], nhan: { lease: "giữ: A", b: "chờ" }, mauK: { a: "xanh" }, bang: { ten: "Lease", h: [["holderIdentity", "A"], ["thời hạn", "15 s"], ["leaseTransitions", "0"]] } },
+      { t: "A chết", n: "Lease vẫn ghi tên A. Không ai xóa nó hộ. Trong lúc này một pod mất mà chưa ai bù.", mat: ["so", "bd", "q", "rs"], mau: "do", co: ["p1", "p2"], d: [["api>a", "im lặng", { ve: 1, loi: 1 }]], nhan: { lease: "giữ: A", a: "đã chết", b: "chờ" }, mauK: { a: "do" }, bang: { ten: "Lease", h: [["holderIdentity", "A", "loi"], ["pod thật", ["3", "2"], "loi"]] } },
+      { t: "B chờ Lease hết hạn", n: "B tính 15 giây kể từ lần cuối nó thấy Lease đổi, theo đồng hồ của chính nó. Chưa đủ thì không giành.", mat: ["so", "bd", "q", "rs"], mau: "vang", co: ["p1", "p2"], d: [["api>b", "còn hạn?", { ve: 1 }], ["api>lease"]], nhan: { lease: "giữ: A", a: "đã chết", b: "đếm 15 s" }, mauK: { a: "do", lease: "vang" }, bang: { ten: "B đang chờ", h: [["đọc lại mỗi", "khoảng 2 s"], ["A gia hạn", "không", "loi"]] } },
+      { t: "B giành Lease, làm tiếp", n: "B ghi tên mình vào, liệt kê lại và thấy thiếu 1. Đo với SIGKILL: B giữ Lease sau 15,5 giây, pod bù xong sau 17,7 giây.", mat: ["so", "bd", "q", "rs"], mau: "xanh", co: ["p1", "p2", "p4"], sang: ["p4"], d: [["api>b", "giành", { ve: 1, o: .2 }], ["api>lease"], ["api>b", "POST ×1", { ve: 1, o: .8 }], ["api>p4", "bù"]], nhan: { lease: "giữ: B", a: "đã chết", p4: "mới" }, mauK: { a: "do", b: "xanh" }, bang: { ten: "Lease", h: [["holderIdentity", ["A", "B"], "duoc"], ["leaseTransitions", ["0", "1"]]] } },
+      { t: "Bản cũ bị treo rồi tỉnh", n: "A bị dừng quá hạn, B lên thay. Tỉnh dậy, A không gia hạn được và tự thoát. Theo mã, khoảng 10 giây đó cả hai cùng chạy.", mat: ["so", "bd", "q", "rs"], mau: "do", co: ["p1", "p2", "p4"], d: [["api>a", "ghi muộn?", { ve: 1, loi: 1 }], ["api>b", "gia hạn", { ve: 1 }]], nhan: { lease: "giữ: B", a: "tự thoát", b: "đang làm" }, mauK: { a: "vang", b: "xanh" }, bang: { ten: "Ai chặn ghi muộn", h: [["Lease", "không", "loi"], ["resourceVersion", "409 nếu cũ", "duoc"], ["đọc lại rồi làm", "có", "duoc"]] } },
+    ] },
+  ],
+});
+===start
+// gio() trả về giờ hiện tại tính bằng mili giây (đồng hồ ảo)
+function taoHangDoi(gio) {
+  const hang = [];
+  return {
+    them(key) { hang.push(key); },
+    themSau(key, ms) { this.them(key); },
+    lay() { return hang.shift(); },          // undefined nếu chưa có gì để làm
+    xong(key) {},
+    loi(key) { this.them(key); return 0; },  // trả về số ms phải chờ
+    quen(key) {},
+  };
+}
+
+// api.rs(key), api.pods(key) đọc từ BỘ ĐỆM; api.tao(key), api.xoa(ten), api.ghiStatus(key, st) ghi thật
+function taoController(api) {
+  return function dongBo(key) {
+    const rs = api.rs(key);
+    if (!rs) return;
+    const pods = api.pods(key);
+    for (let i = pods.length; i < rs.replicas; i++) api.tao(key);
+    for (let i = rs.replicas; i < pods.length; i++) api.xoa(pods[i].ten);
+    api.ghiStatus(key, { replicas: pods.length, observedGeneration: rs.generation });
+  };
+}
+===sol
+// gio() trả về giờ hiện tại tính bằng mili giây (đồng hồ ảo)
+function taoHangDoi(gio) {
+  const hang = [];                 // thứ tự chờ
+  const ban = new Set();           // cần làm
+  const dangLam = new Set();       // đang có người làm
+  let hen = [];                    // { key, t }
+  const soLoi = new Map();
+
+  function them(key) {
+    if (ban.has(key)) return;      // đã nằm trong sổ: gộp lại
+    ban.add(key);
+    if (!dangLam.has(key)) hang.push(key);
+  }
+  function themSau(key, ms) { hen.push({ key, t: gio() + ms }); }
+  return {
+    them, themSau,
+    lay() {
+      const toi = hen.filter(h => h.t <= gio()).sort((a, b) => a.t - b.t);
+      hen = hen.filter(h => h.t > gio());
+      for (const h of toi) them(h.key);
+      const key = hang.shift();
+      if (key === undefined) return;
+      ban.delete(key);
+      dangLam.add(key);
+      return key;
+    },
+    xong(key) {
+      dangLam.delete(key);
+      if (ban.has(key)) hang.push(key);      // có tin mới trong lúc làm
+    },
+    loi(key) {
+      const n = soLoi.get(key) || 0;
+      soLoi.set(key, n + 1);
+      const ms = Math.min(5 * 2 ** n, 1000000);
+      themSau(key, ms);
+      return ms;
+    },
+    quen(key) { soLoi.delete(key); },
+  };
+}
+
+// api.rs(key), api.pods(key) đọc từ BỘ ĐỆM; api.tao(key), api.xoa(ten), api.ghiStatus(key, st) ghi thật
+function taoController(api) {
+  const so = new Map();            // key -> { tao: Set, xoa: Set, luc }
+
+  return function dongBo(key) {
+    const rs = api.rs(key);
+    if (!rs) { so.delete(key); return; }
+    const pods = api.pods(key);
+    const song = pods.filter(p => !p.dangXoa);
+
+    let cho = so.get(key);
+    if (!cho) so.set(key, cho = { tao: new Set(), xoa: new Set(), luc: 0 });
+    // gạch những việc bộ đệm đã thấy
+    for (const p of pods) cho.tao.delete(p.ten);
+    for (const ten of cho.xoa) if (!song.some(p => p.ten === ten)) cho.xoa.delete(ten);
+    if (api.gio() - cho.luc > 300000) { cho.tao.clear(); cho.xoa.clear(); }
+
+    let loi;
+    if (!cho.tao.size && !cho.xoa.size) {
+      const thieu = rs.replicas - song.length;
+      cho.luc = api.gio();
+      try {
+        for (let i = 0; i < thieu; i++) cho.tao.add(api.tao(key));
+        for (const p of song.slice(0, Math.max(0, -thieu))) { api.xoa(p.ten); cho.xoa.add(p.ten); }
+      } catch (e) { loi = e; }      // lỗi đầu tiên thì dừng; việc chưa làm không ghi sổ
+    }
+
+    const st = { replicas: song.length, observedGeneration: rs.generation };
+    if (!rs.status || rs.status.replicas !== st.replicas || rs.status.observedGeneration !== st.observedGeneration)
+      api.ghiStatus(key, st);
+    if (loi) throw loi;             // để hàng đợi gọi lại, có giãn cách
+  };
+}
+===worker
+// Cụm giả: `that` là sự thật trong API server, `dem` là bộ đệm của controller (chỉ mới khi làm mới).
+function cum(code) {
+  const f = load(code, ["taoHangDoi", "taoController"]);
+  ok(f.taoHangDoi && f.taoController, "Thiếu hàm taoHangDoi hoặc taoController.");
+  const C = { gio: 1000, stt: 0, conLai: Infinity, goiTao: 0, goiXoa: 0, ghi: 0, khiTao: null };
+  const rs = new Map(), pods = new Map();          // key -> object, ten -> pod
+  let demRs = new Map(), demPods = [];
+  const sao = x => x === undefined ? x : JSON.parse(JSON.stringify(x));
+  const api = {
+    gio: () => C.gio,
+    rs: k => sao(demRs.get(k)),
+    pods: k => sao(demPods.filter(p => p.rs === k).map(({ ten, dangXoa }) => ({ ten, dangXoa }))),
+    tao(k) {
+      C.goiTao++; ok(C.goiTao < 100, "api.tao bị gọi hơn 100 lần: controller đang tạo mãi.");
+      if (C.khiTao) C.khiTao(k);
+      if (C.conLai <= 0) { const e = new Error("403 exceeded quota"); e.code = 403; throw e; }
+      C.conLai--; const ten = k + "-" + (++C.stt).toString(36); pods.set(ten, { ten, rs: k }); return ten;
+    },
+    xoa(ten) {
+      C.goiXoa++; const p = pods.get(ten);
+      if (!p) { const e = new Error("404 NotFound: " + ten); e.code = 404; throw e; }
+      pods.delete(ten);
+    },
+    ghiStatus(k, st) { C.ghi++; const r = rs.get(k); if (r) r.status = sao(st); },
+  };
+  C.api = api; C.f = f;
+  C.rs = (k, replicas) => { const cu = rs.get(k); if (!cu) rs.set(k, { ten: k, replicas, generation: 1 }); else if (cu.replicas !== replicas) { cu.replicas = replicas; cu.generation++; } };
+  C.boRs = k => rs.delete(k);
+  C.lamMoi = () => { demRs = new Map([...rs].map(([k, v]) => [k, sao(v)])); demPods = [...pods.values()].map(sao); };
+  C.so = k => [...pods.values()].filter(p => p.rs === k && !p.dangXoa).length;
+  C.xoaTay = (k, n = 1) => [...pods.values()].filter(p => p.rs === k).slice(0, n).forEach(p => pods.delete(p.ten));
+  C.danhDauXoa = (k, n = 1) => [...pods.values()].filter(p => p.rs === k && !p.dangXoa).slice(0, n).forEach(p => p.dangXoa = true);
+  C.status = k => rs.get(k).status;
+  C.gen = k => rs.get(k).generation;
+  C.moi = () => { const d = f.taoController(api); ok(typeof d === "function", "taoController phải trả về hàm dongBo(key)."); return d; };
+  C.hang = () => f.taoHangDoi(() => C.gio);
+  return C;
+}
+// cụm đã yên: RS "web" muốn n, đủ pod, bộ đệm mới
+function yen(e, n) { const d = e.moi(); e.rs("web", n); e.lamMoi(); d("web"); e.lamMoi(); d("web"); return d; }
+const la = (that, can, vi) => ok(that === can, `${vi}: cần ${can}, nhận ${that}.`);
+const thu = fn => { try { fn(); return null; } catch (x) { if (x && x.fail) throw x; return x; } };
+
+function makeEnv(code) { return cum(code); }
+const metaOf = () => "";
+const TESTS = [
+  { name: "Từ 0 lên 3", desc: "Một lần dongBo, bộ đệm mới.", run(e) { const d = e.moi(); e.rs("web", 3); e.lamMoi(); d("web"); la(e.so("web"), 3, "RS web muốn 3, chưa có pod nào. Số pod sau một lần dongBo"); e.lamMoi(); d("web"); la(e.so("web"), 3, "Gọi lại khi đã đủ, số pod"); } },
+  { name: "Bộ đệm cũ không làm tạo thừa", desc: "Gọi 10 lần trong khi bộ đệm chưa thấy pod vừa tạo.", run(e) { const d = e.moi(); e.rs("web", 3); e.lamMoi(); for (let i = 0; i < 10; i++) d("web"); la(e.so("web"), 3, "Muốn 3, gọi dongBo 10 lần mà bộ đệm vẫn thấy 0 pod. Số pod thật"); } },
+  { name: "Xóa tay thì bù", desc: "Ai đó xóa một pod, bộ đệm thấy.", run(e) { const d = yen(e, 3); e.xoaTay("web"); e.lamMoi(); d("web"); la(e.so("web"), 3, "Xóa tay 1 trong 3 pod rồi gọi dongBo. Số pod"); e.danhDauXoa("web"); e.lamMoi(); d("web"); la(e.so("web"), 3, "1 pod đang xóa (dangXoa) không được tính. Số pod còn sống"); } },
+  { name: "Giảm số bản, bộ đệm vẫn cũ", desc: "5 xuống 2, gọi nhiều lần.", run(e) { const d = yen(e, 5); e.rs("web", 2); e.lamMoi(); for (let i = 0; i < 5; i++) { const x = thu(() => d("web")); ok(!x, "dongBo văng lỗi khi giảm số bản: " + (x && x.message)); } la(e.so("web"), 2, "Từ 5 xuống 2, gọi 5 lần với cùng bộ đệm. Số pod còn lại"); la(e.goiXoa, 3, "Số lần gọi api.xoa"); } },
+  { name: "Tạo lỗi giữa chừng", desc: "Hạn mức chỉ cho 2 pod trong 5.", run(e) { const d = e.moi(); e.rs("web", 5); e.lamMoi(); e.conLai = 2; const x = thu(() => d("web")); ok(x, "api.tao ném lỗi thì dongBo cũng phải ném lỗi, để hàng đợi gọi lại."); la(e.goiTao, 3, "Gặp lỗi đầu tiên phải dừng. Số lần gọi api.tao"); e.conLai = Infinity; e.lamMoi(); d("web"); la(e.so("web"), 5, "Hết hạn mức thấp, gọi lại với bộ đệm mới. Số pod"); } },
+  { name: "Lỗi xong vẫn nhớ phần đã tạo", desc: "Lỗi ở pod thứ ba, gọi lại khi bộ đệm chưa mới.", run(e) { const d = e.moi(); e.rs("web", 5); e.lamMoi(); e.conLai = 2; thu(() => d("web")); e.conLai = Infinity; d("web"); ok(e.so("web") <= 5, `Đã có 2 pod mà bộ đệm chưa thấy, gọi lại ra ${e.so("web")} pod, muốn 5.`); e.lamMoi(); d("web"); la(e.so("web"), 5, "Sau khi bộ đệm mới. Số pod"); } },
+  { name: "Đợi không quá 5 phút", desc: "Pod vừa tạo bị xóa trước khi bộ đệm kịp thấy.", run(e) { const d = e.moi(); e.rs("web", 3); e.lamMoi(); d("web"); e.xoaTay("web", 3); e.lamMoi(); e.gio += 1000; d("web"); la(e.so("web"), 0, "1 giây sau, sổ chờ còn hiệu lực. Số pod"); e.gio += 300000; d("web"); la(e.so("web"), 3, "Quá 300000 ms mà không thấy pod đã tạo thì phải thôi chờ. Số pod"); } },
+  { name: "Khởi động lại là quên sạch", desc: "Controller mới, không có sổ, vẫn đúng.", run(e) { yen(e, 3); const d2 = e.moi(); d2("web"); la(e.so("web"), 3, "Controller mới gặp cụm đã đúng. Số pod"); e.xoaTay("web", 2); e.lamMoi(); e.moi()("web"); la(e.so("web"), 3, "Controller mới gặp cụm thiếu 2. Số pod"); } },
+  { name: "status và observedGeneration", desc: "Ghi đúng, và chỉ khi có gì đổi.", run(e) { const d = yen(e, 3); ok(e.status("web"), "Chưa ghi status lần nào."); la(e.status("web").replicas, 3, "status.replicas"); la(e.status("web").observedGeneration, e.gen("web"), "status.observedGeneration"); e.lamMoi(); const n = e.ghi; d("web"); d("web"); la(e.ghi - n, 0, "Không có gì đổi mà vẫn ghi status. Số lần ghi thêm"); e.rs("web", 4); e.lamMoi(); d("web"); la(e.status("web").observedGeneration, 2, "Sửa spec xong, observedGeneration"); e.lamMoi(); d("web"); la(e.status("web").replicas, 4, "status.replicas"); e.rs("web", 6); e.lamMoi(); e.conLai = 0; thu(() => d("web")); la(e.status("web").observedGeneration, 3, "Tạo pod bị từ chối vẫn là đã xử lý spec mới. observedGeneration"); e.conLai = Infinity; const d2 = e.moi(); e.rs("moi", 2); e.lamMoi(); e.khiTao = () => { e.rs("moi", 9); e.lamMoi(); e.khiTao = null; }; d2("moi"); la(e.status("moi").observedGeneration, 1, "Lần này bạn làm theo bản generation 1. observedGeneration phải là bản đã đọc lúc đầu"); } },
+  { name: "Mỗi key một sổ", desc: "Hai ReplicaSet, một cái bị xóa.", run(e) { const d = e.moi(); e.rs("web", 2); e.rs("api", 3); e.lamMoi(); d("web"); d("api"); la(e.so("api"), 3, "RS web đang chờ không được chặn RS api. Số pod api"); e.boRs("web"); e.lamMoi(); const x = thu(() => d("web")); ok(!x, "RS đã xóa thì dongBo chỉ quay về, đừng văng lỗi."); la(e.goiXoa, 0, "RS đã xóa: dọn pod là việc của garbage collector. Số lần gọi api.xoa"); } },
+  { name: "Hàng đợi khử trùng", desc: "Cùng key không nằm hai lần, không chạy song song.", run(e) { const q = e.hang(); q.them("a"); q.them("a"); q.them("b"); q.them("a"); la(q.lay(), "a", "Lần lấy đầu"); la(q.lay(), "b", "Lần lấy hai"); ok(q.lay() === undefined, "them('a') ba lần khi chưa ai lấy thì 'a' chỉ được ra một lần."); q.them("a"); q.them("a"); ok(q.lay() === undefined, "'a' đang được làm (chưa gọi xong) mà lay() lại đưa ra lần nữa."); q.xong("a"); la(q.lay(), "a", "Có tin mới trong lúc làm, sau xong('a') phải ra lại"); q.xong("a"); ok(q.lay() === undefined, "Chỉ ra lại một lần."); q.xong("b"); ok(q.lay() === undefined, "xong('b') không có tin mới thì không đưa 'b' ra lại."); } },
+  { name: "Giãn cách khi lỗi", desc: "5 ms, gấp đôi, trần 1000 giây, quen thì về đầu.", run(e) { const q = e.hang(); la(q.loi("a"), 5, "Lỗi lần 1 của 'a', số ms"); ok(q.lay() === undefined, "Chưa tới hẹn mà lay() đã đưa 'a' ra."); e.gio += 4; ok(q.lay() === undefined, "Mới qua 4 ms."); e.gio += 1; la(q.lay(), "a", "Qua 5 ms"); q.xong("a"); la(q.loi("a"), 10, "Lỗi lần 2"); la(q.loi("a"), 20, "Lỗi lần 3"); la(q.loi("b"), 5, "Key khác đếm riêng"); for (let i = 0; i < 30; i++) q.loi("a"); la(q.loi("a"), 1000000, "Trần"); q.quen("a"); la(q.loi("a"), 5, "Sau quen('a')"); } },
+];

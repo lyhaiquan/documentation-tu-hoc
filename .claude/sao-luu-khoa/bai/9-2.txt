@@ -1,0 +1,488 @@
+id: 9.2
+phan: Hàng đợi và xử lý bất đồng bộ
+file: outbox
+short: Outbox
+lab: outbox.js
+title: Outbox: ghi database và gửi tin mà không mất tin
+lede: Đặt hàng xong phải báo cho kho. Code ghi đơn vào database rồi gửi một tin lên broker. Broker không nhận được tin trong 32 giây, và 1.500 đơn đã trả tiền nằm im: không kho nào biết chúng tồn tại.
+===html
+@1 Vấn đề
+Dịch vụ đơn hàng nhận 50 đơn mỗi giây giờ cao điểm. Mỗi đơn làm hai việc ở hai hệ thống: ghi vào PostgreSQL và gửi sự kiện `order.created` lên broker (Kafka, RabbitMQ…) để kho soạn hàng.
+```js
+await db.transaction(tx => tx.insert("orders", order));                      // hệ thống 1
+await broker.publish("order.created", order, { timeout: 2000 });             // hệ thống 2
+```
+Một buổi chiều broker được nâng cấp và không nhận được tin trong 32 giây. Log ứng dụng và câu đối soát chạy sau đó (số minh họa):
+```text
+14:05:02 ERROR publish order.created timeout 2000 ms · order=8812 · đơn đã commit
+
+SELECT count(*) FROM orders o
+WHERE o.status = 'paid' AND o.created_at < now() - interval '10 minutes'
+  AND NOT EXISTS (SELECT 1 FROM shipments s WHERE s.order_id = o.id);
+ count
+-------
+  1500          [[← đã trả tiền, không có phiếu xuất kho]]
+```
+`shipments` là bảng phiếu xuất của kho, được chép về đây để đối soát. Con số 1.500 đến từ đâu: lệnh gửi bỏ cuộc sau 2 giây, nên đơn đặt trong 30 giây đầu của sự cố không gửi được. 30 giây × 50 đơn = 1.500. `COMMIT` đã xong từ trước, không có gì để rollback, và không ai ghi lại là còn nợ một tin.
+Cùng sự cố đó, sau khi sửa theo bài này (outbox):
+```text
+14:05:32  cho_gui = 1600   tre_giay = 32     ← broker vừa sống lại
+14:05:36  cho_gui =    3   tre_giay =  0
+
+đối soát:  count = 0
+```
+`cho_gui` là số tin nằm trong database chờ gửi: 32 giây × 50 = 1.600. `tre_giay` là tuổi của tin chờ lâu nhất. Đơn vẫn đặt được suốt lúc broker chết, và tin chỉ **đến muộn**. Xả hàng tồn mất gần 4 giây: giả sử broker xác nhận sau 2 ms và relay gửi lần lượt, nó đẩy được khoảng 500 tin mỗi giây, trừ 50 tin mới còn 450.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: đổi thứ tự, thử lại, đánh cờ
+**Gửi trước, `COMMIT` sau.** Không còn mất tin, nhưng sinh tin ma. `COMMIT` có thể thất bại (vi phạm ràng buộc kiểm lúc commit, lỗi serialization, đứt kết nối, tiến trình bị giết), còn tin đã bay đi. Kho soạn hàng cho một đơn không tồn tại. Gửi **bên trong** transaction cũng là trường hợp này.
+**Thử lại cho tới khi gửi được.** Danh sách cần thử lại nằm trong bộ nhớ, tiến trình chết là mất danh sách. Deploy, OOM, mất máy đều làm chuyện đó.
+**Commit hai pha giữa database và broker.** Cần cả hai cùng hỗ trợ một giao thức chung. Kafka không làm người tham gia XA. Mà khi điều phối viên chết, giao dịch treo cùng các khóa của nó.
+**Thêm cột `orders.event_sent` rồi quét đơn chưa gửi.** Đây là hướng đúng: việc còn nợ được ghi vào database. Nó hỏng khi một đơn có nhiều sự kiện. Đơn được tạo rồi hủy trước khi kịp quét thì chỉ còn trạng thái cuối, sự kiện `order.created` biến mất.
+Gốc của vấn đề: không có transaction nào bao được cả database lẫn broker. Sắp xếp hai lệnh ghi kiểu gì cũng có một thời điểm chỉ một bên đã nhận.
+
+@3 Giải pháp nâng cao: bảng outbox
+Đừng ghi hai nơi. Ghi **một** nơi: trong cùng transaction với đơn hàng, thêm một dòng vào bảng `outbox` mô tả tin cần gửi. Cả hai cùng commit hoặc cùng rollback.
+```sql
+BEGIN;
+INSERT INTO orders (id, total) VALUES (8812, 450000);
+INSERT INTO outbox (topic, order_id, type, payload)
+VALUES ('orders', 8812, 'order.created', '{"total":450000}');
+COMMIT;
+```
+Một tiến trình riêng, gọi là **relay**, đọc những dòng chưa gửi, gửi lên broker, chờ broker xác nhận, rồi đánh dấu đã gửi. Relay chết lúc nào cũng được: dòng chưa đánh dấu vẫn nằm đó, chạy lại là gửi tiếp.
+| Cách lấy dòng ra khỏi outbox | Hoạt động | Được | Mất |
+| Quét (polling publisher) | `SELECT` dòng chưa gửi mỗi vài trăm ms | Dễ viết, chỉ cần SQL | Thêm truy vấn và ghi lên bảng; trễ theo nhịp quét |
+| CDC (đọc WAL) | Công cụ đọc log của database, thấy dòng mới thì gửi | Không quét, giữ thứ tự commit | Thêm một hệ thống để vận hành, phải canh replication slot |
+Cái giá chung của outbox: mọi đường code tạo ra sự kiện đều phải ghi thêm dòng này, và tin đến broker **trễ hơn** một chút.
+
+@4 Cơ chế chi tiết
+@@ a. Bảng outbox
+```sql
+CREATE TABLE outbox (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  event_id   uuid        NOT NULL DEFAULT gen_random_uuid(),   -- mã của TIN, gửi lại vẫn giữ nguyên
+  topic      text        NOT NULL,
+  order_id   bigint      NOT NULL,                             -- khóa phân vùng ở broker
+  type       text        NOT NULL,
+  payload    jsonb       NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  sent_at    timestamptz                                       -- NULL = còn nợ
+);
+CREATE INDEX outbox_pending ON outbox (id) WHERE sent_at IS NULL;
+```
+`payload` chụp lại dữ liệu **lúc sự kiện xảy ra**. Đừng chỉ lưu `order_id` rồi để relay đọc lại bảng `orders`: lúc đó đơn có thể đã đổi. Index một phần chỉ chứa dòng chưa gửi, nên nhỏ dù bảng lớn.
+@@ b. Một vòng của relay quét
+```sql
+BEGIN;
+SELECT id, event_id, topic, order_id, type, payload
+FROM outbox
+WHERE sent_at IS NULL
+ORDER BY id
+LIMIT 100
+FOR UPDATE SKIP LOCKED;
+-- gửi lần lượt, chờ broker xác nhận từng tin
+UPDATE outbox SET sent_at = now() WHERE id = ANY($1);   -- chỉ những id ĐÃ được xác nhận
+COMMIT;
+```
+- **Đánh dấu sau khi broker xác nhận**, không bao giờ trước. Đánh dấu trước rồi chết là mất tin.
+- `FOR UPDATE` khóa các dòng đang gửi. `SKIP LOCKED` khiến relay khác bỏ qua chúng và lấy lô kế tiếp, thay vì đứng chờ.
+- Khóa phải giữ **tới lúc đánh dấu**, trong cùng transaction. Nhả khóa sớm thì relay khác nhặt đúng những dòng đó.
+- Một tin gửi lỗi thì **dừng lô**: đánh dấu các tin trước nó, commit, vòng sau thử lại từ tin lỗi. Bỏ qua để gửi tiếp là đảo thứ tự.
+- Cái giá: transaction mở suốt lúc chờ mạng. Giữ lô nhỏ, đặt timeout cho lệnh gửi và `idle_in_transaction_session_timeout` cho kết nối của relay. Không muốn giữ transaction thì thay khóa bằng cột “thuê tới giờ nào”, đổi lại phải xử lý lúc hết hạn thuê.
+- Một tin hỏng mãi (quá lớn, sai định dạng) sẽ chặn cả hàng. Đếm số lần thử, quá ngưỡng thì chuyển sang chỗ riêng (bài 9.4). Chuyển đi nghĩa là chấp nhận các tin sau của đơn đó đi trước nó.
+@@ c. Nhiều relay và thứ tự
+Hai relay cùng chạy thì relay B có thể gửi xong lô sau trước khi relay A gửi xong lô trước. Tin `order.cancelled` của đơn 7 tới trước `order.created` của chính đơn 7. `SKIP LOCKED` chống gửi trùng do tranh nhau, không giữ thứ tự. Hai cách:
+- **Chỉ một relay hoạt động**, các bản còn lại chờ (lấy `pg_try_advisory_xact_lock` ở đầu vòng, không được thì ngủ). Đơn giản nhất, và thường đủ: tính xem một relay đẩy được bao nhiêu tin/giây trước khi nghĩ tới việc chia.
+- **Chia theo khóa:** relay thứ `k` trong `n` chỉ lấy `WHERE order_id % n = k`, và mỗi phần cũng chỉ một relay. Tin của cùng một đơn luôn do một relay gửi.
+Trong phạm vi **một đơn**, `id` tăng đúng theo thứ tự commit khi code sửa dòng `orders` trước rồi mới `INSERT` vào outbox: khóa dòng đơn hàng bắt transaction sau phải chờ transaction trước commit. Giữa các đơn khác nhau thì không có bảo đảm đó. Phía broker và consumer cũng phải giữ thứ tự (bài 9.3).
+@@ d. Bẫy: nhớ “đã đọc tới id nào”
+Thay vì đánh dấu từng dòng, ta dễ nghĩ tới con trỏ: `WHERE id > :last_id ORDER BY id`. Cách này **bỏ sót tin**. `id` được cấp lúc `INSERT`, không phải lúc `COMMIT`:
+| Thời điểm | Transaction T1 | Transaction T2 | Relay |
+| 1 | `INSERT` nhận id 101, chưa commit | | |
+| 2 | | `INSERT` nhận id 102, commit | |
+| 3 | | | đọc `id > 100`: chỉ thấy 102, đặt con trỏ 102 |
+| 4 | commit | | đọc `id > 102`: không bao giờ thấy 101 |
+`created_at` cũng vậy, vì `now()` là giờ **bắt đầu** transaction. “Lùi lại vài giây cho chắc” chỉ làm hiếm đi: một transaction chậm hơn khoảng lùi là lại mất. Điều kiện `sent_at IS NULL` không có lỗ này, vì nó hỏi từng dòng đã gửi chưa, dòng commit lúc nào cũng được.
+!! Nếu buộc phải dùng con trỏ: lưu thêm cột `xid` kiểu `xid8` mặc định `pg_current_xact_id()`, và chỉ đọc dòng có `xid < pg_snapshot_xmin(pg_current_snapshot())`, tức là của những transaction chắc chắn đã kết thúc. Con trỏ khi đó đi theo `(xid, id)`. Một transaction ghi chạy lâu ở bất cứ đâu trong cụm sẽ làm relay đứng lại, và thứ tự theo `xid` không chắc là thứ tự commit.
+@@ e. Relay bằng CDC
+Thay vì hỏi bảng, đọc WAL qua replication slot logic (bài 7.7). WAL chỉ giao thay đổi **đã commit**, theo thứ tự commit, nên không có bẫy ở mục d. Debezium có sẵn bộ biến đổi “Outbox Event Router” cho bảng outbox. Vì tin lấy từ log, nhiều hệ thống `INSERT` rồi `DELETE` dòng outbox ngay trong cùng transaction: bảng luôn rỗng, WAL vẫn có bản ghi `INSERT`.
+Phải canh: connector dừng thì slot giữ WAL lại cho tới khi đầy đĩa (đặt cảnh báo, cân nhắc `max_slot_wal_keep_size`). Connector chạy lại từ vị trí đã lưu nên vẫn gửi trùng.
+@@ f. `LISTEN/NOTIFY` chỉ để đánh thức
+Quét mỗi 500 ms thì tin trễ thêm tới 500 ms. Có thể `NOTIFY outbox` trong transaction ghi đơn: thông báo chỉ được giao **sau khi commit**, relay thức dậy quét ngay.
+- Thông báo không được lưu. Relay đang khởi động lại hay đứt kết nối thì mất, nên **vẫn phải quét định kỳ** (vài giây một lần là đủ).
+- `LISTEN` cần một kết nối giữ lâu. Nó không hoạt động qua connection pooler ở chế độ transaction.
+- `NOTIFY` thêm một điểm phải xếp hàng lúc commit. Ghi rất nhiều thì đo trước khi dùng.
+@@ g. Dọn bảng và bloat
+Mỗi tin là một `INSERT`, một `UPDATE` (đánh dấu) và cuối cùng một `DELETE`. Cột `sent_at` nằm trong điều kiện của index nên `UPDATE` này không đi được đường tắt HOT. Giả sử 1 triệu tin mỗi ngày, mỗi dòng khoảng 1 KB: không dọn thì mỗi ngày thêm khoảng 1 GB.
+| Cách dọn | Làm gì | Lưu ý |
+| Xóa theo lô | Định kỳ `DELETE` vài nghìn dòng đã gửi quá 3 ngày | Để lại dòng chết cho autovacuum; bảng này nên có ngưỡng autovacuum thấp hơn mặc định |
+| Partition theo ngày | `DROP` hoặc detach cả partition cũ | Gần như không sinh rác. Phải kiểm partition không còn dòng `sent_at IS NULL` trước khi bỏ; khóa chính phải chứa cột chia |
+| Xóa ngay sau khi gửi | `DELETE` thay cho `UPDATE` | Ít phiên bản dòng hơn, mất dấu vết để tra cứu |
+Một transaction chạy lâu ở đâu đó giữ chân VACUUM: dòng chết dồn lại trong `outbox_pending` và vòng quét chậm dần dù số tin chờ vẫn ít (bài 6.4).
+@@ h. Giám sát
+```sql
+SELECT count(*) AS cho_gui,
+       coalesce(extract(epoch FROM now() - min(created_at)), 0) AS tre_giay
+FROM outbox WHERE sent_at IS NULL;
+```
+Đo từ một nơi **ngoài relay** (exporter của database, job giám sát), để relay chết hẳn vẫn có số. Cảnh báo theo `tre_giay`, ngưỡng theo việc consumer chịu trễ được bao lâu. Ví dụ kho cần phiếu trong 60 giây thì báo khi quá 30 giây, để còn thời gian xử lý. `cho_gui` cho biết tốc độ xả có đuổi kịp không. Câu đối soát ở đầu bài vẫn nên chạy: nó bắt được lỗi mà outbox không thấy, ví dụ một đường code quên ghi outbox.
+@@ i. Vì sao vẫn có tin trùng
+Relay gửi, broker lưu, rồi relay chết trước khi `COMMIT` dấu đã gửi (hoặc lời xác nhận thất lạc). Vòng sau nó gửi lại. Không đóng được khe này, vì lại là hai hệ thống. Idempotent producer của Kafka chỉ lọc bản trùng do chính phiên producer đó thử lại, không lọc được relay khởi động lại gửi lại.
+Vậy outbox bảo đảm **ít nhất một lần**. Phía nhận dùng **inbox**: ghi `event_id` vào một bảng có khóa duy nhất, trong cùng transaction với việc nó làm; đã có rồi thì bỏ qua (bài 9.1). Vì thế `event_id` phải sinh ra lúc ghi outbox, không phải lúc gửi.
+
+@5 Lab: viết hàm đặt hàng và relay
+Bạn viết hai hàm. Bộ kiểm sẽ **giết tiến trình** ở mọi điểm: trước và sau mỗi thao tác database, mỗi lần gửi, mỗi lần commit. Rồi nó khởi động lại và xem còn thiếu hay thừa tin nào.
+- `placeOrder(db, broker, order)`: đặt đơn `order = { id, total }`, sao cho đơn đã commit thì chắc chắn `order.created` sẽ được gửi, đơn rollback thì không bao giờ.
+- `relay(db, broker)`: một vòng chuyển tiếp, gửi **tối đa 100 tin** rồi trả về. Nó được gọi lặp lại, và có thể có hai relay chạy cùng lúc.
+|api Lệnh (đều phải `await`) | Ý nghĩa |
+| `db.transaction(fn)` | `fn` nhận `tx`. Hàm chạy xong thì commit, ném lỗi thì rollback. Commit cũng có thể thất bại |
+| `tx.insertOrder(order)` | Ghi đơn |
+| `tx.insertOutbox(row)` | Thêm dòng outbox, `row = { orderId, type }`. Database cấp `id` (tăng dần, cấp lúc insert) và `eventId` |
+| `tx.selectOutbox(opt)` | `opt = { where, limit, forUpdate, skipLocked }`. Trả các dòng đã commit thỏa `where(row)`, xếp theo `id`. `row = { id, eventId, orderId, type, sentAt }`. `forUpdate` khóa tới hết transaction; `skipLocked` bỏ qua dòng người khác đang khóa |
+| `tx.markSent(id)` | Đặt `sentAt` cho một dòng, có hiệu lực khi commit |
+| `broker.publish(msg)` | `msg = { id, orderId, type }`. Trả về khi broker xác nhận. Ném lỗi khi không xác nhận được (broker có thể đã nhận hoặc chưa) |
+Quy định của lab:
+- `id` của tin là `eventId` của dòng, để gửi lại vẫn cùng một mã.
+- Một tin gửi lỗi thì dừng vòng đó. Các tin đã được xác nhận trước nó phải được đánh dấu, không gửi lại.
+- `COMMIT` thất bại thì `placeOrder` phải ném lỗi.
+- Khi chỉ một relay chạy, tin của cùng một đơn đến broker lần đầu phải đúng thứ tự `id`. Hai relay cùng chạy thì lab chỉ đòi không gửi trùng; muốn giữ thứ tự phải chia như mục ④c.
+
+<div id="ide"></div>
+
+?? Gợi ý: placeOrder có đụng tới broker không? :: Không. Việc duy nhất của nó là một transaction có hai lệnh ghi.
+?? Gợi ý: lỗi gửi tin và rollback :: Nếu lỗi của `publish` thoát ra khỏi hàm của transaction, mọi `markSent` trước đó bị hủy. Bắt lỗi quanh `publish` rồi `break`, để transaction commit bình thường.
+?? Gợi ý: hai relay :: Chỉ cần `forUpdate` và `skipLocked` ở câu đọc, và gửi ngay trong transaction đó.
+
+@@ Làm lại với hệ thống thật (tùy chọn, 20 phút)
+<div class="lab">
+1. Chạy PostgreSQL và chờ nó sẵn sàng (bash): `docker run -d --name outbox-pg -e POSTGRES_PASSWORD=pg postgres:17`, rồi `until docker exec outbox-pg pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done`.
+2. Mở **hai** cửa sổ, mỗi cửa sổ chạy `docker exec -it outbox-pg psql -U postgres`. Dán phần `CREATE` của `outbox.sql` ở mục ⑥ vào cửa sổ 1.
+3. Commit muộn: cửa sổ 1 gõ `BEGIN;` rồi câu `INSERT` mẫu (chưa commit). Cửa sổ 2 chạy câu `INSERT` mẫu, rồi `SELECT id FROM outbox WHERE id > 0;` và chỉ thấy id 2. Cửa sổ 1 gõ `COMMIT;`. Cửa sổ 2 chạy `SELECT id FROM outbox WHERE id > 2;` (rỗng), rồi `SELECT id FROM outbox WHERE sent_at IS NULL;` (thấy 1 và 2).
+4. `SKIP LOCKED`: chạy câu `INSERT` thêm hai lần. Ở mỗi cửa sổ gõ `BEGIN;` rồi `SELECT id FROM outbox WHERE sent_at IS NULL ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED;`. Hai bên nhận hai cặp id khác nhau. Bỏ `SKIP LOCKED` thì cửa sổ 2 đứng chờ. Gõ `ROLLBACK;` ở cả hai.
+5. Dọn: `docker rm -f outbox-pg`.
+</div>
+
+@6 Code
+```sql outbox.sql · bảng, index và câu ghi mẫu
+CREATE TABLE outbox (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  event_id   uuid        NOT NULL DEFAULT gen_random_uuid(),
+  topic      text        NOT NULL,
+  order_id   bigint      NOT NULL,
+  type       text        NOT NULL,
+  payload    jsonb       NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  sent_at    timestamptz
+);
+CREATE INDEX outbox_pending ON outbox (id) WHERE sent_at IS NULL;
+
+INSERT INTO outbox (topic, order_id, type, payload) VALUES ('orders', 8812, 'order.created', '{}');
+```
+```js relay.js · Node và pg; publish() là hàm của bạn, chỉ resolve khi broker đã xác nhận
+import pg from "pg";
+
+export async function relayOnce(pool, publish) {
+  const c = await pool.connect();
+  let lost;
+  try {
+    await c.query("BEGIN");
+    const { rows } = await c.query(
+      `SELECT id, event_id, topic, order_id, type, payload FROM outbox
+       WHERE sent_at IS NULL ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED`);
+    const done = [];
+    for (const r of rows) {
+      try {
+        await publish(r.topic, { key: r.order_id, id: r.event_id, type: r.type, data: r.payload });
+      } catch (e) { console.error("publish lỗi, để lại trong outbox", r.id, e.message); break; }
+      done.push(r.id);
+    }
+    if (done.length) await c.query("UPDATE outbox SET sent_at = now() WHERE id = ANY($1)", [done]);
+    await c.query("COMMIT");
+    return done.length;
+  } catch (e) {
+    await c.query("ROLLBACK").catch(x => { lost = x; });
+    throw e;
+  } finally { c.release(lost); }                     // kết nối hỏng thì pool bỏ luôn
+}
+
+export async function run(pool, publish) {
+  for (;;) {
+    let n = 0;
+    try { n = await relayOnce(pool, publish); }
+    catch (e) { console.error("relay", e.message); }
+    if (n < 100) await new Promise(r => setTimeout(r, 500));   // hết việc hoặc đang lỗi thì nghỉ
+  }
+}
+```
+Đoạn này đúng khi chỉ chạy **một** bản. Muốn chạy dự phòng hay chia phần thì xem mục ④c.
+```sql dọn theo lô · chạy lặp tới khi không còn dòng nào bị xóa
+DELETE FROM outbox WHERE id IN (
+  SELECT id FROM outbox WHERE sent_at < now() - interval '3 days' ORDER BY id LIMIT 5000);
+```
+===sach
+Microservices Patterns (Chris Richardson).pdf|127|Microservices Patterns · Transactional messaging|Bảng outbox, message relay kiểu quét và kiểu đọc log.
+Building Event-Driven Microservices 2nd Ed Early Release (Adam Bellemare).pdf|163|Building Event-Driven Microservices · Transactional Outbox Tables|Ưu nhược của outbox, thứ tự trong bảng, ảnh hưởng tới database.
+PostgreSQL 14 Internals (Egor Rogov).pdf|224|PostgreSQL 14 Internals · No-Wait Locks|`NOWAIT` và `SKIP LOCKED`, kèm ví dụ xử lý hàng đợi.
+Designing Data-Intensive Applications (Kleppmann).pdf|476|Designing Data-Intensive Applications · Change Data Capture|Đọc log của database làm nguồn sự kiện.
+Enterprise Integration Patterns (Hohpe, Woolf).pdf|469|Enterprise Integration Patterns · Idempotent Receiver|Phía nhận chịu được tin trùng.
+===anim
+const COL = (xs, names, w) => ({ L: xs.map((x, i) => ({ x, t: names[i] })), w });
+const C4 = COL([115, 340, 565, 790], ["App", "Database", "Broker", "Kho"], 200);
+const C5 = COL([90, 270, 450, 630, 810], ["App", "Database", "Relay", "Broker", "Kho"], 168);
+const A = [["INSERT đơn 8812", 0, 1], ["COMMIT ✓", 0, 1, "ok"], ["publish ✕ timeout", 0, 2, "bad"]];
+const B = [["INSERT đơn 8813", 0, 1], ["publish ✓", 0, 2, "ok"], ["soạn hàng", 2, 3], ["COMMIT ✕", 0, 1, "bad"]];
+const O = [["đơn + outbox", 0, 1], ["COMMIT ✓", 0, 1, "ok"], ["đọc, khóa dòng", 2, 1], ["publish", 2, 3], ["xác nhận ✓", 3, 2, "ok"], ["giao tin e-41", 3, 4, "ok"], ["gửi lại e-41", 2, 3], ["giao lần 2", 3, 4], ["đánh dấu, commit", 2, 1, "ok"]];
+const s = (list, k, o) => ({ msgs: list.slice(0, k), ...o });
+const slot = k => 20 + k * 220;
+TC.stepper({
+  el: "#demo", vb: [900, 480], aria: "Ghi database và gửi tin: khe hở và cách outbox đóng lại",
+  legend: [["hl", "đang xử lý"], ["ok", "xong"], ["warn", "chưa commit hoặc lô của relay kia"], ["fail", "mất hoặc sai"]],
+  term: true,
+  modes: [
+    { name: "Ghi rồi gửi", sub: "mất tin", steps: [
+      s(A, 1, { n: "App mở transaction và ghi đơn 8812. Database có cơ chế rollback cho những gì nằm trong nó. Broker nằm ngoài.", term: [T("BEGIN; INSERT INTO orders …", "p")] }),
+      s(A, 2, { n: "Đơn đã commit. Từ giây này khách thấy đơn của mình và tiền đã trừ. Việc báo cho kho chỉ còn nằm trong bộ nhớ của tiến trình.", term: [T("COMMIT", "ok")] }),
+      s(A, 3, { v: "Đơn có trong database, không có tin", n: "Broker không trả lời, lệnh gửi bỏ cuộc sau 2 giây. Không rollback được nữa. Nếu tiến trình bị giết ngay sau COMMIT thì còn tệ hơn: không có cả dòng log lỗi.", term: [T("ERROR publish timeout 2000 ms · order=8812", "err")] }),
+      s(A, 3, { st: { 3: "bad" }, v: "30 giây × 50 đơn = 1.500 đơn kẹt", n: "Kho không nhận gì nên không làm gì, và cũng không biết là mình thiếu. Chỉ đối soát giữa hai bên mới lộ ra.", term: [T("đối soát: 1500 đơn đã trả tiền, không có phiếu kho", "err")] }),
+    ] },
+    { name: "Gửi rồi commit", sub: "tin ma", steps: [
+      s(B, 1, { n: "Thử đảo thứ tự: ghi đơn, gửi tin, rồi mới COMMIT. Đơn lúc này chưa ai khác nhìn thấy.", term: [T("BEGIN; INSERT INTO orders …", "p")] }),
+      s(B, 2, { n: "Gửi thành công. Tin đã nằm trên broker và không có cách nào thu lại.", term: [T("publish order.created 8813: ok", "ok")] }),
+      s(B, 3, { n: "Consumer nhanh hơn ta. Kho bắt đầu soạn hàng cho đơn 8813, trong khi đơn này còn chưa commit.", term: [T("kho: nhận 8813", "p")] }),
+      s(B, 4, { v: "Kho soạn hàng cho đơn không tồn tại", st: { 1: "bad" }, n: "COMMIT thất bại và đơn biến mất. Tin thì không. Không mất tin nữa, nhưng giờ tin nói về một việc chưa từng xảy ra.", term: [T("ERROR COMMIT failed · order=8813 rollback", "err")] }),
+    ] },
+    { name: "Outbox", sub: "kèm relay chết", steps: [
+      s(O, 1, { n: "Một transaction, hai lệnh ghi vào cùng một database: đơn 8812 và một dòng outbox mang mã tin e-41. App không gọi broker.", term: [T("INSERT orders; INSERT outbox (event_id = e-41)", "p")] }),
+      s(O, 2, { good: 1, n: "COMMIT xong thì đơn và món nợ “phải gửi e-41” cùng tồn tại. Rollback thì cả hai cùng biến mất. App có chết ngay bây giờ cũng không sao.", term: [T("COMMIT", "ok")] }),
+      s(O, 3, { n: "Relay là tiến trình riêng. Nó lấy các dòng chưa gửi và khóa chúng, để một relay khác không nhặt trùng.", term: [T("SELECT … WHERE sent_at IS NULL … FOR UPDATE SKIP LOCKED", "p")] }),
+      s(O, 5, { good: 1, n: "Relay gửi rồi chờ broker xác nhận. Chưa có xác nhận thì không được đánh dấu.", term: [T("publish e-41 → ack", "ok")] }),
+      s(O, 6, { st: { 2: "bad" }, v: "Relay chết trước khi đánh dấu", n: "Kho đã nhận tin, nhưng relay bị giết trước khi COMMIT dấu đã gửi. Database rollback, khóa được nhả, dòng e-41 vẫn là chưa gửi.", term: [T("relay: SIGKILL · outbox e-41 sent_at = NULL", "err")] }),
+      s(O, 8, { v: "Gửi lại: cùng mã e-41", n: "Relay khởi động lại, thấy e-41 còn nợ và gửi lần nữa. Kho nhận hai lần cùng một mã, inbox của kho bỏ bản thứ hai (bài 9.1).", term: [T("kho: e-41 đã xử lý, bỏ qua", "warn")] }),
+      s(O, 9, { good: 1, v: "Không mất tin, chấp nhận tin trùng", n: "Lần này đánh dấu được. Mọi điểm chết đều dẫn về một trong hai kết cục: chưa đánh dấu thì gửi lại, đã đánh dấu thì broker chắc chắn đã nhận.", term: [T("UPDATE outbox SET sent_at = now(); COMMIT", "ok")] }),
+    ] },
+    { name: "Đọc theo id", sub: "sót commit muộn", steps: [
+      { rows: [["chưa commit", "warn"], null], cur: "100", got: "100", n: "Relay nhớ con trỏ “đã đọc tới id 100”. T1 ghi outbox, được cấp id 101, nhưng còn đang làm việc khác nên chưa commit.", term: [T("T1: INSERT → id 101 (chưa commit)", "warn")] },
+      { rows: [["chưa commit", "warn"], ["đã commit", "hl"]], cur: "100", got: "100", n: "T2 đến sau, được cấp id 102, và commit trước. Sequence cấp số lúc INSERT, không theo thứ tự commit.", term: [T("T2: INSERT → id 102; COMMIT", "p")] },
+      { rows: [["chưa commit", "warn"], ["đã gửi", "ok"]], cur: "102", got: "100, 102", n: "Relay đọc id > 100. Dòng 101 chưa commit nên vô hình, chỉ thấy 102. Nó gửi 102 và dời con trỏ lên 102.", term: [T("SELECT … WHERE id > 100 → 102", "ok")] },
+      { rows: [["bị bỏ lại", "bad"], ["đã gửi", "ok"]], cur: "102", got: "100, 102", v: "Tin 101 không bao giờ được gửi", n: "T1 commit. Dòng 101 giờ hiện ra, nhưng con trỏ đã qua nó. Không lỗi, không log, chỉ thiếu một tin.", term: [T("SELECT … WHERE id > 102 → 0 dòng", "err")] },
+      { rows: [["đã gửi", "ok"], ["đã gửi", "ok"]], cur: "bỏ", got: "100, 102, 101", good: 1, v: "Hỏi từng dòng: đã gửi chưa?", n: "Bỏ con trỏ, lọc sent_at IS NULL. Dòng commit muộn bao nhiêu cũng vẫn là chưa gửi, nên vòng sau nhặt được. Đổi lại, 101 tới sau 102.", term: [T("SELECT … WHERE sent_at IS NULL → 101", "ok")] },
+    ] },
+    { name: "Hai relay", sub: "thứ tự", steps: [
+      { own: ["", "", "", ""], a: "rảnh", b: "rảnh", got: [], n: "Bốn tin đang chờ. Đơn 7 được tạo rồi hủy, đơn 8 được tạo rồi trả tiền. Hai relay cùng chạy để gửi nhanh hơn.", term: [T("outbox: 4 dòng chưa gửi", "p")] },
+      { own: ["hl", "hl", "warn", "warn"], a: "khóa id 1, 2", b: "khóa id 3, 4", got: [], n: "Lô ở đây là 2 dòng cho dễ nhìn. A khóa id 1 và 2. B gặp hai dòng bị khóa thì bỏ qua và lấy 3, 4. Không ai gửi trùng.", term: [T("FOR UPDATE SKIP LOCKED", "p")] },
+      { own: ["hl", "hl", "ok", "ok"], a: "chậm: GC dừng", b: "đã gửi 3, 4", got: ["7 hủy", "8 trả"], v: "Hủy đơn 7 tới trước khi tạo đơn 7", n: "B xong trước. Broker nhận “hủy đơn 7” khi chưa từng nghe về đơn 7. Khóa dòng chống trùng, nhưng không xếp hàng giữa hai relay.", term: [T("broker: 7 hủy, 8 trả …", "err")] },
+      { own: ["hl", "warn", "hl", "warn"], a: "đơn chẵn: id 2, 4", b: "đơn lẻ: id 1, 3", got: [], n: "Chia theo khóa: A chỉ lấy đơn có mã chẵn, B chỉ lấy đơn mã lẻ. Mọi tin của một đơn đi qua đúng một relay.", term: [T("A: order_id % 2 = 0 · B: order_id % 2 = 1", "p")] },
+      { own: ["ok", "ok", "ok", "ok"], a: "xong 2, 4", b: "xong 1, 3", got: ["8 tạo", "7 tạo", "8 trả", "7 hủy"], good: 1, v: "Từng đơn đúng thứ tự", n: "Hai đơn có thể xen nhau tùy relay nào nhanh, và điều đó vô hại. Trong mỗi đơn, tạo luôn đứng trước hủy hay trả tiền.", term: [T("broker: 8 tạo, 7 tạo, 8 trả, 7 hủy", "ok")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m < 3) {
+      const c = m === 2 ? C5 : C4;
+      seq(g, { msgs: S.msgs, st: S.st, v: S.v, good: S.good }, c.L, { h: 480, w: c.w });
+      return;
+    }
+    const verdict = () => S.v && g.text(450, 452, S.v, { anchor: "middle", size: 16, weight: 700, color: S.good ? "ok" : "bad" });
+    g.text(20, 32, "bảng outbox", { size: 15, weight: 700 });
+    if (m === 3) {
+      S.rows.forEach((r, k) => r && g.box(slot(k + 1), 48, 200, 60, { title: "id " + (101 + k), sub: r[0], state: r[1], center: true, key: "r" + k + r[0] }));
+      g.box(220, 180, 460, 60, { title: S.cur === "bỏ" ? "không dùng con trỏ" : "con trỏ: đã đọc tới " + S.cur, sub: "của relay", state: "hl", center: true, key: "c" + S.cur });
+      g.box(20, 320, 860, 60, { title: "broker đã nhận: " + S.got, sub: "theo thứ tự tới", center: true, key: "g" + S.got });
+    } else {
+      ["7 tạo", "8 tạo", "7 hủy", "8 trả"].forEach((t, k) => g.box(slot(k), 48, 200, 60, { title: "id " + (k + 1), sub: "đơn " + t, state: S.own[k], center: true, key: "o" + k }));
+      g.box(20, 180, 420, 60, { title: "relay A", sub: S.a, state: "hl", center: true, key: "a" + S.a });
+      g.box(460, 180, 420, 60, { title: "relay B", sub: S.b, state: "warn", center: true, key: "b" + S.b });
+      g.text(20, 300, "broker nhận theo thứ tự", { size: 15, weight: 700 });
+      for (let k = 0; k < 4; k++) g.box(slot(k), 320, 200, 60, { title: S.got[k] ? "đơn " + S.got[k] : "…", center: true, state: !S.got[k] ? "ghost" : S.good ? "ok" : k === 0 ? "bad" : "", key: "q" + k + (S.got[k] || "") });
+    }
+    verdict();
+  },
+});
+===start
+// Đang mất tin khi tiến trình chết và khi broker lỗi. Hãy viết lại cả hai hàm.
+let lastId = 0;
+
+async function placeOrder(db, broker, order) {
+  await db.transaction(async tx => {
+    await tx.insertOrder(order);
+    await tx.insertOutbox({ orderId: order.id, type: "order.created" });
+  });
+  await broker.publish({ id: "msg-" + order.id, orderId: order.id, type: "order.created" });
+}
+
+async function relay(db, broker) {
+  await db.transaction(async tx => {
+    const rows = await tx.selectOutbox({ where: r => r.id > lastId, limit: 100 });
+    for (const r of rows) {
+      lastId = r.id;
+      await broker.publish({ id: r.eventId, orderId: r.orderId, type: r.type });
+    }
+  });
+}
+===sol
+// Lời giải mẫu
+async function placeOrder(db, broker, order) {
+  // Một transaction, hai lệnh ghi. Không gọi broker ở đây.
+  await db.transaction(async tx => {
+    await tx.insertOrder(order);
+    await tx.insertOutbox({ orderId: order.id, type: "order.created" });
+  });
+}
+
+async function relay(db, broker) {
+  await db.transaction(async tx => {
+    const rows = await tx.selectOutbox({
+      where: r => r.sentAt === null,   // hỏi từng dòng, không dùng con trỏ id
+      limit: 100,
+      forUpdate: true,
+      skipLocked: true,
+    });
+    for (const r of rows) {
+      try {
+        await broker.publish({ id: r.eventId, orderId: r.orderId, type: r.type });
+      } catch (e) {
+        break;                          // dừng lô, vẫn commit các dấu đã đánh
+      }
+      await tx.markSent(r.id);          // chỉ sau khi broker xác nhận
+    }
+  });
+}
+===worker
+    let last = null;
+    const never = () => new Promise(() => {});
+    // Một "thế giới": database và broker sống qua mọi lần tiến trình chết
+    function makeWorld(code, killAt = 0) {
+      const W = { orders: new Set(), rows: [], seq: 0, ev: 0, locks: new Map(), got: [], n: 0, killed: 0,
+        down: false, failOn: null, ackLost: null, badCommit: new Set(), slow: new Set() };
+      const unlock = t => { for (const [id, owner] of W.locks) if (owner === t) { W.locks.delete(id); } t.waiters.splice(0).forEach(r => r()); };
+      W.calm = () => { killAt = 0; };                  // thôi giết, để kiểm kết quả
+      W.process = () => {
+        const P = { dead: false, txs: new Set() };
+        const crashed = new Promise(res => { P.die = () => { P.dead = true; W.killed++; P.txs.forEach(unlock); P.txs.clear(); res("crash"); }; });
+        const hit = () => { if (P.dead) return true; if (++W.n === killAt) { P.die(); return true; } return false; };
+        const op = async effect => { if (hit()) return never(); const r = await effect(); if (hit()) return never(); return r; };
+        const db = { async transaction(fn) {
+          if (P.dead) return never();
+          const t = { orders: [], inserted: [], sent: [], waiters: [], done: false };
+          P.txs.add(t);
+          const live = () => { if (t.done) throw new Error("dùng tx sau khi transaction đã kết thúc (thiếu await?)"); };
+          const tx = {
+            insertOrder: o => op(() => { live(); t.orders.push(o.id); }),
+            insertOutbox: m => op(() => { live(); ok(m && m.orderId !== undefined && m.type, "insertOutbox cần { orderId, type }"); t.inserted.push({ id: ++W.seq, eventId: "e-" + ++W.ev, orderId: m.orderId, type: m.type, sentAt: null }); }),
+            markSent: id => op(async () => {
+              live();
+              for (let o; (o = W.locks.get(id)) && o !== t;) {         // UPDATE cũng phải chờ khóa dòng
+                await new Promise(r => o.waiters.push(r));
+                if (P.dead) return never();
+              }
+              W.locks.set(id, t); t.sent.push(id);
+            }),
+            selectOutbox: (q = {}) => op(async () => {
+              live();
+              const where = q.where || (() => true), limit = q.limit ?? Infinity, out = [];
+              let k = 0;
+              while (k < W.rows.length && out.length < limit) {
+                const row = W.rows[k];
+                if (!where({ ...row })) { k++; continue; }
+                if (q.forUpdate) {
+                  const owner = W.locks.get(row.id);
+                  if (owner && owner !== t) {
+                    if (q.skipLocked) { k++; continue; }
+                    await new Promise(r => owner.waiters.push(r));   // chờ khóa rồi kiểm lại
+                    if (P.dead) return never();
+                    continue;
+                  }
+                  W.locks.set(row.id, t);
+                }
+                out.push({ ...row }); k++;
+              }
+              await sleep(1);
+              return out;
+            }),
+          };
+          const end = () => { t.done = true; unlock(t); P.txs.delete(t); };
+          let result;
+          try { result = await fn(tx); } catch (e) { end(); throw e; }
+          if (hit()) return never();
+          if (t.orders.some(id => W.slow.has(id))) await sleep(1000);
+          if (P.dead) return never();
+          if (t.orders.some(id => W.badCommit.has(id))) { end(); throw new Error("COMMIT thất bại"); }
+          t.orders.forEach(id => W.orders.add(id));
+          W.rows.push(...t.inserted.map(r => ({ ...r }))); W.rows.sort((a, b) => a.id - b.id);
+          t.sent.forEach(id => { const r = W.rows.find(x => x.id === id); if (r) r.sentAt = now() || 1; });
+          end();
+          if (hit()) return never();
+          return result;
+        } };
+        const broker = { publish(msg) {
+          const p = (async () => {
+            if (hit()) return never();
+            ok(msg && msg.id !== undefined && msg.orderId !== undefined && msg.type, "publish cần { id, orderId, type }");
+            const m = { id: msg.id, orderId: msg.orderId, type: msg.type, by: P };
+            await sleep(10);
+            if (P.dead) return never();
+            if (W.down || (W.failOn && W.failOn(m))) throw new Error("broker không trả lời");
+            W.got.push({ ...m, at: now() });
+            if (W.ackLost && W.ackLost(m)) throw new Error("mất lời xác nhận");
+            if (hit()) return never();
+          })();
+          p.catch(() => {});
+          return p;
+        } };
+        // Mỗi tiến trình nạp code lại từ đầu: biến trong bộ nhớ không sống qua lần chết
+        const fns = load(code, ["placeOrder", "relay"]);
+        const run = f => P.dead ? Promise.resolve("crash") : Promise.race([Promise.resolve().then(f).then(() => "ok"), crashed]);
+        return {
+          get dead() { return P.dead; }, P,
+          place: order => run(() => fns.placeOrder(db, broker, { ...order })),
+          relay: () => run(() => fns.relay(db, broker)),
+        };
+      };
+      // Sự kiện do phần khác của hệ thống ghi sẵn (đúng định dạng của placeOrder)
+      W.seed = (orderId, type = "order.created") => { if (type === "order.created") W.orders.add(orderId); W.rows.push({ id: ++W.seq, eventId: "e-" + ++W.ev, orderId, type, sentAt: null }); };
+      last = W;
+      return W;
+    }
+    function makeEnv(code) { load(code, ["placeOrder", "relay"]); return { world: k => makeWorld(code, k) }; }
+    const sent = (W, id, type = "order.created") => W.got.filter(m => m.orderId === id && m.type === type);
+    // chạy relay (tiến trình lành) cho tới khi yên; lỗi gửi thì vòng sau thử lại
+    async function drain(W, rounds = 8, r = W.process()) {
+      for (let i = 0; i < rounds; i++) { try { await r.relay(); } catch (e) {} await sleep(100); }
+      return r;
+    }
+    function check(W, where) {
+      for (const id of W.orders) ok(sent(W, id).length, where + ": đơn " + id + " đã commit nhưng không có tin nào tới broker");
+      for (const m of W.got) ok(W.orders.has(m.orderId), where + ": broker nhận tin của đơn " + m.orderId + ", đơn này không tồn tại trong database");
+      const ids = new Map();
+      for (const m of W.got) { const k = m.orderId + " " + m.type; ok(!ids.has(k) || ids.get(k) === m.id, where + ": gửi lại đơn " + m.orderId + " với id tin khác (" + ids.get(k) + " rồi " + m.id + "), consumer không lọc trùng được"); ids.set(k, m.id); }
+      ok(new Set(ids.values()).size === ids.size, where + ": hai sự kiện khác nhau dùng chung một id tin");
+    }
+    const once = (W, ids, where) => ids.forEach(id => { const n = sent(W, id).length; ok(n === 1, where + ": tin của đơn " + id + " phải tới đúng 1 lần, thực tế " + n); });
+    const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+    const tryRun = async f => { try { return await f(); } catch (e) { if (e && (e.fail || e.message === undefined)) throw e; return "error"; } };
+    const TESTS = [
+      { name: "Đường thẳng", desc: "Đặt 3 đơn, chạy relay: mỗi đơn đúng một tin, chạy thêm không gửi lại gì.",
+        async run(e) { const W = e.world(), app = W.process(); for (const id of [1, 2, 3]) await app.place({ id, total: 10 }); ok(W.orders.size === 3, "placeOrder phải ghi được đơn vào database"); const r = await drain(W, 3); check(W, "sau 3 vòng relay"); once(W, [1, 2, 3], "đường thẳng"); const before = W.got.length; await drain(W, 3, r); await drain(W, 3); ok(W.got.length === before, "tin đã gửi và đánh dấu rồi thì không gửi lại (nhận thêm " + (W.got.length - before) + " tin)"); } },
+      { name: "Đơn bị rollback", desc: "COMMIT của đơn 2 thất bại: không tin nào của đơn 2 được gửi, đơn 1 và 3 vẫn gửi bình thường.",
+        async run(e) { const W = e.world(), app = W.process(); W.badCommit.add(2); for (const id of [1, 2, 3]) { const res = await tryRun(() => app.place({ id, total: 10 })); if (id === 2) ok(res === "error", "COMMIT của đơn 2 thất bại thì placeOrder phải ném lỗi, không được báo đặt hàng thành công"); await tryRun(() => app.relay()); } await drain(W, 3); check(W, "sau khi một commit thất bại"); once(W, [1, 3], "đơn lành"); ok(W.locks.size === 0, "còn dòng bị khóa sau khi mọi transaction đã kết thúc"); } },
+      { name: "Broker chết vẫn nhận đơn", desc: "Broker không trả lời: placeOrder vẫn thành công, relay không đánh dấu gì. Broker sống lại thì đủ tin.",
+        async run(e) { const W = e.world(), app = W.process(); W.down = true; for (const id of [1, 2, 3]) { const res = await tryRun(() => app.place({ id, total: 10 })); ok(res === "ok", "placeOrder không được lỗi chỉ vì broker chết"); } const r = await drain(W, 3); ok(W.rows.every(x => x.sentAt === null), "broker chưa xác nhận mà dòng outbox đã bị đánh dấu"); W.down = false; await drain(W, 4, r); check(W, "sau khi broker sống lại"); once(W, [1, 2, 3], "sau khi broker sống lại"); } },
+      { name: "Chết giữa chừng lúc đặt đơn", desc: "Giết app ở từng điểm của placeOrder: đơn đã commit thì có tin, đơn chưa commit thì không.",
+        async run(e) { for (let k = 1; k <= 40; k++) { const W = e.world(k), app = W.process(); await tryRun(() => app.place({ id: 1, total: 10 })); const killed = W.killed; W.calm(); await drain(W, 3); check(W, "app chết ở điểm thứ " + k); if (!killed) return; } ok(false, "placeOrder thực hiện quá nhiều thao tác"); } },
+      { name: "Relay chết ở mọi điểm", desc: "Giết relay trước và sau mỗi lần đọc, gửi, đánh dấu, commit rồi khởi động lại: không mất tin, id tin không đổi.",
+        async run(e) { for (let k = 1; k <= 80; k++) { const W = e.world(k); [1, 2, 3].forEach(id => W.seed(id)); let r = W.process(); for (let i = 0; i < 3; i++) { await tryRun(() => r.relay()); if (r.dead) r = W.process(); } const killed = W.killed; W.calm(); await drain(W, 3, r.dead ? W.process() : r); check(W, "relay chết ở điểm thứ " + k); if (!killed) return; } ok(false, "relay thực hiện quá nhiều thao tác cho 3 tin"); } },
+      { name: "Commit muộn", desc: "Đơn 1 nhận id trước nhưng commit sau đơn 2, relay đã gửi đơn 2 ở giữa: đơn 1 vẫn phải được gửi.",
+        async run(e) { const W = e.world(), a = W.process(), b = W.process(), r = W.process(); W.slow.add(1); const slow = a.place({ id: 1, total: 10 }); await sleep(50); await b.place({ id: 2, total: 10 }); await r.relay(); await sleep(50); await r.relay(); await slow; await drain(W, 3, r); check(W, "sau khi đơn 1 commit muộn"); once(W, [1, 2], "commit muộn"); } },
+      { name: "Lỗi giữa lô", desc: "Tin thứ 3 trong 5 tin gửi lỗi một lần: hai tin đầu được đánh dấu và không gửi lại, ba tin sau vẫn tới đủ.",
+        async run(e) { const W = e.world(); range(1, 5).forEach(id => W.seed(id)); let once3 = true; W.failOn = m => m.orderId === 3 && once3 && !(once3 = false); await drain(W, 4); check(W, "sau lỗi giữa lô"); once(W, range(1, 5), "lỗi giữa lô"); } },
+      { name: "Mất lời xác nhận", desc: "Broker đã nhận nhưng relay không nghe được xác nhận: phải gửi lại, cùng id tin.",
+        async run(e) { const W = e.world(); [1, 2].forEach(id => W.seed(id)); let first = true; W.ackLost = m => m.orderId === 1 && first && !(first = false); await drain(W, 4); check(W, "sau khi mất xác nhận"); ok(sent(W, 1).length === 2, "tin không được xác nhận phải gửi lại đúng một lần nữa, broker nhận " + sent(W, 1).length + " lần"); once(W, [2], "tin còn lại"); } },
+      { name: "Giữ thứ tự của một đơn", desc: "Đơn 7 có tin tạo rồi tin hủy. Tin tạo gửi lỗi một lần: tin hủy không được đi trước.",
+        async run(e) { const W = e.world(); W.seed(7); W.seed(7, "order.cancelled"); let first = true; W.failOn = m => m.type === "order.created" && first && !(first = false); await drain(W, 4); check(W, "đơn 7 có hai sự kiện"); const types = W.got.filter(m => m.orderId === 7).map(m => m.type); ok(types.includes("order.created") && types.includes("order.cancelled"), "cả hai tin của đơn 7 phải tới broker"); ok(types[0] === "order.created", "tin hủy tới broker trước tin tạo"); } },
+      { name: "Lô tối đa 100", desc: "Outbox rỗng thì không gửi gì. Có 250 tin: một vòng gửi nhiều nhất 100, vài vòng thì hết.",
+        async run(e) { const W = e.world(), r = W.process(); await r.relay(); ok(W.got.length === 0, "outbox rỗng thì không có gì để gửi"); range(1, 250).forEach(id => W.seed(id)); await r.relay(); ok(W.got.length > 0 && W.got.length <= 100, "một vòng phải gửi từ 1 tới 100 tin, thực tế " + W.got.length); for (let i = 0; i < 5; i++) await r.relay(); check(W, "sau 6 vòng"); once(W, range(1, 250), "250 tin"); } },
+      { name: "Hai relay song song", desc: "150 tin, relay thứ hai chạy khi relay thứ nhất đang gửi dở: không tin nào gửi hai lần và không relay nào đứng chờ relay kia.",
+        async run(e) { const W = e.world(); range(1, 150).forEach(id => W.seed(id)); const a = W.process(), b = W.process(); const first = a.relay(); await sleep(200); await Promise.all([first, b.relay()]); const of = p => W.got.filter(m => m.by === p.P); once(W, W.got.map(m => m.orderId), "hai relay"); ok(of(a).length && of(b).length, "cả hai relay đều phải gửi được tin trong cùng một vòng"); ok(of(b)[0].at < of(a)[of(a).length - 1].at, "relay thứ hai đứng chờ relay thứ nhất xong mới gửi"); await drain(W, 3, a); once(W, range(1, 150), "sau khi xả hết"); } },
+    ];
+    function metaOf() { return last ? "đơn đã commit: " + last.orders.size + " · tin tới broker: " + last.got.length : ""; }

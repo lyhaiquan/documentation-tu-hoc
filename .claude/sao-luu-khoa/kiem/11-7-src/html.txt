@@ -1,0 +1,364 @@
+===html
+@1 Vấn đề
+API xem sản phẩm chạy **6 pod**, nhận **600 request/giây**. Mỗi pod có cache **trong bộ nhớ của nó**: khoảng 90% request trúng cache, 10% phải hỏi database, tức 60 query/giây. Database làm được khoảng 200 query/giây. Rất dư.
+Ai đó viết health check như sau, và dùng nó cho cả liveness lẫn readiness:
+```go
+func health(w http.ResponseWriter, r *http.Request) {
+    if err := db.PingContext(r.Context()); err != nil {   // “không có database thì đâu làm được gì”
+        w.WriteHeader(503)
+    }
+}
+```
+Một ngày, database chậm từ giây 20 tới giây 50: mỗi query mất 2 giây thay vì 20 ms. Đây là kết quả chạy `cum.js` (mục ⑥), mô phỏng đúng tình huống này bằng 6 HTTP server thật trên một máy, database và kubelet thu nhỏ:
+```text
+che_do=sai
+giay     pod_ready  restart     ok    loi  query_db
+  0-10           6        0   5991      0       553
+ 10-20           6        0   6003      0       648
+ 20-30           0        0   5119    880       649     ← database bắt đầu chậm
+ 30-40           0        0      0   5998        18
+ 40-50           0     [[   6]]      0   6009        45     ← cả 6 pod đã bị giết
+ 50-60           1        6    590   5404      5558     ← database đã bình thường
+ 60-70           2        6    465   5534      4946
+ 70-80           1        9    506   5498      5099
+ ...
+100-110          1       12    619   5367      4964
+ ...
+140-150          1       19    627   5372      5049     ← 100 giây sau, vẫn hỏng
+tong: ok 22914, loi 67084 (74.5% lỗi)
+```
+- `pod_ready`: số pod đang nằm trong load balancer ở cuối khoảng. `restart`: tổng số lần pod bị giết từ đầu.
+- `ok`, `loi`: request thành công và thất bại trong 10 giây đó. Bình thường là 6000 `ok`.
+- `query_db`: số query gửi tới database trong 10 giây. Bình thường khoảng 600. Sau khi pod khởi động lại là khoảng **5000–5500**, gấp hơn hai lần rưỡi sức của database (2000 mỗi 10 giây).
+Chuỗi sự việc:
+1. Database chậm. Health check hỏi database nên trượt, ở **mọi pod**.
+2. Kubelet (tiến trình trên mỗi máy của Kubernetes, lo chạy và kiểm tra pod) thấy liveness trượt 3 lần liền thì giết và khởi động lại. Cả 6 pod bị giết trong khoảng giây 40–50.
+3. Pod mới có **cache rỗng**, và pod nào qua readiness trước thì gánh cả 600 request/giây. Gần như tất cả đổ xuống database, vốn chỉ chịu được 200.
+4. Database quá tải nên health check lại trượt, pod lại bị giết, cache lại rỗng. Sự cố tự nuôi nó, dù nguyên nhân ban đầu đã hết từ giây 50.
+Database chậm không giết được cụm này. Health check giết nó.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: bỏ database khỏi liveness
+Câu hỏi đúng cho liveness là: **khởi động lại có chữa được không?** Database chậm thì khởi động lại pod không chữa gì. Vậy cho liveness thôi hỏi database, chỉ còn readiness hỏi:
+```text
+che_do=ready      (liveness: chỉ trả 200 · readiness: vẫn hỏi database)
+giay     pod_ready  restart     ok    loi  query_db
+ 20-30           0        0   5119    880       644
+ 30-40           0        0      0   5998        12     ← không pod nào trong load balancer
+ 40-50           0        0      0   5999        12
+ 50-60           6        0   5929     75       579     ← database khỏe, cụm khỏe ngay
+tong: ok 77046, loi 12952 (14.4% lỗi)
+```
+Không còn restart, cache còn nguyên, database hồi phục là xong. Lỗi giảm từ 74,5% xuống 14,4%.
+Nhưng giây 30–50 **không request nào** thành công, kể cả 90% request chỉ cần đọc cache. Database là thứ cả 6 pod dùng chung, nên readiness của cả 6 trượt cùng lúc và load balancer không còn pod nào để gửi tới. Một Service của Kubernetes không tự gửi bừa vào pod chưa ready khi hết pod ready.
+
+@3 Giải pháp nâng cao: mỗi câu hỏi một endpoint
+Câu hỏi của readiness là: **gửi request cho pod này có tốt hơn gửi cho pod khác không?** Khi database hỏng, pod nào cũng như nhau, rút pod không đem lại gì. Vậy readiness chỉ kiểm thứ **riêng** của pod:
+```text
+che_do=dung       (liveness và readiness đều không hỏi database)
+giay     pod_ready  restart     ok    loi  query_db
+ 20-30           6        0   5352    647       667
+ 30-40           6        0   5436    564       547     ← chỉ 10% phải hỏi database là lỗi
+ 40-50           6        0   5456    551       608
+ 50-60           6        0   5994      0       583
+tong: ok 88235, loi 1762 (2.0% lỗi)
+```
+1762 lỗi khớp với ước tính: 10% × 600 request/giây × 30 giây ≈ 1800 request không có trong cache.
+| 150 giây, database chậm 30 giây | restart | request lỗi |
+| Liveness và readiness hỏi database | 19 | 74,5% |
+| Chỉ readiness hỏi database | 0 | 14,4% |
+| Không probe nào hỏi database | 0 | **2,0%** |
+Chia việc như sau:
+| Phụ thuộc | Ví dụ | Vào liveness? | Vào readiness? |
+| Vòng lặp xử lý của chính process | deadlock, đứng hình | **có** (nhịp tim) | có |
+| Riêng của pod | đĩa local, cấu hình đã nạp, cache bắt buộc đã ấm | không | **có** |
+| Chung của cả cụm | database, Redis, API thanh toán | không | không: cảnh báo và trả lỗi theo từng request |
+Database hỏng thì ai báo? Metric và cảnh báo, không phải probe. Request cần database nhận lỗi nhanh nhờ timeout (bài 11.1) và circuit breaker (bài 11.3). Request không cần database vẫn chạy.
+!! Ranh giới “riêng / chung” không phải lúc nào cũng rõ. “Pod này không nối được database” có thể do database chết (chung), cũng có thể do DNS hay mật khẩu cũ của riêng pod này (riêng). Một pod đứng một mình không phân biệt được. Chỉ load balancer, thứ nhìn thấy cả cụm, mới biết “một pod trượt” hay “mọi pod trượt”. Vì vậy có lớp bảo hiểm thứ hai: fail-open ở mục ④.
+
+@4 Cơ chế chi tiết
+@@ Ba probe, ba câu hỏi
+|api Probe | Hỏi gì, trượt thì sao |
+| startup | “Khởi động xong chưa?” Chưa xong thì hai probe kia **chưa chạy**. Quá ngân sách thì giết |
+| liveness | “Khởi động lại có chữa được không?” Trượt đủ số lần thì **giết container** và khởi động lại |
+| readiness | “Nên gửi request cho pod này lúc này không?” Trượt thì **rút khỏi load balancer**, không giết |
+Ứng dụng khởi động 90 giây mà liveness bắt đầu ngay sẽ bị giết trước khi kịp xong, mãi mãi. Startup probe cho ngân sách `failureThreshold × periodSeconds`, ví dụ 30 × 5 = **150 giây**, xong sớm thì vào việc sớm. Cách này tốt hơn đặt `initialDelaySeconds` thật to, vì sau khi khởi động xong liveness vẫn nhạy.
+@@ Bao lâu thì phát hiện
+Ba con số: cứ `periodSeconds` (P) kiểm một lần, chờ tối đa `timeoutSeconds` (T), trượt `failureThreshold` (F) lần **liên tiếp** mới hành động. Giả sử T ≤ P và pod đứng hình ở một lúc ngẫu nhiên giữa hai lần kiểm, mỗi lần kiểm sau đó đều hết giờ:
+**thời gian phát hiện nằm giữa (F − 1) × P + T và F × P + T**
+| Cấu hình | Phát hiện sau |
+| liveness P=10, T=1, F=3 | 21 – 31 giây |
+| readiness P=5, T=1, F=2 | 6 – 11 giây |
+| liveness P=10, T=1, F=6 | 51 – 61 giây |
+Nếu lỗi trả về ngay (connection refused, 500) thì T gần bằng 0. Đó cũng là vì sao database chậm 30 giây đủ để giết cả cụm ở dòng đầu: 30 giây nằm ở mép trên của 21–31. “Cả 6 pod cùng lúc” nghĩa là trong cùng một chu kỳ 10 giây.
+Tăng F lên 6 thì sống qua được 30 giây, nhưng không qua được 90 giây, và deadlock thật phải chờ gần một phút. Con số không chữa được câu hỏi sai.
+Thứ tự nên có: **readiness nhạy hơn liveness**. Pod trục trặc được rút ra trước, có cơ hội tự hồi, quá lâu mới bị giết. Lưu ý khi bị giết vì liveness, container vẫn được nhận `SIGTERM` và một khoảng ân hạn (mặc định 30 giây). Process đang deadlock thường không trả lời `SIGTERM`, nên phải cộng thêm khoảng đó. Bị giết lặp lại nhiều lần thì Kubernetes còn chờ mỗi lúc một lâu hơn trước khi khởi động lại.
+@@ Deadlock thật thì liveness phải bắt được
+Liveness “luôn trả 200” an toàn nhưng gần như vô dụng: handler health chạy ở luồng riêng vẫn trả 200 trong khi mọi worker đã kẹt ở hai khóa chờ nhau (deadlock, cùng kiểu với bài 6.6). Cách làm: **vòng lặp làm việc tự ghi mốc giờ** (nhịp tim), `/livez` chỉ xem mốc đó cũ chưa.
+Nhịp tim dành cho consumer, worker nền, vòng lặp sự kiện. Server HTTP kiểu mỗi request một goroutine không có vòng lặp chính như vậy: ở đó `/livez` đơn giản trả 200 là đủ, đừng cố chế nhịp.
+- Nhiều worker thì **mỗi worker một mốc nhịp**. Dùng chung một mốc thì chỉ cần một worker còn chạy là mốc luôn mới. `health.go` ở mục ⑥ chỉ theo dõi một vòng lặp.
+- Nhịp phải phát ra từ chính vòng lặp làm việc. Một goroutine hẹn giờ riêng sẽ đập đều kể cả khi vòng lặp chính đã chết.
+- Ngưỡng “cũ” phải **lớn hơn bước dài nhất hợp lệ**. Nếu một bước gọi database có timeout 2 giây thì ngưỡng 5 giây là ổn. Gọi database không timeout thì nhịp tim đứng theo database, và bạn lại có liveness kiểm database.
+- Lúc không có việc vẫn phải đập (vòng lặp chờ việc có hạn).
+- Go chỉ tự báo deadlock khi **mọi** goroutine cùng ngủ. Hai goroutine kẹt nhau trong một server đang phục vụ thì nó không biết.
+- Node.js: event loop bị chặn thì handler `/livez` cũng không chạy được, nên chính việc trả lời là nhịp tim. Mở thêm cổng khác không giúp.
+@@ Health check bị xếp hàng sau request thường
+Khi quá tải, nếu `/livez` đứng chung hàng với request thì nó hết giờ, kubelet giết đúng pod đang bận nhất, tải dồn sang các pod còn lại và chúng lần lượt chịu y hệt (bài 11.9). Cho probe đi đường riêng: không qua hàng chờ, không qua bộ giới hạn đồng thời (bài 11.5), không qua xác thực. Đường riêng mà không có nhịp tim thì lại xanh cả khi deadlock, nên cần cả hai.
+@@ Health check nông và sâu
+- **Nông:** chỉ nhìn bên trong pod. Rẻ, không kéo theo ai.
+- **Sâu:** gọi thử database, dịch vụ phía sau. Biết được nhiều hơn, nhưng mọi pod cùng trượt khi phụ thuộc hỏng, và chính nó là tải: 6 pod × probe mỗi 5 giây thì nhỏ, 500 pod thì thành 100 query/giây chỉ để hỏi thăm.
+Sâu vẫn có ích: để dashboard, cảnh báo và người trực đọc. Đừng để nó quyết định giết hay rút pod. Handler probe nên chỉ **đọc một trạng thái** mà bộ kiểm chạy nền đã ghi sẵn, không tự gọi đi đâu. Trạng thái quá cũ (bộ kiểm chết) thì coi như chưa đạt.
+@@ Fail-open: khi mọi pod đều “bệnh” thì đừng tin
+Nếu 6/6 pod cùng báo không khỏe, khả năng cao là bài kiểm sai hoặc lỗi nằm ở thứ dùng chung. Gửi request vào pod “bệnh” còn hơn chắc chắn trả lỗi. Envoy gọi là **panic threshold**, mặc định **50%**: tỉ lệ host khỏe tụt dưới ngưỡng thì nó bỏ qua trạng thái sức khỏe và chia tải cho mọi host. AWS ALB cũng gửi cho mọi target khi không target nào khỏe. Service thuần của Kubernetes thì không.
+Đổi lại: nếu 4/6 pod hỏng **thật**, fail-open sẽ đổ request vào cả bốn. Ngưỡng 50% là đánh cược rằng quá nửa cụm chết cùng lúc thì thường là báo động giả.
+@@ Rung (flapping) và hysteresis
+Pod ở sát ngưỡng sẽ ra vào load balancer liên tục. Chống bằng **hysteresis**: ngưỡng rời khác ngưỡng quay lại, ví dụ hỏng 2 lần liên tiếp mới rút, tốt 3 lần liên tiếp mới cho vào (`successThreshold` của readiness; liveness và startup bắt buộc bằng 1). Cẩn thận với readiness dựa trên **độ bận**: rút pod bận thì tải dồn sang pod khác, chúng bận theo, pod vừa rút thì rảnh và quay lại. Chống quá tải là việc của load shedding (bài 11.5).
+@@ Gray failure: health xanh, request đỏ
+Pod 4 cạn connection vì một lỗi rò rỉ: `/readyz` trả 200, còn `/orders` trả 500 một nửa số lần. Probe không đụng đường hỏng nên luôn xanh, phải nhìn **request thật**. **Outlier detection** ở load balancer đếm lỗi theo từng pod và tạm loại pod lệch. Mặc định của Envoy là 5 lỗi 5xx liên tiếp thì loại 30 giây, lần sau lâu hơn. Cũng là đếm liên tiếp, nhưng request thật dày hơn probe rất nhiều: 100 request/giây mà hỏng một nửa thì chuỗi 5 lỗi liền thường xuất hiện chỉ trong chừng một giây. Pod chỉ hỏng 5% thì gần như không bao giờ đủ chuỗi, lúc đó cần loại theo tỉ lệ thành công so với các pod khác.
+Outlier detection có **trần số host được loại** (`max_ejection_percent`, mặc định 10%), để database hỏng không làm cả cụm bị loại. Cụm 6 pod thì một pod đã là 17%: đặt trần đủ cho ít nhất một pod, ví dụ 20%.
+@@ Những thứ liên quan
+Khi nhận `SIGTERM`, pod nên báo chưa ready trong lúc xử nốt việc (bài 11.6). Pod khởi động lại đồng loạt còn mở lại connection đồng loạt (bài 11.8). CPU request và limit trong Kubernetes, thứ có thể làm probe hết giờ, ở bài 12.4.
+
+@5 Lab: viết bộ đánh giá sức khỏe và phía load balancer
+`createHealth(clock, opt)` chạy trong pod. `pickTargets(pods, panicPct)` chạy ở load balancer.
+|api Thứ được đưa vào | Ý nghĩa |
+| `clock.now()` | Giờ hiện tại (ms). Chỉ dùng đồng hồ này |
+| `opt.startupMs` | Ngân sách khởi động, tính từ lúc tạo |
+| `opt.maxBeatAgeMs` | Nhịp tim cũ hơn mức này là đứng hình |
+| `opt.staleMs` | Kết quả kiểm tra **riêng** cũ hơn mức này thì không tin |
+| `opt.fall`, `opt.rise` | Số lần hỏng / tốt **liên tiếp** để đổi trạng thái |
+| `opt.checks` | `{ tên: "own" }` là riêng, `{ tên: "shared" }` là chung |
+Đối tượng trả về có sáu hàm:
+|api Hàm | Việc phải làm |
+| `started()` | Báo khởi động xong. Tính luôn là một nhịp tim |
+| `beat()` | Vòng lặp chính đập một nhịp |
+| `report(name, ok)` | Bộ kiểm nền báo một kết quả. Tên lạ thì bỏ qua |
+| `live()` | Chưa started: đúng khi tuổi ≤ `startupMs`. Đã started: đúng khi tuổi nhịp cuối ≤ `maxBeatAgeMs`. **Không** phụ thuộc kiểm tra nào |
+| `ready()` | Đã started, đang live, mọi kiểm tra riêng đang đạt và không cũ (tuổi ≤ `staleMs`). Phụ thuộc chung không tính |
+| `degraded()` | Tên các phụ thuộc chung đang hỏng, theo thứ tự khai báo |
+**Trạng thái của một kiểm tra:** kiểm tra riêng bắt đầu ở “chưa đạt”, chung bắt đầu ở “đạt”. Đang đạt mà hỏng `fall` lần liên tiếp thì thành chưa đạt; ngược lại cần `rise` lần tốt liên tiếp. Một kết quả trái chiều xóa chuỗi đang đếm. Mỗi kiểm tra đếm riêng.
+**`pickTargets`:** `pods` là `[{ id, serving, ready }]`, `serving` sai nghĩa là process đang tắt hoặc đang khởi động lại. Chỉ xét pod `serving`. Nếu tỉ lệ pod `ready` trong số đó **thấp hơn** `panicPct` phần trăm thì trả id của mọi pod `serving`, không thì trả id các pod `ready`. Giữ thứ tự đầu vào. (Đây là bản rút gọn của panic threshold.)
+
+<div id="ide"></div>
+
+?? Gợi ý: mỗi kiểm tra cần nhớ gì :: Loại (riêng hay chung), trạng thái hiện tại, độ dài chuỗi kết quả trái với trạng thái đó, và giờ của lần báo cuối. Kết quả trùng trạng thái thì đặt chuỗi về 0.
+?? Gợi ý: vì sao không cần timer :: Mọi câu hỏi “đã quá lâu chưa” đều trả lời được lúc được hỏi: lấy `clock.now()` trừ mốc đã lưu.
+
+@@ Làm lại với hệ thống thật (tùy chọn, 10 phút)
+<div class="lab">
+Chỉ cần Node, không cài thêm gì. Lưu `cum.js` ở mục ⑥. Mỗi lần chạy mất khoảng 2 phút rưỡi và tự thoát. Đây là mô phỏng kubelet trong một process, không phải Kubernetes thật, và số của bạn sẽ lệch một ít.
+1. `node cum.js sai`: xem `restart` tăng mãi sau giây 50.
+2. `node cum.js ready` rồi `node cum.js dung`: so `ok` ở giây 30–50.
+3. Ở chế độ `sai`, đổi ngưỡng liveness trong `probe(p, "/live", 10000, 3, …)` thành 6. Dự đoán số restart trước khi chạy.
+4. Đổi dòng `db.ms = 2000` thành `db.ms = 20` trong chế độ `sai`: không còn sự cố, dù health check vẫn y nguyên. Lỗi kiểu này nằm im cho tới ngày database chậm.
+</div>
+
+@6 Code
+```yaml deployment.yaml · phần probe của một container
+startupProbe:            # ngân sách khởi động 30 × 5 = 150 giây
+  httpGet: { path: /livez, port: 8080 }
+  periodSeconds: 5
+  failureThreshold: 30
+livenessProbe:           # phát hiện sau 21–31 giây; chỉ nhìn nhịp tim
+  httpGet: { path: /livez, port: 8080 }
+  periodSeconds: 10
+  timeoutSeconds: 1
+  failureThreshold: 3
+readinessProbe:          # rút sau 6–11 giây, vào lại sau 2 lần tốt
+  httpGet: { path: /readyz, port: 8080 }
+  periodSeconds: 5
+  timeoutSeconds: 1
+  failureThreshold: 2
+  successThreshold: 2
+```
+```go health.go · nhịp tim, kiểm tra nền, /livez và /readyz
+package health
+
+import (
+    "context"
+    "net/http"
+    "sync/atomic"
+    "time"
+)
+
+type Health struct {
+    beat     atomic.Int64 // lần cuối vòng lặp chính quay (unix nano)
+    ready    atomic.Bool  // bộ kiểm nền ghi, handler chỉ đọc
+    checked  atomic.Int64 // lần cuối bộ kiểm nền chạy xong
+    stopping atomic.Bool  // bật khi nhận SIGTERM (bài 11.6)
+    MaxAge   time.Duration
+}
+
+// Vòng lặp làm việc tự đập nhịp. Không đập từ một goroutine hẹn giờ riêng:
+// goroutine đó vẫn chạy khi vòng lặp chính đã deadlock.
+func (h *Health) Work(ctx context.Context, jobs <-chan func(context.Context)) {
+    idle := time.NewTicker(time.Second)
+    defer idle.Stop()
+    for {
+        h.beat.Store(time.Now().UnixNano())
+        select {
+        case job := <-jobs:
+            c, cancel := context.WithTimeout(ctx, 2*time.Second) // ngắn hơn MaxAge
+            job(c)
+            cancel()
+        case <-idle.C: // không có việc vẫn phải đập
+        case <-ctx.Done():
+            return
+        }
+    }
+}
+
+// Kiểm tra nền: chỉ những thứ RIÊNG của pod. 2 lần liên tiếp mới đổi trạng thái.
+func (h *Health) Watch(ctx context.Context, own func(context.Context) error) {
+    streak := 0
+    t := time.NewTicker(2 * time.Second)
+    defer t.Stop()
+    for {
+        c, cancel := context.WithTimeout(ctx, time.Second)
+        ok := own(c) == nil
+        cancel()
+        h.checked.Store(time.Now().UnixNano())
+        if ok == h.ready.Load() {
+            streak = 0
+        } else if streak++; streak >= 2 {
+            h.ready.Store(ok)
+            streak = 0
+        }
+        select {
+        case <-t.C:
+        case <-ctx.Done():
+            return
+        }
+    }
+}
+
+func (h *Health) fresh() bool {
+    return time.Since(time.Unix(0, h.beat.Load())) <= h.MaxAge
+}
+
+func (h *Health) Livez(w http.ResponseWriter, _ *http.Request) {
+    reply(w, h.fresh())
+}
+
+func (h *Health) Readyz(w http.ResponseWriter, _ *http.Request) {
+    known := time.Since(time.Unix(0, h.checked.Load())) <= 10*time.Second // bộ kiểm chết thì không tin
+    reply(w, h.ready.Load() && known && h.fresh() && !h.stopping.Load())
+}
+
+func (h *Health) Stop() { h.stopping.Store(true) }
+
+func reply(w http.ResponseWriter, ok bool) {
+    if !ok {
+        w.WriteHeader(http.StatusServiceUnavailable)
+    }
+}
+```
+```js cum.js · cụm 6 pod, sinh ra các bảng ở trên
+// node cum.js <sai | ready | dung>     (không cần cài gì, chạy 2,5 phút)
+// 6 pod là 6 HTTP server thật; database, kubelet và load balancer thu nhỏ nằm cùng file.
+const http = require("http");
+const MODE = process.argv[2] || "sai";
+const agent = new http.Agent({ keepAlive: true });
+
+// Database: 4 query chạy cùng lúc, mỗi query 20 ms → khoảng 200 query/giây
+const db = { busy: 0, queue: [], ms: 20, count: 0 };
+function query(timeout = 1000, cost) {               // → Promise<true | false>
+  return new Promise(res => {
+    const job = { res, cost };
+    job.timer = setTimeout(() => { job.gone = true; res(false); }, timeout);
+    db.queue.push(job); db.count++; pump();
+  });
+}
+function pump() {
+  while (db.busy < 4 && db.queue.length) {
+    const job = db.queue.shift();
+    if (job.gone) continue;                          // app đã bỏ: khỏi chạy
+    db.busy++;
+    setTimeout(() => { db.busy--; clearTimeout(job.timer); job.res(!job.gone); pump(); }, job.cost || db.ms);
+  }
+}
+
+// Pod: cache nằm trong bộ nhớ của pod, chết là mất
+const pods = [...Array(6)].map((_, i) => ({ i, port: 0, ready: true, restarts: 0, cache: new Set() }));
+for (let k = 0; k < 2000; k++) pods.forEach(p => p.cache.add(k));       // cache đang ấm
+function start(p) {
+  p.server = http.createServer(async (req, res) => {
+    const send = ok => { res.statusCode = ok ? 200 : 503; res.end(); };
+    if (req.url === "/live")  return send(MODE === "sai" ? await query(1000) : true);
+    if (req.url === "/ready") return send(MODE === "dung" ? true : await query(1000));
+    const key = +req.url.slice(1);
+    if (p.cache.has(key)) return send(true);
+    const ok = await query(1000);                    // timeout cho mọi lời gọi database
+    if (ok) p.cache.add(key);
+    send(ok);
+  });
+  return new Promise(r => p.server.listen(p.port, () => { p.port = p.server.address().port; r(); }));
+}
+const get = (port, path, timeout) => new Promise(res => {
+  const req = http.get({ port, path, agent }, r => { r.resume(); clearTimeout(t); res(r.statusCode === 200); });
+  const t = setTimeout(() => { req.destroy(); res(false); }, timeout);
+  req.on("error", () => { clearTimeout(t); res(false); });
+});
+
+// Kubelet: liveness 10 s × 3 lần, readiness 5 s × 2 lần, timeout 1 s
+function probe(p, path, period, threshold, onFail, onOk) {
+  let fails = 0;
+  return setInterval(async () => {
+    if (p.down) { fails = 0; return; }
+    if (await get(p.port, path, 1000)) { fails = 0; onOk && onOk(); }
+    else if (++fails >= threshold && !p.down) { fails = 0; onFail(); }
+  }, period);
+}
+async function restart(p) {
+  p.down = true; p.ready = false; p.restarts++;
+  p.server.closeAllConnections(); p.server.close();
+  p.cache = new Set();                               // cache lạnh
+  await new Promise(r => setTimeout(r, 5000));       // khởi động 5 giây
+  await Promise.all([...Array(10)].map(() => query(60000, 100)));   // mở lại 10 connection, mỗi cái 100 ms
+  await start(p); p.down = false;                  // chỉ ready lại khi readiness đạt
+}
+
+(async () => {
+  await Promise.all(pods.map(start));
+  pods.forEach(p => setTimeout(() => {               // mỗi pod lệch pha một ít
+    probe(p, "/live", 10000, 3, () => restart(p));
+    probe(p, "/ready", 5000, 2, () => (p.ready = false), () => (p.ready = true));
+  }, p.i * 1700));
+
+  const t0 = Date.now(), W = [];
+  const cell = () => (W[Math.floor((Date.now() - t0) / 10000)] ||= { ok: 0, loi: 0, q: 0, ready: 6, restarts: 0 });
+  let sent = 0, rr = 0, seed = 1, lastQ = 0;
+  const rnd = () => (seed = (seed * 48271) % 2147483647);
+  setTimeout(() => { db.ms = 2000; }, 20000);        // giây 20: database chậm
+  setTimeout(() => { db.ms = 20; }, 50000);          // giây 50: database bình thường lại
+  const gen = setInterval(() => {                    // 600 request/giây
+    const t = Date.now() - t0;
+    if (t >= 150000) return;
+    for (; sent < t * 0.6; sent++) {
+      const up = pods.filter(p => p.ready), c = cell();
+      if (!up.length) { c.loi++; continue; }         // Service hết endpoint
+      const key = rnd() % 10 ? rnd() % 2000 : 100000 + sent;   // 10% là khóa chưa ai hỏi
+      get(up[rr++ % up.length].port, "/" + key, 2000).then(ok => c[ok ? "ok" : "loi"]++);
+    }
+  }, 10);
+  const sample = setInterval(() => {
+    const c = cell();
+    c.ready = pods.filter(p => p.ready).length;
+    c.restarts = pods.reduce((s, p) => s + p.restarts, 0);
+    c.q += db.count - lastQ; lastQ = db.count;
+  }, 500);
+  setTimeout(() => {
+    clearInterval(gen); clearInterval(sample);
+    console.log(`che_do=${MODE}`);
+    console.log("giay     pod_ready  restart     ok    loi  query_db");
+    let OK = 0, ERR = 0;
+    W.slice(0, 15).forEach((c, i) => {
+      OK += c.ok; ERR += c.loi;
+      console.log(`${String(i * 10).padStart(3)}-${String(i * 10 + 10).padEnd(3)}  ${String(c.ready).padStart(9)}  ${String(c.restarts).padStart(7)}  ${String(c.ok).padStart(5)}  ${String(c.loi).padStart(5)}  ${String(c.q).padStart(8)}`);
+    });
+    console.log(`tong: ok ${OK}, loi ${ERR} (${(100 * ERR / (OK + ERR)).toFixed(1)}% lỗi)`);
+    process.exit(0);
+  }, 153000);
+})();
+```

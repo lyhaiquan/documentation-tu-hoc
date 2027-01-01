@@ -1,0 +1,304 @@
+khoa: container
+id: 10.3
+phan: Bắt bệnh
+file: oomkilled
+short: OOMKilled
+lab: doc-cgroup.js
+title: OOMKilled: app báo còn RAM mà vẫn bị giết
+lede: Heap mới dùng 60%, vậy mà container chết với mã 137. Một container khác dùng 95 trên 96 MiB thì sống khỏe. Bài này đọc thẳng cgroup để biết con số nào giết bạn, con số nào chỉ trông đáng sợ.
+===html
+@1 Vấn đề
+App báo heap dùng 300 trên 512 MB. Container có limit 512Mi. Nửa đêm nó chết: `OOMKilled`, mã 137. Người viết app nói còn thừa RAM, người vận hành nói đã vượt limit. **Cả hai đều đọc đúng**, chỉ là đọc hai thứ khác nhau.
+
+<a href="6-4-request-limit.html">Bài 6.4</a> đã nói vượt limit RAM thì bị giết. Bài này trả lời câu tiếp theo: cái gì được tính vào limit, và nên sửa app hay tăng limit.
+<div id="demo"></div>
+@2 Giải pháp ban đầu: xác nhận, rồi hỏi ai ăn
+**Xác nhận.** Đừng dựa vào mã 137 một mình, vì ai gửi `SIGKILL` cũng ra mã đó. Đọc lý do:
+```sh
+kubectl get pod con -o jsonpath='{.status.containerStatuses[0].lastState.terminated.reason}'
+```
+**Tính cho đủ.** Limit là của cả cgroup, tức mọi thứ container dùng:
+| Phần | Là gì | Thu lại được không |
+| `anon` | heap, stack, mọi vùng cấp phát | không, khi không có swap |
+| `shmem` | file trong `emptyDir` kiểu Memory, `/dev/shm` | không |
+| `kernel` | bảng trang, bộ đệm socket, inode | phần lớn không |
+| `file` | bản sao file đĩa trong RAM (page cache) | **được**, bỏ đi rồi đọc lại |
+Heap chỉ là một phần của `anon`. Bộ nhớ của thread, của JIT, của thư viện viết bằng C và của tiến trình con đều nằm ngoài con số app báo.
+
+**Đặt heap theo limit.** Lấy limit trừ phần ngoài heap đo được, rồi chừa một khoảng. JVM có `-XX:MaxRAMPercentage`, Go có `GOMEMLIMIT`, Node có `--max-old-space-size`. Đặt heap tối đa bằng đúng limit là cách chắc chắn nhất để bị giết.
+
+@3 Giải pháp nâng cao: đọc cgroup
+@@ 95 trên 96 mà không sao
+Tôi cho một container limit 96Mi ghi rồi đọc một file 300 MB:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo, cgroup của container
+== 1 lúc đầu
+current=3.8Mi anon=0.1 file=3.0 kernel=0.2 …
+working_set=3.7Mi
+== 2 đọc ghi file 300 MB, limit 96Mi
+[[current=94.7Mi]] anon=0.1 [[file=93.3]] kernel=1.2 … inactive_file=81.6 active_file=11.6 …
+[[working_set=13.1Mi]]
+… oom 0 oom_kill 0 …
+```
+Gần chạm trần, mà `oom_kill` bằng 0. Kernel dùng RAM thừa làm bản sao file, đến lúc cần thì vứt đi. `memory.current` cao tự nó không phải bệnh.
+
+@@ Vì sao kubectl top nhìn working set
+Kubelet tính `working_set = memory.current − inactive_file`, tức bỏ phần file lâu không ai đụng tới. `kubectl top` và phần lớn biểu đồ dùng số này. Nó gần sự thật hơn `current`, nhưng vẫn gồm `active_file`, là phần cũng thu lại được. Đo trên, 13,1 MiB working set có 11,6 là file.
+
+Muốn biết còn cách cái chết bao xa thì lấy limit trừ `anon + shmem + kernel`.
+
+@@ File trong RAM thì không vứt được
+Cùng container đó, tôi ghi 40 MB vào `emptyDir` có `medium: Memory`:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo
+== 3 đọc lại lần hai (active_file)
+current=45.2Mi … shmem=0.0 …
+working_set=5.2Mi
+== 4 file trong RAM
+current=85.2Mi … [[shmem=40.0]] …
+[[working_set=45.2Mi]]
+```
+Working set tăng đúng 40. Không tiến trình nào cấp phát thêm, app không thấy gì lạ. Đây là lời giải của nhiều ca "không ai dùng RAM mà vẫn OOM": log hoặc file tạm ghi vào ổ RAM.
+
+@@ Rò rỉ hay thiếu thật
+| Hình trên biểu đồ | Là | Sửa |
+| răng cưa, **đáy** đứng yên, đỉnh dưới trần | bình thường | không sửa |
+| răng cưa, đáy đứng yên, đỉnh chạm trần | thiếu thật | tăng limit, hoặc giảm số việc cùng lúc |
+| đáy **cao dần** sau mỗi lần dọn rác | rò rỉ | tìm trong app; tăng limit chỉ kéo dài thời gian |
+| `shmem` tăng | file trong RAM | đặt `sizeLimit`, hoặc chuyển ra đĩa |
+Nhìn đáy, đừng nhìn đỉnh. Đỉnh phụ thuộc lúc nào bộ dọn rác chạy.
+
+@4 Cơ chế chi tiết
+@@ Đường tới cái chết
+Tiến trình xin một trang. Kernel cộng vào cgroup. Nếu vượt `memory.max`, nó thử thu lại page cache trước. Không đủ mới gọi OOM killer, và chỉ chọn nạn nhân **trong cgroup đó**.
+
+Tôi cho tiến trình chính ngủ, còn tiến trình con ăn RAM tới chết:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo, đã cắt bớt
+con   0/1   [[OOMKilled]]   1 (7s ago)   14s
+OOMKilled 137
+Memory cgroup out of memory: Killed process 817 ([[tail]]) total-vm:101720kB, anon-rss:97416kB, …
+Tasks in /kubepods/burstable/pod8d2f9d38-…/631ac0a1378d… are going to be killed due to [[memory.oom.group set]]
+Memory cgroup out of memory: Killed process 803 ([[sh]]) total-vm:4556kB, anon-rss:140kB, …
+```
+Tiến trình `sh` chỉ giữ 140 kB vẫn chết theo. Kubelet bật `memory.oom.group`, nên một tiến trình con vượt limit là cả container bị giết. Làm vậy để không còn một container sống dở, cha còn mà thợ đã mất. Cấu hình `singleProcessOOMKill` của kubelet tắt việc này; tôi không thử.
+
+@@ Vì sao app không kịp kêu
+`SIGKILL` không bắt được. Không có log cuối, không có `finally`, không có dọn dẹp. Lần cấp phát cuối cùng cũng không trả lỗi, vì kernel hứa bộ nhớ lúc `malloc` và chỉ tính tiền lúc bạn chạm vào trang. Dấu vết nằm ở `dmesg` của node; ba dòng trên lấy từ đó.
+
+@@ Đếm ở cgroup nào
+Limit nằm ở **hai** cgroup: một của container, một của pod bọc ngoài. Khi pod chỉ có một container thì hai trần bằng nhau, và cái ngoài đụng trước. Sau lần ghi 300 MB:
+```text đo trên Kubernetes v1.37.4, memory.events: dòng đầu là container, dòng sau là pod
+max=100663296 low 0 high 0 max 0 oom 0 oom_kill 0 …
+max=100663296 low 0 high 0 [[max 857]] oom 0 oom_kill 0 …
+```
+857 lần chạm trần mà không ai chết: đó là 857 lần kernel phải dừng lại dọn page cache. App vẫn sống nhưng chậm đi. Từ trong container bạn chỉ đọc được dòng đầu, nên `max 0` ở đó không có nghĩa là yên ổn.
+
+@@ Chỗ dễ hỏng: hỏi container về cái chết của nó
+Container chạy lại thì có cgroup mới, số đếm về 0. Tôi `exec` một lệnh ăn hết RAM rồi đọc lại sau khi container đã khởi động lần hai:
+```text đo trên Kubernetes v1.37.4, memory.events: dòng đầu là container mới, dòng sau là pod
+low 0 high 0 max 0 oom 0 oom_kill 0 oom_group_kill 0
+low 0 high 0 max 4410 [[oom 1 oom_kill 3 oom_group_kill 1]]
+```
+Cgroup của pod vẫn giữ lịch sử, cho tới khi pod bị xóa. Đọc nó từ node. Còn `lastState` chỉ nhớ lần chết gần nhất, nên vẫn cần số đo được thu liên tục từ bên ngoài.
+
+Để ý thêm: lệnh ăn RAM đó do **tôi** gõ qua `kubectl exec`, và nó kéo cả app chết theo. Mở một công cụ nặng trong pod đang sát trần là tự gây sự cố.
+
+Một cái bẫy cùng họ: `free` trong container in RAM của cả node (836 MB ở đây), không biết gì về limit 96Mi. App nào tự chọn cỡ bộ đệm theo con số đó sẽ chọn sai.
+
+@@ Đo rò rỉ bằng mắt
+Một vòng lặp nối thêm 1 MB vào biến, limit 64Mi, đọc mỗi hai giây:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo, trích
+current=16.8Mi anon=11.7 …
+current=30.7Mi anon=29.8 …
+current=28.8Mi anon=29.2 …
+current=48.1Mi anon=49.4 …
+current=41.7Mi anon=41.7 …
+current=63.8Mi anon=47.8 …
+current=3.4Mi anon=2.5 …
+```
+Có lúc giảm, vì shell trả lại bản sao cũ. Nhưng đáy cứ cao dần: 11, 28, 41. Dòng cuối là container mới. `anon` đôi chỗ lớn hơn `current` một chút vì hai file được đọc ở hai thời điểm.
+
+@5 Lab: đọc số rồi chọn cách sửa
+Đơn vị là MiB. `s` là `{ max, current, anon, shmem, kernel, active_file, inactive_file }`.
+|api Hàm | Việc |
+| `workingSet(s)` | số mà `kubectl top` cho thấy |
+| `khongThuHoi(s)` | phần kernel không vứt đi được |
+| `conLai(s)` | còn bao nhiêu trước khi bị giết |
+| `chanDoan(mau, max)` | bệnh gì |
+| `duBao(mau, max)` | giây thứ mấy thì chết |
+| `heap(max, ngoai)` | nên đặt heap bao nhiêu |
+- `workingSet`: `current − inactive_file`, không bao giờ âm.
+- `khongThuHoi`: `anon + shmem + kernel`. `conLai`: `max` trừ số đó.
+- `chanDoan`: `mau` là `[{ t, anon, shmem, kernel }]`. Dưới 6 mẫu: `"thieu-so-lieu"`. `shmem` ở mẫu cuối quá 30% `max`: `"file-trong-ram"`. Chia dãy làm ba khúc bằng nhau (khúc cuối nhận phần dư), lấy mẫu có `anon` thấp nhất mỗi khúc làm đáy. Nếu đáy sau cao hơn đáy trước **quá** 5% `max` ở cả hai lần: `"ro-ri"`. Nếu lúc cao nhất của `khongThuHoi` quá 90% `max`: `"thieu-that"`. Còn lại: `"on"`.
+- `duBao`: chỉ khi rò rỉ, còn lại `null`. Nối thẳng đáy đầu với đáy cuối để ra tốc độ, rồi tính từ đáy cuối tới lúc `khongThuHoi` chạm `max`. Trả giây trên trục `t`, phần thời gian còn lại làm tròn xuống.
+- `heap`: 90% của `max − ngoai`, làm tròn xuống, không âm.
+<div id="ide"></div>
+?? Gợi ý 1: ba khúc :: `n = Math.floor(mau.length / 3)`. Khúc thứ `i` bắt đầu ở `i * n`; khúc cuối kéo tới hết mảng.
+?? Gợi ý 2: giữ cả mẫu :: Đáy nên là cả object mẫu, vì `duBao` cần `t` của nó.
+?? Gợi ý 3: thứ tự xét :: Rò rỉ xét trước thiếu thật. Một app rò rỉ sắp chết cũng ở sát trần, và tăng limit cho nó là sửa sai.
+@@ Làm lại trên máy thật
+Chạy được trên cụm một node dùng cgroup v2.
+```sh lam-lai.sh
+kubectl create namespace thu-10-3; kubectl config set-context --current --namespace=thu-10-3
+kubectl apply -f - <<'EOF'
+{ apiVersion: v1, kind: Pod, metadata: { name: dem }, spec: { terminationGracePeriodSeconds: 1, volumes: [ { name: d, emptyDir: {} }, { name: m, emptyDir: { medium: Memory } } ], containers: [ { name: c, image: "busybox:1.37", command: [ sleep, "9999" ], volumeMounts: [ { name: d, mountPath: /d }, { name: m, mountPath: /m } ], resources: { limits: { memory: 96Mi } } } ] } }
+---
+{ apiVersion: v1, kind: Pod, metadata: { name: con }, spec: { terminationGracePeriodSeconds: 1, containers: [ { name: c, image: "busybox:1.37", command: [ sh, -c, "tail /dev/zero & wait; sleep 9999" ], resources: { limits: { memory: 64Mi } } } ] } }
+EOF
+kubectl wait --for=condition=Ready pod/dem --timeout=60s
+doc() { kubectl exec dem -- sh -c 'cd /sys/fs/cgroup; echo "current $(($(cat memory.current) >> 20)) MiB"; grep -E "^(anon|shmem|kernel|active_file|inactive_file) " memory.stat; grep oom_kill memory.events'; }
+doc
+kubectl exec dem -- sh -c 'dd if=/dev/zero of=/d/to bs=1M count=300 2>/dev/null; cat /d/to > /dev/null'; doc      # gần đầy, không ai chết
+kubectl exec dem -- dd if=/dev/zero of=/m/x bs=1M count=40; doc                                                   # shmem tăng 40
+kubectl get pod con; kubectl get pod con -o jsonpath='{.status.containerStatuses[0].lastState.terminated}{"\n"}'  # cha chỉ ngủ mà vẫn chết
+kubectl config set-context --current --namespace=default; kubectl delete namespace thu-10-3                       # dọn
+```
+@6 Code
+Ba cảnh báo Prometheus thay cho một cảnh báo "RAM trên 80%", vốn kêu cả khi page cache đầy (tên số đo theo cAdvisor và kube-state-metrics, tôi không chạy Prometheus ở đây):
+```yaml canh-bao-ram.yaml
+- alert: SapBiGiet          # rss là anon của cgroup; chưa gồm shmem và kernel, nên để ngưỡng dưới 100%
+  expr: |
+    container_memory_rss / on(namespace, pod, container)
+      kube_pod_container_resource_limits{resource="memory"} > 0.9
+  for: 5m
+- alert: VuaBiGiet          # có container chết vì OOM trong 10 phút qua
+  expr: |
+    increase(kube_pod_container_status_restarts_total[10m]) > 0 and on(namespace, pod, container)
+      kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1
+- alert: DayTangDan         # đáy của 6 giờ này cao hơn đáy 6 giờ trước 20%
+  expr: |
+    min_over_time(container_memory_rss[6h]) > 1.2 * min_over_time(container_memory_rss[6h] offset 6h)
+```
+Cách kernel tính bộ nhớ cho một cgroup nằm ở <a href="../../he-thong/bai/8-5-cgroup-v2.html">bài 8.5 của khóa Lập trình hệ thống</a>.
+!! **Nhớ ba điều.** Limit tính cả cgroup chứ không chỉ heap. Page cache đầy là bình thường, còn `anon + shmem + kernel` mới giết bạn. Nhìn đáy của biểu đồ: đáy đứng yên thì tăng limit, đáy cao dần thì sửa app.
+===sach
+Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf | 96 | Cloud Native DevOps with Kubernetes, chương 5, tr. 96–98 | Request và limit bộ nhớ, và chuyện gì xảy ra khi vượt.
+Container Security 2nd Ed (Liz Rice).pdf | 46 | Container Security, chương 3, tr. 46–51 | cgroup: nơi limit thật sự nằm.
+Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf | 240 | Cloud Native DevOps with Kubernetes, chương 11, tr. 240 | Xem mức dùng tài nguyên của pod và node.
+===anim
+const pod = [["app", 1, 420, 50, "app", "", "Container có limit 96Mi."]];
+CT.scene({
+  el: "#demo", cao: 600,
+  tang: [
+    { ten: "", con: ["người xem"], d: 92, o: [[20, 980]], nhan: [[14, 80]] },
+    { ten: "", con: ["container"], d: 116, o: [[20, 980]], nhan: [[14, 104]] },
+    { ten: "", con: ["cgroup, trần 96Mi"], d: 92, o: [[20, 980]], nhan: [[14, 80]] },
+  ],
+  khoi: [
+    ["heap", 0, 180, 44, 160, 48, "app báo heap", "Số mà app tự biết.", "kinh"],
+    ["top", 0, 470, 44, 160, 48, "kubectl top", "Working set.", "kinh"],
+    ["ke", 0, 780, 44, 170, 48, "OOM killer", "Chỉ ra tay khi hết cách.", "khien"],
+    ["dia", 1, 780, 50, 170, 50, "file trên đĩa", "Đọc lại được bất cứ lúc nào.", "tru"],
+    ["an", 2, 230, 44, 150, 48, "anon", "Heap, stack, tiến trình con.", "so"],
+    ["shm", 2, 420, 44, 150, 48, "shmem", "File nằm trong RAM.", "so"],
+    ["krn", 2, 610, 44, 150, 48, "kernel", "Bảng trang, socket.", "so"],
+    ["fil", 2, 800, 44, 170, 48, "page cache", "Bản sao file, vứt được.", "lop"],
+  ],
+  pod,
+  duong: { "app>heap": {}, "app>an": {}, "app>shm": {}, "app>dia": {}, "dia>fil": {}, "an>top": {}, "ke>app": {} },
+  modes: [
+    { ten: "Đầy mà không sao", phu: "đọc một file 300 MB", mau: "xanh", hinh: "thu", steps: [
+      { t: "Đọc file, page cache dâng", n: "Kernel giữ bản sao file trong RAM, tính vào cgroup của container đã đọc. current lên 94,7 trên 96.", mat: ["ke", "shm"], co: ["app"], d: [["app>dia"], ["dia>fil", "300 MB"]], nhan: { fil: "93,3 Mi", an: "0,1 Mi", krn: "1,2 Mi" }, bang: { ten: "Ba con số", h: [["current", "94,7 Mi"], ["working set", "13,1 Mi"], ["không vứt được", "1,3 Mi", "duoc"]] } },
+      { t: "Cần chỗ thì vứt bản sao", n: "File vẫn nằm trên đĩa, nên bỏ bản sao không mất gì. Đếm oom_kill vẫn bằng 0.", mat: ["shm"], co: ["app"], d: [["app>an", "xin thêm"]], nhan: { fil: "co lại", an: "lớn lên", ke: "ngủ" }, bang: { ten: "memory.events", h: [["oom", "0", "duoc"], ["oom_kill", "0", "duoc"]] } },
+    ] },
+    { ten: "Phần app không thấy", phu: "heap còn thừa", mau: "vang", hinh: "thu", steps: [
+      { t: "Ngoài heap", n: "Thread, thư viện C, tiến trình con: đều là anon, đều tính vào limit, và app không báo.", mat: ["ke", "dia", "shm"], co: ["app"], d: [["app>heap", "60%"], ["app>an", "thêm nữa"]], nhan: { heap: "còn thừa", an: "sát trần" }, mauK: { an: "do" } },
+      { t: "File trong RAM", n: "Ghi 40 MB vào emptyDir kiểu Memory. Working set tăng đúng 40, và phần này không vứt đi được.", mat: ["ke", "dia"], co: ["app"], d: [["app>shm", "40 MB"]], nhan: { heap: "không đổi", top: "45,2 Mi", shm: "40 Mi" }, mauK: { shm: "cam" }, bang: { ten: "Working set", h: [["trước", "5,2 Mi"], ["sau", "45,2 Mi", "loi"]] } },
+    ] },
+    { ten: "Bị giết", phu: "anon chạm trần", mau: "do", hinh: "thu", steps: [
+      { t: "Hết thứ để vứt", n: "Tiến trình con ăn 97 MB. Page cache đã về gần 0 mà vẫn thiếu. Lúc này OOM killer mới được gọi.", mat: ["shm"], co: ["app"], d: [["app>an", "97 MB"]], nhan: { fil: "gần 0", an: "chạm trần", ke: "thức dậy" } },
+      { t: "Giết cả nhóm", n: "Tiến trình chính chỉ giữ 140 kB vẫn chết theo, vì kubelet bật oom.group. Không có log cuối nào.", mat: ["shm"], co: ["app"], d: [["ke>app", "SIGKILL"]], nhan: { ke: "137", heap: "im lặng" }, bang: { ten: "lastState", h: [["reason", "OOMKilled", "loi"], ["exitCode", "137", "loi"]] } },
+    ] },
+    { ten: "Rò rỉ hay thiếu", phu: "nhìn đáy, đừng nhìn đỉnh", mau: "coban", hinh: "thu", steps: [
+      { t: "Đáy đứng yên, đỉnh chạm trần", n: "Sau mỗi lần dọn rác, anon về chỗ cũ. App cần từng đó thật: tăng limit hoặc bớt việc cùng lúc.", mat: ["ke", "dia", "shm"], co: ["app"], d: [["app>an"], ["an>top"]], nhan: { an: "đáy: 40, 40, 40", top: "răng cưa" }, bang: { ten: "Thiếu thật", h: [["sửa", "tăng limit", "duoc"]] } },
+      { t: "Đáy cao dần", n: "Mỗi lần dọn rác lại sót thêm. Tăng limit chỉ dời giờ chết từ nửa đêm sang rạng sáng.", mau: "do", mat: ["ke", "dia", "shm"], co: ["app"], d: [["app>an"], ["an>top"]], nhan: { an: "đáy: 11, 28, 41", top: "bậc thang" }, bang: { ten: "Rò rỉ", h: [["tăng limit", "chỉ kéo dài", "loi"], ["sửa", "tìm trong app", "duoc"]] } },
+    ] },
+  ],
+});
+===start
+// s: số đọc từ cgroup, đơn vị MiB: { max, current, anon, shmem, kernel, active_file, inactive_file }
+function workingSet(s) {
+  return s.current;
+}
+
+function khongThuHoi(s) {
+  return s.current;
+}
+
+// Còn bao nhiêu MiB nữa thì bị giết
+function conLai(s) {
+  return s.max - s.current;
+}
+
+// mau: [{ t, anon, shmem, kernel }] theo thời gian
+function chanDoan(mau, max) {
+  return "on";
+}
+
+function duBao(mau, max) {
+  return null;
+}
+
+function heap(max, ngoai) {
+  return max;
+}
+===sol
+// s: số đọc từ cgroup, đơn vị MiB: { max, current, anon, shmem, kernel, active_file, inactive_file }
+function workingSet(s) {
+  return Math.max(0, s.current - s.inactive_file);
+}
+
+function khongThuHoi(s) {
+  return s.anon + s.shmem + s.kernel;                            // không có swap thì ba thứ này không bỏ đi đâu được
+}
+
+// Còn bao nhiêu MiB nữa thì bị giết
+function conLai(s) {
+  return s.max - khongThuHoi(s);
+}
+
+const day = mau => {                                             // đáy của ba khúc: chỗ thấp nhất sau mỗi lần dọn rác
+  const n = Math.floor(mau.length / 3);
+  return [0, 1, 2].map(i => mau.slice(i * n, i === 2 ? mau.length : (i + 1) * n).reduce((a, b) => b.anon < a.anon ? b : a));
+};
+
+// mau: [{ t, anon, shmem, kernel }] theo thời gian
+function chanDoan(mau, max) {
+  if (mau.length < 6) return "thieu-so-lieu";
+  if (mau.at(-1).shmem > 0.3 * max) return "file-trong-ram";
+  const [a, b, c] = day(mau).map(x => x.anon), buoc = 0.05 * max;
+  if (b - a > buoc && c - b > buoc) return "ro-ri";
+  return Math.max(...mau.map(khongThuHoi)) > 0.9 * max ? "thieu-that" : "on";
+}
+
+function duBao(mau, max) {
+  if (chanDoan(mau, max) !== "ro-ri") return null;
+  const [a, , c] = day(mau), doc = (c.anon - a.anon) / (c.t - a.t);
+  return Math.floor((max - khongThuHoi(c)) / doc) + c.t;
+}
+
+function heap(max, ngoai) {
+  return Math.max(0, Math.floor((max - ngoai) * 0.9));
+}
+===worker
+const S = JSON.stringify;
+function makeEnv(code) {
+  const ten = ["workingSet", "khongThuHoi", "conLai", "chanDoan", "duBao", "heap"], f = load(code, ten); for (const n of ten) ok(f[n], "Thiếu hàm " + n + ".");
+  const b = (r, can, t) => ok(S(r) === S(can), `${t}: cần ${S(can)}, nhận ${S(r)}.`);
+  const mau = (ds, them = {}) => ds.map((anon, i) => ({ t: i * 10, anon, shmem: 0, kernel: 0, ...them }));
+  return { f, b, mau };
+}
+const metaOf = () => "";
+const TEP = { max: 96, current: 95, anon: 1, shmem: 0, kernel: 3, active_file: 11, inactive_file: 80 };
+const TESTS = [
+  { name: "Working set", desc: "current trừ phần file ít dùng.", run(e) { e.b(e.f.workingSet(TEP), 15, "Vừa ghi file to"); e.b(e.f.workingSet({ ...TEP, current: 70, inactive_file: 72 }), 0, "Hai số đọc lệch nhau, không được âm"); } },
+  { name: "Phần không bỏ được", desc: "anon, file trong RAM, và bộ nhớ của kernel.", run(e) { e.b(e.f.khongThuHoi(TEP), 4, "Pod chỉ đọc file"); e.b(e.f.khongThuHoi({ ...TEP, anon: 30, shmem: 40, kernel: 5 }), 75, "Ba phần"); } },
+  { name: "Đầy mà không nguy", desc: "95 trên 96, nhưng gần như toàn page cache.", run(e) { e.b(e.f.conLai(TEP), 92, "Còn lại thật"); e.b(e.f.conLai({ ...TEP, current: 95, anon: 85, inactive_file: 3, active_file: 4 }), 8, "Cùng current, khác hẳn"); } },
+  { name: "Bình thường", desc: "Lên xuống theo dọn rác, đáy đứng yên.", run(e) { e.b(e.f.chanDoan(e.mau([20, 60, 21, 60, 20, 61, 22, 60, 20]), 100), "on", "Răng cưa"); e.b(e.f.duBao(e.mau([20, 60, 21, 60, 20, 61, 22, 60, 20]), 100), null, "Không dự báo khi không rò"); } },
+  { name: "Rò rỉ", desc: "Đáy sau mỗi lần dọn rác cao dần.", run(e) { e.b(e.f.chanDoan(e.mau([20, 60, 21, 30, 60, 32, 40, 70, 42]), 100), "ro-ri", "Ba đáy 20, 30, 40"); e.b(e.f.chanDoan(e.mau([20, 60, 21, 30, 60, 32, 30, 70, 31]), 100), "on", "Lên một lần rồi đứng"); e.b(e.f.chanDoan(e.mau([20, 60, 21, 20, 60, 22, 40, 70, 42]), 100), "on", "Mới tăng ở khúc cuối"); } },
+  { name: "Đỉnh cao chưa phải rò", desc: "Đỉnh tăng mà đáy đứng yên.", run(e) { e.b(e.f.chanDoan(e.mau([20, 40, 20, 20, 60, 20, 20, 80, 20]), 100), "on", "Chỉ đỉnh tăng"); e.b(e.f.chanDoan(e.mau([20, 22, 25, 25, 27, 29, 30, 31, 32]), 100), "on", "Đáy tăng đúng 5% mỗi khúc: chưa vượt ngưỡng"); } },
+  { name: "Thiếu thật", desc: "Đứng yên, nhưng sát trần.", run(e) { e.b(e.f.chanDoan(e.mau([80, 88, 80, 81, 88, 80, 80, 89, 81], { kernel: 3 }), 100), "thieu-that", "89 + 3"); e.b(e.f.chanDoan(e.mau([80, 88, 80, 81, 88, 80, 80, 87, 81], { kernel: 2 }), 100), "on", "Đúng 90%"); } },
+  { name: "File trong RAM", desc: "emptyDir kiểu Memory tính vào limit.", run(e) { const m = e.mau([10, 10, 10, 10, 10, 10]).map((x, i) => ({ ...x, shmem: i * 10 })); e.b(e.f.chanDoan(m, 100), "file-trong-ram", "shmem tới 50"); e.b(e.f.chanDoan(m, 200), "on", "Cùng số đó với limit 200"); } },
+  { name: "Ít số liệu thì đừng đoán", desc: "Dưới sáu mẫu.", run(e) { e.b(e.f.chanDoan(e.mau([10, 50, 90, 95, 99]), 100), "thieu-so-lieu", "Năm mẫu"); e.b(e.f.duBao(e.mau([10, 50, 90]), 100), null, "Không dự báo"); } },
+  { name: "Còn bao lâu nữa", desc: "Kéo thẳng từ đáy đầu tới đáy cuối.", run(e) { e.b(e.f.duBao(e.mau([20, 60, 21, 30, 60, 32, 40, 70, 42]), 100), 240, "20 lên 40 trong 60 giây, còn 60 MiB"); e.b(e.f.duBao(e.mau([20, 60, 21, 30, 60, 32, 40, 70, 42], { kernel: 7 }), 100), 219, "Kernel giữ 7 MiB"); e.b(e.f.duBao(e.mau([60, 20, 60, 30, 60, 60, 40, 60, 60]), 100), 210, "Đáy đầu không nằm ở giây 0"); } },
+  { name: "Số mẫu lẻ", desc: "Khúc cuối nhận phần dư.", run(e) { e.b(e.f.chanDoan(e.mau([20, 60, 30, 60, 60, 60, 60, 40]), 100), "ro-ri", "Tám mẫu, đáy cuối ở mẫu thứ tám"); e.b(e.f.chanDoan(e.mau([20, 60, 30, 60, 60, 60, 60, 30]), 100), "on", "Mẫu thứ tám cho thấy đáy không tăng"); } },
+  { name: "Đặt heap theo limit", desc: "Trừ phần ngoài heap, rồi chừa 10%.", run(e) { e.b([e.f.heap(512, 200), e.f.heap(1024, 224), e.f.heap(256, 300), e.f.heap(100, 25)], [280, 720, 0, 67], "Bốn limit"); } },
+];

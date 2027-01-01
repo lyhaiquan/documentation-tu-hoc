@@ -1,0 +1,243 @@
+khoa: he-thong
+id: 7.5
+phan: IPC và mạng trong kernel
+file: epoll-ben-trong
+short: epoll bên trong
+lab: epoll.js
+title: `epoll` bên trong: danh sách sẵn sàng, level-triggered và edge-triggered
+lede: Một kết nối đứng im hàng giờ trong khi dữ liệu của nó nằm ngay trong hàng nhận. `epoll` không lỗi. Nó làm đúng một điều rất hẹp, và biết điều đó thì hiểu được cả level, edge, mục "ma" sau `dup` và bầy tiến trình bị đánh thức oan.
+===html
+@1 Vấn đề
+Một server dùng `epoll` chế độ edge-triggered (`EPOLLET`) thỉnh thoảng có một kết nối treo: client chờ trả lời, server ngủ trong `epoll_wait`, không ai báo lỗi. Dựng lại bằng `ket.c` (mục ⑥): client gửi một yêu cầu 10.000 byte rồi chờ; server mỗi sự kiện gọi `read` một lần với bộ đệm 4096 byte.
+```text
+$ unshare -Urn sh -c 'ip link set lo up; ./ket'
+epoll_wait: 1 su kien, read = 4096, tong 4096
+epoll_wait: 3 s khong co su kien, moi doc 4096/10000 byte
+State Recv-Q Send-Q Local Address:Port  Peer Address:Port
+ESTAB 0      0          127.0.0.1:59936    127.0.0.1:9000
+ESTAB [[5904]]   0          127.0.0.1:9000     127.0.0.1:59936
+```
+`Recv-Q` của socket phía server là 5904 = 10.000 − 4096: số byte kernel đã nhận, đã ACK, chờ ai đó đọc. `strace` cho thấy server không làm gì sai về cú pháp:
+```text
+epoll_ctl(5, EPOLL_CTL_ADD, 4, {events=EPOLLIN|EPOLLET, ...}) = 0
+epoll_wait(5, [{events=EPOLLIN, ...}], 8, 3000) = 1
+read(4, "\0\0\0\0"..., 4096)         = 4096
+epoll_wait(5, [], 8, 3000)           = [[0]]
+```
+Số đo trong bài: Ubuntu 24.04 trên WSL2 (máy ảo), kernel 6.6.87, 16 CPU ảo. Mã nguồn đọc ở tag `v6.6`, không phải bản vá 6.6.87 của Microsoft. Cách dùng `epoll` và so sánh với `select`/`poll` đã có ở bài 3.5 khóa Bên dưới lớp vỏ; bài này đi vào `fs/eventpoll.c`.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: bỏ EPOLLET
+Bỏ cờ đó đi là hết treo. Chế độ mặc định, level-triggered (LT), báo lại chừng nào còn dữ liệu. Cái giá thường được nói là "đánh thức nhiều hơn". `dem.c` đẩy 65.536 byte vào một socket rồi đếm syscall:
+
+| cách | `epoll_wait` | `read` | tổng |
+| LT, mỗi sự kiện đọc một lần | 17 | 16 | 33 |
+| LT, đọc tới `EAGAIN` | 2 | 17 | 19 |
+| ET, đọc tới `EAGAIN` | 2 | 17 | 19 |
+
+(lượt `epoll_wait` cuối trả về rỗng.) LT chỉ tốn thêm khi code **để thừa** dữ liệu. Đọc hết thì LT và ET như nhau ở ví dụ này, đổi lại ET phải trả thêm một `read` trả `EAGAIN`.
+
+Chỗ LT đốt CPU thật là `EPOLLOUT`: socket rảnh thì lúc nào cũng ghi được. Đăng ký `EPOLLIN|EPOLLOUT` trên một socket không làm gì, gọi `epoll_wait` trong 1 giây:
+
+| chế độ | số lần `epoll_wait` trả về | số sự kiện |
+| LT | khoảng 3,3 triệu | khoảng 3,3 triệu |
+| ET (timeout 10 ms) | 99 | 1 |
+
+Quy tắc cho LT: **chỉ bật `EPOLLOUT` khi `write` vừa trả `EAGAIN`**, gửi hết thì `EPOLL_CTL_MOD` tắt đi.
+
+@3 Giải pháp nâng cao: ET cho đúng
+@@ Đọc tới EAGAIN, fd không chặn
+Với ET, một sự kiện nghĩa là "vừa có thay đổi", không phải "còn bao nhiêu". Vậy mỗi lần được báo phải `read`/`accept`/`write` cho tới `EAGAIN`, và fd phải `O_NONBLOCK`, nếu không lần `read` thừa sẽ ngủ và kéo cả vòng lặp ngủ theo.
+
+@@ Hạn mức để không bỏ đói
+"Đọc tới `EAGAIN`" có một bẫy ngược lại: kết nối nào gửi nhanh hơn mức mình xử lý thì vòng đọc hầu như không kết thúc. `doiket.c` cho hai thread gửi không ngừng vào một kết nối (server tốn 20 µs cho mỗi khối 4 KB), rồi ping 20 lần trên kết nối thứ hai. Ba lượt chạy:
+
+| cách đọc | ping xong trong 3 s | ping chậm nhất |
+| tới `EAGAIN` | 1, 4, 16 trên 20 | 430 tới 1980 ms |
+| tối đa 16 khối mỗi lượt | 20 trên 20 | 0,7 tới 12 ms |
+
+Hết hạn mức mà chưa gặp `EAGAIN` thì server **tự** nhớ fd đó trong một danh sách của mình: ET sẽ không nhắc. Còn việc trong danh sách thì gọi `epoll_wait` với timeout 0, hết việc mới ngủ.
+
+@@ Nhiều thread: EPOLLONESHOT
+`chung.c` cho 8 thread cùng `epoll_wait` trên **một** epoll fd, một thread khác ghi 1000 lần, mỗi lần 1 byte:
+
+| đăng ký | `epoll_wait` trả về | dậy mà đọc được 0 byte | hai thread cùng xử lý fd |
+| LT | 2451 | 1613 | 2285 |
+| ET | 950 | 18 | 851 |
+| ET + `EPOLLONESHOT` | 492 | 0 | 0 |
+
+Số dao động giữa các lượt nhưng hình dạng giữ nguyên. ET không đủ: byte mới tới trong lúc thread A đang xử lý thì thread B được báo cho **cùng** fd. `EPOLLONESHOT` báo một lần rồi tắt mục đó; xử lý xong, thread gọi `EPOLL_CTL_MOD` để bật lại.
+
+@@ Nhiều tiến trình: EPOLLEXCLUSIVE
+`bay.c`: 8 tiến trình, mỗi cái một epoll riêng, cùng theo dõi một socket nghe; 1000 kết nối tới cách nhau 2 ms.
+
+| | không cờ | `EPOLLEXCLUSIVE` |
+| `epoll_wait` trả về | 1419 | 1000 |
+| `accept` gặp `EAGAIN` | 419 | 0 |
+| số lần tiến trình ngủ lại | 5323 | 1008 |
+| kết nối mỗi tiến trình nhận | 0 78 0 148 0 62 152 560 | 1000 và bảy số 0 |
+
+Đó là một lượt; lượt khác cho 1191 và 191. Số lần ngủ lại gấp nhiều lần số sự kiện trả về: phần lớn kẻ bị đánh thức thấy hết việc **ngay trong kernel** và ngủ tiếp, không bao giờ ra user space. Nhưng nhìn dòng cuối: `EPOLLEXCLUSIVE` chỉ hứa đánh thức **ít nhất một** người đang chờ, và ở đây luôn là cùng một người. Muốn chia đều thì mỗi worker một socket nghe với `SO_REUSEPORT` (bài 3.5).
+
+@4 Cơ chế chi tiết
+@@ Ba cấu trúc
+`epoll_create1` tạo một `struct eventpoll` và trả về một fd trỏ tới nó. Mỗi lần `EPOLL_CTL_ADD` tạo một `struct epitem`.
+```c rút gọn từ fs/eventpoll.c, v6.6
+struct eventpoll {
+    struct mutex        mtx;      /* khóa cho epoll_ctl và lúc thu sự kiện */
+    wait_queue_head_t   wq;       /* thread đang ngủ trong epoll_wait */
+    struct list_head    rdllist;  /* danh sách sẵn sàng */
+    rwlock_t            lock;     /* cho rdllist, ovflist */
+    struct rb_root_cached rbr;    /* mọi epitem, cây đỏ-đen */
+    struct epitem      *ovflist;  /* sự kiện tới trong lúc đang thu */
+};
+struct epitem {
+    struct rb_node       rbn;     /* chỗ đứng trong rbr */
+    struct list_head     rdllink; /* chỗ đứng trong rdllist */
+    struct epoll_filefd  ffd;     /* KHÓA: (struct file *, fd) */
+    struct eppoll_entry *pwqlist; /* mục đã móc vào wait queue nào */
+    struct epoll_event   event;   /* mặt nạ và data của bạn */
+};
+```
+Cây `rbr` chỉ để `epoll_ctl` tìm mục. `epoll_wait` không đi qua nó.
+
+@@ ADD: móc một callback
+`ep_insert` gọi hàm `poll` của file một lần với một bảng đặc biệt. Hàm `poll` của driver làm hai việc: giao cho bên gọi **wait queue** của mình và trả trạng thái hiện tại. Qua `ep_ptable_queue_proc`, epoll treo vào wait queue đó một phần tử mà khi bị đánh thức thì không đánh thức thread nào, chỉ gọi `ep_poll_callback`. Nếu file đã sẵn sàng sẵn, mục vào `rdllist` ngay trong `ADD`. `ERR` và `HUP` được bật thêm dù bạn không xin.
+
+@@ Gói tới
+Trên đường nhận (bài 7.4), TCP đặt dữ liệu vào hàng nhận rồi gọi `sk->sk_data_ready`, mặc định là `sock_def_readable`, hàm này đánh thức wait queue của socket. Với một mục epoll, "đánh thức" là chạy:
+```text
+ep_poll_callback(mục):
+    mục đã bị ONESHOT tắt, hoặc sự kiện không thuộc mặt nạ?  → bỏ
+    đang có người thu sự kiện (ovflist mở)?  → xâu mục vào ovflist
+    chưa nằm trong rdllist?                  → thêm vào CUỐI rdllist
+    có thread ngủ trên wq?                   → đánh thức
+```
+Mục đã nằm trong `rdllist` thì không thêm nữa. Một nghìn gói tới trước khi bạn hỏi vẫn chỉ là **một** mục.
+
+@@ epoll_wait: lấy, hỏi lại, chép
+```text
+ep_send_events:
+    lấy cả rdllist sang danh sách riêng txlist, mở ovflist
+    với từng mục, tới khi đủ maxevents:
+        gỡ mục khỏi txlist
+        revents = poll(file) & mặt nạ          ← HỎI LẠI
+        revents == 0 ?  → quên mục này
+        chép (revents, data) ra user
+        ONESHOT  → tắt mặt nạ
+        LT       → gắn lại vào CUỐI rdllist    ← khác biệt LT/ET
+        ET       → không làm gì
+    trả về rdllist: [phần txlist chưa xét] [mục trong ovflist] [mục LT vừa gắn]
+```
+Đó là **toàn bộ** khác biệt giữa LT và ET: một lệnh `list_add_tail`. Mục LT quay lại danh sách; lần sau nó được hỏi lại, còn dữ liệu thì báo, hết thì rơi. Mục ET đã rời danh sách, chỉ callback đưa nó về được, mà callback chỉ chạy khi có sự kiện **mới**. Trong `ket`, client đang chờ trả lời nên không gửi gì thêm.
+
+`ovflist` cần thiết vì chép ra user có thể gây page fault và ngủ, không giữ khóa được. Phần chưa xét đứng đầu và mục LT xếp cuối, nên khi số fd sẵn sàng lớn hơn `maxevents` chúng được xoay vòng.
+
+@@ ET thật sự nghĩa là gì
+`mep.c` đo trên socket Unix:
+
+| tình huống (đăng ký ET) | `epoll_wait` |
+| 4 byte tới | báo |
+| đọc 1 byte, còn 3 | im |
+| thêm 1 byte (dữ liệu cũ chưa đọc) | báo |
+| `EPOLL_CTL_MOD`, không có gì mới | báo, vì `ep_modify` hỏi lại trạng thái |
+| đăng ký thêm `OUT`, bên kia đọc dữ liệu ta gửi | báo `IN` **và** `OUT` |
+
+Dòng cuối: sự kiện đến từ phía gửi, nhưng kernel trả mọi trạng thái khớp mặt nạ, nên bạn thấy `IN` dù không có byte mới. Đừng đếm sự kiện ET như đếm gói.
+
+@@ Vì sao không phụ thuộc số fd
+`epoll_wait` chỉ đi qua `rdllist`. `poll` thì hỏi cả mảng mỗi lần. `scale.c` cho đúng một fd sẵn sàng (đứng cuối mảng) giữa các `eventfd` im lặng, giá mỗi lời gọi:
+
+| số fd | `poll` | `epoll_wait` |
+| 10 | 0,22 µs | 0,20 µs |
+| 1.000 | 7,1 µs | 0,20 µs |
+| 10.000 | 115 µs | 0,20 µs |
+
+Giá là O(số mục trong `rdllist`), kể cả mục LT sẽ rơi khi hỏi lại.
+
+@@ Khóa là (struct file, fd)
+Mục nhớ **con trỏ tới `struct file`** (bài 6.2) cùng con số fd. Kernel chỉ tự gỡ mục khi `struct file` bị hủy, tức fd cuối cùng đóng (`eventpoll_release` trong đường `__fput`). Còn một bản sao do `dup`, `fork` hay `SCM_RIGHTS` (bài 7.3) thì `close(fd)` không gỡ gì. `ma.c`:
+```text
+epoll_wait -> 1 su kien
+DEL so fd cu (da dong):    Bad file descriptor
+DEL so fd ban sao:         No such file or directory
+mo moi nhan fd 4 (goc = 4)
+DEL so cu, nay la file khac: No such file or directory
+DEL sau dup2(ban, goc):    [[OK]]
+epoll_wait -> 0 su kien
+```
+Sự kiện vẫn tới, mang `data` của kết nối bạn tưởng đã đóng. `DEL` tra cây bằng file của số fd bạn đưa **và** chính số đó, nên chỉ gỡ được khi đưa đúng file về đúng số cũ, bằng `dup2`. Không còn giữ bản sao (nó ở tiến trình khác) thì bó tay tới khi bên đó đóng. Cách tránh: `EPOLL_CTL_DEL` **trước** `close`, và `O_CLOEXEC`/`SOCK_CLOEXEC`.
+
+Bẫy thứ hai nằm ở user space. Một lô `epoll_wait` trả hai sự kiện; xử lý sự kiện đầu khiến bạn đóng kết nối thứ hai, rồi `accept` nhận lại đúng số fd đó. Sự kiện thứ hai trong mảng vẫn ghi số cũ (đo: đóng fd 12, socket mới nhận 12). Với `data.ptr` thì đó là con trỏ đã `free`. Cách chữa: trong một lô chỉ **đánh dấu** đã đóng rồi giải phóng sau vòng lặp, hoặc nhét số thế hệ vào `data.u64`.
+
+@@ Kết nối đóng, lỗi, và file thường
+| chuyện xảy ra (TCP, đăng ký `IN`, `RDHUP`) | cờ nhận được |
+| client `shutdown(SHUT_WR)` | `IN RDHUP` |
+| đóng cả hai chiều | `IN RDHUP HUP` |
+| client gửi RST | `IN RDHUP HUP ERR` |
+
+Cứ `read` trước, nó trả 0 hoặc lỗi; đóng ngay khi thấy `HUP` thì mất dữ liệu còn trong hàng. File thường trên đĩa không có hàm `poll`, nên `epoll_ctl(ADD)` trả `EPERM`; "file luôn sẵn sàng" là hành vi của `select`/`poll`.
+
+@@ epoll_pwait và tín hiệu (nợ từ bài 2.6)
+`epoll_pwait` đổi mặt nạ tín hiệu và ngủ trong một lời gọi. Nhưng trong `ep_poll`, sự kiện được thu **trước** khi xét `signal_pending`, và `do_epoll_pwait` chỉ giữ mặt nạ tạm khi kết quả là `EINTR`. `doi.c` để `SIGTERM` chờ sẵn (đang bị chặn) rồi mở nó ra trong lời gọi:
+
+| lời gọi | handler chạy? |
+| `epoll_pwait`, timeout 0, fd luôn sẵn sàng, 100.000 lần | không |
+| `epoll_pwait`, timeout 0, không fd nào sẵn sàng, 100.000 lần | [[không]] |
+| `ppoll`, timeout 0, không fd nào sẵn sàng | có, `EINTR` |
+| `epoll_pwait`, timeout −1, không fd nào sẵn sàng | có, `EINTR` |
+
+Dòng hai là do mã: timeout 0 thì `return 0` đứng trước chỗ xét tín hiệu. Vòng lặp có hạn mức ở trên dùng đúng timeout 0, nên khi bận liên tục nó có thể không bao giờ thấy lệnh tắt. Chữa gọn nhất: chặn tín hiệu, tạo `signalfd` (bài 2.6) và `ADD` vào chính epoll đó; đo được ngay lời gọi đầu đã trả cả fd bận lẫn tín hiệu. `epoll_pwait2` (từ 5.11) là bản nhận timeout `timespec`: xin 100 µs ngủ trung bình 194 µs, còn `epoll_wait` với 1 ms ngủ 1156 µs trên máy đo.
+
+@@ Ai được đánh thức
+Wait queue có hai loại người chờ. Loại thường xếp ở đầu, đánh thức là gọi hết. Loại độc quyền (exclusive) xếp ở cuối, và việc duyệt dừng ở người độc quyền đầu tiên mà callback trả khác 0.
+
+- Nhiều epoll cùng theo dõi một socket: mỗi cái treo một phần tử **thường**, nên tất cả callback chạy. Với `EPOLLEXCLUSIVE` (từ 4.5) phần tử là độc quyền; callback chỉ trả khác 0 nếu epoll đó có thread đang ngủ, nên người đang bận bị bỏ qua. Cờ này chỉ đặt được lúc `ADD`, đi kèm `ONESHOT` hay `RDHUP` thì `EINVAL`, `MOD` mục đó cũng `EINVAL`.
+- Nhiều thread trên một epoll: `epoll_wait` xếp thread vào `eventpoll.wq` kiểu độc quyền, mỗi lần dậy một. Nhưng thu xong mà `rdllist` còn mục (mục LT vừa gắn lại chẳng hạn) thì `ep_done_scan` đánh thức thêm một thread. Đó là 1613 lần dậy oan của LT ở bảng trên.
+
+Một epoll fd cũng nằm được trong epoll khác (kernel chặn vòng kín bằng `ELOOP`); `EPOLLWAKEUP` chỉ liên quan tới việc giữ máy khỏi suspend. `io_uring` (bài 3.6 khóa Bên dưới lớp vỏ) đổi câu hỏi từ "fd nào đọc được" sang "lệnh đọc nào đã xong", nên không có LT/ET; `epoll` vẫn là nền của nginx, libuv, netpoller của Go.
+
+@5 Lab: viết epoll và vòng server
+Phần một là `eventpoll.c` thu nhỏ. Mỗi mục móc **đúng một** waiter vào file.
+
+|api Có sẵn | Ý nghĩa |
+| `ep` | `{ items: [], ready: [] }`, thêm trường tùy ý |
+| `k.file(fd)` | `struct file` của fd, hoặc `null` |
+| `file.poll()` | mặt nạ hiện tại: `k.IN, OUT, ERR, HUP, RDHUP` |
+| `file.addWaiter(fn)` | `fn(mask)` chạy khi có sự kiện; trả về hàm gỡ |
+| `k.copyOut(ev)` | chép `{ events, data }` ra user |
+| `k.ET`, `k.ONESHOT` | cờ đăng ký |
+
+1. `epCtl(k, ep, op, fd, events, data)`, `op` là `"ADD"`, `"MOD"`, `"DEL"`. Trả `"ok"`, `"EBADF"`, `"EEXIST"`, `"ENOENT"`. Khóa (file, fd). `ERR`, `HUP` luôn bật. `ADD` và `MOD` hỏi trạng thái ngay.
+2. `epWait(k, ep, maxevents)`: hỏi lại rồi mới `copyOut`. Sau lời gọi, thứ tự sẵn sàng là: phần chưa xét, sự kiện tới trong lúc thu, rồi mục LT vừa báo. Sự kiện có thể tới **ngay giữa** `poll()` hay `copyOut()`.
+3. `epRelease(k, ep, file)`: được gọi khi fd cuối của file đóng.
+
+Phần hai là `vong(s, io)`, một lượt của server ET; `s` ban đầu là `{ cho: [] }`.
+
+|api Có sẵn | Ý nghĩa |
+| `io.wait(t)` | mảng fd vừa có sự kiện mới; `t` là 0 hoặc −1 |
+| `io.read(fd)` | 1 (được một khối), 0 (EOF), −1 (`EAGAIN`) |
+| `io.close(fd)` | đóng |
+| `io.QUOTA` | số lần `read` tối đa cho một fd trong một lượt |
+
+Bài kiểm ngẫu nhiên khi sai sẽ in **dãy thao tác ngắn nhất** nó rút được (`nhan`: dữ liệu tới, `doc`: đọc một phần, `hutSach`: đọc hết, `daySach`/`thongGui`: hàng gửi đầy rồi thông, `rst`: kết nối đứt).
+
+<div id="ide"></div>
+
+?? Gợi ý: callback :: Bỏ qua nếu mặt nạ của mục không còn gì ngoài cờ `ET`/`ONESHOT`, hoặc `mask` không giao với mặt nạ. Còn lại: nếu mục chưa nằm trong danh sách thì thêm vào cuối.
+?? Gợi ý: sự kiện tới giữa chừng :: Đầu `epWait`, lấy cả `ep.ready` ra biến riêng và gán mảng mới. Với mỗi mục, hạ cờ "đang chờ" **trước** khi gọi `poll()`.
+?? Gợi ý: server :: Gộp fd mới vào `s.cho` (không trùng). Mỗi fd đọc tối đa `QUOTA` lần; chưa gặp 0 hay −1 thì đưa lại vào `s.cho`. Còn `s.cho` thì `wait(0)`.
+
+@@ Làm lại trên Linux thật (tùy chọn, 15 phút)
+Cần `gcc`, không cần root.
+<div class="lab">
+1. `gcc -O1 -Wall ket.c -o ket && unshare -Urn sh -c 'ip link set lo up; ./ket'`
+2. Sửa `ket.c`: bọc `read` trong vòng lặp tới `EAGAIN`, chạy lại, server trả lời.
+3. `gcc -O1 -Wall ma.c -o ma && ./ma`; bỏ dòng `dup` và đoán lại từng dòng.
+4. `gcc -O1 -Wall bay.c -o bay && unshare -Urn sh -c 'ip link set lo up; ./bay'`
+5. `gcc -O1 -Wall doiket.c -o doiket -lpthread && ./doiket`, rồi đổi hạn mức 16 thành 1 và 256.
+</div>
+
+@6 Code
+Các chương trình đo còn lại (`dem`, `scale`, `mep`, `chung`, `doi`) chỉ là vài chục dòng quanh đúng lời gọi đã nêu ở trên.

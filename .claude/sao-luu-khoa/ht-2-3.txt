@@ -1,0 +1,680 @@
+khoa: he-thong
+id: 2.3
+phan: Tiến trình và tín hiệu
+file: execve
+short: execve bên trong
+lab: execve.js
+title: `execve` bên trong: thay ruột tiến trình, thứ gì được giữ lại
+lede: Server đã tắt mà khởi động lại vẫn báo “Address already in use”. Cổng đang nằm trong tay một script phụ không hề biết tới mạng. Nó nhận cổng đó qua `execve`, lời gọi thay gần hết tiến trình, nhưng không phải tất cả.
+===html
+@1 Vấn đề
+Một server mở socket lắng nghe ở cổng 47123, rồi `fork` và `exec` một script phụ (`sh phu.sh`, bên trong chỉ có `sleep`). Server thoát. Khởi động lại thì:
+```text
+$ ./server
+[[bind: Address already in use]]
+$ ss -ltnp | grep 47123
+LISTEN 0 16  127.0.0.1:47123  0.0.0.0:*  users:(([["sleep",pid=2422,fd=3]]),([["sh",pid=2420,fd=3]]))
+$ ls -l /proc/2420/fd
+0 -> pipe:[4403]
+1 -> /tmp/tmp.q00xw2D3VC/out.txt
+10 -> /tmp/tmp.q00xw2D3VC/phu.sh
+2 -> pipe:[3006]
+[[3 -> socket:[5677]]]
+```
+Máy đo cho cả bài: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo. Đường dẫn và pid đã đúng như lần chạy đó.
+
+Hai tiến trình đang giữ cổng đều không gọi `socket`. Chúng nhận fd 3 từ server: `fork` chép bảng fd, còn `execve` thay chương trình mà **không đóng** fd. `sleep` là con của `sh` nên cũng nhận. Đây không phải `TIME_WAIT` (bài 4.2 khóa Bên dưới lớp vỏ): server đã đặt `SO_REUSEADDR` và chưa nhận kết nối nào.
+
+Bài 1.6 khóa Bên dưới lớp vỏ đã nhắc việc fd rò làm cổng bị giữ. Bài này trả lời câu rộng hơn: `execve` thay cái gì, giữ cái gì, và nếu nó hỏng giữa chừng thì tiến trình còn lại gì. Hình dung tiến trình là một cái **vỏ** (pid, bảng fd, cwd, mặt nạ tín hiệu) bọc một cái **ruột** (mm: code, heap, stack). `execve` thay ruột, giữ vỏ, và dọn vài thứ trên vỏ.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: gắn cờ bằng fcntl
+Mỗi fd có một cờ tên `FD_CLOEXEC`. Cờ bật thì `execve` thành công sẽ đóng fd đó. Cách quen thuộc là mở trước, gắn cờ sau:
+```c
+int s = socket(AF_INET, SOCK_STREAM, 0);
+fcntl(s, F_SETFD, FD_CLOEXEC);          // cờ của fd, không phải cờ của file
+```
+Với chương trình một thread thì đủ. Với nhiều thread thì có khe hở: thread B gọi `fork` **đúng giữa** hai dòng trên. Con nhận một bản chép của fd khi cờ còn tắt. Thread A gắn cờ ngay sau đó chỉ sửa bảng fd của cha. Khe hở cần `fork`: nếu B gọi thẳng `execve` thì thread A bị diệt và không còn bên nào để rò sang.
+
+Đo (`race.c` ở mục ⑥): thread A liên tục mở `/dev/null`, gắn cờ, đóng. Thread B `fork` + `exec` 5000 lần, chương trình con đếm xem mình có fd lạ không.
+```text
+open roi fcntl  : [[1161]] / 5000 chuong trinh con nhan fd ro     (ba lượt: 1170, 1186, 1161)
+O_CLOEXEC       : [[0]] / 5000 chuong trinh con nhan fd ro
+```
+Gần một phần tư. Tỷ lệ cao vì thread A không làm gì khác ngoài mở và đóng; chương trình thật rò hiếm hơn nhiều, và vì hiếm nên rất khó tái hiện.
+
+@3 Giải pháp nâng cao: fd sinh ra đã có cờ
+Thay vì hai system call, xin cờ ngay trong lời gọi tạo fd. Khi đó không có thời điểm nào fd tồn tại mà thiếu cờ.
+| Tạo fd bằng | Xin cờ bằng | Có từ (Linux) |
+| `open` | `O_CLOEXEC` | 2.6.23 |
+| `socket`, `socketpair` | `SOCK_CLOEXEC` | 2.6.27 |
+| `accept` | `accept4(…, SOCK_CLOEXEC)` | 2.6.28 |
+| `pipe` | `pipe2(fds, O_CLOEXEC)` | 2.6.27 |
+| `dup` | `fcntl(fd, F_DUPFD_CLOEXEC, 0)` | 2.6.24 |
+| `fopen` (glibc) | mode `"re"`, `"we"` | glibc 2.7 |
+Ba điều cần nhớ:
+- Cờ thuộc về **fd**, không thuộc file đang mở. `dup` và `dup2` ra một fd mới với cờ **tắt**. Đó cũng là cách cố ý trao một fd cho con: sau `fork`, `dup2` nó về số con đang đợi.
+- Fd do `accept` trả về có cờ tắt, dù socket đang nghe có cờ. Vì thế cần `accept4`.
+- Thư viện bên ngoài có thể mở fd không cờ. Trong con, sau `fork`, `close_range(3, ~0U, 0)` (kernel 5.9) đóng hết; cờ `CLOSE_RANGE_CLOEXEC` (5.11) chỉ gắn cờ.
+
+Go và Python (từ 3.4) mặc định tạo fd có cờ, nên lỗi này hay gặp ở C, C++ và các thư viện bọc C.
+
+@4 Cơ chế chi tiết
+@@ Đường đi trong kernel
+Theo mã `fs/exec.c` ở bản v6.6, `execve` đi qua `do_execveat_common`:
+1. Tạo `linux_binprm` (gọi tắt bprm, hồ sơ của lần exec này) kèm một `mm` **mới**, mới chỉ có một stack tạm.
+2. Chép tên file, `envp`, `argv` từ bộ nhớ cũ sang stack tạm đó. Phải chép trước, vì bộ nhớ cũ sắp mất.
+3. Mở file. Không có thì `ENOENT`, không có quyền chạy thì `EACCES`.
+4. Đọc `BINPRM_BUF_SIZE` = **256 byte** đầu file (trước Linux 5.1 là 128), rồi hỏi lần lượt các trình xử lý định dạng: ELF, script `#!`, và những thứ đăng ký qua `binfmt_misc`. Không ai nhận thì `ENOEXEC`.
+5. Trình ELF đọc program header, mở trình nạp ghi trong `PT_INTERP` (thiếu thì `ENOENT`), rồi gọi `begin_new_exec`.
+
+Tới đây, mọi lỗi đều trả về chương trình cũ như một system call bình thường. `begin_new_exec` đặt cờ `point_of_no_return` và làm tiếp theo thứ tự:
+1. `de_thread`: diệt mọi thread khác trong thread group.
+2. Tách riêng bảng fd nếu đang dùng chung với tiến trình khác.
+3. `exec_mmap`: gắn `mm` mới vào tiến trình, thả `mm` cũ. Ruột đã đổi.
+4. Xóa POSIX timer.
+5. `do_close_on_exec`: đóng các fd có cờ.
+6. Bỏ stack tín hiệu phụ, `flush_signal_handlers`, gắn credential mới (chỗ set-user-ID có hiệu lực).
+
+Sau đó `load_elf_binary` ánh xạ các đoạn `PT_LOAD`, nạp trình nạp động, viết con trỏ `argv`, `envp` và **auxv** (bảng thông tin cho trình nạp) lên stack, rồi đặt con trỏ lệnh vào điểm vào. Trang code chưa được đọc; page fault sẽ kéo vào khi chạy tới. Với file link động, điểm vào là của `ld.so` (bài 1.1 và 1.2 khóa Bên dưới lớp vỏ).
+
+@@ Script `#!`
+Với dòng `#!interp  tùy chọn`, kernel không chạy script. Nó chạy `interp` với `argv` viết lại:
+```text
+dòng đầu của ts.sh:   #!  /tmp/tmp.yJCNMCTkGx/inargv   -a -b  c   
+gọi:                  execve("./ts.sh", ["ten-goi", "x", "y z"], env)
+chương trình nhận:    argv[0] = "/tmp/tmp.yJCNMCTkGx/inargv"
+                      argv[1] = [["-a -b  c"]]
+                      argv[2] = "./ts.sh"
+                      argv[3] = "x"
+                      argv[4] = "y z"
+```
+- Phần sau tên trình thông dịch là **một** đối số duy nhất, dù có dấu cách. Vì vậy `#!/usr/bin/env python3 -u` đi tìm chương trình tên `python3 -u`; dùng `env -S` nếu cần nhiều đối số.
+- `argv[0]` bạn truyền (`ten-goi`) bị bỏ.
+- Trình thông dịch có thể lại là script. Đo được: 5 script nối nhau chạy, cái thứ 6 trả `ELOOP`.
+- Script lưu kiểu Windows có dòng đầu `#!/bin/sh\r`. Kernel tìm file tên `sh\r` và trả `ENOENT`, “không có file”, trong khi script nằm ngay đó.
+- File shell thiếu `#!` bị trả `ENOEXEC`. Gõ trong shell vẫn chạy vì shell (và `execvp`) bắt lỗi này rồi chạy lại bằng `/bin/sh`.
+
+```text
+$ ./thu ./khong-bang ; ./thu ./thieu-interp ; ./thu ./crlf.sh ; ./thu ./thieu-ld ; ./thu ./khong-x ; ./thu ./k6
+./khong-bang -> errno  8 (Exec format error)
+./thieu-interp -> errno  2 (No such file or directory)
+./crlf.sh    -> errno  2 (No such file or directory)
+./thieu-ld   -> errno  2 (No such file or directory)
+./khong-x    -> errno 13 (Permission denied)
+./k6         -> errno 40 (Too many levels of symbolic links)
+```
+
+@@ Lỗi sau vạch: không còn chỗ để quay về
+Lấy một ELF tĩnh, sửa một đoạn `PT_LOAD` cho `p_filesz` lớn hơn `p_memsz` (`pha.py`). ELF header vẫn đúng, và phần kiểm sớm không so hai con số này, nên file lọt qua. Kernel chỉ phát hiện khi đang ánh xạ, lúc `mm` cũ đã mất:
+```text
+$ strace -f -e trace=execve ./thu ./hong
+execve("./hong", ["ten-goi", "x", "y z"], …) = [[-1 EINVAL]] (Invalid argument)
+--- SIGSEGV {si_signo=SIGSEGV, si_code=SI_KERNEL, si_addr=NULL} ---
++++ killed by SIGSEGV +++
+```
+`strace` thấy được mã `EINVAL` từ bên ngoài, còn `thu` thì không bao giờ: dòng `printf` sau `execve` nằm trong bộ nhớ không còn tồn tại. `bprm_execve` thấy đã qua vạch nên gửi `SIGSEGV` không chặn được (nếu chưa có tín hiệu chết nào khác đang chờ). Gặp một chương trình chết `SIGSEGV` ngay lúc khởi động, trước cả `main`, hãy nghĩ cả tới file thực thi hỏng hoặc thiếu bộ nhớ khi nạp.
+
+@@ Giữ và mất
+`giu.c` ở mục ⑥ dựng trạng thái, in ra, `exec` lại chính nó rồi in lần nữa:
+```text
+== truoc execve                                   == sau execve
+pid 3377  tid 3377  ppid 3355  cwd /tmp           pid 3377  tid 3377  ppid 3355  cwd /tmp
+Threads: 2                                        Threads: [[1]]
+ShdPnd: 0000000000000800                          ShdPnd: 0000000000000800
+SigBlk: 0000000000000800                          SigBlk: 0000000000000800
+SigIgn: 0000000000000002                          SigIgn: 0000000000000002
+SigCgt: 0000000100004000                          SigCgt: [[0000000000000000]]
+fd 3: mo, cloexec=0, vi tri 2                     fd 3: mo, cloexec=0, vi tri 2
+fd 4: mo, cloexec=1, vi tri 0                     fd 4: [[da dong]]
+SIGTERM: ham cua ta   SIGINT: SIG_IGN             SIGTERM: [[SIG_DFL]]   SIGINT: SIG_IGN
+umask 027  alarm con 100s                         umask 027  alarm con 100s
+sigaltstack co   vung mmap con                    sigaltstack [[khong]]   vung mmap [[khong con]]
+```
+`SigCgt` trước đó có hai bit: `SIGTERM` và một tín hiệu nội bộ mà glibc cài khi tạo thread.
+| Giữ | Mất hoặc đặt lại |
+| pid, ppid, nhóm tiến trình, phiên | Toàn bộ ánh xạ bộ nhớ: code, heap, stack, `mmap` |
+| fd không có `FD_CLOEXEC`, cả vị trí đọc | fd có `FD_CLOEXEC` |
+| cwd, thư mục gốc, umask, giới hạn tài nguyên | Mọi thread trừ thread gọi `execve` |
+| Mặt nạ tín hiệu và tín hiệu đang chờ | Handler về `SIG_DFL` |
+| Tín hiệu đặt `SIG_IGN` | Stack tín hiệu phụ |
+| `alarm` đang đếm | POSIX timer (`timer_create`), khóa `mlock` |
+| | Bộ đệm `stdio`, hàm `atexit` |
+Handler phải về mặc định vì địa chỉ hàm trỏ vào code đã bị vứt. `SIG_IGN` không trỏ vào đâu nên giữ được. Hệ quả: chương trình chạy `nohup` hay được cha chặn tín hiệu sẽ mang theo tình trạng đó. Chương trình bạn exec có thể không ngờ `SIGTERM` đang bị chặn. Bộ đệm `stdio` nằm trong heap nên `printf` chưa `fflush` sẽ mất.
+
+Nếu thread gọi `execve` không phải thread chính, nó còn **đổi tid**: `de_thread` cho nó nhận lại tid bằng pid. Đo: `./giu thread` in `pid 3380 tid 3383` trước, `pid 3380 tid 3380` sau, `Threads` từ 3 xuống 1.
+
+!! Trên production: mọi fd mở ra mặc định phải có cờ close-on-exec. Kiểm một tiến trình con đang chạy bằng `ls -l /proc/PID/fd`; thấy socket hay file log của cha ở đó là rò. Tìm chỗ tạo fd thiếu cờ bằng `strace -f -e trace=openat,socket,accept,accept4,pipe,pipe2,execve`.
+
+@5 Lab: viết execve
+Bạn viết `execve` trên một mô hình nhỏ. Cái khó là thứ tự: mọi thứ có thể thất bại **một cách lịch sự** phải làm trước khi đụng vào tiến trình.
+|api Có sẵn | Ý nghĩa |
+| `k.open(path)` | Trả `{ x, data, interp }` hoặc `null`. `x` là quyền chạy; `data` bắt đầu bằng `"#!"`, `k.ELF`, hoặc chữ khác; `interp` là `PT_INTERP` |
+| `k.newMm()` | Trả `mm` mới `{ argv: null, envp: null, segments: [] }` |
+| `k.loadElf(proc, file)` | Ánh xạ file vào `proc.mm`. Chỉ gọi được sau khi đã gắn `mm` mới. Trả `"ok"` hoặc `"EINVAL"` |
+| `k.release(f)` | Bỏ một tham chiếu tới file đang mở `f` |
+| `k.kill(proc, sig)` | Giết tiến trình, trả `"KILLED"` |
+| `proc` | `{ pid, tid, threads, mm, cwd, sigmask, pending, handlers, fds }` |
+| `proc.tid` | Thread đang gọi `execve`; `proc.threads` là mọi tid |
+| `proc.handlers` | Ví dụ `{ SIGINT: "IGN", SIGTERM: "onTerm", SIGHUP: "DFL" }` |
+| `proc.fds[n]` | `null` hoặc `{ file, cloexec }` |
+`execve(k, proc, path, argv, envp)` trả `0` khi thành công. Lỗi trước vạch: trả `"ENOENT"`, `"EACCES"`, `"ENOEXEC"` hoặc `"ELOOP"` và **không đổi gì**. Lỗi sau vạch: `k.kill(proc, "SIGSEGV")`.
+
+Luật `#!`: chỉ xét dòng đầu; bỏ dấu cách, tab ở hai đầu; từ đầu tiên là trình thông dịch; **toàn bộ phần còn lại** (nếu có) là một đối số. `argv` mới là `[interp, đối_số?, đường_dẫn_script, ...argv từ phần tử 1]`. Tối đa 5 script nối nhau, cái thứ 6 là `ELOOP`. `argv` rỗng thì thành `[""]`. `mm` phải giữ **bản chép** của `argv` và `envp`. Lab không có giới hạn 256 byte. Code ban đầu làm ngược: vứt ruột trước rồi mới kiểm.
+
+<div id="ide"></div>
+
+?? Gợi ý: chia hai pha :: Pha chuẩn bị chỉ dùng biến cục bộ: theo chuỗi `#!`, kiểm quyền, kiểm định dạng, kiểm `interp`, tạo `mm` mới và chép `argv`, `envp` vào. Pha cam kết mới ghi vào `proc`.
+?? Gợi ý: đóng fd :: Duyệt `proc.fds`, fd nào có `cloexec` thì đặt ô đó thành `null` và gọi `k.release(f.file)`. Đừng dồn mảng: số fd phải giữ nguyên. Hai fd có thể cùng trỏ một file.
+
+@@ Làm lại trên Linux thật (tùy chọn, 20 phút)
+Cần `gcc`, `strace`, `ss`, `python3`. Trên Windows dùng WSL2, làm trong `/tmp` để `chmod` có tác dụng.
+<div class="lab">
+1. Lưu các file ở mục ⑥. `gcc -O1 -Wall server.c -o server && ./server; sleep 1; ./server` → dòng thứ hai báo `bind`. Xem `ss -ltnp | grep 47123`, đợi 30 giây cho script thoát.
+2. `./server cloexec; sleep 1; ./server cloexec` → cả hai lần đều được.
+3. `gcc -O1 -Wall giu.c -o giu -pthread && ./giu && ./giu thread`
+4. `gcc -O1 -Wall race.c -o race -pthread && ./race`
+5. `gcc -O1 -Wall thu.c -o thu && gcc -O1 -Wall inargv.c -o inargv && sh loi.sh`
+</div>
+
+@6 Code
+```c server.c · fd 3 rò sang script; ./server cloexec là bản đã sửa
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+  int va = argc > 1 && strcmp(argv[1], "cloexec") == 0;          // ./server cloexec: bản đã sửa
+  int s = socket(AF_INET, SOCK_STREAM | (va ? SOCK_CLOEXEC : 0), 0), mot = 1;
+  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &mot, sizeof mot);     // loại trừ TIME_WAIT
+  struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(47123) };
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) { perror("bind"); return 1; }
+  pid_t p = fork();
+  if (p < 0) { perror("fork"); return 1; }
+  if (p == 0) {
+    execl("/bin/sh", "sh", "phu.sh", (char *)NULL);
+    perror("execl");
+    _exit(127);
+  }
+  printf("server pid %d nghe 47123 tren fd %d, script phu pid %d\n", getpid(), s, p);
+  return 0;                                                      // server tắt, script còn chạy
+}
+```
+```sh phu.sh
+#!/bin/sh
+sleep 30
+```
+```c giu.c · in trạng thái trước và sau execve
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#define VUNG ((void *)0x500000000000UL)
+
+static void bat(int sig) { (void)sig; }
+static void *ngu(void *p) { pause(); return p; }
+
+static void in(const char *luc) {
+  char line[256], cwd[128];
+  printf("== %s\n", luc);
+  printf("pid %d  tid %ld  ppid %d  cwd %s\n", getpid(), syscall(SYS_gettid), getppid(), getcwd(cwd, sizeof cwd));
+  FILE *f = fopen("/proc/self/status", "r");
+  while (f && fgets(line, sizeof line, f))
+    if (!strncmp(line, "Threads", 7) || !strncmp(line, "ShdPnd", 6) || !strncmp(line, "Sig", 3))
+      if (strncmp(line, "SigQ", 4)) fputs(line, stdout);
+  if (f) fclose(f);
+  for (int fd = 3; fd <= 4; fd++) {
+    int c = fcntl(fd, F_GETFD);
+    if (c < 0) printf("fd %d: da dong\n", fd);
+    else printf("fd %d: mo, cloexec=%d, vi tri %ld\n", fd, c & FD_CLOEXEC, (long)lseek(fd, 0, SEEK_CUR));
+  }
+  struct sigaction sa;
+  sigaction(SIGTERM, NULL, &sa);
+  printf("SIGTERM: %s\n", sa.sa_handler == SIG_DFL ? "SIG_DFL" : "ham cua ta");
+  sigaction(SIGINT, NULL, &sa);
+  printf("SIGINT: %s\n", sa.sa_handler == SIG_IGN ? "SIG_IGN" : "khac");
+  stack_t st;
+  sigaltstack(NULL, &st);
+  unsigned left = alarm(100);
+  alarm(left);
+  mode_t m = umask(0);
+  umask(m);
+  unsigned char vec;
+  printf("umask %03o  alarm con %us  sigaltstack %s  vung mmap %s\n", m, left,
+         st.ss_flags & SS_DISABLE ? "khong" : "co", mincore(VUNG, 4096, &vec) ? "khong con" : "con");
+}
+
+static void *doi_ruot(void *arg) {
+  in("truoc execve");
+  fflush(NULL);                                   // bộ đệm stdio nằm trong bộ nhớ sắp bị bỏ
+  char *args[] = { "giu", "sau", NULL };
+  execv("/proc/self/exe", args);
+  perror("execv");
+  return arg;
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "sau")) { in("sau execve"); return 0; }
+  if (chdir("/tmp")) return 1;
+  close_range(3, ~0U, 0);
+  int thuong = open("/etc/hostname", O_RDONLY);               // fd 3
+  int co = open("/etc/hostname", O_RDONLY | O_CLOEXEC);       // fd 4
+  if (thuong != 3 || co != 4 || lseek(thuong, 2, SEEK_SET) != 2) return 1;
+  umask(027);
+  signal(SIGINT, SIG_IGN);
+  signal(SIGTERM, bat);
+  sigset_t s;
+  sigemptyset(&s);
+  sigaddset(&s, SIGUSR2);
+  sigprocmask(SIG_BLOCK, &s, NULL);
+  kill(getpid(), SIGUSR2);                                     // bị chặn nên nằm chờ
+  alarm(100);
+  static char alt[65536];
+  stack_t st = { .ss_sp = alt, .ss_size = sizeof alt };
+  sigaltstack(&st, NULL);
+  if (mmap(VUNG, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != VUNG) return 1;
+  pthread_t phu, goi;
+  pthread_create(&phu, NULL, ngu, NULL);
+  if (argc > 1) { pthread_create(&goi, NULL, doi_ruot, NULL); pause(); }  // ./giu thread
+  doi_ruot(NULL);
+  return 1;
+}
+```
+```c race.c · khe hở giữa open và fcntl
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int dung_cloexec;               // 1 = xin cờ ngay trong open
+static volatile int dung;
+
+static void *mo_file(void *p) {        // thread A: mở, gắn cờ, dùng, đóng
+  while (!dung) {
+    int fd;
+    if (dung_cloexec) {
+      fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    } else {
+      fd = open("/dev/null", O_RDONLY);
+      fcntl(fd, F_SETFD, FD_CLOEXEC);  // khe hở nằm giữa hai dòng này
+    }
+    close(fd);
+  }
+  return p;
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "kiem")) {            // chương trình con sau exec
+    for (int fd = 3; fd < 64; fd++)
+      if (fcntl(fd, F_GETFD) >= 0) return 1;             // có fd lạ: bị rò
+    return 0;
+  }
+  close_range(3, ~0U, 0);
+  for (dung_cloexec = 0; dung_cloexec < 2; dung_cloexec++) {
+    pthread_t a;
+    int ro = 0, n = 5000;
+    dung = 0;
+    pthread_create(&a, NULL, mo_file, NULL);
+    for (int i = 0; i < n; i++) {                        // thread B: fork + exec
+      pid_t c = fork();
+      if (c < 0) return 2;
+      if (c == 0) {
+        execl("/proc/self/exe", "race", "kiem", (char *)NULL);
+        _exit(2);
+      }
+      int st;
+      waitpid(c, &st, 0);
+      ro += WIFEXITED(st) && WEXITSTATUS(st) == 1;
+    }
+    dung = 1;
+    pthread_join(a, NULL);
+    printf("%-16s: %d / %d chuong trinh con nhan fd ro\n", dung_cloexec ? "O_CLOEXEC" : "open roi fcntl", ro, n);
+  }
+  return 0;
+}
+```
+```c thu.c · gọi execve thẳng và in errno
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {          // gọi execve thẳng, không qua shell
+  if (argc < 2) return 2;
+  char *args[] = { "ten-goi", "x", "y z", NULL }, *env[] = { NULL };
+  execve(argv[1], args, env);
+  printf("%-12s -> errno %2d (%s)\n", argv[1], errno, strerror(errno));
+  return 1;
+}
+```
+```c inargv.c · in argv nhận được
+#include <stdio.h>
+int main(int argc, char **argv) {
+  for (int i = 0; i < argc; i++) printf("  argv[%d] = \"%s\"\n", i, argv[i]);
+  return 0;
+}
+```
+```py pha.py · làm hỏng một đoạn PT_LOAD
+import struct, sys
+b = bytearray(open(sys.argv[1], "rb").read())
+phoff, = struct.unpack_from("<Q", b, 32)
+entsize, num = struct.unpack_from("<HH", b, 54)
+for i in range(num):
+    o = phoff + i * entsize
+    if struct.unpack_from("<I", b, o)[0] == 1:          # PT_LOAD
+        memsz, = struct.unpack_from("<Q", b, o + 40)
+        struct.pack_into("<Q", b, o + 32, memsz + 4096)  # p_filesz lớn hơn p_memsz
+        break
+open(sys.argv[2], "wb").write(b)
+```
+```sh loi.sh · dựng các file lỗi (chạy trong thư mục có thu, inargv, pha.py)
+printf 'echo chao\n' > khong-bang
+printf '#!/khong/co/python3\n' > thieu-interp
+printf '#!/bin/sh\r\necho chao\r\n' > crlf.sh
+printf 'int main(void){return 0;}' > m.c
+gcc -O1 -Wall m.c -o thieu-ld -Wl,--dynamic-linker=/khong/co/ld.so
+gcc -O1 -Wall -static m.c -o tinh && python3 pha.py tinh hong
+printf '#!/bin/true\n' > khong-x
+printf '#!/bin/true\n' > k1
+for i in 2 3 4 5 6; do printf "#!$PWD/k$((i-1))\n" > k$i; done
+printf '#!  %s/inargv   -a -b  c   \n' "$PWD" > ts.sh
+chmod +x khong-bang thieu-interp crlf.sh k? ts.sh hong
+for f in khong-bang thieu-interp crlf.sh thieu-ld khong-x k6; do ./thu ./$f; done
+./thu ./k5 && echo "k5: chay duoc"
+./thu ./ts.sh
+strace -f -e trace=execve ./thu ./hong
+```
+===sach
+The Linux Programming Interface (Kerrisk).pdf|607|The Linux Programming Interface · Executing a New Program: execve()|Đối số, giá trị trả về và các mã lỗi của execve.
+The Linux Programming Interface (Kerrisk).pdf|616|The Linux Programming Interface · Interpreter Scripts|Cách dòng #! biến thành danh sách đối số. Con số 127 ký tự trong sách là của kernel trước 5.1.
+The Linux Programming Interface (Kerrisk).pdf|621|The Linux Programming Interface · File Descriptors and exec()|Cờ close-on-exec, và vì sao exec hỏng thì fd vẫn còn.
+The Linux Programming Interface (Kerrisk).pdf|622|The Linux Programming Interface · Signals and exec()|Handler về mặc định, tín hiệu bị bỏ qua được giữ.
+CSAPP_2016.pdf|862|CSAPP · The execve Function Revisited|Bốn việc khi nạp chương trình, nhìn qua ánh xạ bộ nhớ.
+===anim
+const CU = ["stack", "libc", "heap: kết nối", "code: server"], MOI = ["argv, envp", "ld.so, libc", "heap: rỗng", "code: worker"];
+const STG = ["chép argv", "đọc đầu", "thay mm", "dọn fd", "nạp ELF"], SX = [40, 205, 400, 565, 730];
+/* cảnh chính: st = tone 5 chặng; cu = "trong" | "roi"; moi = các mảnh mm mới; vao = 1 khi mm mới đã ở trong vỏ */
+const C = o => ({ kieu: 1, st: [], cu: "trong", moi: [], th: 2, fd3: 1, xl: "on_term()", ...o });
+/* cảnh rò fd */
+const R = o => ({ kieu: 2, a: 1, b: 0, prog: "server", co: 0, ref: 1, dong: 0, moi2: null, ...o });
+/* cảnh race: cha = cờ fd của cha (null chưa mở), con = cờ fd của con */
+const V = o => ({ kieu: 3, ia: -1, ib: -1, cha: null, con: null, prog: null, fix: 0, ...o });
+
+function chinh(g, S) {
+  STG.forEach((s, i) => g.slab("st" + i, SX[i], 36, 140, 46, { text: s, tone: S.st[i] || "mo", ts: 17 }));
+  g.slab("vach", 372, 28, 10, 66, { text: "", tone: "loi" });
+  g.text("vachT", 392, 112, "vạch không quay lại", { align: "left", tone: "loi", size: 16 });
+  g.slab("vo", 28, 152, 340, 388, { text: "", ghost: 1, tone: S.chet ? "loi" : "bo" });
+  g.text("voT", 198, 133, S.chet ? "pid 4100: đã chết" : "VỎ: tiến trình pid 4100", { weight: 800, tone: S.chet ? "loi" : undefined });
+  if (!S.chet) {
+    for (let i = 0; i < S.th; i++) g.pill("th" + i, 118 + i * 160, 182, "thread " + (i + 1), { tone: i ? "coban" : "bo" });
+    g.pill("cwd", 112, 228, "cwd /srv", { tone: "kem" });
+    g.pill("sint", 278, 228, "INT: bỏ qua", { tone: "kem" });
+    g.pill("sterm", 198, 272, "TERM: " + S.xl, { tone: S.xl === "mặc định" ? "socola" : "coban" });
+  }
+  const Y = i => 308 + i * 56;
+  if (S.cu) CU.forEach((s, i) => g.slab("cu" + i, 55, Y(i) + (S.cu === "roi" ? 52 : 0), 280, 44, { text: s, tone: "coban", al: S.cu === "roi" ? 0 : 1, at: [.05, .6] }));
+  if (S.moi.length) {
+    if (!S.vao) g.text("mmT", 525, 278, "mm mới, dựng bên cạnh", { size: 16, tone: "bo" });
+    S.moi.forEach(i => g.slab("moi" + i, S.vao ? 55 : 405, Y(i), S.vao ? 280 : 240, 44, { text: S.hong && i === 3 ? "đoạn PT_LOAD" : MOI[i], tone: S.hong && i === 3 ? "loi" : "bo", at: S.troi ? [.5, .95] : undefined }));
+  }
+  g.text("fdT", 803, 180, "bảng fd (của vỏ)", { weight: 700 });
+  if (S.fd3) g.slab("fd3", 685, 204, 230, 56, { text: "fd 3 · cổng 47123", sub: "cloexec: bật", icon: "khoa", tone: S.fd3 === 2 ? "bo" : "kem" });
+  else g.slab("fd3", 685, 204, 230, 56, { text: "fd 3: đã đóng", ghost: 1 });
+  if (S.chet) g.slab("fd4", 685, 280, 230, 56, { text: "fd 4: đã đóng", ghost: 1 });
+  else g.slab("fd4", 685, 280, 230, 56, { text: "fd 4 · file log", sub: "cloexec: tắt", icon: "mo", tone: "kem" });
+  if (S.dau) g.pill("dau", 803, 376, S.dau, { tone: S.dauTone || "bo" });
+  if (S.err) g.pill("err", 803, 428, S.err, { tone: "loi" });
+  if (S.ra) g.pill("ra", 803, 480, S.ra, { tone: S.raTone || "ok" });
+  if (S.no) g.shock(S.no, { at: [.45, .9] });
+}
+
+function ro(g, S) {
+  g.plate("be", 480, 190, 110);
+  if (S.ref > 0) g.block("sock", 480, 178, { r: 74, h: 50, text: "47123", tone: S.bad ? "loi" : "bo", name: "socket đang nghe", sub: "ref = " + S.ref });
+  else g.block("sock", 480, 178, { r: 74, h: 50, ghost: 1, name: "socket đã giải phóng", sub: "ref = 0" });
+  const the = (id, x, ten, prog, tone, co, dong) => {
+    if (dong) g.slab("fd" + id, x, 318, 250, 58, { text: "fd 3: đã đóng", ghost: 1 });
+    else { g.slab("fd" + id, x, 318, 250, 58, { text: "fd 3 → socket", sub: co ? "cloexec: bật" : "cloexec: tắt", icon: co ? "khoa" : "mo", tone: "kem" });
+      g.wire("w" + id, "fd" + id + ":t", id === "a" ? "sock:l" : "sock:r", { tone }); }
+    g.slab("p" + id, x, 398, 250, 46, { text: ten, tone, from: id === "b" && S.sinh ? "pa" : undefined });
+    g.slab("g" + id, x, 456, 250, 46, { text: prog, tone: "socola", from: id === "b" && S.sinh ? "ga" : undefined });
+  };
+  if (S.a) the("a", 45, "cha · pid 4100", "chạy: server", "bo", S.co, 0);
+  if (S.b) the("b", 665, "con · pid 4101", "chạy: " + S.prog, "coban", S.co, S.dong);
+  if (S.moi2) {
+    g.slab("moi2", 355, 398, 250, 46, { text: "server mới", tone: S.moi2 === "ok" ? "ok" : "loi" });
+    g.pill("kq", 480, 480, S.moi2 === "ok" ? "bind: được" : "bind: EADDRINUSE", { tone: S.moi2 === "ok" ? "ok" : "loi" });
+    if (S.moi2 !== "ok") { g.shock("sock", { at: [.45, .9] }); g.shock("kq", { at: [.45, .9] }); }
+  }
+  if (S.p) g.pulse(S.p, { text: "fd", tone: "coban", at: [.25, .8] });
+}
+
+function race(g, S) {
+  g.text("tg", 910, 44, "thời gian →", { align: "right", size: 16 });
+  g.text("ta", 50, 56, "thread A", { weight: 800, tone: "bo", align: "left" });
+  g.text("tb", 290, 158, "thread B", { weight: 800, tone: "coban", align: "left" });
+  if (S.fix) g.slab("a0", 50, 82, 240, 50, { text: "open(…CLOEXEC)", mono: 1, tone: S.ia === 0 ? "bo" : "mo" });
+  else {
+    g.slab("a0", 50, 82, 200, 50, { text: "open()", mono: 1, tone: S.ia === 0 ? "bo" : "mo" });
+    g.slab("khe", 262, 82, 196, 50, { text: "khe hở", tone: "loi" });
+    g.slab("a1", 470, 82, 220, 50, { text: "fcntl(CLOEXEC)", mono: 1, tone: S.ia === 1 ? "bo" : "mo" });
+  }
+  g.slab("b0", 290, 184, 140, 50, { text: "fork()", mono: 1, tone: S.ib === 0 ? "coban" : "mo" });
+  g.slab("b1", 705, 184, 200, 50, { text: "con: exec()", mono: 1, tone: S.ib === 1 ? "coban" : "mo" });
+  g.text("cT", 170, 414, "bảng fd của cha", { weight: 700 });
+  g.text("kT", 780, 536, "bảng fd của con", { weight: 700 });
+  const fd = (key, x, y, co, tone, more) => g.slab(key, x, y, 240, 60, { text: "fd 3 · file", sub: co ? "cloexec: bật" : "cloexec: tắt", icon: co ? "khoa" : "mo", tone, ...more });
+  if (S.cha === null) g.slab("cfd", 50, 326, 240, 60, { text: "chưa mở", ghost: 1 });
+  else fd("cfd", 50, 326, S.cha, "kem");
+  if (S.con === "dong") g.slab("kfd", 660, 370, 240, 60, { text: "fd 3: đã đóng", ghost: 1 });
+  else if (S.con !== null) fd("kfd", 660, 370, S.con, S.ro ? "loi" : "kem", { from: "cfd", lift: 20, thu: 0, at: [.15, .75] });
+  if (S.prog) g.slab("kprog", 660, 462, 240, 48, { text: S.prog, tone: S.ro ? "loi" : "coban" });
+  if (S.ia === 0 && S.cha !== null) { g.wire("wa", "a0:b", "cfd:t", { tone: "bo" }); g.pulse("wa", { at: [.05, .6] }); }
+  if (S.ia === 1) { g.wire("wc", "a1:b", "cfd:r", { tone: "bo" }); g.pulse("wc", { text: "cờ", at: [.05, .6] }); }
+  if (S.ib === 0) { g.wire("wf", "cfd:r", "kfd:l", { tone: "coban", dash: 1 }); g.pulse("wf", { text: "chép", tone: "coban", at: [.15, .7] }); g.shock("b0", { tone: S.fix ? "coban" : "loi", at: [.05, .5] }); }
+  if (S.ib === 1) g.shock(S.ro ? "kfd" : "b1", { tone: S.ro ? "loi" : "ok", at: [.4, .9] });
+  if (S.kq) g.pill("kq", 170, 476, S.kq, { tone: S.fix ? "ok" : "loi" });
+}
+
+HT.scene({
+  el: "#demo", vb: [960, 600], aria: "execve thay ruột tiến trình trong vỏ pid, đóng fd có cờ cloexec; fd rò giữ cổng; race giữa open và fcntl; lỗi trước và sau điểm không quay lại",
+  legend: [["coban", "ruột cũ, thread B, con"], ["bo", "ruột mới, chặng đang chạy"], ["kem", "fd và thứ được giữ"], ["loi", "lỗi"]],
+  term: true,
+  modes: [
+    { name: "exec thành công", sub: "giữ vỏ, thay ruột", steps: [
+      C({ n: "Tiến trình 4100 có hai thread, ruột là mm của chương trình server. Trên vỏ còn có bảng fd, thư mục hiện tại và cách xử lý từng tín hiệu. Thread 1 sắp gọi execve.",
+        term: [T('execve("/usr/bin/worker", argv, envp)', "p")] }),
+      C({ st: ["bo"], moi: [0], v: "Dựng mm mới bên cạnh, chép argv và envp", n: "argv và envp đang nằm trong ruột cũ, thứ sắp bị vứt. Kernel tạo một mm mới chỉ có stack tạm rồi chép các chuỗi sang đó. Chương trình cũ chưa bị đụng tới.",
+        term: [T("mm mới: stack tạm ← argv, envp", "p")] }),
+      C({ st: ["ok", "bo"], moi: [0], dau: "đầu file: ELF", v: "Đọc 256 byte đầu để biết định dạng", n: "Kernel không tin đuôi file. Nó đọc 256 byte đầu rồi hỏi từng trình xử lý định dạng. Bốn byte 7f 45 4c 46 nên trình ELF nhận, đọc program header và mở trình nạp động.",
+        term: [T("binfmt_elf nhận file; PT_INTERP mở được", "p")] }),
+      C({ st: ["ok", "ok", "bo"], moi: [0], th: 1, no: "vach", v: "Qua vạch: thread còn lại bị diệt", n: "Từ đây lỗi nào cũng giết tiến trình. Việc đầu tiên sau vạch là de_thread: thread 2 đang chạy code trong ruột cũ, không thể để nó sống khi ruột bị thay.",
+        term: [T("begin_new_exec: point_of_no_return", "warn"), T("Threads: 2 → 1", "warn")] }),
+      C({ st: ["ok", "ok", "ok"], cu: "roi", moi: [0], vao: 1, troi: 1, th: 1, v: "Ruột cũ rơi ra, mm mới vào vỏ", d: 3.4, n: "exec_mmap gắn mm mới vào tiến trình và thả mm cũ: code, heap, stack, mọi vùng mmap đi theo nó. pid, fd và cwd nằm ngoài mm nên không bị ảnh hưởng.",
+        term: [T("exec_mmap: bỏ toàn bộ ánh xạ cũ", "p")] }),
+      C({ st: ["ok", "ok", "ok", "bo"], cu: null, moi: [0], vao: 1, th: 1, fd3: 0, xl: "mặc định", v: "Đóng fd có cờ, handler về mặc định", n: "fd 3 có cờ cloexec nên bị đóng, fd 4 không có nên còn. Handler on_term() là một địa chỉ trong code đã vứt, nên SIGTERM về mặc định. SIGINT đang bỏ qua thì giữ nguyên.",
+        term: [T("fd 3 đóng, fd 4 còn; SigCgt = 0; SigIgn giữ", "p")] }),
+      C({ st: ["ok", "ok", "ok", "ok", "ok"], cu: null, moi: [0, 1, 2, 3], vao: 1, th: 1, fd3: 0, xl: "mặc định", ra: "→ _start", good: 1, v: "Cùng pid 4100, một chương trình khác", n: "Kernel ánh xạ các đoạn PT_LOAD, nạp ld.so, ghi con trỏ argv, envp và auxv lên stack rồi nhảy vào điểm vào. execve không trả về vì không còn ai để nhận.",
+        term: [T("pid 4100 giờ chạy /usr/bin/worker", "ok")] }),
+    ] },
+    { name: "fd rò giữ cổng", sub: "và cách sửa", steps: [
+      R({ n: "Server mở socket nghe ở cổng 47123. Socket là một file đang mở; fd 3 chỉ là con số trỏ tới nó. ref đếm số fd đang trỏ.",
+        term: [T("socket + bind + listen: fd 3", "p")] }),
+      R({ b: 1, sinh: 1, ref: 2, v: "fork chép bảng fd: ref = 2", n: "Con nhận fd 3 trỏ tới cùng socket, không phải một socket mới. Cờ cloexec được chép theo, ở đây là tắt.",
+        term: [T("fork() → pid 4101", "p")] }),
+      R({ b: 1, ref: 2, prog: "sh phu.sh", p: "wb", v: "exec đổi chương trình, fd 3 vẫn còn", n: "sh không biết gì về socket này, nhưng fd nằm trên vỏ chứ không trong ruột. Cờ tắt nên execve để nguyên. sh chạy sleep thì sleep cũng nhận.",
+        term: [T('execl("/bin/sh", "sh", "phu.sh")', "p")] }),
+      R({ a: 0, b: 1, ref: 1, prog: "sh phu.sh", v: "Server tắt, socket chưa được giải phóng", n: "Kernel đóng fd của server, ref còn 1. Socket chỉ bị hủy khi ref về 0, nên cổng vẫn ở trạng thái LISTEN, đứng tên một script.",
+        term: [T('ss: users:(("sleep",fd=3),("sh",fd=3))', "warn")] }),
+      R({ a: 0, b: 1, ref: 1, prog: "sh phu.sh", moi2: "loi", bad: 1, v: "Khởi động lại: Address already in use", n: "Server mới xin đúng cổng đó và bị từ chối. SO_REUSEADDR không cứu được: nó cho qua TIME_WAIT, không cho chen vào một socket đang nghe.",
+        term: [T("bind: Address already in use", "err")] }),
+      R({ b: 1, ref: 1, co: 1, prog: "sh phu.sh", dong: 1, v: "SOCK_CLOEXEC: exec đóng fd của con", n: "Làm lại, lần này socket được tạo kèm SOCK_CLOEXEC. fork vẫn chép fd, nhưng cờ cũng được chép, nên lúc con exec thì fd 3 bị đóng và ref về 1.",
+        term: [T("socket(…, SOCK_STREAM | SOCK_CLOEXEC)", "ok")] }),
+      R({ a: 0, b: 1, ref: 0, prog: "sh phu.sh", dong: 1, moi2: "ok", good: 1, v: "Server tắt là cổng được trả ngay", n: "Chỉ còn server giữ socket, nên khi nó tắt ref về 0. Script vẫn chạy, không dính gì tới cổng nữa.",
+        term: [T("server mới: bind được", "ok")] }),
+    ] },
+    { name: "Race open và fcntl", sub: "và O_CLOEXEC", steps: [
+      V({ ia: 0, cha: 0, v: "A mở file: fd có, cờ chưa có", n: "Hai thread chung một bảng fd. Sau open và trước fcntl, fd 3 tồn tại mà không có cờ. Khoảng đó chỉ dài một lần chuyển từ kernel ra rồi vào lại.",
+        term: [T("A: fd = open(…)", "p")] }),
+      V({ ib: 0, cha: 0, con: 0, prog: "bản chép của cha", v: "B fork đúng vào khe hở", n: "fork chép bảng fd tại đúng thời điểm này. Con nhận fd 3 với cờ tắt, và không ai trong con biết nó tồn tại.",
+        term: [T("B: fork()", "warn")] }),
+      V({ ia: 1, cha: 1, con: 0, prog: "bản chép của cha", v: "A gắn cờ, chỉ bảng của cha đổi", n: "fcntl sửa cờ trong bảng fd của cha. Bảng của con là bản riêng đã chép xong, không đổi theo.",
+        term: [T("A: fcntl(fd, F_SETFD, FD_CLOEXEC)", "p")] }),
+      V({ ib: 1, cha: 1, con: 0, prog: "chương trình mới", ro: 1, bad: 1, kq: "1161–1186 / 5000 con bị rò", v: "Con exec: fd 3 đi theo chương trình mới", n: "Cờ của con đang tắt nên execve giữ fd. Nếu đó là socket đang nghe, bạn có đúng lỗi ở chế độ trước, nhưng lâu lâu mới gặp và không tái hiện được theo ý.",
+        term: [T("open rồi fcntl: 1161–1186 / 5000 lần rò", "err")] }),
+      V({ fix: 1, ia: 0, cha: 1, v: "O_CLOEXEC: fd sinh ra đã có cờ", n: "Một system call làm cả hai việc. Không còn thời điểm nào trong đó fd nằm trong bảng mà cờ còn tắt.",
+        term: [T("A: open(…, O_RDONLY | O_CLOEXEC)", "ok")] }),
+      V({ fix: 1, ib: 0, cha: 1, con: 1, prog: "bản chép của cha", v: "fork lúc nào thì con cũng có cờ", n: "B vẫn được fork bất cứ lúc nào. Trước open thì con không có fd, sau open thì con có fd kèm cờ. Không có trường hợp thứ ba.",
+        term: [T("B: fork()", "p")] }),
+      V({ fix: 1, ib: 1, cha: 1, con: "dong", prog: "chương trình mới", kq: "0 / 5000 con bị rò", good: 1, v: "exec đóng fd: không rò lần nào", n: "Cùng bài đo, cùng số lần fork, chỉ đổi cách mở. Đây là lý do cờ được thêm vào ngay trong open, socket, accept4 và pipe2.",
+        term: [T("O_CLOEXEC: 0 / 5000", "ok")] }),
+    ] },
+    { name: "Lỗi trước và sau vạch", sub: "errno hay SIGSEGV", steps: [
+      C({ n: "Cùng tiến trình đó, giờ exec một script có dòng đầu #!/khong/co/python3. Để ý vạch đỏ: lỗi nằm bên nào của nó quyết định chương trình cũ còn sống hay không.",
+        term: [T('execve("./tool.py", argv, envp)', "p")] }),
+      C({ st: ["ok", "bo"], moi: [0], dau: "đầu file: #!", v: "#! : chạy trình thông dịch thay script", n: "Trình script đọc dòng đầu, viết lại argv thành [trình thông dịch, tùy chọn, ./tool.py, …] trên stack mới, rồi mở trình thông dịch và quay lại bước đọc đầu file.",
+        term: [T("argv mới: /khong/co/python3, ./tool.py", "p")] }),
+      C({ st: ["ok", "loi"], moi: [0], dau: "đầu file: #!", err: "ENOENT", no: "st1", bad: 1, v: "Trình thông dịch không tồn tại", n: "Mở /khong/co/python3 thất bại. File bị báo thiếu là trình thông dịch, không phải tool.py, nên câu No such file or directory dễ làm người ta tìm nhầm chỗ.",
+        term: [T("errno 2: No such file or directory", "err")] }),
+      C({ st: ["ok", "loi"], err: "trả -ENOENT", good: 1, v: "Trước vạch: chương trình cũ chạy tiếp", n: "Kernel vứt mm mới và trả mã lỗi. Hai thread, mọi fd, mọi handler còn nguyên. execve trả về -1 như mọi system call hỏng.",
+        term: [T("perror sau execve in được, server vẫn chạy", "ok")] }),
+      C({ st: ["ok", "bo"], moi: [0], dau: "đầu file: ELF", v: "ELF hỏng: ELF header vẫn đúng", n: "Lần này file là ELF có một đoạn PT_LOAD khai sai kích thước. ELF header hợp lệ, còn phần kiểm sớm không so p_filesz với p_memsz.",
+        term: [T('execve("./hong", argv, envp)', "p")] }),
+      C({ st: ["ok", "ok", "ok", "ok"], cu: "roi", moi: [0], vao: 1, troi: 1, th: 1, fd3: 0, xl: "mặc định", d: 3.4, v: "Qua vạch: ruột cũ đã mất", n: "Thread 2 bị diệt, mm cũ bị thả, fd có cờ đã đóng. Không còn gì để khôi phục: chương trình gọi execve không còn trong bộ nhớ.",
+        term: [T("begin_new_exec đã chạy xong", "warn")] }),
+      C({ st: ["ok", "ok", "ok", "ok", "loi"], cu: null, moi: [0, 3], vao: 1, hong: 1, th: 1, fd3: 0, xl: "mặc định", err: "EINVAL", no: "moi3", bad: 1, v: "Đoạn PT_LOAD không qua kiểm tra", n: "Đang ánh xạ, trình ELF phát hiện p_filesz lớn hơn p_memsz và có mã lỗi EINVAL trong tay, nhưng không có nơi nào để trả về.",
+        term: [T("execve(…) = -1 EINVAL (strace thấy)", "err")] }),
+      C({ st: ["ok", "ok", "ok", "ok", "loi"], cu: null, moi: [], fd3: 0, chet: 1, ra: "SIGSEGV", raTone: "loi", no: "vo", bad: 1, v: "Sau vạch: kernel giết tiến trình", n: "Kernel ép SIGSEGV, không handler nào chặn được. Cha thấy con chết vì tín hiệu chứ không phải thoát với mã lỗi, và không có dòng log nào của bạn được in.",
+        term: [T("+++ killed by SIGSEGV +++", "err")] }),
+    ] },
+  ],
+  draw(g, S) { (S.kieu === 1 ? chinh : S.kieu === 2 ? ro : race)(g, S); },
+});
+===start
+// Làm ngược: vứt ruột cũ trước rồi mới kiểm, và không để ý #!, fd, thread.
+function execve(k, proc, path, argv, envp) {
+  proc.mm = k.newMm();
+  const file = k.open(path);
+  if (!file) return "ENOENT";
+  proc.mm.argv = argv;
+  proc.mm.envp = envp;
+  for (const sig in proc.handlers) proc.handlers[sig] = "DFL";
+  proc.fds = [];
+  k.loadElf(proc, file);
+  return 0;
+}
+===sol
+// Lời giải mẫu
+function execve(k, proc, path, argv, envp) {
+  // Pha 1: chuẩn bị. Chỉ đụng biến cục bộ, lỗi nào cũng trả về được.
+  let args = argv.length ? [...argv] : [""];
+  let name = path, file = k.open(name), scripts = 0;
+  while (true) {
+    if (!file) return "ENOENT";
+    if (!file.x) return "EACCES";
+    if (!file.data.startsWith("#!")) break;
+    if (++scripts > 5) return "ELOOP";
+    const line = file.data.slice(2).split("\n")[0].replace(/^[ \t]+|[ \t]+$/g, "");
+    const m = line.match(/^([^ \t]+)(?:[ \t]+(.*))?$/);
+    if (!m) return "ENOEXEC";
+    const opt = m[2] === undefined ? [] : [m[2]];
+    args = [m[1], ...opt, name, ...args.slice(1)];
+    name = m[1];
+    file = k.open(name);
+  }
+  if (!file.data.startsWith(k.ELF)) return "ENOEXEC";
+  if (file.interp && !k.open(file.interp)) return "ENOENT";
+  const mm = k.newMm();
+  mm.argv = args;
+  mm.envp = [...envp];
+
+  // Pha 2: điểm không quay lại.
+  proc.threads = [proc.pid];                 // thread gọi nhận tid = pid
+  proc.tid = proc.pid;
+  proc.mm = mm;
+  proc.fds.forEach((f, i) => {
+    if (f && f.cloexec) { proc.fds[i] = null; k.release(f.file); }
+  });
+  for (const sig in proc.handlers)
+    if (proc.handlers[sig] !== "IGN") proc.handlers[sig] = "DFL";
+  if (k.loadElf(proc, file) !== "ok") return k.kill(proc, "SIGSEGV");
+  return 0;
+}
+===worker
+    const ELF = "\x7fELF";
+    let last = null;
+    function makeEnv(code) {
+      const { execve } = load(code, ["execve"]);
+      ok(execve, "phải có hàm execve(k, proc, path, argv, envp)");
+      return { boot: () => world(execve) };
+    }
+    function world(execve) {
+      const files = {};
+      const add = (path, data, more) => (files[path] = { path, x: true, data, interp: null, ...more });
+      add("/bin/sh", ELF, { interp: "/lib64/ld.so" }); add("/lib64/ld.so", ELF); add("/bin/tinh", ELF);
+      add("/bin/khong-x", ELF, { x: false }); add("/bin/thieu-ld", ELF, { interp: "/khong/co/ld.so" });
+      add("/bin/hong", ELF, { broken: true }); add("/tmp/chu", "echo chao\n");
+      const port = { name: "socket :47123", ref: 1, closed: false }, log = { name: "log", ref: 2, closed: false }, cfg = { name: "config", ref: 2, closed: false };
+      const oldMm = { argv: ["server"], envp: [], segments: ["server"] };
+      const proc = { pid: 100, tid: 100, threads: [100, 101, 102], mm: oldMm, cwd: "/srv/app", sigmask: ["SIGUSR2"], pending: ["SIGUSR2"],
+        handlers: { SIGINT: "IGN", SIGTERM: "onTerm", SIGHUP: "DFL", SIGCHLD: "onChild", SIGPIPE: "IGN" },
+        fds: [null, null, null, { file: port, cloexec: true }, { file: log, cloexec: false }, { file: log, cloexec: true }, { file: cfg, cloexec: true }, { file: cfg, cloexec: true }], state: "running" };
+      const fresh = new WeakSet();
+      const k = { ELF,
+        open(p) { return Object.prototype.hasOwnProperty.call(files, p) ? files[p] : null; },
+        newMm() { const m = { argv: null, envp: null, segments: [] }; fresh.add(m); return m; },
+        loadElf(p, f) { ok(p === proc && f && f.data && f.data.startsWith(ELF), "k.loadElf(proc, file) cần tiến trình và một file ELF"); ok(fresh.has(p.mm), "gọi loadElf khi proc.mm vẫn là ruột cũ: hãy gắn mm mới trước"); if (f.broken) return "EINVAL"; p.mm.segments = [f.path].concat(f.interp ? [f.interp] : []); return "ok"; },
+        release(f) { ok(f && f.ref > 0, "release() một file không còn tham chiếu nào"); if (--f.ref === 0) f.closed = true; },
+        kill(p, sig) { p.state = "killed"; p.signal = sig; return "KILLED"; },
+      };
+      const snap = () => JSON.stringify([proc.pid, proc.tid, proc.threads, proc.mm, proc.cwd, proc.sigmask, proc.pending, proc.handlers, proc.fds, [port.ref, log.ref, cfg.ref], proc.state]);
+      const run = (path, argv = ["prog", "a"], envp = ["A=1"]) => { last = { path }; const r = execve(k, proc, path, argv, envp); last.r = r; return r; };
+      const good = (path, argv, envp) => { const r = run(path, argv, envp); ok(r === 0, "execve(" + path + ") phải trả 0, nhận " + JSON.stringify(r)); };
+      const fail = (path, want) => { const before = snap(), mm = proc.mm, r = run(path); ok(r === want, "execve(" + path + ") phải trả " + want + ", nhận " + JSON.stringify(r)); ok(proc.mm === mm && snap() === before, "execve(" + path + ") trả " + want + " nhưng tiến trình đã bị thay đổi (mm, thread, fd, handler hoặc ref): lỗi trước vạch phải giữ nguyên mọi thứ"); };
+      return { k, proc, add, run, good, fail, snap, port, log, cfg, oldMm };
+    }
+    const eq = (a, b, what) => ok(JSON.stringify(a) === JSON.stringify(b), what + ": " + JSON.stringify(a) + ", phải là " + JSON.stringify(b));
+    const TESTS = [
+      { name: "Thay ruột", desc: "ELF hợp lệ: trả 0, mm mới đã nạp chương trình và trình nạp, argv và envp được chép sang, pid giữ nguyên.",
+        run(e) { const m = e.boot(), argv = ["sh", "-c", "x y"], envp = ["A=1", "B=2"]; m.good("/bin/sh", argv, envp); ok(m.proc.mm !== m.oldMm, "mm vẫn là ruột cũ"); eq(m.proc.mm.segments, ["/bin/sh", "/lib64/ld.so"], "mm.segments"); eq(m.proc.mm.argv, argv, "mm.argv"); eq(m.proc.mm.envp, envp, "mm.envp"); ok(m.proc.mm.argv !== argv && m.proc.mm.envp !== envp, "mm phải giữ bản chép của argv và envp: mảng gốc thuộc ruột cũ"); ok(m.proc.pid === 100, "pid không được đổi"); m.good("/bin/tinh", ["t"], []); eq(m.proc.mm.segments, ["/bin/tinh"], "file tĩnh"); } },
+      { name: "Lỗi trước vạch: không đổi gì", desc: "Không có file, không có quyền chạy, không nhận ra định dạng, thiếu PT_INTERP: trả đúng mã và tiến trình y nguyên.",
+        run(e) { const m = e.boot(); m.fail("/khong/co", "ENOENT"); m.fail("/bin/khong-x", "EACCES"); m.fail("/tmp/chu", "ENOEXEC"); m.fail("/bin/thieu-ld", "ENOENT"); } },
+      { name: "Cờ thuộc về từng fd", desc: "fd có cloexec bị đóng, fd không có vẫn mở, số fd giữ nguyên, kể cả khi hai fd cùng trỏ một file.",
+        run(e) { const m = e.boot(); m.good("/bin/sh"); const f = m.proc.fds; ok(!f[3] && !f[5] && !f[6] && !f[7], "fd có cloexec (3, 5, 6, 7) phải đóng"); ok(f[4] && f[4].file === m.log && f[4].cloexec === false, "fd 4 không có cờ phải còn nguyên ở đúng số 4"); } },
+      { name: "Trả tham chiếu file", desc: "Mỗi fd bị đóng bỏ đúng một tham chiếu; file chỉ bị giải phóng khi không còn fd nào.",
+        run(e) { const m = e.boot(); m.good("/bin/sh"); ok(m.port.closed && m.port.ref === 0, "socket chỉ có fd 3 (cloexec) giữ: phải được giải phóng, ref = " + m.port.ref); ok(m.log.ref === 1 && !m.log.closed, "file log còn fd 4: ref phải là 1, nhận " + m.log.ref); ok(m.cfg.ref === 0, "file config bị đóng cả hai fd: ref phải là 0, nhận " + m.cfg.ref); } },
+      { name: "Handler và SIG_IGN", desc: "Tín hiệu đang bắt về DFL, tín hiệu đang bỏ qua vẫn bỏ qua.",
+        run(e) { const m = e.boot(); m.good("/bin/sh"); eq(m.proc.handlers, { SIGINT: "IGN", SIGTERM: "DFL", SIGHUP: "DFL", SIGCHLD: "DFL", SIGPIPE: "IGN" }, "handlers"); } },
+      { name: "Thứ được giữ", desc: "cwd, mặt nạ tín hiệu, tín hiệu đang chờ và pid không đổi.",
+        run(e) { const m = e.boot(); m.good("/bin/sh"); eq([m.proc.pid, m.proc.cwd, m.proc.sigmask, m.proc.pending, m.proc.state], [100, "/srv/app", ["SIGUSR2"], ["SIGUSR2"], "running"], "pid, cwd, sigmask, pending, state"); } },
+      { name: "Thread phụ gọi exec", desc: "Thread 102 gọi execve: chỉ còn một thread, và tid của nó bằng pid.",
+        run(e) { const m = e.boot(); m.proc.tid = 102; m.good("/bin/sh"); eq(m.proc.threads, [100], "threads"); ok(m.proc.tid === 100, "tid sau exec phải bằng pid, nhận " + m.proc.tid); } },
+      { name: "argv rỗng", desc: "argv = [] thì chương trình mới vẫn có argv[0] là chuỗi rỗng.",
+        run(e) { const m = e.boot(); m.good("/bin/sh", [], []); eq(m.proc.mm.argv, [""], "mm.argv"); } },
+      { name: "#! ghép argv", desc: "[trình thông dịch, một đối số tùy chọn, đường dẫn script, argv từ phần tử 1]; argv[0] cũ bị bỏ; mảng gốc không bị sửa.",
+        run(e) { const m = e.boot(); m.add("./ts.sh", "#!/bin/sh\necho 1\n"); const argv = ["ten-goi", "x", "y z"]; m.good("./ts.sh", argv); eq(m.proc.mm.argv, ["/bin/sh", "./ts.sh", "x", "y z"], "không có đối số tùy chọn"); eq(argv, ["ten-goi", "x", "y z"], "mảng argv của người gọi"); eq(m.proc.mm.segments, ["/bin/sh", "/lib64/ld.so"], "chương trình được nạp là trình thông dịch"); m.add("./opt", "#! \t/bin/sh   -e -x  y \t\nbody -z\n"); m.good("./opt", ["p"]); eq(m.proc.mm.argv, ["/bin/sh", "-e -x  y", "./opt"], "phần sau tên là MỘT đối số, bỏ khoảng trắng hai đầu"); m.add("./mot-dong", "#!/bin/tinh\t-v"); m.good("./mot-dong", []); eq(m.proc.mm.argv, ["/bin/tinh", "-v", "./mot-dong"], "không có xuống dòng, argv rỗng"); } },
+      { name: "#! lồng nhau", desc: "Trình thông dịch lại là script: áp dụng lặp lại. 5 script chạy được, 6 script là ELOOP.",
+        run(e) { const m = e.boot(); m.add("/s1", "#!/bin/sh -a\n"); m.add("/s2", "#!/s1 -b\n"); m.good("/s2", ["n", "z"]); eq(m.proc.mm.argv, ["/bin/sh", "-a", "/s1", "-b", "/s2", "z"], "hai tầng"); const n = e.boot(); for (let i = 1; i <= 6; i++) n.add("/s" + i, i === 1 ? "#!/bin/sh\n" : "#!/s" + (i - 1) + "\n"); n.fail("/s6", "ELOOP"); n.good("/s5"); } },
+      { name: "#! hỏng", desc: "Dòng #! trống, trình thông dịch thiếu hoặc không có quyền chạy, script không có quyền chạy, ký tự \\r cuối dòng.",
+        run(e) { const m = e.boot(); m.add("/trong", "#!   \n/bin/sh\n"); m.fail("/trong", "ENOEXEC"); m.add("/thieu", "#!/khong/co/python3\n"); m.fail("/thieu", "ENOENT"); m.add("/crlf", "#!/bin/sh\r\n"); m.fail("/crlf", "ENOENT"); m.add("/kx", "#!/bin/khong-x\n"); m.fail("/kx", "EACCES"); m.add("/skx", "#!/bin/sh\n", { x: false }); m.fail("/skx", "EACCES"); m.add("/toi-chu", "#!/tmp/chu\n"); m.fail("/toi-chu", "ENOEXEC"); m.add("/toi-ld", "#!/bin/thieu-ld\n"); m.fail("/toi-ld", "ENOENT"); } },
+      { name: "Hỏng sau vạch thì chết", desc: "loadElf thất bại: tiến trình bị giết bằng SIGSEGV, không trả errno về chương trình cũ.",
+        run(e) { const m = e.boot(); const r = m.run("/bin/hong"); ok(r === "KILLED", "phải trả kết quả của k.kill(), nhận " + JSON.stringify(r)); ok(m.proc.state === "killed" && m.proc.signal === "SIGSEGV", "tiến trình phải bị giết bằng SIGSEGV"); ok(m.proc.mm !== m.oldMm, "lúc này ruột cũ đã phải bị bỏ"); const n = e.boot(); n.add("/qua-script", "#!/bin/hong\n"); n.run("/qua-script"); ok(n.proc.state === "killed", "ELF hỏng gọi qua #! cũng phải giết tiến trình"); } },
+    ];
+    function metaOf() { return last ? "lần gọi cuối: " + last.path + " → " + JSON.stringify(last.r) : ""; }

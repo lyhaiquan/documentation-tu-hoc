@@ -1,0 +1,536 @@
+khoa: he-thong
+id: 3.5
+phan: Bộ lập lịch
+file: nhieu-cpu
+short: Nhiều CPU và cân bằng tải
+lab: canbang.js
+title: Nhiều CPU: mỗi CPU một hàng đợi, cân bằng tải và ghim CPU
+lede: Máy có 16 CPU, 15 cái đang rảnh, mà hai thread tính toán vẫn chen nhau trên một cái và chạy lâu gấp đôi. Ai quyết định thread nào đứng ở CPU nào, và khi nào nó được dời đi?
+===html
+@1 Vấn đề
+Chương trình `hai.c` (mục ⑥) chạy hai thread, mỗi thread cộng 1,2 tỉ lần. Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo. Một bên chạy thẳng, một bên chạy qua `taskset -c 3`, thứ mà nhiều script triển khai vẫn thêm vào "cho ổn định":
+```text
+$ ./hai
+tong [[0.39 s]] | T1 0.39 s cho 0 ms cpu 7->7 nr_migrations 0 … | T2 0.38 s cho 0 ms cpu 10->10 …
+$ taskset -c 3 ./hai
+tong [[0.82 s]] | T1 0.82 s [[cho 408 ms]] cpu 3->3 nr_migrations 0 … | T2 0.82 s cho 404 ms cpu 3->3 …
+$ taskset -c 3 grep Cpus_allowed_list /proc/self/status
+Cpus_allowed_list:	3
+```
+Cột `cho` lấy từ `/proc/thread-self/schedstat`: thời gian thread **sẵn sàng chạy nhưng nằm chờ** trong hàng đợi. Khi ghim, mỗi thread chờ gần đúng một nửa đời mình. 15 CPU còn lại không giúp được gì. Lặp 5 lần, bản ghim vào một CPU cho 0,81 tới 0,94 s, bản thả tự do cho 0,38 tới 0,46 s.
+
+Thread con thừa hưởng affinity của cha, nên một `taskset` ở dòng lệnh khóa luôn cả đàn.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: một hàng đợi chung
+Cách dễ nghĩ nhất: mọi task sẵn sàng nằm trong **một** hàng đợi, CPU nào rảnh thì lấy task đầu. Không bao giờ có chuyện CPU này chen chúc còn CPU kia ngồi không. Sách OSTEP gọi đây là SQMS và chỉ ra hai cái giá:
+- **Khóa chung.** Mỗi lần chọn task, CPU phải giữ khóa của hàng đợi. Càng nhiều CPU, càng nhiều thời gian đứng chờ khóa.
+- **Mất cache.** Task chạy trên CPU 0, ngủ một nhịp, rồi CPU 3 nhặt được. Dữ liệu nó vừa nạp vẫn nằm ở L1, L2 của CPU 0.
+
+Đo cái giá thứ hai bằng `nhay.c`: một thread đi theo chuỗi con trỏ xáo trộn trong một mảng, hoặc đứng yên một CPU, hoặc bị `sched_setaffinity` đẩy sang CPU khác trước mỗi lượt. Chỉ tính giờ phần đọc mảng, trung vị 5 lần chạy:
+| Mảng | Đứng yên | Đổi CPU mỗi lượt |
+| 32 KB | 1,7 ns/lần đọc | [[5,7 ns]] |
+| 256 KB | 5,5 ns | 6,4 ns |
+| 1 MB | 9,2 ns | 18,5 ns |
+32 KB nằm gọn trong L1 của một nhân, đổi CPU là mất sạch nên chậm hơn ba lần. 1 MB chậm gấp đôi. Riêng 256 KB chênh rất ít; bài chưa rõ vì sao. Máy ảo nên số dao động nhiều (32 KB đổi CPU: 5,2 tới 12,6 ns; lúc máy đang bận, mọi ô đều cao hơn).
+
+@3 Giải pháp nâng cao: mỗi CPU một hàng đợi, rồi cân bằng
+Linux cấp cho mỗi CPU một `struct rq` (run queue) riêng, có khóa riêng. Bình thường một CPU chỉ đụng hàng của mình, và task đã ở đâu thì ở lại đó. Hệ quả: hàng này có thể dài trong khi hàng kia trống. Phải có người đi **dời task**, và đó là ba thời điểm:
+| Khi nào | Hàm trong kernel 6.6 | Làm gì |
+| Định kỳ, từ tick | `run_rebalance_domains` (softirq `SCHED_SOFTIRQ`) | CPU tự xem mình có nhẹ hơn nơi khác không, có thì **kéo** về |
+| CPU sắp hết việc | `newidle_balance` | Kéo một việc trước khi chịu ngủ |
+| Task mới hoặc vừa thức | `select_task_rq_fair` | Chọn hàng đợi để đặt task vào |
+Từ khoảng bản 6.10 các hàm cân bằng được đổi tên cho chung tiền tố: `sched_balance_softirq`, `sched_balance_newidle`, `sched_balance_rq` (trước là `load_balance`). Tài liệu trên docs.kernel.org dùng tên mới.
+
+Chủ yếu là **kéo**: CPU nhẹ tự lấy việc về. Vài đường đi ngược lại: chọn CPU lúc đánh thức, active balance (bên dưới), và lớp realtime có cả đẩy lẫn kéo (bài 3.6).
+
+@4 Cơ chế chi tiết
+@@ Miền lập lịch: gần trước, xa sau
+Dời task đi càng xa thì càng mất nhiều cache. Kernel mô tả khoảng cách bằng các **sched domain** xếp tầng: hai luồng SMT chung một nhân, rồi các nhân chung LLC (cache tầng cuối), rồi các nút NUMA. CPU cân bằng từ tầng thấp lên, tầng càng cao càng thưa. Máy đo có hai tầng:
+```text
+$ head -5 /proc/schedstat          (các bộ đếm đang tắt, chỉ đọc cột mặt nạ)
+…
+cpu0 0 0 0 0 0 0 1211324217 38771298 40446
+domain0 [[0003]] 0 0 …             ← CPU 0 và 1: một "nhân" hai luồng
+domain1 [[ffff]] 0 0 …             ← cả 16 CPU: chung L3
+```
+Ở đây chỉ có một LLC và không có NUMA; hình hai cụm trong animation là minh họa cho máy có nhiều LLC (chip nhiều CCD, hay hai socket). Trên máy NUMA, dời task sang nút khác còn làm nó đọc bộ nhớ từ xa.
+
+**Coi chừng topology trong máy ảo.** CPU thật của máy đo là i5-12500H: 4 nhân hiệu năng có hyperthreading và 8 nhân tiết kiệm không có, tổng 16 luồng (theo trang thông số của Intel). WSL2 lại báo 8 nhân × 2 luồng. Thử ghim hai thread vào CPU 2 và 3 ("cùng nhân") được 0,39 s, vào CPU 2 và 4 cũng 0,39 s: phép đo **không kết luận được gì** về hyperthread thật. Muốn đo phải dùng máy thật và xem `lscpu -e`.
+
+@@ Kéo việc: tìm, khóa, tháo, gắn
+`load_balance` chạy trong một miền:
+1. Tìm nhóm CPU bận nhất, rồi hàng đợi bận nhất trong nhóm. Kernel so theo tải và mức dùng CPU, không chỉ đếm task.
+2. Giữ khóa hàng **nguồn**, tháo các task được phép đi (`detach_tasks`), nhả khóa.
+3. Giữ khóa hàng **đích**, gắn vào (`attach_tasks`).
+
+Theo mã 6.6, đường này không giữ hai khóa cùng lúc. Chỗ buộc phải giữ cả hai, ví dụ hoán đổi hai task giữa hai CPU (`migrate_swap_stop`), kernel dùng `double_rq_lock`, luôn khóa theo một thứ tự cố định để hai CPU không chờ nhau mãi (bài 5.5). Lab dùng cách hai khóa cho dễ kiểm.
+
+@@ Task nào được đi
+`can_migrate_task` loại lần lượt (rút gọn từ 6.6):
+```c
+if (throttled_lb_pair(…))                          return 0;  // cgroup đang hết quota
+if (kthread_is_per_cpu(p))                         return 0;  // kthread riêng của CPU
+if (!cpumask_test_cpu(env->dst_cpu, p->cpus_ptr))  return 0;  // affinity cấm
+if (task_on_cpu(env->src_rq, p))                   return 0;  // đang chạy
+if (env->flags & LBF_ACTIVE_LB)                    return 1;
+hot = task_hot(p, env);        // vừa chạy cách đây < sysctl_sched_migration_cost
+if (hot <= 0 || env->sd->nr_balance_failed > env->sd->cache_nice_tries)
+    return 1;
+return 0;
+```
+- `sysctl_sched_migration_cost` mặc định 500.000 ns (0,5 ms). Task vừa rời CPU chưa tới chừng đó được coi là **cache còn nóng**.
+- `nr_balance_failed` đếm số lần cân bằng không kéo được gì (không tính lần kéo của CPU sắp rảnh). Vượt `cache_nice_tries` (1 ở tầng LLC, 2 ở NUMA) thì nóng cũng đi. Affinity và "đang chạy" thì không bao giờ được bỏ qua.
+- Ở tầng SMT, `task_hot` luôn trả 0: hai luồng chung cache.
+- Hàng bận nhất toàn task bị cấm (`LBF_ALL_PINNED`) thì kernel gạch CPU đó ra rồi tìm hàng khác.
+
+Task đang chạy mà cần đi thì có **active balance**: CPU bận được nhờ đánh thức thread `migration/n`; thread này chiếm CPU, nên task kia hết là "đang chạy" và được chuyển đi. Chỉ dùng khi cách thường thất bại nhiều lần hoặc trong vài thế lệch đặc biệt.
+
+@@ Đánh thức: chọn chỗ ngay lúc dậy
+Đây là đường chạy rất thường xuyên. `select_task_rq_fair` chọn một CPU đích giữa CPU của người đánh thức và CPU cũ của task (`wake_affine`), rồi `select_idle_sibling` tìm CPU rảnh: chính đích, rồi CPU cũ nếu chung cache, rồi quét các CPU **trong cùng LLC**. Đường nhanh này không quét sang LLC khác. Task mới `fork` thì đi đường chậm, tìm nhóm vắng nhất.
+
+`ngu.c` cho thấy task không nhảy vô cớ. Làm chút việc, ngủ 1 ms, lặp 1000 lần, không ghim:
+```text
+1000 lan ngu-day: getcpu doi 0, nr_migrations [[0]], da dung 1 CPU
+```
+CPU cũ rảnh thì kernel trả task về đó (máy lúc đo còn chạy việc khác, nhưng vẫn thừa CPU rảnh). Hãy đọc `se.nr_migrations` trong `/proc/PID/task/TID/sched`: nó đếm mọi lần đổi hàng đợi, còn gọi `sched_getcpu()` định kỳ sẽ sót những lần đi rồi về giữa hai lần hỏi.
+
+@@ Cân bằng nhanh tới đâu
+`toa.c` dồn 8 thread vào CPU 0, rồi mở affinity ra cả 16 CPU và đếm xem chúng đang đứng trên mấy CPU:
+```text
+con ghim: 1 CPU
+    3.5 ms: 2 CPU
+    3.6 ms: 4 CPU
+   35.4 ms: 5 CPU
+   43.6 ms: 6 CPU
+   59.6 ms: 7 CPU
+   87.6 ms: [[8 CPU]]
+```
+Đo 16 lần, thời điểm cả 8 thread có CPU riêng nằm từ 16 ms tới 0,4 s. Vài cái đầu thường đi trong vài mili giây, suy ra là do CPU rảnh tự tới lấy; mấy cái cuối có lúc chờ rất lâu. Cân bằng tải là việc **đến sau**, không phải lúc nào 16 CPU cũng đều.
+
+@@ Ghim CPU: khi nào, và mất gì
+| Công cụ | Phạm vi |
+| `sched_setaffinity`, `taskset` | một thread; con thừa hưởng |
+| cpuset của cgroup (`cpuset.cpus`) | cả nhóm; affinity không vượt ra khỏi đó được |
+| `isolcpus=` lúc khởi động | gỡ CPU khỏi cân bằng tải; task chỉ tới đó khi bị ghim tay |
+Hai dòng dưới bài không chạy vì cần root; về giới hạn của cpuset xem `man 2 sched_setaffinity`, về `isolcpus` xem tài liệu `kernel-parameters` (tài liệu này khuyên dùng cpuset thay, vì `isolcpus` không đảo lại được lúc đang chạy).
+
+Ghim có ích khi bạn giữ riêng được CPU cho task: giữ cache, tránh bị dời, độ trễ đều hơn. Cái giá là bộ cân bằng bị trói tay: CPU bị ghim nghẽn thì task không đi đâu được, và ghim không ngăn **task khác** vào CPU đó.
+
+Ghim hay cpuset cũng đổi số CPU mà chương trình nên thấy, và các cách hỏi trả lời khác nhau:
+```text
+$ taskset -c 3 nproc
+[[1]]
+$ taskset -c 3 getconf _NPROCESSORS_ONLN
+16
+$ taskset -c 3 grep -c ^processor /proc/cpuinfo
+16
+```
+`nproc` đọc affinity. Hai cách kia đếm CPU của máy, chương trình dùng chúng để đặt số thread sẽ tạo 16 thread chen nhau một CPU. Giới hạn kiểu quota `cpu.max` là chuyện khác, `nproc` trên máy đo (coreutils 9.4) cũng không thấy: bài 3.8 khóa Bên dưới lớp vỏ (`GOMAXPROCS`).
+
+@5 Lab: viết bộ cân bằng tải
+Máy thu nhỏ: vài CPU chia thành các cụm LLC. Bạn viết hai hàm: `canBang(k, me)` để CPU `me` kéo việc về, và `chonCpu(k, t, waker)` để chọn CPU cho task vừa thức.
+|api Có sẵn | Ý nghĩa |
+| `k.cpus[i]` | `{ id, cum, rq, hong }`; `rq` gồm cả task đang chạy |
+| `task` | `{ ten, chay, cpus, lastRun, prev }`; `cpus` là mảng CPU được phép |
+| `k.now` | đồng hồ, đơn vị µs; `NONG = 500`, `CO_GANG = 1` |
+| `k.lock(i)`, `k.unlock(i)` | khóa hàng đợi CPU i |
+| `k.chuyen(task, tu, den)` | dời task; đòi đang giữ cả hai khóa |
+Luật của `canBang`. Tải của CPU là `rq.length`. Trả về số task đã kéo.
+1. Xét các CPU **cùng cụm** trước, sau đó mới tới cụm khác. Trong mỗi vòng, thử lần lượt CPU tải cao trước (bằng nhau thì id nhỏ trước), chỉ những CPU hơn mình từ 2 task.
+2. Khóa hai hàng theo **id tăng dần**, rồi mới tính lại chênh lệch: trong lúc chờ khóa, hàng có thể đã đổi.
+3. Kéo tối đa `floor(chênh / 2)` task, duyệt `rq` từ đầu. Task được đi khi không đang chạy, affinity cho phép, và không nóng (`k.now - lastRun < NONG` là nóng). `hong > CO_GANG` thì task nóng cũng được đi.
+4. Kéo được thì đặt `hong = 0` và dừng, không xét CPU khác nữa. Cả hai vòng không kéo được gì mà **có** CPU hơn mình từ 2 task thì `hong++`. Không lệch thì để nguyên.
+
+Luật của `chonCpu` (`waker` là CPU đang đánh thức):
+1. `đích`: `waker` nếu nó được phép và (CPU cũ `t.prev` bị cấm hoặc `waker` ít tải hơn), nếu không thì `t.prev`. Cả hai bị cấm: CPU được phép ít tải nhất (bằng nhau lấy id nhỏ). Bằng tải thì giữ chỗ cũ, nên chỗ cũ rảnh luôn thắng.
+2. Trả đích nếu đích rảnh.
+3. Trả CPU rảnh, được phép, id nhỏ nhất **trong cụm của đích**. Không có thì trả đích.
+
+Lab đơn giản hóa: tải chỉ là đếm task, giữ hai khóa cùng lúc, không có active balance. Code ban đầu kéo một task từ CPU đông nhất, không hỏi gì.
+
+<div id="ide"></div>
+
+?? Gợi ý: hai vòng :: Viết `[cpu cùng cụm, cpu khác cụm]` rồi lặp. Mỗi vòng: lọc `rq.length - me.rq.length >= 2`, sắp theo tải giảm dần.
+?? Gợi ý: thứ tự khóa :: `const a = Math.min(me, src.id), b = Math.max(me, src.id)`. Khóa `a` rồi `b`, và nhả cả hai trên mọi đường ra. Lặp trên bản chép `[...src.rq]` vì `chuyen` sửa mảng gốc.
+
+@@ Làm lại trên Linux thật (tùy chọn, 20 phút)
+Cần `gcc`, `taskset`. Không cần root. Trên Windows dùng WSL2.
+<div class="lab">
+1. `gcc -O1 -Wall hai.c -o hai -lpthread && ./hai && taskset -c 3 ./hai`, rồi `./hai 3 3` và `./hai 2 4`.
+2. `gcc -O1 -Wall toa.c -o toa -lpthread && ./toa` vài lần.
+3. `gcc -O1 -Wall nhay.c -o nhay && ./nhay` (cần CPU 2 và 8).
+4. `gcc -O1 -Wall ngu.c -o ngu && ./ngu`, rồi chạy lại trong lúc máy đang bận.
+5. `lscpu -e; head -5 /proc/schedstat; taskset -c 3 nproc`
+</div>
+
+@6 Code
+```c hai.c · hai thread, ghim hoặc không
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define VONG 1200000000UL
+static int ghim[2] = { -1, -1 };
+struct kq { double giay, cho_ms; long di_cu; int thay_doi, cpu_dau, cpu_cuoi; };
+static struct kq r[2];
+
+static double gio(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static long di_cu(void) {                       // se.nr_migrations của chính thread này
+  char d[256]; long n = -1; FILE *f = fopen("/proc/thread-self/sched", "r");
+  while (f && fgets(d, sizeof d, f)) if (!strncmp(d, "se.nr_migrations", 16)) n = atol(strchr(d, ':') + 1);
+  if (f) fclose(f);
+  return n;
+}
+static double cho_ms(void) {                    // cột 2 của schedstat: ns nằm chờ trong runqueue
+  unsigned long long chay, cho = 0; FILE *f = fopen("/proc/thread-self/schedstat", "r");
+  if (f) { if (fscanf(f, "%llu %llu", &chay, &cho) != 2) cho = 0; fclose(f); }
+  return cho / 1e6;
+}
+static void ghim_vao(int cpu) {
+  cpu_set_t s; CPU_ZERO(&s); CPU_SET(cpu, &s);
+  if (sched_setaffinity(0, sizeof s, &s)) { perror("sched_setaffinity"); exit(1); }
+}
+static void *lam(void *a) {
+  long i = (long)a;
+  if (ghim[i] >= 0) ghim_vao(ghim[i]);
+  long m0 = di_cu(); double w0 = cho_ms(), t0 = gio();
+  int cu = sched_getcpu(); r[i].cpu_dau = cu;
+  volatile unsigned long x = 0;
+  for (unsigned long k = 0; k < VONG; k++) {
+    x += k;
+    if ((k & 0xfffff) == 0) { int c = sched_getcpu(); if (c != cu) { r[i].thay_doi++; cu = c; } }
+  }
+  r[i].giay = gio() - t0; r[i].cho_ms = cho_ms() - w0; r[i].di_cu = di_cu() - m0; r[i].cpu_cuoi = cu;
+  return 0;
+}
+int main(int argc, char **argv) {
+  if (argc == 3) { ghim[0] = atoi(argv[1]); ghim[1] = atoi(argv[2]); }
+  pthread_t t[2]; double t0 = gio();
+  for (long i = 0; i < 2; i++) pthread_create(&t[i], 0, lam, (void *)i);
+  for (int i = 0; i < 2; i++) pthread_join(t[i], 0);
+  printf("tong %.2f s", gio() - t0);
+  for (int i = 0; i < 2; i++)
+    printf(" | T%d %.2f s cho %.0f ms cpu %d->%d nr_migrations %ld getcpu_doi %d", i + 1, r[i].giay, r[i].cho_ms, r[i].cpu_dau, r[i].cpu_cuoi, r[i].di_cu, r[i].thay_doi);
+  puts("");
+  return 0;
+}
+```
+```c toa.c · bộ cân bằng rải 8 thread
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+
+#define N 8
+static atomic_int noi[N];               // CPU mỗi thread đang đứng
+static atomic_int thoi;
+static double gio(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+static void *lam(void *a) {
+  long i = (long)a;
+  while (!atomic_load_explicit(&thoi, memory_order_relaxed)) atomic_store(&noi[i], sched_getcpu());
+  return 0;
+}
+static int so_cpu_dung(void) {
+  cpu_set_t s; CPU_ZERO(&s);
+  for (int i = 0; i < N; i++) CPU_SET(atomic_load(&noi[i]), &s);
+  return CPU_COUNT(&s);
+}
+int main(void) {
+  cpu_set_t mot, het;
+  CPU_ZERO(&mot); CPU_SET(0, &mot);
+  sched_getaffinity(0, sizeof het, &het);
+  cpu_set_t chinh; CPU_ZERO(&chinh); CPU_SET(15, &chinh);
+  pthread_t t[N];
+  sched_setaffinity(0, sizeof mot, &mot);          // thread con thừa hưởng affinity này
+  for (long i = 0; i < N; i++) pthread_create(&t[i], 0, lam, (void *)i);
+  sched_setaffinity(0, sizeof chinh, &chinh);      // thread đo đứng riêng
+  usleep(200000);
+  printf("con ghim: %d CPU\n", so_cpu_dung());
+  double t0 = gio();
+  for (int i = 0; i < N; i++) pthread_setaffinity_np(t[i], sizeof het, &het);
+  int max = 1;
+  while (gio() - t0 < 1000) {
+    int n = so_cpu_dung();
+    if (n > max) { max = n; printf("  %6.1f ms: %d CPU\n", gio() - t0, n); }
+    usleep(100);
+  }
+  atomic_store(&thoi, 1);
+  for (int i = 0; i < N; i++) pthread_join(t[i], 0);
+  return 0;
+}
+```
+```c nhay.c · giá của việc đổi CPU
+#define _GNU_SOURCE
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+#define KB 1024
+static double gio(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e6 + t.tv_nsec / 1e3; }
+static void ghim(int cpu) { cpu_set_t s; CPU_ZERO(&s); CPU_SET(cpu, &s); if (sched_setaffinity(0, sizeof s, &s)) { perror("affinity"); exit(1); } }
+static void do_(size_t kb, int nhay) {
+  size_t n = kb * KB / 64; char *a = aligned_alloc(64, n * 64);
+  size_t *p = malloc(n * sizeof *p);                 // chuỗi con trỏ xáo trộn: không đoán trước được
+  for (size_t i = 0; i < n; i++) p[i] = i;
+  srand(1);
+  for (size_t i = n - 1; i > 0; i--) { size_t j = rand() % i, t = p[i]; p[i] = p[j]; p[j] = t; }
+  for (size_t i = 0; i < n; i++) *(char **)(a + p[i] * 64) = a + p[(i + 1) % n] * 64;
+  int cpu[2] = { 2, 8 }; ghim(cpu[0]);
+  char *q = a; for (size_t k = 0; k < 4 * n; k++) q = *(char **)q;
+  double tong = 0; const int LUOT = 400;
+  for (int l = 0; l < LUOT; l++) {
+    ghim(cpu[nhay ? l & 1 : 0]);                     // gọi ở cả hai cách, để tốn như nhau
+    double t0 = gio();
+    for (size_t k = 0; k < n; k++) q = *(char **)q;  // một lượt đi hết mảng
+    tong += gio() - t0;
+  }
+  printf("%5zu KB %-12s %6.2f ns moi lan doc%s\n", kb, nhay ? "doi CPU" : "dung yen", tong * 1e3 / LUOT / n, q ? "" : "!");
+  free(a); free(p);
+}
+int main(void) {
+  size_t kb[] = { 32, 256, 1024 };
+  for (int i = 0; i < 3; i++) { do_(kb[i], 0); do_(kb[i], 1); }
+  return 0;
+}
+```
+```c ngu.c · đánh thức có làm task nhảy CPU không
+#define _GNU_SOURCE
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static long di_cu(void) {
+  char d[256]; long n = -1; FILE *f = fopen("/proc/thread-self/sched", "r");
+  while (f && fgets(d, sizeof d, f)) if (!strncmp(d, "se.nr_migrations", 16)) n = atol(strchr(d, ':') + 1);
+  if (f) fclose(f);
+  return n;
+}
+int main(void) {
+  cpu_set_t thay; CPU_ZERO(&thay);
+  long m0 = di_cu(); int cu = sched_getcpu(), doi = 0;
+  for (int i = 0; i < 1000; i++) {
+    volatile long x = 0; for (int k = 0; k < 100000; k++) x += k;
+    int c = sched_getcpu(); CPU_SET(c, &thay); if (c != cu) doi++; cu = c;
+    usleep(1000);
+  }
+  printf("1000 lan ngu-day: getcpu doi %d, nr_migrations %ld, da dung %d CPU\n", doi, di_cu() - m0, CPU_COUNT(&thay));
+  return 0;
+}
+```
+!! Trước khi ghim để "tối ưu", đo `se.nr_migrations` và thời gian chờ trong `schedstat`. Task vốn ít bị dời thì ghim chỉ lấy đi đường thoát của nó.
+===sach
+Operating Systems - Three Easy Pieces.pdf|122|OSTEP · Single-Queue Scheduling|Vì sao một hàng đợi chung khó mở rộng.
+Operating Systems - Three Easy Pieces.pdf|125|OSTEP · How to deal with load imbalance|Nhiều hàng đợi thì phải dời việc.
+The Linux Programming Interface (Kerrisk).pdf|793|TLPI · CPU affinity|sched_setaffinity, và affinity là thuộc tính của từng thread.
+Linux Kernel Programming 2nd Ed (Kaiwan Billimoria).pdf|920|Linux Kernel Programming · Affinity mask|Mỗi CPU một runqueue, bộ cân bằng và thread migration/n.
+Systems Performance 2nd Ed (Brendan Gregg).pdf|337|Systems Performance · Exclusive CPU Sets|Ghim CPU độc quyền và cái giá của nó.
+===anim
+/* Sân khấu: bốn CPU là bốn bệ, chia hai cụm (hai LLC, mỗi cụm một thanh cache). Task là khối xếp chồng, khối dưới cùng đang chạy.
+   Khối giữ key = tên task nên khi đổi CPU nó bay thành cung từ chồng này sang chồng kia. */
+const X = [120, 320, 640, 840], Y = i => 438 - i * 90;
+/* S.q[c] = danh sách "tên" hoặc "tên:tone" theo CPU; S.bay: task đang ngủ lơ lửng */
+const L = (s, k) => [s, k || "p"];
+const q = (a, b, c, d, o) => ({ q: [a, b, c, d], ...o });
+HT.scene({
+  el: "#demo", vb: [960, 600], aria: "Bốn CPU chia hai cụm cache, task xếp chồng trên mỗi CPU và bay sang CPU khác khi được cân bằng",
+  legend: [["bo", "đang chạy"], ["kem", "chờ trong hàng"], ["cam", "bị ghim vào CPU 0"], ["coban", "vừa được dời"]],
+  term: true,
+  modes: [
+    { name: "Một hàng chung", sub: "cách ngây thơ", steps: [
+      { chung: ["A", "B", "C", "D"], q: [[], [], [], []], v: "Một hàng đợi cho cả bốn CPU", n: "Mọi task sẵn sàng nằm chung một chỗ. CPU nào rảnh thì tới lấy, nên không có chuyện lệch tải. Cái giá nằm ở chỗ khác.", term: [L("hàng chung: A B C D")] },
+      { chung: ["B", "C", "D"], q: [["A"], [], [], []], khoa: 0, cho: [1, 2, 3], v: "CPU 0 giữ khóa, ba CPU kia đứng chờ", bad: 1, n: "Lấy task là sửa hàng đợi, nên phải giữ khóa. Ba CPU còn lại cũng cần việc nhưng phải đợi. CPU càng nhiều, hàng người đợi khóa càng dài.", term: [L("CPU 1,2,3: chờ khóa hàng đợi", "warn")] },
+      { chung: ["E"], q: [["A"], ["B"], ["C"], ["D"]], khoa: 3, v: "Lần lượt từng CPU một, không song song", n: "Cuối cùng ai cũng có việc, nhưng đã xếp hàng tuần tự qua một điểm. Cache của mỗi CPU bắt đầu đầy dữ liệu của task nó đang chạy.", term: [L("CPU0=A CPU1=B CPU2=C CPU3=D")] },
+      { chung: ["E", "A"], q: [[], ["B"], ["C"], ["D"]], am: [0], v: "A ngủ: cache CPU 0 còn giữ dữ liệu của A", n: "A đợi đĩa một chút rồi sẵn sàng lại, quay về hàng chung. Dữ liệu A vừa dùng vẫn nằm trong L1, L2 của CPU 0.", term: [L("A sẵn sàng lại, xếp cuối hàng")] },
+      { chung: ["A"], q: [["E"], ["B"], ["C"], []], v: "D xong: CPU 3 tới lấy việc", n: "CPU 0 đã lấy E. D kết thúc và CPU 3 rảnh. Task đầu hàng bây giờ là A.", term: [L("CPU0=E  CPU3 rảnh")] },
+      { chung: [], q: [["E"], ["B"], ["C"], ["A:coban"]], am: [0], lanh: 1, bad: 1, v: "A chạy ở CPU 3: cache lạnh, đọc lại từ đầu", n: "A đổi CPU chỉ vì ai rảnh trước thì lấy trước. Phép đo trong bài: mảng 32 KB, đổi CPU liên tục thì mỗi lần đọc chậm từ 1,7 ns lên 5,7 ns.", term: [L("32 KB: 1,7 ns → 5,7 ns mỗi lần đọc", "err")] },
+    ] },
+    { name: "Mỗi CPU một hàng", sub: "rảnh thì kéo", steps: [
+      q(["A", "B", "C"], ["D"], ["E"], ["F"], { v: "Bốn hàng đợi, mỗi hàng một khóa", n: "Mỗi CPU chỉ đụng hàng của mình nên không ai chờ ai. Đổi lại, hàng có thể lệch: CPU 0 đang có ba task, các CPU khác có một.", term: [L("CPU0: A B C · CPU1: D · CPU2: E · CPU3: F")] }),
+      q(["A", "B", "C"], [], ["E"], ["F"], { nhin: [1, 0], v: "D xong: CPU 1 sắp rảnh, nhìn sang bên cạnh", n: "Trước khi ngủ, CPU gọi newidle_balance. Nó xét miền gần nhất trước, tức CPU chung cache, vì dời task trong cụm mất ít hơn.", term: [L("CPU1: newidle_balance()")] }),
+      q(["A", "C"], ["B:coban"], ["E"], ["F"], { good: 1, v: "Kéo B qua cầu ngắn: cùng cụm cache", n: "A đang chạy nên không được kéo. B đang chờ, affinity cho phép, nên được tháo khỏi hàng 0 và gắn vào hàng 1.", term: [L("kéo B: CPU0 → CPU1", "ok")] }),
+      q(["A", "C"], ["B", "H"], [], [], { v: "Sau đó: cả cụm bên phải hết việc", n: "E và F kết thúc, còn cụm trái nhận thêm H. CPU 2 không tìm được gì trong cụm mình nên phải xét miền rộng hơn.", term: [L("CPU0: A C · CPU1: B H · cụm 1 trống", "warn")] }),
+      q(["A"], ["B", "H"], ["C:coban"], [], { v: "CPU 2 kéo C qua cầu dài", n: "CPU 0 và CPU 1 cùng tải 2, lấy id nhỏ là CPU 0. C được dời sang cụm khác: nó sẽ phải nạp lại cache từ đầu, nhưng vẫn hơn đứng chờ.", term: [L("kéo C: CPU0 → CPU2 (khác LLC)", "ok")] }),
+      q(["A"], ["B", "H:vien"], ["C"], [], { nhin: [3, 1], nong: "H", v: "H vừa chạy xong: cache nóng, CPU 3 bỏ qua", n: "CPU 3 thấy CPU 1 có H đang chờ. Nhưng H rời CPU chưa tới 0,5 ms nên coi là còn nóng, không kéo. Kernel ghi một lần thất bại.", term: [L("task_hot(H) → nr_balance_failed++", "warn")] }),
+      q(["A"], ["B"], ["C"], ["H:coban"], { good: 1, v: "Mỗi CPU có việc", n: "Ở nhịp sau, H đã nguội (hoặc số lần hỏng đã vượt ngưỡng) nên được kéo. Không CPU nào còn rảnh trong khi có task đang chờ.", term: [L("kéo H: CPU1 → CPU3", "ok")] }),
+    ] },
+    { name: "Ghim gây nghẽn", sub: "taskset", steps: [
+      q(["A:cam", "B:cam"], [], [], [], { ghim: 1, v: "taskset -c 0: hai task, một CPU", n: "Cả hai thread thừa hưởng affinity chỉ có CPU 0. Một đứa chạy, một đứa chờ. Ba CPU kia không có gì để làm.", term: [L("taskset -c 0 ./hai")] }),
+      q(["A:cam", "B:cam"], [], [], [], { ghim: 1, nhin: [1, 0], v: "CPU 1 tới kéo, affinity cấm", bad: 1, n: "can_migrate_task kiểm cpus_ptr trước khi xét đang chạy hay cache nóng. CPU 1 không nằm trong đó nên B ở lại. Thất bại bao nhiêu lần cũng không đổi.", term: [L("cpu_1 không có trong cpus_ptr của B", "err")] }),
+      q(["A:cam", "B:cam"], [], [], [], { ghim: 1, nhin: [2, 0], v: "Cụm bên kia cũng vậy", bad: 1, n: "Miền rộng hơn chỉ tìm được cùng một hàng đợi, với cùng những task bị cấm. Bộ cân bằng bị trói tay dù thấy rõ sự lệch.", term: [L("LBF_ALL_PINNED: không ai đi được", "err")] }),
+      q(["A:cam", "B:cam"], [], [], [], { ghim: 1, dong: 1, bad: 1, v: "Mỗi thread chờ một nửa đời mình", n: "Số đo thật: ghim hai thread vào một CPU thì chạy 0,82 s, mỗi thread nằm chờ khoảng 400 ms. Thả tự do thì 0,39 s và không chờ.", term: [L("T1 0.82 s cho 408 ms · nr_migrations 0", "err")] }),
+      q(["A"], ["B:coban"], [], [], { good: 1, v: "Bỏ ghim: B được kéo đi ở nhịp cân bằng", n: "Mở affinity ra, một nhịp cân bằng sau đó CPU rảnh lấy được B. Ghim chỉ có lợi khi CPU đó thật sự dành riêng cho task.", term: [L("không ghim từ đầu: T1 0.39 s cho 0 ms", "ok")] }),
+    ] },
+    { name: "Đánh thức", sub: "chọn CPU gần cache", steps: [
+      q(["W"], ["B", "C"], [], ["F"], { ngu: 1, v: "T đang ngủ; lần trước nó chạy ở CPU 1", n: "T chờ dữ liệu. CPU 1, chỗ cũ của T, giờ chạy B và còn C chờ. CPU 0 đang chạy W, task sắp đánh thức T. CPU 2 rảnh, nhưng ở cụm khác.", term: [L("T: prev = CPU1, waker = CPU0")] }),
+      q(["W"], ["B", "C"], [], ["F"], { ngu: 1, dich: 0, v: "Bước 1: chọn đích giữa waker và chỗ cũ", n: "wake_affine so CPU của người đánh thức với CPU cũ. Dữ liệu W vừa ghi cho T nằm gần W, chỗ cũ lại gần cache của T. Ở đây CPU 0 ít tải hơn CPU 1 nên làm đích, và hai CPU cùng cụm.", term: [L("wake_affine(): đích = CPU0 (ít tải hơn)")] }),
+      q(["W"], ["B", "C"], [], ["F"], { ngu: 1, nhin: [0, 1], quet: 1, v: "Bước 2: chỉ quét CPU rảnh trong cụm 0", bad: 1, n: "select_idle_sibling không quét sang LLC khác ở đường nhanh. Cả hai CPU trong cụm đều bận, dù CPU 2 bên kia đang rảnh.", term: [L("cụm 0 không có CPU rảnh", "warn")] }),
+      q(["W", "T:coban"], ["B", "C"], [], ["F"], { v: "T vào hàng của đích và chờ", n: "T xếp sau W trên CPU 0, giữ được cache chung. Thường thì chờ rất ngắn. Nếu chờ lâu, việc còn lại thuộc về bộ cân bằng.", term: [L("T → rq của CPU0")] }),
+      q(["W"], ["B", "C"], ["T:coban"], ["F"], { good: 1, v: "Nhịp cân bằng: CPU 2 kéo T sang", n: "CPU 2 rảnh đi tìm việc ở miền rộng và lấy T. Đó là lý do một task có thể đổi CPU ngay sau khi thức.", term: [L("CPU2 kéo T (nr_migrations +1)", "ok")] }),
+      q(["W"], [], [], ["F"], { nguT: "T:coban", ve: 1, good: 1, v: "Ca thường gặp: chỗ cũ rảnh thì về chỗ cũ", n: "Lần sau, nếu CPU cũ đang rảnh thì nó thắng cuộc chọn đích và T về thẳng đó. ngu.c đo 1000 lần ngủ rồi dậy, nr_migrations bằng 0.", term: [L("nr_migrations 0 sau 1000 lần dậy", "ok")] }),
+    ] },
+  ],
+  draw(g, S) {
+    g.slab("llc0", 40, 510, 360, 44, { text: "cụm 0 · chung LLC", tone: "socola" });
+    g.slab("llc1", 560, 510, 360, 44, { text: "cụm 1 · chung LLC", tone: "socola" });
+    X.forEach((x, c) => g.plate("be" + c, x, 450, 64, { tone: S.lanh && c === 3 ? "coban" : "mo" }));
+    X.forEach((x, c) => g.text("cpu" + c, x, 482, "CPU " + c, { size: 17, weight: 800 }));
+    const khoi = (ten, x, y, tone, o) => g.block("t_" + ten, x, y, { r: 44, h: 34, text: ten, tone, lift: S.chung ? 0 : 90, ...o });
+    S.q.forEach((ds, c) => ds.forEach((s, i) => {
+      const [ten, m] = s.split(":");
+      const tone = m === "coban" ? "coban" : m === "cam" ? "cam" : i === 0 ? "bo" : "kem";
+      khoi(ten, X[c], Y(i), tone);
+      if (S.nong === ten) g.pill("nong", X[c] + 104, Y(i) - 30, "nóng", { tone: "cam" });
+    }));
+    if (S.chung) {
+      g.slab("hang", 250, 36, 460, 36, { text: "hàng đợi chung", tone: "mo" });
+      S.chung.forEach((ten, i) => khoi(ten, 300 + i * 116, 150, "kem"));
+      if (S.khoa !== undefined) { g.pill("khoa", 815, 172, "khóa: CPU " + S.khoa, { tone: "bo", icon: "khoa" }); g.wire("gk", "khoa:b", "be" + S.khoa + ":t", { tone: "bo", dash: 1 }); }
+      (S.cho || []).forEach(c => g.pill("cho" + c, X[c], 352, "chờ", { tone: "loi" }));
+    }
+    (S.am || []).forEach(c => g.pill("am" + c, X[c], 352, S.lanh ? "dữ liệu A" : "cache ấm", { tone: "cam" }));
+    if (S.lanh) g.pill("lanh", 840, 300, "cache lạnh", { tone: "loi" });
+    if (S.ghim) g.pill("gh", 262, 344, "chỉ CPU 0", { tone: "cam", icon: "khoa" });
+    if (S.dong) { g.clock("dh", 420, 220, 34, .99, { name: "0,82 s" }); g.clock("dh2", 540, 220, 34, .47, { name: "0,39 s" }); }
+    if (S.ngu) { khoi("T", 456, 228, "coban"); g.pill("zz", 586, 210, "đang ngủ", { tone: "coban" }); }
+    if (S.nguT) { khoi("T", 320, Y(0), "coban"); }
+    if (S.dich !== undefined) g.pill("dich", 120, 352, "đích", { tone: "bo" });
+    if (!S.chung) S.q.forEach((ds, c) => {
+      const tim = S.nhin && S.nhin[0] === c;
+      g.pill("tai" + c, X[c], 96, "tải " + ds.length + (tim ? (S.quet ? " · quét" : " · tìm việc") : ""), { tone: tim ? "bo" : "mo" });
+    });
+    if (S.nhin) {
+      const [a, b] = S.nhin, dinh = S.q[b][S.q[b].length - 1].split(":")[0];
+      g.wire("tim", "tai" + a + ":b", "t_" + dinh + ":t", { tone: "bo", dash: 1 });
+      g.pulse("tim", { text: "?", at: [.1, .75] });
+      if (S.bad) g.shock("t_" + dinh, { at: [.6, .95] });
+    }
+    if (S.lanh) g.shock("be3", { at: [.45, .9] });
+  },
+});
+===start
+// Kéo một task từ CPU đông nhất, không hỏi gì. Hãy sửa cho đúng luật.
+function canBang(k, me) {
+  let src = k.cpus[0];
+  for (const c of k.cpus) if (c.rq.length > src.rq.length) src = c;
+  if (src.id === me || !src.rq.length) return 0;
+  k.lock(me); k.lock(src.id);
+  k.chuyen(src.rq[0], src.id, me);
+  k.unlock(me); k.unlock(src.id);
+  return 1;
+}
+
+function chonCpu(k, t, waker) {
+  const ranh = k.cpus.find(c => c.rq.length === 0);
+  return ranh ? ranh.id : t.prev;
+}
+===sol
+// Lời giải mẫu
+function canBang(k, me) {
+  const toi = k.cpus[me];
+  let lech = false;
+  // vòng 1: cùng cụm (gần cache), vòng 2: cụm khác
+  for (const gan of [true, false]) {
+    const ds = k.cpus
+      .filter(c => c.id !== me && (c.cum === toi.cum) === gan && c.rq.length - toi.rq.length >= 2)
+      .sort((a, b) => b.rq.length - a.rq.length || a.id - b.id);
+    for (const src of ds) {
+      lech = true;
+      const a = Math.min(me, src.id), b = Math.max(me, src.id);
+      k.lock(a); k.lock(b);                     // id tăng dần: không deadlock
+      let can = Math.floor((src.rq.length - toi.rq.length) / 2);  // tính SAU khi khóa
+      let keo = 0;
+      for (const t of [...src.rq]) {
+        if (keo >= can) break;
+        if (t.chay || !t.cpus.includes(me)) continue;
+        if (k.now - t.lastRun < NONG && toi.hong <= CO_GANG) continue;
+        k.chuyen(t, src.id, me);
+        keo++;
+      }
+      k.unlock(b); k.unlock(a);
+      if (keo) { toi.hong = 0; return keo; }
+    }
+  }
+  if (lech) toi.hong++;
+  return 0;
+}
+
+function chonCpu(k, t, waker) {
+  const cpu = k.cpus, duoc = i => t.cpus.includes(i), ranh = i => cpu[i].rq.length === 0;
+  let dich;
+  if (duoc(waker) && (!duoc(t.prev) || cpu[waker].rq.length < cpu[t.prev].rq.length)) dich = waker;
+  else if (duoc(t.prev)) dich = t.prev;
+  else dich = cpu.filter(c => duoc(c.id)).sort((a, b) => a.rq.length - b.rq.length || a.id - b.id)[0].id;
+  if (ranh(dich)) return dich;
+  const c = cpu.find(c => c.cum === cpu[dich].cum && duoc(c.id) && ranh(c.id));
+  return c ? c.id : dich;
+}
+===worker
+    const NONG = 500, CO_GANG = 1;
+    let last = null;
+    const rand = seed => () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8;
+    function makeEnv(code) {
+      const fns = load(code, ["canBang", "chonCpu"], { NONG, CO_GANG });
+      const stat = { keo: 0, goi: 0 };
+      // dung([[task,…],…], cum): mỗi task là "A" hoặc { ten, chay, cpus, lastRun }
+      function dung(hang, cum) {
+        const n = hang.length, all = Array.from({ length: n }, (_, i) => i);
+        const k = { now: 100000, cpus: [], giu: [], khiKhoa: null };
+        hang.forEach((ds, i) => k.cpus.push({ id: i, cum: cum ? cum[i] : 0, hong: 0, rq: ds.map(s => ({ ten: "?", chay: false, cpus: [...all], lastRun: 0, prev: i, ...(typeof s === "string" ? { ten: s } : s) })) }));
+        k.lock = i => { ok(k.cpus[i], "k.lock(" + i + "): không có CPU này"); ok(!k.giu.includes(i), "khóa CPU " + i + " hai lần: tự deadlock"); ok(k.giu.every(j => j < i), "khóa CPU " + i + " khi đang giữ CPU " + k.giu.join(",") + ": hai CPU khóa ngược thứ tự là deadlock"); k.giu.push(i); if (k.khiKhoa) { const f = k.khiKhoa; k.khiKhoa = null; f(); } };
+        k.unlock = i => { const j = k.giu.indexOf(i); ok(j >= 0, "unlock(" + i + ") khi không giữ khóa này"); k.giu.splice(j, 1); };
+        k.chuyen = (t, tu, den) => { ok(k.giu.includes(tu) && k.giu.includes(den), "chuyen() mà không giữ cả hai khóa " + tu + " và " + den); const j = k.cpus[tu].rq.indexOf(t); ok(j >= 0, "chuyen(): task không nằm trong rq của CPU " + tu); ok(!t.chay, "kéo task đang chạy (" + t.ten + ")"); ok(t.cpus.includes(den), "kéo " + t.ten + " sang CPU " + den + " mà affinity cấm"); k.cpus[tu].rq.splice(j, 1); k.cpus[den].rq.push(t); };
+        return k;
+      }
+      const env = {
+        dung,
+        keo(k, me) { stat.goi++; const n = fns.canBang(k, me); ok(k.giu.length === 0, "canBang trả về mà còn giữ khóa " + k.giu.join(",")); ok(typeof n === "number", "canBang phải trả số task đã kéo, nhận " + n); stat.keo += n; return n; },
+        chon(k, t, w) { const c = fns.chonCpu(k, t, w); ok(k.cpus[c], "chonCpu phải trả id một CPU, nhận " + c); ok(t.cpus.includes(c), "chonCpu trả CPU " + c + " mà affinity của task cấm"); return c; },
+      };
+      return { env, stat };
+    }
+    const ten = k => k.cpus.map(c => c.rq.map(t => t.ten).join("")).join("|");
+    const moi = (s, o) => ({ ten: s, ...o });
+    const chay = s => ({ ten: s, chay: true });
+    const la = (k, n, mong, nMong, noi) => { ok(ten(k) === mong, noi + ": các hàng phải là " + mong + ", đang là " + ten(k)); ok(n === nMong, noi + ": phải trả " + nMong + ", nhận " + n); };
+    const TESTS = [
+      { name: "Kéo một nửa chênh lệch", desc: "Chênh 4 kéo 2, chênh 5 kéo 2, chênh 1 không kéo. Gọi lại ngay không làm task bập bênh.",
+        run(x) { const e = x.env; let k = e.dung([[chay("A"), "B", "C", "D"], []]); la(k, e.keo(k, 1), "AD|BC", 2, "chênh 4"); la(k, e.keo(k, 1), "AD|BC", 0, "gọi lại"); la(k, e.keo(k, 0), "AD|BC", 0, "CPU kia gọi"); k = e.dung([[chay("A"), "B", "C", "D", "E"], []]); la(k, e.keo(k, 1), "ADE|BC", 2, "chênh 5"); k = e.dung([[chay("A"), "B"], [chay("C")]]); la(k, e.keo(k, 1), "AB|C", 0, "chênh 1"); ok(k.cpus[1].hong === 0, "không lệch thì hong phải giữ 0"); } },
+      { name: "Task đang chạy ở lại", desc: "Task đang chạy đứng đầu hay giữa hàng đều không được kéo.",
+        run(x) { const e = x.env; let k = e.dung([["B", chay("A"), "C"], []]); la(k, e.keo(k, 1), "AC|B", 1, "đang chạy ở giữa"); k = e.dung([[chay("A"), "B"], []]); la(k, e.keo(k, 1), "A|B", 1, "hai task"); } },
+      { name: "Affinity", desc: "Bỏ qua task bị cấm nhưng vẫn kéo đủ số từ những task sau. Cấm thì hỏng bao nhiêu lần cũng cấm.",
+        run(x) { const e = x.env; let k = e.dung([[chay("A"), moi("B", { cpus: [0] }), "C", "D"], []]); la(k, e.keo(k, 1), "AB|CD", 2, "B bị ghim"); k = e.dung([[chay("A"), moi("B", { cpus: [0] })], []]); for (let i = 0; i < 6; i++) la(k, e.keo(k, 1), "AB|", 0, "toàn task ghim, lần " + (i + 1)); ok(k.cpus[1].hong === 6, "6 lần lệch mà không kéo được thì hong = 6, đang là " + k.cpus[1].hong); } },
+      { name: "Hàng đông nhất bị ghim hết", desc: "Thử hàng đông tiếp theo trong cùng cụm, rồi mới tới cụm khác.",
+        run(x) { const e = x.env, g = s => moi(s, { cpus: [0] }); let k = e.dung([[chay("A"), g("B"), g("C"), g("D")], [], [chay("E"), "F", "G"]]); la(k, e.keo(k, 1), "ABCD|F|EG", 1, "thử hàng thứ hai"); ok(k.cpus[1].hong === 0, "cuối cùng kéo được thì hong = 0"); k = e.dung([[chay("A"), g("B"), g("C")], [], [chay("E"), "F"]], [0, 0, 1]); la(k, e.keo(k, 1), "ABC|F|E", 1, "cụm gần bị ghim, sang cụm xa"); } },
+      { name: "Cụm gần trước", desc: "Cụm mình còn việc kéo được thì không sang cụm khác, dù bên kia đông hơn. Cụm mình cân thì mới sang.",
+        run(x) { const e = x.env; let k = e.dung([[], [chay("A"), "B"], [chay("C"), "D", "E", "F"]], [0, 0, 1]); la(k, e.keo(k, 0), "B|A|CDEF", 1, "gần trước"); k = e.dung([[], [chay("A")], [chay("C"), "D", "E", "F"]], [0, 0, 1]); la(k, e.keo(k, 0), "DE|A|CF", 2, "sang cụm xa"); } },
+      { name: "Hàng đông nhất trong vòng", desc: "Chọn CPU tải cao nhất, bằng nhau thì id nhỏ. Kéo được rồi thì dừng.",
+        run(x) { const e = x.env; let k = e.dung([[chay("A"), "B"], [], [chay("C"), "D", "E"], [chay("F"), "G", "H"]]); la(k, e.keo(k, 1), "AB|D|CE|FGH", 1, "CPU 2 và 3 bằng nhau"); } },
+      { name: "Cache nóng", desc: "Chạy cách đây dưới 500 µs thì bỏ qua và tính một lần hỏng. Đúng 500 µs là đã nguội.",
+        run(x) { const e = x.env; const h = (s, d) => moi(s, { lastRun: 100000 - d }); let k = e.dung([[chay("A"), h("B", 499), h("C", 500)], []]); la(k, e.keo(k, 1), "AB|C", 1, "duyệt từ đầu: B nóng, C vừa nguội"); k = e.dung([[chay("A"), h("B", 10)], []]); k.cpus[1].hong = 0; la(k, e.keo(k, 1), "AB|", 0, "lần 1"); la(k, e.keo(k, 1), "AB|", 0, "lần 2"); ok(k.cpus[1].hong === 2, "sau hai lần hỏng hong = 2, đang là " + k.cpus[1].hong); la(k, e.keo(k, 1), "A|B", 1, "lần 3, hong > CO_GANG"); ok(k.cpus[1].hong === 0, "kéo được thì đặt hong = 0"); } },
+      { name: "Hàng đổi trong lúc chờ khóa", desc: "Giữa lúc nhìn và lúc khóa xong, CPU khác đã lấy bớt việc. Phải tính lại, không kéo quá tay.",
+        run(x) { const e = x.env; const k = e.dung([[chay("A"), "B", "C", "D", "E", "F"], []]); k.khiKhoa = () => k.cpus[0].rq.splice(3); la(k, e.keo(k, 1), "AC|B", 1, "hàng còn 3"); const k2 = e.dung([[chay("A"), "B", "C"], []]); k2.khiKhoa = () => k2.cpus[0].rq.splice(1); la(k2, e.keo(k2, 1), "A|", 0, "hàng còn 1"); } },
+      { name: "Thứ tự khóa hai chiều", desc: "CPU id lớn kéo từ id nhỏ và ngược lại, đều khóa id nhỏ trước.",
+        run(x) { const e = x.env; for (const me of [0, 3]) { const hang = [[], [], [], []]; hang[3 - me] = [chay("A"), "B", "C"]; const k = e.dung(hang); ok(e.keo(k, me) === 1, "phải kéo được 1 task về CPU " + me); } } },
+      { name: "Trộn ngẫu nhiên", desc: "Hàng trăm cấu hình: không mất, không nhân đôi task, không phá affinity, không đảo chiều lệch, gọi mãi thì dừng.",
+        run(x) { const e = x.env, R = rand(7); for (let v = 0; v < 300; v++) { let id = 0; const hang = [0, 1, 2, 3].map(c => Array.from({ length: R() % 5 }, (_, i) => moi("t" + id++, { chay: i === 0, cpus: R() % 3 ? [0, 1, 2, 3] : [c, R() % 4], lastRun: R() % 4 ? 0 : 99900 }))); const k = e.dung(hang, [0, 0, 1, 1]), truoc = ten(k).split(/\||(?=t)/).filter(Boolean).sort().join(); for (let l = 0; l < 40; l++) { const me = R() % 4, cu = k.cpus.map(c => c.rq.length), n = e.keo(k, me); const sau = k.cpus.map(c => c.rq.length); ok(sau[me] - cu[me] === n, "số trả về " + n + " không khớp số task đã kéo " + (sau[me] - cu[me])); const src = sau.findIndex((s, i) => i !== me && s < cu[i]); if (src >= 0) ok(sau[src] >= sau[me], "kéo quá tay: CPU " + me + " giờ đông hơn CPU " + src + " (" + ten(k) + ")"); ok(ten(k).split(/\||(?=t)/).filter(Boolean).sort().join() === truoc, "task bị mất hoặc nhân đôi"); } let dung = false; for (let vong = 0; vong < 30 && !dung; vong++) dung = [0, 1, 2, 3].map(i => e.keo(k, i)).every(n => n === 0); ok(dung, "gọi 30 vòng mà task vẫn chạy qua chạy lại"); } last = x.stat; } },
+      { name: "Đánh thức: về chỗ cũ", desc: "CPU cũ rảnh thì về đó, kể cả khi có CPU rảnh id nhỏ hơn.",
+        run(x) { const e = x.env; let k = e.dung([[], [], [], []]); let t = { ten: "T", cpus: [0, 1, 2, 3], prev: 2 }; ok(e.chon(k, t, 0) === 2, "mọi CPU rảnh, T phải về CPU cũ 2"); k = e.dung([[chay("W")], ["B"], [], []]); t = { ten: "T", cpus: [0, 1, 2, 3], prev: 3 }; ok(e.chon(k, t, 2) === 3, "cũ rảnh, cùng cụm"); k = e.dung([[chay("W")], [], [], []], [0, 0, 1, 1]); ok(e.chon(k, { cpus: [0, 1, 2, 3], prev: 1 }, 0) === 1, "waker bận, chỗ cũ rảnh"); } },
+      { name: "Đánh thức: đích và cụm", desc: "Chọn đích giữa waker và chỗ cũ, rồi chỉ tìm CPU rảnh trong cụm của đích.",
+        run(x) { const e = x.env, all = [0, 1, 2, 3]; let k = e.dung([["W"], ["B", "C"], [], ["F"]], [0, 0, 1, 1]); ok(e.chon(k, { cpus: all, prev: 1 }, 0) === 0, "cụm 0 không ai rảnh: phải trả đích (waker, ít tải hơn), không quét sang cụm 1"); k = e.dung([["W"], ["B"], [], ["F"]], [0, 0, 1, 1]); ok(e.chon(k, { cpus: all, prev: 1 }, 0) === 1, "tải bằng nhau thì đích là chỗ cũ"); k = e.dung([["W", "X"], ["B"], [], ["F"]], [0, 0, 1, 1]); ok(e.chon(k, { cpus: all, prev: 3 }, 0) === 2, "đích là CPU 3 (ít tải hơn waker): CPU rảnh trong cụm 1 là 2"); k = e.dung([[], ["B"], ["W"], []], [0, 0, 1, 1]); ok(e.chon(k, { cpus: all, prev: 0 }, 2) === 0, "đích là chỗ cũ đang rảnh"); k = e.dung([["B", "C"], [], [], ["W"]], [0, 0, 1, 1]); ok(e.chon(k, { cpus: all, prev: 0 }, 3) === 2, "waker ít tải hơn: tìm trong cụm của waker"); k = e.dung([["A", "B"], [], [], []], [0, 0, 1, 1]); ok(e.chon(k, { cpus: all, prev: 2 }, 0) === 2, "waker đông: giữ chỗ cũ"); } },
+      { name: "Đánh thức: affinity", desc: "Chỗ cũ rảnh nhưng đã bị cấm, waker bị cấm, cả hai bị cấm, hoặc không CPU được phép nào rảnh.",
+        run(x) { const e = x.env; let k = e.dung([["W"], [], ["B"], []], [0, 0, 1, 1]); ok(e.chon(k, { cpus: [0, 2], prev: 1 }, 0) === 0, "chỗ cũ rảnh nhưng bị cấm: đích là waker"); ok(e.chon(k, { cpus: [2, 3], prev: 2 }, 0) === 3, "waker bị cấm, CPU rảnh được phép trong cụm 1 là 3"); k = e.dung([["W", "X"], [], ["B", "C"], ["D"]], [0, 0, 1, 1]); ok(e.chon(k, { cpus: [2, 3], prev: 1 }, 0) === 3, "cả hai bị cấm: CPU được phép ít tải nhất"); ok(e.chon(k, { cpus: [2], prev: 2 }, 0) === 2, "chỉ được một CPU"); k = e.dung([[], [], ["B"], []], [0, 0, 1, 1]); ok(e.chon(k, { cpus: [2, 3], prev: 0 }, 1) === 3, "cả hai bị cấm"); } },
+    ];
+    function metaOf() { return last ? "đã gọi canBang " + last.goi + " lần, kéo " + last.keo + " task" : ""; }

@@ -1,0 +1,23 @@
+/* Kiểm một bài bằng trình duyệt chạy ngầm (Edge hoặc Chrome có sẵn trên máy), không đụng tới trình duyệt đang mở.
+   node kiem-trang.mjs <tên-file-bài.html> [thư_mục_lưu_ảnh] [bước=1,0.5]
+   In kết quả qaHT() (6 khung hình + lab), rồi lưu ảnh: mỗi chế độ một tấm ghép các bước (lúc xong và giữa chừng). */
+import { spawn, spawnSync } from "node:child_process"; import { createServer } from "node:http"; import { readFile, mkdtemp, writeFile, mkdir, rm } from "node:fs/promises"; import { existsSync } from "node:fs"; import path from "node:path"; import os from "node:os"; import { fileURLToPath } from "node:url";
+const [bai, out, ps = "1,0.45"] = process.argv.slice(2), goc = path.resolve("D:/documentation-tu-hoc/.claude/worktrees/status-check-6b82d6");
+const exe = ["C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe", "C:/Program Files/Google/Chrome/Application/chrome.exe"].find(existsSync);
+const T = { ".html": "text/html;charset=utf-8", ".js": "text/javascript;charset=utf-8", ".css": "text/css;charset=utf-8" };
+const sv = createServer(async (q, r) => { try { const f = path.join(goc, decodeURIComponent(q.url.split("?")[0])); if (!f.startsWith(goc)) throw 0; const b = await readFile(f); r.writeHead(200, { "content-type": T[path.extname(f)] || "application/octet-stream" }); r.end(b); } catch { r.writeHead(404); r.end(); } }).listen(0, "127.0.0.1"); await new Promise(r => sv.once("listening", r));
+const tam = await mkdtemp(path.join(os.tmpdir(), "kiem-ht-")), tr = spawn(exe, ["--headless=new", "--remote-debugging-port=0", "--user-data-dir=" + tam, "--no-first-run", "--window-size=1100,900", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+const tat = () => spawnSync("powershell", ["-NoProfile", "-Command", `Get-CimInstance Win32_Process -Filter "Name='msedge.exe' or Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*${path.basename(tam)}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`]); /* chỉ tắt trình duyệt ngầm của chính lần chạy này */
+const han = setTimeout(() => { console.log("QUÁ 100 GIÂY, dừng"); tat(); process.exit(2); }, 100000); let ma = 0;
+try {
+  const cong = await new Promise((ok, no) => { let b = ""; tr.stderr.on("data", d => { b += d; const m = b.match(/ws:\/\/127\.0\.0\.1:(\d+)/); if (m) ok(m[1]); }); tr.once("exit", () => no(new Error("trình duyệt thoát sớm"))); });
+  const tab = (await (await fetch(`http://127.0.0.1:${cong}/json/list`)).json()).find(x => x.type === "page"), ws = new WebSocket(tab.webSocketDebuggerUrl); await new Promise(r => (ws.onopen = r));
+  let n = 0; const cho = new Map(), loi = []; ws.onmessage = e => { const d = JSON.parse(e.data); if (d.id) { cho.get(d.id)?.(d); cho.delete(d.id); } if (d.method === "Runtime.exceptionThrown") loi.push(d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text); };
+  const goi = (method, params = {}) => new Promise(r => { cho.set(++n, r); ws.send(JSON.stringify({ id: n, method, params })); });
+  const chay = async js => { const r = (await goi("Runtime.evaluate", { expression: `(async()=>{${js}})()`, awaitPromise: true, returnByValue: true })).result; if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; };
+  await goi("Runtime.enable"); await goi("Page.enable"); await goi("Page.navigate", { url: `http://127.0.0.1:${sv.address().port}/truc-quan/he-thong/bai/${bai}` }); await new Promise(r => setTimeout(r, 2500));
+  await goi("Emulation.setDeviceMetricsOverride",{width:375,height:800,deviceScaleFactor:1,mobile:false}); await goi("Page.navigate", { url: `http://127.0.0.1:${sv.address().port}/truc-quan/he-thong/bai/${bai}` }); await new Promise(r => setTimeout(r, 6000));
+  console.log(await chay(`if(typeof HT=="undefined") return location.href+" "+document.title+" "+[...document.scripts].map(s=>s.src).join(); HT.kiem(); await new Promise(r=>setTimeout(r,800)); const W=document.documentElement.clientWidth; return JSON.stringify([document.documentElement.scrollWidth,W,[...document.querySelectorAll('body *')].filter(e=>e.getBoundingClientRect().right>W+1&&!e.closest('pre')).slice(0,10).map(e=>e.tagName+'.'+e.className+' '+Math.round(e.getBoundingClientRect().right)+' '+e.textContent.slice(0,90))])`));
+  goi("Browser.close"); await new Promise(r => { tr.once("exit", r); setTimeout(r, 4000); }); ws.close();
+} catch (e) { console.log("LỖI:", e.message); ma = 1; } finally { clearTimeout(han); tat(); await Promise.race([rm(tam, { recursive: true, force: true, maxRetries: 1 }).catch(() => {}), new Promise(r => setTimeout(r, 4000))]); }
+process.exit(ma);

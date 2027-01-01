@@ -1,0 +1,30 @@
+import fs from "node:fs";
+const d = "D:/Temp/claude/s/808512082245/scratchpad/thu-ht-5-6/lab/";
+const R = f => fs.readFileSync(d + f, "utf8").replace(/\r/g, "");
+export const bad = {
+  "send: ghi thường": [["yield storeRel(\"co\", 1);", "yield store(\"co\", 1);"]],
+  "recv: đọc cờ thường": [["yield loadAcq(\"co\")", "yield load(\"co\")"]],
+  "send: wmb đặt sau cả hai lệnh ghi": [["yield storeRel(\"co\", 1);", "yield store(\"co\", 1);\n  yield wmb();"]],
+  "recv: rmb trước vòng chờ": [["while ((yield loadAcq(\"co\")) !== 1) { }", "yield rmb();\n  while ((yield load(\"co\")) !== 1) { }"]],
+  "ghi seq lẻ bằng storeRel, không wmb": [["yield store(\"seq\", s + 1);\n  yield wmb();", "yield storeRel(\"seq\", s + 1);"]],
+  "ghi seq chẵn thường": [["yield storeRel(\"seq\", s + 2);", "yield store(\"seq\", s + 2);"]],
+  "đọc: thiếu rmb, loadAcq lần hai": [["yield rmb();", ""], ["const s2 = yield load(\"seq\");", "const s2 = yield loadAcq(\"seq\");"]],
+  "đọc: lần đầu load thường": [["const s1 = yield loadAcq(\"seq\")", "const s1 = yield load(\"seq\")"]],
+  "đọc: không kiểm số lẻ": [["if (s1 % 2 === 1) continue;", ""]],
+  "đọc: không so lại seq": [["if (s1 === s2) return", "if (true) return"]],
+  "Peterson: không mb": [["yield mb();                              // hai lệnh ghi ra tới RAM rồi mới đọc (store → load)", ""]],
+  "Peterson: thay mb bằng rmb": [["yield mb();", "yield rmb();"]],
+  "Peterson: turn ghi thường (không chặn flag)": [["yield storeRel(\"turn\", j);", "yield store(\"turn\", j);"]],
+  "Peterson: mb giữa flag và turn, không mb trước vòng": [["yield storeRel(\"turn\", j);", "yield mb();\n  yield store(\"turn\", j);"], ["yield mb();                              // hai lệnh ghi ra tới RAM rồi mới đọc (store → load)", ""]],
+  "Peterson: vòng chờ đọc thường": [["(yield loadAcq(\"flag\" + j)) === 1 && (yield loadAcq(\"turn\")) === j", "(yield load(\"flag\" + j)) === 1 && (yield load(\"turn\")) === j"]],
+  "Peterson: nhả bằng store thường": [["yield storeRel(\"flag\" + i, 0);", "yield store(\"flag\" + i, 0);"]],
+  "Peterson: nhường nhầm (turn = i)": [["yield storeRel(\"turn\", j);", "yield storeRel(\"turn\", i);"]],
+  "thừa: mb trong recv": [["return yield load(\"du_lieu\");", "yield mb();\n  return yield load(\"du_lieu\");"]],
+  "thừa: unlock mb + store": [["yield storeRel(\"flag\" + i, 0);", "yield mb();\n  yield store(\"flag\" + i, 0);"]],
+  "thừa: hai mb trong lock": [["yield storeRel(\"turn\", j);", "yield mb();\n  yield store(\"turn\", j);"]],
+  "ĐÚNG: send dùng wmb": [true, ["yield storeRel(\"co\", 1);", "yield wmb();\n  yield store(\"co\", 1);"]],
+  "ĐÚNG: recv rmb sau vòng": [true, ["while ((yield loadAcq(\"co\")) !== 1) { }", "while ((yield load(\"co\")) !== 1) { }\n  yield rmb();"]],
+  "ĐÚNG: seq chẵn dùng wmb": [true, ["yield storeRel(\"seq\", s + 2);", "yield wmb();\n  yield store(\"seq\", s + 2);"]],
+  "ĐÚNG: đọc dùng hai rmb": [true, ["const s1 = yield loadAcq(\"seq\");       // đọc seq rồi mới đọc dữ liệu\n    if (s1 % 2 === 1) continue;", "const s1 = yield load(\"seq\");\n    if (s1 % 2 === 1) continue;\n    yield rmb();"]],
+  "ĐÚNG: Peterson wmb giữa flag, turn": [true, ["yield storeRel(\"turn\", j);", "yield wmb();\n  yield store(\"turn\", j);"]],
+};

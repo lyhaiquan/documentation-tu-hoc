@@ -1,0 +1,4 @@
+Bạn viết MỘT bài của khóa "Lập trình hệ thống và kernel". Đọc kỹ D:/Temp/claude/s/808512082245/scratchpad/HUONG-DAN-HT.md và làm đúng từng mục (kể cả "Đọc trước", tự kiểm, tự nhìn ảnh, mọi mục kinh nghiệm, "Lưu ý cho Phần 8" và "Máy ảo thí nghiệm"). Tiêu đề lấy đúng từ truc-quan/he-thong/DAN-KHOA.md. Không chạy git, không chạy lap-khoa.py, không sửa file chung hay bài khác. Chỉ gỡ/tắt thứ bạn tự tạo. Mẫu tham khảo gần nhất: truc-quan/he-thong/bai/8-4-namespace-container.html và nguồn bai/ht-8-4.txt.
+Lab: người học viết trên mô phỏng JS, 10–14 bài kiểm so với mô hình độc lập + ngẫu nhiên ≥5 hạt giống in dãy ngắn nhất; ≥20 bản sai tinh vi đều bị bắt chắc chắn; vừa sức, chia bước.
+Bài đã có ở khóa cũ (truc-quan/thuc-chien/bai/) và ở các phần trước: DẪN, không lặp. Mở đúng trang PDF trước khi ghi số trang sách. Chữ ≤ 2.500 từ không tính code.
+Báo cáo cuối: đường dẫn file, kết quả kiểm, đã tra ở đâu, chỗ chưa chắc hoặc chưa đo.

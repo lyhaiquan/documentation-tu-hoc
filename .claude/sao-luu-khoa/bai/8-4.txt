@@ -1,0 +1,554 @@
+id: 8.4
+phan: Cache
+file: hot-key
+short: Hot key
+lab: hot-key.js
+title: Hot key: một key chiếm 50% lưu lượng
+lede: Sáu node Redis, năm node chạy 20% CPU, một node kịch 100%. Đội vận hành thêm sáu node nữa. Node nóng vẫn kịch 100%, vì một key không chia được cho hai máy.
+===html
+@1 Vấn đề
+Flash sale mở lúc 20:00. Cụm Redis Cluster có 6 master. Tổng cộng 240.000 lệnh `GET` mỗi giây, trong đó **một nửa** hỏi đúng một key: `product:42`, món đang giảm giá. 120.000 lệnh còn lại rải đều, mỗi node 20.000. Giá trị của key dài 2 KB.
+```text
+Số đo lúc 20:01 (minh họa)
+node    lệnh/giây   CPU luồng chính   p99 GET
+node1      20.0xx        21%            1 ms
+node2      20.0xx        20%            1 ms
+node3      20.0xx        21%            1 ms
+node4      20.0xx        20%            1 ms
+node5     [[ 99.8xx       100%           48 ms]]     ← giữ product:42
+node6      20.0xx        21%            1 ms
+```
+Đọc bảng này:
+- **node5 đáng lẽ nhận 140.000 lệnh** (120.000 cho `product:42` cộng 20.000 key khác) nhưng chỉ làm được khoảng 100.000. Bài này **giả định** một master phục vụ tối đa chừng đó `GET` mỗi giây. Con số thật tùy CPU, cỡ giá trị và pipelining, hãy đo trên máy của bạn.
+- **40.000 lệnh thừa mỗi giây xếp hàng.** p99 tăng từ 1 ms lên 48 ms, rồi app bắt đầu timeout.
+- **20.000 lệnh cho các key khác trên node5 cũng chậm theo.** Chúng không nóng, chỉ xui vì ở chung nhà.
+- **CPU trung bình cả cụm khoảng 34%.** Cảnh báo theo số trung bình không kêu.
+Sau khi app tự nhận ra key nóng và giữ một bản trong bộ nhớ của mình 1 giây (lab của bài này):
+```text
+node    lệnh/giây   CPU luồng chính   p99 GET
+node5      [[20.0xx        21%            1 ms]]     ← product:42 còn khoảng 20 lệnh/giây
+```
+20 lệnh đó đến từ 20 máy app, mỗi máy hỏi lại một lần mỗi giây. Cái giá: người mua có thể thấy giá cũ tối đa khoảng 1 giây.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: thêm node, nâng máy
+Phản xạ đầu tiên là thêm node. Redis Cluster chia dữ liệu thành 16.384 **slot**. Key thuộc slot `CRC16(key) mod 16384`, và mỗi slot nằm trọn trên một master. Thêm node chỉ là chuyển bớt slot sang node mới. `product:42` là một key, nằm ở một slot (12456), nên luôn ở **đúng một** master.
+| Số master | Node giữ `product:42` | Node khác | Node nóng so với sức 100.000 |
+| 6 | 120.000 + 20.000 = 140.000 | 20.000 | 140% |
+| 12 | 120.000 + 10.000 = 130.000 | 10.000 | 130% |
+| 60 | 120.000 + 2.000 = 122.000 | 2.000 | 122% |
+| vô hạn | 120.000 | 0 | 120% |
+Gọi `p` là phần lưu lượng của key nóng (ở đây 0,5), `N` là số node, `C` là sức của một node. Node nóng nhận `T × (p + (1 − p)/N)` khi cụm nhận `T` lệnh mỗi giây. Cụm chỉ chịu được `T ≤ C / (p + (1 − p)/N)`. Cho `N` lớn vô hạn thì trần là **`C / p`**: 200.000 lệnh mỗi giây, dù bạn mua bao nhiêu máy. Đang chạy 240.000.
+Nâng CPU cũng được ít: lệnh chạy trên **một luồng** (bài 8.6), nên thêm core không giúp một key. I/O thread đỡ phần đọc ghi socket, còn chỉ xung nhịp nhanh hơn mới đỡ phần chạy lệnh.
+@@ Trần thứ hai: băng thông
+CPU không phải trần duy nhất. Mỗi lần đọc, node phải đẩy trọn giá trị ra card mạng. Card 10 Gbit/s chuyển tối đa khoảng 1,25 GB/s (chưa trừ phần đầu gói tin).
+| Cỡ giá trị của `product:42` | Cần cho 120.000 lần đọc/giây | Card 10 Gbit/s cho tối đa | Cái gì đầy trước (C = 100.000) |
+| 2 KB | 240 MB/s ≈ 1,9 Gbit/s | 625.000 lần/giây | CPU |
+| 12,5 KB | 1,5 GB/s = 12 Gbit/s | 100.000 lần/giây | ngang nhau |
+| 20 KB | 2,4 GB/s ≈ 19 Gbit/s | [[62.500 lần/giây]] | card mạng |
+| 100 KB | 12 GB/s = 96 Gbit/s | 12.500 lần/giây | card mạng |
+Với giá trị lớn, CPU còn rảnh mà node đã nghẽn. Nén giá trị hoặc tách phần ít đọc (mô tả dài, danh sách ảnh) ra key khác là cách rẻ nhất để đẩy trần này lên.
+
+@3 Giải pháp nâng cao: đừng để mọi lần đọc dồn vào một chỗ
+Trước hết phải biết key nào nóng (mục ④ nói cách tìm). Sau đó có ba cách cho đọc:
+@@ a. Cache ngay trong tiến trình, TTL ngắn
+Mỗi máy app giữ một bản của key nóng trong RAM của mình, hết hạn sau 1 giây. Redis nhận tối đa **số tiến trình app ÷ TTL** lần đọc mỗi giây, không phụ thuộc lưu lượng. Bài này giả định mỗi máy chạy một tiến trình: 20 máy, TTL 1 giây là 20 lần mỗi giây, thay vì 120.000. Điều kiện để con số đó đúng: khi bản tại chỗ hết hạn, mỗi máy chỉ cho **một** request đi lấy, những request còn lại chờ chung (bài 8.3).
+Cái giá: dữ liệu cũ thêm tối đa 1 giây, và mỗi máy có thể đang giữ một phiên bản khác nhau. Muốn xóa ngay khi giá đổi thì cần cơ chế vô hiệu hóa, xem bài 8.2.
+@@ b. Sao key ra nhiều bản
+Ghi giá trị vào `product:42#0`, `#1`, `#2`…, mỗi lần đọc chọn ngẫu nhiên một bản. Các bản có tên khác nhau nên rơi vào slot khác nhau. Nhưng **không ai đảm bảo chúng rơi vào node khác nhau**. Tính CRC16 thật cho cụm 6 master:
+| Các bản | Bản nằm ở đâu | Node nóng nhất |
+| `#0` tới `#7` | node 1, 2, 4, 5 mỗi node 2 bản; node 3 và 6 không có bản nào | 50.000 |
+| `#1 #0 #8 #3 #2 #13` (chọn có chủ đích) | mỗi node đúng 1 bản | 40.000 |
+| `{product:42}#1`, `{product:42}#2`… | tất cả vào slot 12456, vẫn là node 5 | [[140.000, không đổi gì]] |
+Dùng `CLUSTER KEYSLOT` để chọn hậu tố, và **chọn lại sau mỗi lần chia lại slot**. Dấu `{…}` là hash tag: Redis chỉ băm phần trong ngoặc, nên đừng dùng nó ở đây.
+Sao bản hợp khi bạn không muốn mỗi máy app tự giữ một phiên bản riêng: các bản nằm trong Redis, nơi ghi giá biết rõ và ghi đè được ngay. Cái giá: tốn RAM gấp số bản, mỗi lần đổi giá phải ghi mọi bản. Các bản ở slot khác nhau nên không ghi nguyên tử được: trong khoảnh khắc đó, hai lần tải trang liền nhau có thể thấy giá mới rồi lại thấy giá cũ. Bản nào trống thì lấy lại từ `product:42` gốc, đừng đi thẳng xuống database.
+@@ c. Đọc từ replica
+Thêm vài replica cho riêng shard của node5 và chia lượt đọc giữa master và các replica. Hai replica thì mỗi máy gánh khoảng một phần ba. Trong Redis Cluster, client phải gửi `READONLY` trên kết nối tới replica, nếu không replica trả `MOVED` về master (thư viện client thường có tùy chọn “đọc từ replica”). Nhân bản là bất đồng bộ, nên replica có thể trả dữ liệu cũ (bài 6.9 nói cùng chuyện đó ở database). Cách này giãn tải theo số replica, không theo số máy app.
+@@ Chọn cách nào
+| Cách | Lượt đọc tới node nóng | Cũ tới đâu | Đổi lại |
+| Cache tại chỗ, TTL 1 s | khoảng 20/giây | thêm ≤ 1 giây | RAM ở app, mỗi máy một bản |
+| 6 bản chọn hậu tố | 20.000/giây | trong lúc ghi các bản | RAM × 6, ghi × 6 |
+| Master + 2 replica | 40.000/giây | độ trễ nhân bản | thêm máy, đọc từ replica |
+(Cột “Lượt đọc” chỉ tính phần `product:42`; mỗi node còn 20.000 lệnh cho key khác.)
+@@ Khi key nóng vì ghi
+Đếm lượt xem `views:42` bằng `INCR`, 60.000 lần mỗi giây. Cache tại chỗ và replica không giúp: mọi lần ghi vẫn phải tới master giữ key. Hai cách:
+1. **Chia mảnh bộ đếm.** Mỗi lần ghi chọn ngẫu nhiên `views:42#0`…`#7` để `INCR`. Đọc tổng thì phải đọc cả 8 mảnh rồi cộng. Các mảnh ở slot khác nhau nên `MGET` báo lỗi `CROSSSLOT`; gửi 8 lệnh `GET` bằng pipeline. Chọn hậu tố cho đều node như ở trên.
+2. **Gom ở client.** Mỗi máy app cộng dồn trong RAM, cứ 100 ms gửi một `INCRBY`. 20 máy tạo ra 200 lệnh mỗi giây thay vì 60.000. Máy chết thì mất phần chưa gửi, tối đa khoảng 100 ms của máy đó (300 lượt nếu tải chia đều).
+Cả hai chỉ hợp với số liệu **chịu được lệch một chút**. Trừ tồn kho thì không: gom ở client sẽ bán quá số hàng. Ở đó người ta chia kho thành nhiều mảnh, mỗi mảnh tự kiểm tra và trừ nguyên tử phần của mình, và chấp nhận xử lý thêm chuyện mảnh này hết trong khi mảnh kia còn.
+
+@4 Cơ chế chi tiết
+@@ Tìm key nóng
+**`redis-cli --hotkeys`** quét mọi key trên một node và hỏi “tần suất” của từng key. Nó chỉ chạy được khi `maxmemory-policy` là một loại **LFU** (`allkeys-lfu` hoặc `volatile-lfu`), vì tần suất do LFU ghi lại. Con số đó **không phải số request**: nó là bộ đếm 8 bit tăng theo kiểu logarit (tối đa 255) và giảm dần theo thời gian. Nó nói key nào nóng hơn, không nói nóng bao nhiêu. Phải chạy trên từng master.
+**`MONITOR`** in mọi lệnh đang chạy. Đúng nhưng đắt: tài liệu Redis cho thấy nó có thể làm throughput giảm hơn một nửa. Đừng bật trên node đang nghẽn.
+**Đếm ở client** rẻ và biết ngay lúc key đang nóng. Đếm mọi key thì tốn RAM theo số key. Có hai cách giảm:
+- **Lấy mẫu:** chỉ đếm 1% request. Key 120.000 lần mỗi giây vẫn hiện ra 1.200 mẫu mỗi giây. Key nguội phần lớn không lọt vào mẫu nào.
+- **Đếm gần đúng với bộ nhớ cố định:** space-saving hoặc count-min sketch.
+@@ Space-saving: k ô đếm cho hàng triệu key
+Giữ đúng `k` ô, mỗi ô gồm key, `count` và `err`. Với mỗi request:
+1. Key đã có ô: `count + 1`.
+2. Chưa có và còn ô trống: `count = 1`, `err = 0`.
+3. Hết ô: lấy ô có `count` **nhỏ nhất** (gọi là `min`), trao cho key mới với `count = min + 1`, `err = min`.
+`err` là phần có thể là “đếm hộ” của chủ cũ. Số lần thật của key nằm giữa `count − err` và `count`. Sau `R` request, `min` không quá `R/k`, nên **key nào chiếm hơn `R/k` request chắc chắn đang có ô**. Với `k = 100`, mọi key trên 1% đều nằm trong bảng.
+Muốn kết luận “key này nóng” thì so `count − err` với ngưỡng. So `count` thì một key vừa đến, được thừa hưởng `min` lớn, sẽ bị tưởng là nóng.
+**Count-min sketch** là lựa chọn khác: một bảng số `d` hàng × `w` cột, mỗi hàng một hàm băm. Thêm key thì cộng 1 vào một ô ở mỗi hàng; ước lượng là **số nhỏ nhất** trong `d` ô đó. Nó chỉ đếm dư, không bao giờ đếm thiếu. Với `d = 4`, `w = 2000` (8.000 số), với xác suất khoảng 98%, phần dư không quá 0,14% tổng số request. Nó không tự liệt kê được key nào nóng, nên thường đi kèm một danh sách top-k.
+@@ Tự bảo vệ khi một key bỗng nóng
+Không ai kịp sửa cấu hình lúc 20:00. App phải tự làm:
+1. Đếm mỗi lần đọc bằng space-saving, theo **cửa sổ 1 giây**, hết cửa sổ thì xóa.
+2. `count − err` vượt ngưỡng thì đánh dấu key là nóng trong 10 giây.
+3. Key nóng thì đọc qua cache tại chỗ. Vẫn **đếm cả những lần trả từ cache**, nếu không key sẽ trông như đã nguội ngay khi cache bắt đầu có tác dụng.
+4. Hết nóng thì bỏ cache, quay về đọc thẳng.
+Ngưỡng là con số phụ thuộc hệ thống. Ở đây: coi một key là nóng khi cả cụm đọc nó quá 5.000 lần mỗi giây (5% sức giả định của một node). Có 20 máy app được load balancer chia đều, mỗi máy tự so với 5.000 ÷ 20 = **250 lần mỗi giây**. Thêm máy app thì phải hạ ngưỡng mỗi máy. Với `product:42`, mỗi máy thấy 6.000 lần mỗi giây, nên chạm ngưỡng sau khoảng 40 ms.
+`k` cũng phải đủ lớn so với lưu lượng. Mỗi máy đọc 240.000 ÷ 20 = 12.000 lần mỗi giây, nên với `k = 100`, `min` trong một cửa sổ có thể tới 120. Vì so `count − err`, một key chỉ **chắc chắn** bị phát hiện khi đạt khoảng 250 + 120 = 370 lần trong cửa sổ. Lưu lượng mỗi máy tăng thì tăng `k` theo.
+Không phải key nào cũng được che chắn kiểu này, nên cần danh sách loại trừ. Key chịu được độ trễ nhân bản nhưng không chịu cũ thêm cả giây thì chia lượt đọc cho replica. Key **tuyệt đối không được cũ** (số dư, quyền truy cập) thì không cache tại chỗ, cũng không đọc replica: chỉ đọc master.
+!! Đừng nhầm với **stampede** (bài 8.3): ở đó vấn đề là key hết hạn và nhiều request cùng xuống database. Hot key thì key vẫn còn trong cache, chính lượt đọc cache làm nghẽn một node. Cache nhiều tầng và vô hiệu hóa: bài 8.2.
+
+@5 Lab: phát hiện key nóng và tự che chắn
+Viết hai hàm. Mọi trạng thái đếm và cache phải để trong `new Map()` (bài kiểm đo cỡ của các `Map` để biết bạn dùng bao nhiêu bộ nhớ).
+|api Hàm | Việc phải làm
+| `createTopK(k)` | Trả `{ add(key), top(), reset() }`. Không bao giờ giữ quá `k` key. `add` trả về số lần **chắc chắn** của key đó (`count − err`). `top()` trả mảng `{ key, count, err }`, `count` lớn đứng trước. |
+| `createReader(opt)` | Trả `{ read(key) }`, là hàm async trả giá trị của key. |
+`opt` gồm: `fetch(key, from)` async (`from = 0` là master, `1…replicas` là replica), `now()` tính bằng ms, `k`, `windowMs`, `threshold`, `holdMs`, `ttlMs`, `replicas`, `noLocal(key)`.
+**Quy tắc của `read`:**
+1. Mọi lần đọc đều được đếm bằng `createTopK(k)`. Cửa sổ số `Math.floor(now() / windowMs)`; sang cửa sổ khác thì đếm lại từ đầu.
+2. Số chắc chắn đạt `threshold` thì key nóng tới `now() + holdMs`.
+3. Key không nóng: `fetch(key, 0)`, không lưu gì.
+4. Key nóng và `noLocal(key)` đúng: key này không được cũ thêm tới cả `ttlMs`, nhưng chịu được độ trễ nhân bản vài mili giây. Không cache, chia lượt đều cho `from = 0 … replicas`.
+5. Key nóng còn lại: trả bản tại chỗ nếu còn hạn. Hạn là `ttlMs` tính **từ lúc gửi** `fetch`, đọc lại không gia hạn.
+6. Bản tại chỗ hết hạn mà nhiều lần đọc cùng một key tới cùng lúc: chỉ một `fetch`. `fetch` lỗi thì mọi người chờ nhận lỗi, lần sau thử lại.
+7. Key đã nguội phải được gỡ khỏi mọi `Map`, không để bộ nhớ lớn dần theo số key từng nóng.
+Bài kiểm cuối dựng 20 máy app và 6 node Redis (chia slot bằng CRC16 thật) rồi đếm lượt đọc của node nóng nhất. Quy mô thu nhỏ: 8.000 lượt đọc trong 2 giây ảo.
+
+<div id="ide"></div>
+
+?? Gợi ý: đếm trước, rẽ nhánh sau :: `read` làm theo thứ tự: kiểm cửa sổ, `add(key)`, cập nhật hạn nóng, rồi mới xem cache. Nếu chỉ đếm khi phải gọi `fetch` thì cache càng hiệu quả, key càng trông nguội.
+?? Gợi ý: gộp các lần lấy :: Giữ `Map` từ key tới promise đang chạy. Có promise thì trả luôn. Gỡ nó ra trong `.finally(…)` để lỗi không kẹt lại.
+?? Gợi ý: bản tại chỗ của giá trị null :: Lưu cả một object `{ value, until }`, và kiểm object đó có tồn tại không, đừng kiểm `value`.
+
+@@ Làm lại với hệ thống thật (tùy chọn, 30 phút)
+<div class="lab">
+Các lệnh viết cho bash. Sáu tiến trình `redis-server` chạy chung một container, đủ để thấy chia slot, không dùng để đo thông lượng.
+1. Dựng cụm và chờ nó sẵn sàng bằng `cluster.sh` ở mục ⑥.
+2. Ghi key và xem slot: `docker exec hk redis-cli -c -p 7000 set product:42 xin-chao`, rồi `docker exec hk redis-cli -p 7000 cluster keyslot product:42` (ra 12456). Với cách chia mặc định, slot này thuộc node ở cổng 7004; kiểm bằng `docker exec hk redis-cli -p 7000 cluster nodes`.
+3. Tạo tải: `docker exec hk redis-benchmark -p 7004 -n 500000 -q get product:42`.
+4. Đếm lệnh từng node: `docker exec hk sh -c 'for p in 7000 7001 7002 7003 7004 7005; do echo $p; redis-cli -p $p info stats | grep total_commands_processed; done'`. Chỉ 7004 tăng vọt.
+5. `docker exec hk redis-cli -p 7004 --hotkeys`, thấy `product:42`. Đổi chính sách: `docker exec hk redis-cli -p 7004 config set maxmemory-policy allkeys-lru`, chạy lại để xem lỗi.
+6. Thử `cluster keyslot` cho `product:42#0` tới `#13` và `{product:42}#1`, đối chiếu với bảng ở mục ③.
+7. Dọn: `docker rm -f hk`.
+</div>
+
+@6 Code
+```go hotkey.go · space-saving và đọc qua cache tại chỗ (chỉ dùng thư viện chuẩn)
+package hotkey
+
+import (
+    "sync"
+    "time"
+)
+
+type slot struct{ count, err int }
+
+type TopK struct {
+    k int
+    m map[string]*slot
+}
+
+func NewTopK(k int) *TopK { return &TopK{k: k, m: map[string]*slot{}} }
+
+// Add trả số lần chắc chắn của key trong cửa sổ hiện tại.
+func (t *TopK) Add(key string) int {
+    s := t.m[key]
+    switch {
+    case s != nil:
+        s.count++
+    case len(t.m) < t.k:
+        s = &slot{count: 1}
+        t.m[key] = s
+    default:
+        victim, low := "", int(^uint(0)>>1)
+        for name, x := range t.m {          // k nhỏ nên quét thẳng; k lớn thì dùng heap
+            if x.count < low {
+                victim, low = name, x.count
+            }
+        }
+        delete(t.m, victim)
+        s = &slot{count: low + 1, err: low}
+        t.m[key] = s
+    }
+    return s.count - s.err
+}
+
+type entry struct {
+    ready chan struct{}                     // đóng khi đã lấy xong
+    val   []byte
+    err   error
+    until time.Time
+}
+
+type Reader struct {
+    mu        sync.Mutex
+    top       *TopK
+    window    int64
+    hot       map[string]time.Time
+    local     map[string]*entry
+    Fetch     func(key string) ([]byte, error)
+    Threshold int                           // lần đọc mỗi giây trên MỘT máy
+    Hold, TTL time.Duration
+}
+
+func NewReader(fetch func(string) ([]byte, error)) *Reader {
+    return &Reader{top: NewTopK(100), hot: map[string]time.Time{}, local: map[string]*entry{},
+        Fetch: fetch, Threshold: 250, Hold: 10 * time.Second, TTL: time.Second}
+}
+
+func (r *Reader) Read(key string) ([]byte, error) {
+    r.mu.Lock()
+    now := time.Now()
+    if w := now.Unix(); w != r.window {
+        r.window, r.top = w, NewTopK(r.top.k)
+        for k, until := range r.hot {       // dọn key đã nguội
+            if now.After(until) {
+                delete(r.hot, k)
+                delete(r.local, k)
+            }
+        }
+    }
+    if r.top.Add(key) >= r.Threshold {
+        r.hot[key] = now.Add(r.Hold)
+    }
+    if !now.Before(r.hot[key]) {
+        r.mu.Unlock()
+        return r.Fetch(key)
+    }
+    e := r.local[key]
+    if e != nil {
+        select {
+        case <-e.ready:
+            if e.err != nil || !now.Before(e.until) {
+                e = nil                     // lỗi hoặc hết hạn: lấy lại
+            }
+        default:                            // đang có người lấy: chờ chung
+        }
+    }
+    if e != nil {
+        r.mu.Unlock()
+        <-e.ready
+        return e.val, e.err
+    }
+    e = &entry{ready: make(chan struct{}), until: now.Add(r.TTL)}
+    r.local[key] = e
+    r.mu.Unlock()
+    e.val, e.err = r.Fetch(key)             // Fetch phải có timeout (bài 11.1)
+    close(e.ready)
+    return e.val, e.err
+}
+```
+```js counter.js · gom lượt xem ở client rồi ghi vào một mảnh
+const pending = new Map();                         // key → số lượt chưa gửi
+const SHARDS = 8;
+
+export function view(key) {
+  pending.set(key, (pending.get(key) || 0) + 1);
+}
+
+setInterval(() => {
+  for (const [key, n] of pending) {
+    pending.delete(key);
+    const shard = Math.floor(Math.random() * SHARDS);
+    redis.incrby(`${key}#${shard}`, n).catch(() => {
+      pending.set(key, (pending.get(key) || 0) + n); // lỗi: gửi lại ở nhịp sau
+    });                                              // timeout mà lệnh đã chạy thì đếm dư
+  }
+}, 100);
+```
+```sh cluster.sh · cụm 6 master trong một container
+set -e
+docker run -d --name hk redis:7 sleep infinity
+docker exec hk sh -c 'for p in 7000 7001 7002 7003 7004 7005; do redis-server --port $p --cluster-enabled yes --cluster-config-file nodes-$p.conf --maxmemory 100mb --maxmemory-policy allkeys-lfu --save "" --daemonize yes; done'
+docker exec hk sh -c 'for p in 7000 7001 7002 7003 7004 7005; do until redis-cli -p $p ping | grep -q PONG; do sleep 1; done; done'
+docker exec hk redis-cli --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 127.0.0.1:7003 127.0.0.1:7004 127.0.0.1:7005 --cluster-replicas 0 --cluster-yes
+docker exec hk sh -c 'for p in 7000 7001 7002 7003 7004 7005; do until redis-cli -p $p cluster info | grep -q cluster_state:ok; do sleep 1; done; done'
+```
+===sach
+Designing Data-Intensive Applications (Kleppmann).pdf|227|Designing Data-Intensive Applications · Skewed Workloads and Relieving Hot Spots|Vì sao băm không cứu được một key, và mẹo thêm số ngẫu nhiên vào key.
+Designing Data-Intensive Applications (Kleppmann).pdf|429|Designing Data-Intensive Applications · Handling skew|Cùng bài toán ở batch job: lấy mẫu tìm key nóng rồi chia nó cho nhiều máy.
+System Design Interview Vol 1 2nd Ed (Alex Xu).pdf|30|System Design Interview · Celebrity problem|Hot key khi chia shard, kể trong bối cảnh mạng xã hội.
+===anim
+const K = v => v + "k";
+/* biểu đồ tải: 6 node, vạch đứt là sức của một node */
+function loads(g, S) {
+  const Y = 300, H = v => Math.max(6, v * 1.5);
+  g.text(20, 34, S.head, { size: 16, weight: 700 });
+  S.load.forEach((v, i) => {
+    const x = 20 + i * 146, over = v > S.cap;
+    g.box(x + 20, Y - H(v), 96, H(v), { r: 6, state: over ? "bad" : i === 4 ? "hl" : "ok", key: "b" + i + v });
+    g.text(x + 68, Y - H(v) - 8, K(v), { anchor: "middle", weight: 700, color: over ? "bad" : "text", key: "t" + i + v });
+    g.box(x, 312, 136, 56, { title: "node " + (i + 1), sub: S.sub[i], center: true, state: i === 4 ? "hl" : "", key: "n" + i + S.sub[i] });
+  });
+  g.line([20, Y - H(S.cap)], [880, Y - H(S.cap)], { color: "warn", dash: "6 5", width: 2 });
+  g.text(20, Y - H(S.cap) - 8, "sức " + K(S.cap), { size: 14, color: "warn" });
+  g.text(450, 404, S.v, { anchor: "middle", size: 16, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const NS = a => [1, 2, 3, 4, 5, 6].map((_, i) => a[i] || "");
+const ONE = NS(["", "", "", "", "product:42"]);
+const L = hot => [20, 20, 20, 20, hot, 20];
+TC.stepper({
+  el: "#demo", vb: [900, 430], aria: "Một key nóng làm nghẽn một node, và các cách giãn tải",
+  legend: [["hl", "node giữ key / đang xét"], ["ok", "trong sức chịu"], ["fail", "quá sức"], ["warn", "đánh đổi"]],
+  term: true,
+  modes: [
+    { name: "Thêm node", sub: "không giúp", steps: [
+      { head: "6 master · 240k GET/giây, một nửa hỏi product:42", load: L(140), cap: 100, sub: ONE, v: "node 5 cần 140k, chỉ làm được 100k",
+        term: [T("CLUSTER KEYSLOT product:42 → 12456 (node 5)", "p")],
+        n: "Mỗi key thuộc đúng một slot, mỗi slot nằm trên đúng một master. Cả 120k lượt đọc product:42 buộc phải tới node 5, cộng thêm 20k lượt cho các key khác ở đó." },
+      { head: "12 master · vẽ 6 node đầu", load: [10, 10, 10, 10, 130, 10], cap: 100, sub: ONE, v: "Gấp đôi số máy: node 5 từ 140k còn 130k",
+        term: [T("reshard: slot được chia lại, key không bị cắt đôi", "warn")],
+        n: "Thêm node chỉ chuyển bớt các slot khác đi. Node 5 được nhẹ phần key thường, còn phần của product:42 giữ nguyên." },
+      { head: "60 master · vẽ 6 node đầu", load: [2, 2, 2, 2, 122, 2], cap: 100, sub: ONE, v: "Trần của cả cụm: 100k ÷ 0,5 = 200k lượt/giây",
+        term: [T("T ≤ C / (p + (1 − p)/N) → C / p", "err")],
+        n: "Dù thêm bao nhiêu máy, node 5 không bao giờ xuống dưới 120k. Khi một key chiếm một nửa lưu lượng, cả cụm không vượt được gấp đôi sức một node." },
+      { head: "giá trị 20 KB, card 10 Gbit/s", load: L(140), cap: 62.5, sub: ONE, v: "Card mạng đầy ở 62,5k lượt đọc 20 KB",
+        term: [T("120.000 × 20 KB = 2,4 GB/s ≈ 19 Gbit/s", "err")],
+        n: "Giá trị lớn thì trần thấp hơn nữa và đến từ card mạng, không phải CPU. Vạch đứt hạ xuống vì node phải đẩy trọn giá trị ra cho mỗi lượt đọc." },
+    ] },
+    { name: "Phát hiện", sub: "space-saving, k = 4", steps: [
+      { req: "A B A C", slots: [["A", 2, 0], ["B", 1, 0], ["C", 1, 0], null], hot: 0, v: "Còn ô trống: cứ đếm chính xác",
+        term: [T("A=2 B=1 C=1", "p")],
+        n: "Chỉ có 4 ô cho mọi key trên đời. Khi còn ô trống, mỗi key mới nhận một ô, nên số đếm đúng tuyệt đối." },
+      { req: "D A", slots: [["A", 3, 0], ["B", 1, 0], ["C", 1, 0], ["D", 1, 0]], hot: 0, v: "Bảng đầy",
+        term: [T("A=3 B=1 C=1 D=1", "p")],
+        n: "D lấp ô cuối. A tiếp tục tăng. Từ đây mỗi key lạ muốn vào phải đẩy một key khác ra." },
+      { req: "E", slots: [["A", 3, 0], ["E", 2, 1], ["C", 1, 0], ["D", 1, 0]], hot: 1, v: "E đếm 2, sai số 1: chắc chắn ít nhất 1",
+        term: [T("đẩy B (min = 1) → E: count = 2, err = 1", "warn")],
+        n: "E lấy ô có số đếm nhỏ nhất và cộng tiếp từ đó. Số 1 kế thừa được ghi vào err, vì E không thật sự có lượt đó." },
+      { req: "A F A A", slots: [["A", 6, 0], ["E", 2, 1], ["F", 2, 1], ["D", 1, 0]], hot: 0, v: "11 request, 4 ô: key trên 11 ÷ 4 lượt chắc chắn còn ô",
+        term: [T("đẩy C → F: count = 2, err = 1 · A = 6, err = 0", "ok")],
+        n: "Key lạ chỉ tranh nhau các ô nhỏ. Key nặng như A có số đếm lớn nên không bao giờ là nhỏ nhất, vì thế không bị đẩy ra." },
+      { req: "ngưỡng: count − err ≥ 5", slots: [["A", 6, 0], ["E", 2, 1], ["F", 2, 1], ["D", 1, 0]], hot: 0, mark: 1, v: "Chỉ A bị coi là nóng",
+        term: [T("A nóng → bật cache tại chỗ 10 giây", "ok")],
+        n: "So ngưỡng bằng count trừ err, không bằng count. Nếu không, một key vừa vào đã thừa hưởng số đếm lớn sẽ bị tưởng là nóng." },
+    ] },
+    { name: "Cache tại chỗ", sub: "TTL 1 giây", steps: [
+      { up: "6k/s", app: ["giá 99", "giá 99", "giá 99", "giá 99"], c: 0, node: "140k/s, quá sức", st: "bad", v: "Mọi lượt đọc đều ra mạng",
+        term: [T("20 máy × 6.000 = 120.000 GET/s", "err")],
+        n: "Mỗi máy app đọc product:42 khoảng 6.000 lần mỗi giây và lần nào cũng hỏi Redis, dù câu trả lời y hệt nhau." },
+      { up: "1/s", app: ["bản 99", "bản 99", "bản 99", "bản 99"], c: 1, node: "20k/s", st: "ok", good: 1, v: "Redis chỉ còn 20 lượt/giây cho product:42",
+        term: [T("key nóng → mỗi máy giữ bản riêng, TTL 1 s", "ok")],
+        n: "Sau khi vượt ngưỡng, mỗi máy giữ một bản trong RAM. Mỗi giây máy chỉ cho một request đi lấy lại, mọi request khác dùng bản tại chỗ." },
+      { up: "1/s", app: ["bản 99", "bản 99", "bản 99", "bản 99"], c: 1, node: "giá mới: 79", st: "warn", v: "Giá đã đổi, người mua vẫn thấy 99",
+        term: [T("SET product:42 79 (app chưa biết)", "warn")],
+        n: "Đây là cái giá. Redis đã có giá mới nhưng các bản tại chỗ còn hạn, và mỗi máy hết hạn vào một lúc khác nhau." },
+      { up: "1/s", app: ["bản 79", "bản 79", "bản 79", "bản 79"], c: 1, node: "20k/s", st: "ok", good: 1, v: "Sau tối đa 1 giây mọi máy đã có giá mới",
+        term: [T("hết TTL → lấy lại → 79", "ok")],
+        n: "TTL tính từ lúc gửi yêu cầu, và đọc lại không gia hạn. Nhờ vậy bản tại chỗ không cũ hơn những gì Redis trả ra quá 1 giây." },
+    ] },
+    { name: "Nhiều bản", sub: "chọn hậu tố", steps: [
+      { nodes: [[], [], [], [], ["gốc"], []], load: L(140), v: "Một key, một node",
+        term: [T("product:42 → slot 12456", "p")],
+        n: "Ý tưởng: thay một key bằng nhiều key cùng nội dung, mỗi lần đọc chọn ngẫu nhiên một cái. Tên khác nhau thì slot khác nhau." },
+      { nodes: [["#1", "#5"], ["#0", "#4"], [], ["#3", "#7"], ["#2", "#6"], []], load: [50, 50, 20, 50, 50, 20], v: "8 bản mà node 3 và 6 không có bản nào",
+        term: [T("#0..#7: node 1, 2, 4, 5 mỗi node 2 bản", "warn")],
+        n: "Hậu tố liên tiếp không rải đều: CRC16 không biết bạn có 6 node. Tải giảm nhiều nhưng vẫn lệch, hai node chẳng giúp được gì." },
+      { nodes: [["#1"], ["#0"], ["#8"], ["#3"], ["#2"], ["#13"]], load: [40, 40, 40, 40, 40, 40], good: 1, v: "6 bản chọn kỹ: mỗi node 40k",
+        term: [T("CLUSTER KEYSLOT để chọn: #1 #0 #8 #3 #2 #13", "ok")],
+        n: "Hỏi Redis slot của từng tên rồi chọn mỗi node một bản. Sau khi thêm node hay chia lại slot thì phải chọn lại." },
+      { nodes: [[], [], [], [], ["{…}#1", "{…}#2"], []], load: L(140), v: "Hash tag kéo mọi bản về cùng một slot",
+        term: [T("{product:42}#1 → slot 12456", "err")],
+        n: "Dấu ngoặc nhọn bảo Redis chỉ băm phần bên trong. Rất tiện khi muốn các key ở gần nhau, và phá hỏng hoàn toàn việc sao bản." },
+      { nodes: [["79"], ["79"], ["99"], ["99"], ["79"], ["99"]], load: [40, 40, 40, 40, 40, 40], v: "Đang đổi giá: bản mới và bản cũ cùng tồn tại",
+        term: [T("SET 6 bản: không nguyên tử giữa các slot", "warn")],
+        n: "Đổi giá là ghi 6 lần vào các node khác nhau. Trong lúc đó một người có thể thấy 79 rồi tải lại thấy 99." },
+    ] },
+    { name: "Ghi nóng", sub: "đếm lượt xem", steps: [
+      { w: ["20 máy app", "INCR từng lượt"], mid: [["views:42", "60k lệnh/giây", "bad"]], v: "Cache tại chỗ không giúp được việc ghi",
+        term: [T("INCR views:42  × 60.000 mỗi giây", "err")],
+        n: "Mỗi lượt xem là một lần ghi, và mọi lần ghi phải tới master giữ key. Đọc từ replica cũng không đỡ được phần này." },
+      { w: ["20 máy app", "chọn mảnh ngẫu nhiên"], mid: [["#0", "7,5k/s", "ok"], ["#1", "7,5k/s", "ok"], ["…", "8 mảnh", ""], ["#7", "7,5k/s", "ok"]], v: "Ghi được giãn ra, đọc tổng phải cộng 8 mảnh", good: 1,
+        term: [T("tổng = GET #0 + … + GET #7 (pipeline)", "warn")],
+        n: "Mỗi mảnh giữ một phần của con số. Ghi rẻ hơn cho từng node, còn đọc đắt lên vì phải hỏi mọi mảnh rồi cộng." },
+      { w: ["20 máy app", "cộng dồn 100 ms"], mid: [["views:42", "200 lệnh/giây", "ok"]], v: "20 máy × 10 lần mỗi giây", good: 1,
+        term: [T("INCRBY views:42 300", "ok")],
+        n: "Mỗi máy cộng trong RAM rồi gửi một lần cho cả trăm mili giây. Số lệnh không còn phụ thuộc lượng người xem." },
+      { w: ["1 máy chết", "chưa kịp gửi"], mid: [["views:42", "mất ≤ 300 lượt", "warn"]], v: "Chấp nhận được với lượt xem, không được với tồn kho",
+        term: [T("mất phần đang nằm trong RAM của máy đó", "warn")],
+        n: "Phần chưa gửi biến mất cùng tiến trình. Con số hiển thị lệch vài trăm thì không sao, còn tồn kho lệch là bán quá hàng." },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    const verdict = y => g.text(450, y, S.v, { anchor: "middle", size: 16, weight: 700, color: S.good ? "ok" : "bad" });
+    if (m === 0) loads(g, S);
+    else if (m === 1) {
+      g.text(450, 56, S.req, { anchor: "middle", size: 22, weight: 700, color: "acc", mono: true, key: "q" + S.req });
+      g.text(450, 90, S.mark ? "" : "request vừa tới", { anchor: "middle", size: 14, color: "mu" });
+      S.slots.forEach((s, k) => {
+        const st = !s ? "ghost" : S.mark && k === 0 ? "ok" : k === S.hot ? "hl" : "";
+        g.box(20 + k * 218, 150, 206, 70, { title: s ? "key " + s[0] : "trống", sub: s ? "đếm " + s[1] + ", sai " + s[2] : "chưa dùng", center: true, state: st, key: "s" + k + (s ? s.join() : "") });
+      });
+      S.slots.forEach((s, k) => s && g.box(20 + k * 218, 250, 206, 46, { title: "chắc ≥ " + (s[1] - s[2]), center: true, state: S.mark && s[1] - s[2] >= 5 ? "ok" : "", key: "c" + k + (s[1] - s[2]) }));
+      verdict(360);
+    } else if (m === 2) {
+      ["máy 1", "máy 2", "máy 3", "… máy 20"].forEach((t, k) => {
+        const x = 20 + k * 220;
+        g.box(x, 40, 200, 70, { title: t, sub: S.app[k], center: true, state: S.c ? "ok" : "", key: "a" + k + S.app[k] });
+        g.arrow([x + 100, 112], [330 + k * 80, 238], "", { bad: S.st === "bad", ok: S.st !== "bad", still: S.c, key: "w" + k + S.up });
+      });
+      g.text(450, 24, "mỗi máy gửi " + S.up, { anchor: "middle", size: 15, color: "mu", key: "u" + S.up });
+      g.box(260, 240, 380, 70, { title: "Redis node 5", sub: S.node, center: true, state: S.st, key: "r" + S.node });
+      verdict(370);
+    } else if (m === 3) {
+      S.nodes.forEach((list, k) => {
+        const x = 20 + k * 146;
+        list.forEach((t, j) => g.box(x + 18, 150 - j * 56, 100, 46, { title: t, center: true, mono: true, ts: 14, state: t === "99" ? "warn" : "hl", key: "c" + k + j + t }));
+        g.box(x, 220, 136, 56, { title: "node " + (k + 1), sub: S.load[k] + "k/s", center: true, state: S.load[k] > 100 ? "bad" : "ok", key: "n" + k + S.load[k] });
+      });
+      g.text(450, 34, "bản sao nằm trên node nào", { anchor: "middle", size: 15, weight: 700 });
+      verdict(340);
+    } else {
+      g.box(300, 24, 300, 70, { title: S.w[0], sub: S.w[1], center: true, key: "w" + S.w[1] });
+      const n = S.mid.length, W = n > 1 ? 180 : 300, X = k => n > 1 ? 45 + k * 210 : 300;
+      S.mid.forEach(([t, s, st], k) => {
+        g.arrow([450 + (k - (n - 1) / 2) * 60, 96], [X(k) + W / 2, 208], "", { bad: st === "bad", ok: st === "ok", key: "a" + n + k + s });
+        g.box(X(k), 210, W, 70, { title: t, sub: s, center: true, state: st, key: "m" + k + t + s });
+      });
+      verdict(350);
+    }
+  },
+});
+===start
+// Bản ngây thơ: đếm mọi key, key nào cũng cache. Hãy viết lại.
+function createTopK(k) {
+  const counts = new Map();
+  return {
+    add(key) { counts.set(key, (counts.get(key) || 0) + 1); return counts.get(key); },
+    top() { return [...counts].map(([key, count]) => ({ key, count, err: 0 })).sort((a, b) => b.count - a.count); },
+    reset() { counts.clear(); },
+  };
+}
+
+function createReader(opt) {
+  const local = new Map();
+  return {
+    async read(key) {
+      if (local.has(key)) return local.get(key);
+      const value = await opt.fetch(key, 0);
+      local.set(key, value);
+      return value;
+    },
+  };
+}
+===sol
+// Lời giải mẫu
+function createTopK(k) {
+  const slots = new Map();                        // key → { count, err }
+  return {
+    add(key) {
+      let s = slots.get(key);
+      if (s) s.count++;
+      else if (slots.size < k) slots.set(key, s = { count: 1, err: 0 });
+      else {
+        let victim, min = Infinity;
+        for (const [name, x] of slots) if (x.count < min) { min = x.count; victim = name; }
+        slots.delete(victim);
+        slots.set(key, s = { count: min + 1, err: min });
+      }
+      return s.count - s.err;
+    },
+    top() { return [...slots].map(([key, s]) => ({ key, ...s })).sort((a, b) => b.count - a.count); },
+    reset() { slots.clear(); },
+  };
+}
+
+function createReader(opt) {
+  const counter = createTopK(opt.k);
+  const hot = new Map();       // key → nóng tới lúc nào
+  const local = new Map();     // key → { value, until }
+  const inflight = new Map();  // key → promise đang lấy
+  let window = -1, turn = 0;
+
+  return {
+    async read(key) {
+      const now = opt.now();
+      const w = Math.floor(now / opt.windowMs);
+      if (w !== window) {
+        window = w;
+        counter.reset();
+        for (const [name, until] of hot) if (now >= until) { hot.delete(name); local.delete(name); }
+      }
+      if (counter.add(key) >= opt.threshold) hot.set(key, now + opt.holdMs);   // đếm TRƯỚC khi xem cache
+
+      if (!(now < hot.get(key))) return opt.fetch(key, 0);
+      if (opt.noLocal(key)) return opt.fetch(key, turn++ % (opt.replicas + 1));
+
+      const entry = local.get(key);
+      if (entry && now < entry.until) return entry.value;
+      if (!inflight.has(key)) {
+        inflight.set(key, opt.fetch(key, 0)
+          .then(value => { local.set(key, { value, until: now + opt.ttlMs }); return value; })
+          .finally(() => inflight.delete(key)));
+      }
+      return inflight.get(key);
+    },
+  };
+}
+===worker
+    let meta = "";
+    function crc16(s) { let c = 0; for (let i = 0; i < s.length; i++) { c ^= s.charCodeAt(i) << 8; for (let b = 0; b < 8; b++) c = (c & 0x8000 ? (c << 1) ^ 0x1021 : c << 1) & 0xffff; } return c; }
+    const nodeOf = key => [2730, 5460, 8191, 10922, 13652, 16383].findIndex(hi => crc16(key) % 16384 <= hi);
+    function makeEnv(code) {
+      meta = "";
+      const env = { maxMap: 0, calls: [] };
+      class TrackedMap extends Map { set(k, v) { super.set(k, v); if (this.size > env.maxMap) env.maxMap = this.size; return this; } }
+      const { createTopK, createReader } = load(code, ["createTopK", "createReader"], { Map: TrackedMap });
+      env.topK = createTopK;
+      // cách mặc định: fetch mất 2 ms, giá trị là "v:" + key
+      env.reader = (o = {}) => {
+        const opt = { now, k: 10, windowMs: 1000, threshold: 20, holdMs: 2000, ttlMs: 500, replicas: 0, noLocal: () => false, ...o };
+        const impl = o.fetch || (async key => { await sleep(2); return "v:" + key; });
+        opt.fetch = (key, from) => { env.calls.push({ key, from, t: now() }); return impl(key, from); };
+        return createReader(opt);
+      };
+      env.count = key => env.calls.filter(c => c.key === key).length;
+      return env;
+    }
+    // gọi read mỗi `every` ms, n lần, không chờ nhau
+    async function stream(r, keyOf, n, every) {
+      const jobs = [];
+      for (let i = 0; i < n; i++) { const p = r.read(keyOf(i)); p.catch(() => {}); jobs.push(p); await sleep(every); }
+      return Promise.all(jobs);
+    }
+    const slotsOf = t => t.top().map(x => x.key + ":" + x.count + "/" + x.err).join(" ");
+    const TESTS = [
+      { name: "Còn ô thì đếm chính xác", desc: "add trả số lần chắc chắn, top() xếp key nhiều nhất lên đầu, reset() xóa sạch.",
+        async run(e) { const t = e.topK(3); const got = ["b", "a", "a", "a"].map(k => t.add(k)); ok(got.join() === "1,1,2,3", "add phải trả 1,1,2,3; nhận " + got.join()); ok(slotsOf(t) === "a:3/0 b:1/0", "top() phải là a:3/0 b:1/0; nhận " + slotsOf(t)); t.reset(); ok(t.top().length === 0 && t.add("a") === 1, "sau reset() phải đếm lại từ đầu"); } },
+      { name: "Hết ô: thay key nhỏ nhất", desc: "Key mới nhận ô nhỏ nhất với count = min + 1, err = min.",
+        async run(e) { const t = e.topK(2); ["a", "a", "a", "b"].forEach(k => t.add(k)); const g = t.add("c"); ok(g === 1, "key vừa thế chỗ chắc chắn mới xuất hiện 1 lần, add trả " + g); ok(slotsOf(t) === "a:3/0 c:2/1", "phải đẩy b (nhỏ nhất, không phải cũ nhất): a:3/0 c:2/1; nhận " + slotsOf(t)); t.add("c"); t.add("d"); ok(t.top().some(x => x.key === "d" && x.count === 4 && x.err === 3), "d thế chỗ ô nhỏ nhất: count 4, err 3; nhận " + slotsOf(t)); } },
+      { name: "Key nóng đến muộn", desc: "Key nặng xuất hiện giữa dòng key lạ liên tục vẫn giữ được ô, và count không thấp hơn số thật.",
+        async run(e) { const t = e.topK(4); for (let i = 0; i < 40; i++) t.add("cu" + (i % 4)); for (let i = 0; i < 200; i++) { t.add("HOT"); t.add("la" + i); t.add("lb" + i); } const h = t.top().find(x => x.key === "HOT"); ok(h, "HOT chiếm 1/3 lưu lượng mà không có trong top()"); ok(h.count >= 200, "count phải không nhỏ hơn số lần thật 200, nhận " + h.count); ok(h.count - h.err <= 200, "count − err không được lớn hơn số lần thật"); } },
+      { name: "Bộ nhớ cố định", desc: "20.000 key khác nhau, không Map nào giữ quá k mục.",
+        async run(e) { const t = e.topK(10); for (let i = 0; i < 20000; i++) t.add("key" + i); ok(t.top().length <= 10, "top() trả " + t.top().length + " mục, tối đa 10"); ok(e.maxMap <= 10, "có Map phình tới " + e.maxMap + " mục, tối đa 10"); const r = e.reader(); await stream(r, i => i % 2 ? "p" : "x" + i, 600, 1); ok(e.maxMap <= 10, "lúc đọc, có Map phình tới " + e.maxMap + " mục (k = 10)"); } },
+      { name: "Key nguội không bị cache", desc: "Dưới ngưỡng thì lần nào cũng đọc Redis, dù cộng qua nhiều cửa sổ số lần rất lớn.",
+        async run(e) { const r = e.reader(); await stream(r, () => "am", 300, 100); meta = "am: " + e.count("am") + "/300 lần tới Redis"; ok(e.count("am") === 300, "10 lần mỗi giây, ngưỡng 20: phải đủ 300 lần fetch, nhận " + e.count("am")); } },
+      { name: "Key nóng được cache tại chỗ", desc: "Sau khi vượt ngưỡng, Redis chỉ còn bị hỏi một lần mỗi TTL, và giá trị trả về vẫn đúng.",
+        async run(e) { const r = e.reader(); const got = await stream(r, () => "p", 1000, 2); ok(got.every(v => v === "v:p"), "mọi lần đọc phải nhận đúng giá trị"); const n = e.count("p"); meta = "1.000 lần đọc, " + n + " lần tới Redis"; ok(n >= 22 && n <= 30, "chờ khoảng 24 lần fetch (19 lần trước khi nóng, rồi mỗi 500 ms một lần), nhận " + n); } },
+      { name: "Đếm cả lần trả từ cache", desc: "Đang nóng thì ở lại nóng: 10 giây không có đợt dội nào xuống Redis.",
+        async run(e) { const r = e.reader(); await stream(r, () => "p", 2000, 5); const n = e.count("p"); meta = "2.000 lần đọc trong 10 s, " + n + " lần tới Redis"; ok(n <= 45, "chờ khoảng 40 lần fetch, nhận " + n + ": key bị coi là nguội trong lúc vẫn được đọc dồn dập?"); } },
+      { name: "Không cũ quá TTL", desc: "Giá trị đổi liên tục, không lần đọc nào nhận bản cũ hơn 500 ms, kể cả khi fetch mất 20 ms.",
+        async run(e) { const r = e.reader({ fetch: async () => { const v = now(); await sleep(20); return v; } }); let worst = 0; const jobs = []; for (let i = 0; i < 1500; i++) { const at = now(); jobs.push(r.read("p").then(v => { worst = Math.max(worst, at - v); })); await sleep(1); } await Promise.all(jobs); meta = "bản cũ nhất nhận được: " + worst + " ms"; ok(worst <= 500, "có lần đọc nhận bản cũ " + worst + " ms; hạn tính từ lúc gửi fetch và không gia hạn khi đọc"); ok(e.count("p") <= 30, "bản tại chỗ chưa được dùng: " + e.count("p") + " lần fetch"); } },
+      { name: "Nhiều lần đọc, một lần lấy", desc: "Bản tại chỗ hết hạn, 200 request tới cùng lúc: đúng một fetch.",
+        async run(e) { const r = e.reader(); await stream(r, () => "p", 100, 2); await sleep(600); const before = e.count("p"); const got = await Promise.all(Array.from({ length: 200 }, () => r.read("p"))); ok(got.every(v => v === "v:p"), "cả 200 phải nhận giá trị"); ok(e.count("p") - before === 1, "200 request đồng thời phải ra 1 fetch, nhận " + (e.count("p") - before)); } },
+      { name: "Hai key nóng cùng lúc", desc: "Mỗi key có bản tại chỗ và lượt lấy riêng, không lẫn giá trị của nhau.",
+        async run(e) { const r = e.reader(); const two = i => i % 2 ? "p" : "q"; await stream(r, two, 200, 2); await sleep(600); const before = [e.count("p"), e.count("q")]; const got = await Promise.all(Array.from({ length: 100 }, (_, i) => r.read(two(i)))); ok(got.every((v, i) => v === "v:" + two(i)), "có lần đọc nhận giá trị của key khác"); const d = [e.count("p") - before[0], e.count("q") - before[1]]; ok(d[0] === 1 && d[1] === 1, "mỗi key đúng 1 fetch, nhận " + d.join(" và ")); const after = await stream(r, two, 20, 2); ok(after.every((v, i) => v === "v:" + two(i)), "bản tại chỗ trả nhầm giá trị của key khác"); } },
+      { name: "Gỡ key đã nguội", desc: "30 key lần lượt nóng rồi nguội: không Map nào giữ quá k mục.",
+        async run(e) { const r = e.reader(); for (let j = 0; j < 30; j++) { await stream(r, () => "sale" + j, 40, 2); await sleep(1000); } meta = "Map lớn nhất: " + e.maxMap + " mục"; ok(e.maxMap <= 10, "có Map phình tới " + e.maxMap + " mục: key đã nguội chưa được gỡ"); } },
+      { name: "Fetch lỗi rồi thử lại", desc: "Lỗi tới được người chờ, và lần đọc sau lấy lại bình thường.",
+        async run(e) { let down = false; const r = e.reader({ fetch: async () => { await sleep(2); if (down) throw new Error("redis timeout"); return "ok"; } }); await stream(r, () => "p", 100, 2); await sleep(600); down = true; const res = await Promise.allSettled([r.read("p"), r.read("p")]); ok(res.every(x => x.status === "rejected"), "cả hai người chờ phải nhận lỗi"); down = false; let v; try { v = await r.read("p"); } catch (x) { v = "vẫn lỗi"; } ok(v === "ok", "lần sau phải fetch lại và nhận ok, nhận " + v); } },
+      { name: "Giá trị null cũng là giá trị", desc: "Key không tồn tại mà nóng vẫn được giữ tại chỗ.",
+        async run(e) { const r = e.reader({ fetch: async () => { await sleep(2); return null; } }); const got = await stream(r, () => "khong-co", 500, 2); ok(got.every(v => v === null), "phải trả null"); ok(e.count("khong-co") <= 30, "null bị coi như chưa có trong cache: " + e.count("khong-co") + " lần fetch"); } },
+      { name: "Nguội rồi thì thôi cache", desc: "Hết đợt dội, qua holdMs, mỗi lần đọc lại đi thẳng tới Redis.",
+        async run(e) { const r = e.reader(); await stream(r, () => "p", 200, 2); await sleep(5000); const before = e.count("p"); await stream(r, () => "p", 10, 100); ok(e.count("p") - before === 10, "10 lần đọc thưa phải là 10 lần fetch, nhận " + (e.count("p") - before)); } },
+      { name: "Không cache tại chỗ: chia cho replica", desc: "Key nóng nằm trong noLocal: không cache, chia đều master và 2 replica. Key nguội luôn đọc master.",
+        async run(e) { const r = e.reader({ replicas: 2, noLocal: k => k === "gia" }); await stream(r, () => "gia", 319, 2); ok(e.count("gia") === 319, "noLocal không được cache: chờ 319 fetch, nhận " + e.count("gia")); const hotPart = e.calls.slice(19); const by = [0, 1, 2].map(f => hotPart.filter(c => c.from === f).length); meta = "300 lượt lúc nóng: master " + by[0] + ", replica " + by[1] + " và " + by[2]; ok(by.every(n => n === 100), "300 lượt lúc nóng phải chia 100/100/100, nhận " + by.join("/")); ok(e.calls.slice(0, 19).every(c => c.from === 0), "lúc còn nguội phải đọc master"); ok(e.calls.every(c => c.from >= 0 && c.from <= 2), "from chỉ được là 0, 1, 2"); } },
+      { name: "Cụm 6 node: node nóng nhất", desc: "20 máy app, một nửa lượt đọc vào product:42. Không node nào quá 1.300 lượt, không cache thì node 5 nhận khoảng 4.700.",
+        async run(e) { const rs = Array.from({ length: 20 }, () => e.reader({ ttlMs: 1000, holdMs: 10000 })); await Promise.all(rs.map((r, m) => stream(r, i => i % 2 ? "product:42" : "item:" + (m * 200 + i / 2), 400, 5))); const load6 = [0, 0, 0, 0, 0, 0]; e.calls.forEach(c => load6[nodeOf(c.key)]++); meta = "lượt tới node 1→6: " + load6.join(" / "); ok(Math.max(...load6) <= 1300, "node nóng nhất nhận " + Math.max(...load6) + " lượt"); const cold = e.calls.filter(c => c.key !== "product:42").length; ok(cold === 4000, "4.000 lượt đọc key nguội phải tới Redis đủ, nhận " + cold); } },
+    ];
+    function metaOf() { return meta; }

@@ -1,0 +1,556 @@
+khoa: container
+id: 4.7
+phan: Bên trong Kubernetes
+file: kubelet
+short: kubelet
+lab: kubelet.js
+title: kubelet: từ một bản ghi tới tiến trình thật
+lede: Bạn đã sửa xong lỗi cấu hình, mà pod vẫn đứng ở `CrashLoopBackOff` thêm mấy phút. Bài này mở kubelet, thành phần duy nhất trên node thật sự khởi động tiến trình.
+===html
+@1 Vấn đề
+`api` chết liên tục vì thiếu một khóa trong ConfigMap. Bạn tìm ra, sửa, apply. Rồi chờ.
+```text đầu ra minh họa
+$ kubectl -n shop apply -f api-config.yaml
+configmap/api-config configured
+$ kubectl -n shop get pods
+NAME                   READY   STATUS                 RESTARTS        AGE
+api-6d5f8c7b9-k2m4q    0/1     [[CrashLoopBackOff]]       8 (4m12s ago)   19m
+```
+Cấu hình đã đúng, pod vẫn đứng im. Đồng nghiệp bảo "Kubernetes bị treo". Nó không treo: **kubelet đang đếm ngược**. Container này đã chết nhiều lần, nên lần chạy lại kế tiếp cách lần chết gần nhất 5 phút, tức còn 48 giây nữa. Sửa ConfigMap không làm đồng hồ đó chạy lại.
+
+**kubelet** là tiến trình chạy trên mỗi node. Scheduler chỉ ghi tên node vào bản ghi pod (<a href="4-1-apply-toi-container.html">bài 4.1</a>). Biến bản ghi đó thành tiến trình, và giữ cho tiến trình sống, là việc của kubelet.
+
+Cụm thử của bài chạy etcd, API server, controller-manager và scheduler thật, nhưng kubelet ở đó là **giả** và không có containerd. Vì vậy phần về container là đầu ra minh họa. Để đo được vòng lặp, tôi viết kubelet thu nhỏ bằng Python chạy tiến trình thật.
+
+<div id="demo"></div>
+@2 Giải pháp ban đầu: giữ cho đúng như bản ghi
+Kubelet làm một việc lặp đi lặp lại: so **pod phải chạy trên node này** với **container đang có**, rồi sửa phần lệch. Đây là vòng reconcile của <a href="4-5-vong-reconcile.html">bài 4.5</a>, khác ở chỗ thực tế là tiến trình trên máy.
+
+Nó chỉ quan tâm pod của node mình. Để biết, nó watch API server với bộ lọc `spec.nodeName`. Tôi mở đúng watch đó cho `node-1`, rồi tạo một pod còn bị giữ lại chưa cho xếp lịch:
+```text đo trên Kubernetes v1.37.4, kubelet giả lập
+$ kubectl -n shop get pod cho -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName,PHASE:.status.phase
+NAME   NODE     PHASE
+cho    <none>   Pending
+== số dòng watch của node-1 nhắc tới pod cho: 0
+```
+Pod có trong API server mà kubelet không nghe gì về nó. Gỡ chỗ giữ, scheduler gán node, rồi tôi xóa pod. Toàn bộ những gì watch của `node-1` nhận được:
+```text đo trên Kubernetes v1.37.4, kubelet giả lập
+EVENT      NAMESPACE   NAME                   READY   STATUS    RESTARTS   AGE
+ADDED      shop        web-689b9bdbdd-ph4fk   1/1     Running   0          2s
+ADDED      shop        cho                    0/1     [[Pending]]   0          3s
+MODIFIED   shop        cho                    1/1     Running   0          3s
+MODIFIED   shop        cho                    1/1     Terminating   0          7s
+MODIFIED   shop        cho                    1/1     Terminating   0          8s
+DELETED    shop        cho                    1/1     [[Terminating]]   0          8s
+```
+Deployment `web` có ba pod, kubelet của `node-1` chỉ thấy một. Xóa pod đến tay nó dưới dạng một lần **sửa** (gắn mốc xóa). Kubelet tắt container xong mới xóa hẳn bản ghi.
+
+Có ba nguồn sự thật, mỗi nguồn trả lời một câu:
+| Câu hỏi | Hỏi ai |
+| Pod nào phải chạy trên node này? | API server (hoặc file static pod) |
+| Container nào đang có, đang chạy hay đã thoát? | runtime, ví dụ containerd |
+| Node còn bao nhiêu RAM, đĩa; pod đang dùng bao nhiêu? | cgroup và hệ thống file |
+Kubelet không tự chạy container. Nó gọi runtime qua một giao diện gRPC tên là **CRI** (Container Runtime Interface). Chuỗi từ runtime xuống tiến trình đã có ở <a href="1-9-docker-run-toi-tien-trinh.html">bài 1.9</a>. Sandbox, init, sidecar: <a href="3-6-pod.html">bài 3.6</a>.
+
+@@ Giãn cách khi chết liên tục
+Container thoát, với `restartPolicy: Always`, thì được chạy lại **tại chỗ**. Nếu nó cứ chết, kubelet chờ lâu dần để một chương trình hỏng không ngốn hết CPU của node:
+| Lần chạy lại | Chờ kể từ lúc chết | Cộng dồn (chết ngay sau khi chạy) |
+| 1 | 0 giây | 0 giây |
+| 2 | 10 giây | 10 giây |
+| 3 | 20 giây | 30 giây |
+| 4 | 40 giây | 70 giây |
+| 5 | 80 giây | 150 giây |
+| 6 | 160 giây | 310 giây |
+| 7 trở đi | 300 giây | 610, 910, 1210 giây… |
+Lần đầu chạy lại ngay. Từ đó khoảng chờ bắt đầu ở 10 giây, gấp đôi, và dừng ở 5 phút. `CrashLoopBackOff` không phải một lỗi riêng. Nó là trạng thái **đang chờ** tới lượt chạy lại. Lỗi thật nằm trong `kubectl logs --previous` và `lastState.terminated`.
+
+Con số đếm chỉ được đặt lại khi container **chạy được hơn 10 phút**. Vậy với pod ở mục ①, bạn có hai lựa chọn: chờ nốt, hoặc tạo pod mới. Pod mới có UID mới nên đếm lại từ đầu:
+```sh
+kubectl -n shop rollout restart deploy/api     # pod do Deployment quản
+```
+Đừng xóa một pod trần (không có controller nào quản) chỉ để bỏ qua khoảng chờ: xóa rồi là mất.
+
+@3 Giải pháp nâng cao: static pod, dọn đĩa, đuổi pod
+@@ Static pod: chạy pod khi chưa có API server
+Control plane của cụm kubeadm chạy trong pod. Nhưng muốn tạo pod phải có API server, mà API server lại là một pod. Lối thoát là **static pod**: kubelet đọc thẳng manifest trong một thư mục (`staticPodPath`, thường là `/etc/kubernetes/manifests`), không cần ai khác. Nó theo dõi thư mục và đọc lại định kỳ, mặc định 20 giây một lần.
+
+Khi API server đã lên, kubelet tạo một **mirror pod**: bản ghi chỉ để nhìn, tên là `<tên>-<tên node>`. Ba điều dễ làm bạn bất ngờ (theo tài liệu, tôi chưa dựng được vì không có kubelet thật):
+
+- `kubectl delete` mirror pod không tắt được container. Kubelet tạo lại bản ghi. Muốn tắt, phải chuyển file ra khỏi thư mục.
+- UID của static pod được tính từ nội dung manifest, tên node và đường dẫn file. Sửa file là thành pod khác.
+- Kubelet đọc **mọi file** không bắt đầu bằng dấu chấm. Để `kube-apiserver.yaml.bak` trong đó thì có hai pod trùng tên, và bản cũ có thể thắng.
+
+@@ Dọn image và container chết
+Kubelet tự dọn, đừng viết cron `docker system prune` chạy chen vào:
+| Việc | Mặc định |
+| Bắt đầu xóa image | đĩa chứa image đầy quá 85% |
+| Dừng xóa | còn 80% |
+| Image quá mới thì chừa | dưới 2 phút tuổi |
+| Chu kỳ dọn image, dọn container chết | 5 phút, 1 phút |
+| Xoay file log container | 10 MiB mỗi file, giữ 5 file |
+Image đang có container dùng thì không bị xóa. Image ít được dùng gần đây nhất bị xóa trước.
+
+@@ Đuổi pod khi node cạn
+Node sắp hết RAM hay đĩa, kubelet chủ động **đuổi** (evict) pod trước khi kernel phải ra tay. Ngưỡng cứng mặc định: `memory.available<100Mi`, `nodefs.available<10%`, `imagefs.available<15%`, `nodefs.inodesFree<5%`, `imagefs.inodesFree<5%`. Chạm ngưỡng cứng thì pod bị tắt ngay, không có thời gian ân hạn.
+
+Thiếu RAM, thứ tự xét là: pod đang dùng quá request đứng đầu; trong cùng nhóm thì priority thấp đi trước; rồi ai vượt request nhiều nhất. Với đĩa, kubelet dọn container chết và image trước, không đủ mới đuổi pod.
+
+Đuổi pod khác với <a href="../../thuc-chien/bai/3-7-oom-killer.html">OOM killer</a>:
+| | Kubelet đuổi pod | Kernel OOM kill |
+| Ai quyết | kubelet | kernel, khi cấp phát thất bại |
+| Chết cái gì | cả pod | một tiến trình |
+| Sau đó | pod `Failed`, lý do `Evicted`; controller tạo pod khác | container chạy lại tại chỗ, lý do `OOMKilled` |
+| Ân hạn | không (ngưỡng cứng) | không |
+
+@@ Đổi trần chờ cho một node
+Từ 1.35, mỗi node đặt được trần khác qua cấu hình kubelet (tính năng `KubeletCrashLoopBackOffMax`, beta, bật sẵn), trong khoảng 1 tới 300 giây:
+```yaml KubeletConfiguration
+crashLoopBackOff:
+  maxContainerRestartPeriod: "60s"   # mặc định 300s
+```
+Trần thấp thì phục hồi nhanh hơn, đổi lại container hỏng khởi động dày hơn. Kubernetes còn một cổng alpha `ReduceDefaultCrashLoopBackOffDecay` (bắt đầu 1 giây, trần 60 giây), mặc định tắt.
+
+@4 Cơ chế chi tiết
+@@ Một vòng lặp, nhiều cửa vào
+Trái tim của kubelet là `syncLoop`. Nó ngủ trên nhiều kênh, có việc ở kênh nào thì làm:
+| Kênh | Báo chuyện gì |
+| `configCh` | pod thêm, sửa, xóa từ API server, file, hoặc URL |
+| `plegCh` | container vừa chạy, vừa chết |
+| `syncCh` | nhịp 1 giây: pod nào tới hạn xem lại |
+| `housekeepingCh` | nhịp 2 giây: dọn pod mồ côi |
+| kênh của probe | liveness, readiness, startup đổi kết quả |
+Vòng lặp này không tự làm việc nặng. Nó chuyển pod cho **pod worker**, mỗi pod một goroutine. Nhờ vậy một pod kéo image mất năm phút không chặn pod khác.
+
+Mỗi worker chỉ giữ **một** ô "bản cập nhật đang đợi". Sửa pod ba lần trong lúc worker bận thì hai bản đầu bị ghi đè, worker chỉ thấy bản cuối. Không có hàng đợi để phát lại lịch sử, vì chỉ trạng thái mong muốn mới nhất là đáng làm. Ngoại lệ về tốc độ: khi có lệnh xóa hoặc rút ngắn thời gian ân hạn, lần đồng bộ đang chạy bị hủy ngay.
+
+@@ PLEG: mắt nhìn vào runtime
+Container chết thì ai báo? **PLEG** (Pod Lifecycle Event Generator) lấy danh sách mọi sandbox và container từ runtime, so với lần trước, rồi sinh sự kiện cho chỗ đã đổi. Nó liệt kê lại toàn bộ **mỗi 1 giây**. Kubelet còn liệt kê riêng một pod khi cần (`PLEGOnDemandRelist`: bật sẵn từ 1.36 ở mức beta, 1.37 thành chính thức). Cách nhận sự kiện trực tiếp từ runtime (`EventedPLEG`) vẫn là alpha và tắt.
+
+@@ Một lần đồng bộ pod gọi gì
+| Bước | Lời gọi CRI | Ghi chú |
+| hỏi hiện trạng | `ListPodSandbox`, `ListContainers` | PLEG dùng để so |
+| dựng khung pod | `RunPodSandbox` | containerd gọi CNI, pod có IP |
+| lấy image | `PullImage` | theo `imagePullPolicy` |
+| tạo, chạy | `CreateContainer`, `StartContainer` | init trước, rồi tới app |
+| tắt | `StopContainer` kèm thời hạn | SIGTERM, hết hạn thì SIGKILL |
+| dọn | `StopPodSandbox`, `RemovePodSandbox` | khi pod đã xong |
+Lỗi ở bước nào thì pod dừng ở bước đó và worker hẹn làm lại. Cái bạn thấy trong `kubectl get pods` (`ContainerCreating`, `ImagePullBackOff`, `CrashLoopBackOff`) là tên của chỗ đang kẹt. PID 1 và tín hiệu lúc tắt đã có ở <a href="2-6-pid1-tin-hieu.html">bài 2.6</a>.
+
+@@ Đồng hồ giãn cách nằm ở đâu
+Trong mã 1.37.4, đồng hồ là một bảng trong **bộ nhớ** của kubelet. Khóa gồm tên pod, namespace, UID, tên container, image và resources. Từ đó suy ra:
+
+- Đổi ConfigMap hay Secret không đổi khóa, nên không xóa khoảng chờ. Đó là chuyện ở mục ①.
+- Đổi image thì khóa mới, chạy ngay.
+- Khoảng chờ tính từ lúc container **thoát**, không phải từ lúc nó được khởi động.
+- Đặt lại khi lúc thoát cách lần cho chạy lại gần nhất hơn 600 giây.
+- Kubelet khởi động lại thì bảng mất, container đang chờ được chạy ngay.
+
+Init container dùng cùng cơ chế.
+
+@@ Đo: vòng đồng bộ thu nhỏ
+Kubelet thu nhỏ (code ở mục ⑥) đọc manifest trong một thư mục như static pod, chạy tiến trình thật, liệt kê lại mỗi 0,1 giây. **Mọi đồng hồ nhanh gấp 10**: chờ bắt đầu ở 1 giây, và tôi hạ trần xuống 8 giây để một lần đo vừa 26 giây. Chương trình chỉ sống được khi có file `cau-hinh`. Tôi tạo file ở giây 17:
+```text đo trên Ubuntu 24.04 trong WSL2 (kubelet thu nhỏ, bỏ bớt dòng PLEG)
+t=  0.1  web: start lần 0
+t=  0.2  web: start lần 1, 0.1s sau khi chết
+t=  0.3  web: CrashLoopBackOff, chờ 1s
+t=  1.3  web: start lần 2, 1.0s sau khi chết
+t=  1.4  web: CrashLoopBackOff, chờ 2s
+t=  3.5  web: start lần 3, 2.1s sau khi chết
+t=  3.6  web: CrashLoopBackOff, chờ 4s
+t=  7.6  web: start lần 4, 4.1s sau khi chết
+t=  7.7  web: CrashLoopBackOff, chờ 8s
+t= 15.7  web: start lần 5, 8.0s sau khi chết
+t= 15.8  web: CrashLoopBackOff, chờ 8s
+t= 17.0  == sửa nguyên nhân: tạo file cau-hinh
+t= 23.8  web: start lần 6, [[8.0s sau khi chết]]
+```
+Nguyên nhân hết ở giây 17, chương trình tới giây 23,8 mới chạy. Gần 7 giây đó, nhân 10, chính là kiểu chờ ở mục ①.
+
+Lần đo thứ hai thử bốn chuyện. Lần chạy thứ tư sống 4 giây, dài hơn ngưỡng đặt lại (ở đây là 3 giây):
+```text đo trên Ubuntu 24.04 trong WSL2 (kubelet thu nhỏ, trích)
+t=  3.6  web: start lần 3, 2.1s sau khi chết
+t=  7.7  web: start lần 4, [[0.0s sau khi chết]]
+t=  7.8  web: CrashLoopBackOff, chờ 1s
+…
+t=  9.5  == sửa manifest: lệnh mới, lờ SIGTERM
+t=  9.6  config: web đổi
+t=  9.7  web: start lần 6
+t= 11.6  == kill -9 kubelet
+t= 13.1  == bật lại kubelet
+t= 13.2  kubelet chạy, runtime đang có ['web-ff49a7-6']
+…
+t= 15.2  == xóa manifests/web.json
+t= 15.4  web: SIGTERM, cho 3s
+t= 18.4  web: còn sống, SIGKILL
+t= 18.5  web: đã dừng, [[mã 137]]
+```
+Chạy đủ lâu thì đếm lại từ đầu. Manifest đổi thì thay ngay. Kubelet bị `kill -9` rồi bật lại vẫn thấy container đang chạy và **không tạo thêm cái nào**: hiện trạng nằm ở runtime, không nằm trong đầu kubelet. Kubelet thật cũng vậy, container do shim của containerd giữ (<a href="1-9-docker-run-toi-tien-trinh.html">bài 1.9</a>). Còn pod thì kubelet thật xin lại từ API server, và mọi pod đến tay nó như pod mới thêm, qua bước xét nhận (admission) một lần nữa. Vì vậy một pod đang chạy vẫn có thể bị từ chối sau khi kubelet khởi động lại. Chương trình lờ SIGTERM thì bị SIGKILL sau thời hạn, mã 137.
+
+@@ Chỗ dễ hỏng: PLEG không khỏe
+Runtime chậm (đĩa nghẽn, containerd treo, hàng trăm container trên một node) thì một vòng liệt kê kéo dài. Quá **3 phút** không xong vòng nào, PLEG bị coi là hỏng. Khi đó `syncLoop` bỏ qua đồng bộ của **mọi** pod trên node, và node chuyển `NotReady`. Container đang chạy vẫn chạy, nhưng không ai khởi động lại cái nào. Trong log kubelet lúc này có dòng `Skipping pod synchronization` lặp lại, kèm lý do. Thấy nó thì biết kubelet đã ngừng làm việc dù tiến trình vẫn sống.
+
+Cách nhận ra: `kubectl describe node` và log kubelet có dòng kiểu này.
+```text đầu ra minh họa
+Ready   False   KubeletNotReady   PLEG is not healthy: pleg was last seen active 3m5s ago; threshold is 3m0s
+```
+Đừng khởi động lại kubelet trước tiên. Hỏi thẳng runtime (`crictl ps` có trả lời không, mất bao lâu), xem đĩa và tải của node.
+
+@@ Chỗ dễ hỏng: đĩa đầy kéo theo nhiều thứ
+Đĩa đầy thì node bật `DiskPressure`, image bị dọn, rồi pod mới phải kéo lại image từ xa, nên lên chậm hẳn. Thủ phạm hay gặp là log và file ghi trong container. Kubelet chỉ xoay log mà runtime ghi ra stdout, stderr. File app tự ghi vào đĩa thì không ai xoay, đặt `ephemeral-storage` limit để pod lạm dụng bị đuổi trước khi kéo cả node xuống.
+
+Kubelet chỉ được đọc đồ của node mình; cơ chế giới hạn đó (Node authorizer) để <a href="5-3-node-authorizer.html">bài 5.3</a>. Node im hẳn thì chuyện gì xảy ra: <a href="4-8-node-chet.html">bài 4.8</a>.
+
+@5 Lab: viết vòng đồng bộ của kubelet
+Viết `taoKubelet()`, trả về `{ dongBo }`. Bài kiểm gọi `dongBo` nhiều lần với đồng hồ của nó.
+|api Gọi | Ý nghĩa |
+| `dongBo(muon, rt, now)` | một lần đồng bộ, `now` tính bằng giây |
+| `muon` | `[{ uid, containers: [{ name, image, env }] }]` |
+| `rt.ds()` | `[{ id, uid, name, image, state, finishedAt }]` |
+| `rt.chay(uid, name, image)` | tạo và chạy một container |
+| `rt.dung(id)` | dừng container đang chạy |
+| `rt.xoa(id)` | xóa container khỏi runtime |
+`state` là `"running"` hoặc `"exited"`; `finishedAt` là giây lúc thoát.
+
+Luật chơi:
+
+- Mỗi container mong muốn (theo `uid` + `name`) phải có đúng một bản đang chạy. Đang chạy đúng image thì không động vào.
+- Đang chạy sai image thì dừng, chạy bản image mới.
+- Container thuộc pod hoặc tên không còn trong `muon`: dừng nếu đang chạy, rồi `xoa`.
+- Giãn cách tính riêng theo bộ `uid` + `name` + `image`. Đổi `env` không tính.
+- Lần thoát đầu: chạy lại ngay. Sau mỗi lần cho chạy lại, lần sau phải đủ 10, 20, 40, 80, 160, 300 (trần) giây tính từ `finishedAt`. Đủ đúng số giây là được chạy.
+- Nếu `finishedAt` cách lần cho chạy lại gần nhất **hơn** 600 giây thì đếm lại: chạy ngay.
+- Kubelet mới tạo (bộ nhớ trống) không được tạo trùng container đang chạy.
+<div id="ide"></div>
+?? Gợi ý 1: tìm lần thoát gần nhất :: Lọc `rt.ds()` theo uid, name, image. Có bản `running` thì xong. Không thì lấy `finishedAt` lớn nhất.
+?? Gợi ý 2: nhớ gì cho mỗi khóa :: Hai số là đủ: khoảng chờ của lần tới, và `now` lúc vừa cho chạy lại. Lần cho chạy lại đầu tiên đặt khoảng chờ 10.
+?? Gợi ý 3: thứ tự trong một lần đồng bộ :: Dọn trước (mồ côi, sai image), sau đó gọi `rt.ds()` lại rồi mới quyết định chạy.
+@@ Làm lại trên máy thật
+Phần một chạy trên bất kỳ máy Linux có Python 3, không cần root. Lưu code ở mục ⑥ thành `kubelet.py` rồi chạy:
+```sh
+mkdir -p ~/ct-4-7/manifests && cd ~/ct-4-7      # đặt kubelet.py vào đây
+echo '{ "name": "web", "command": ["sh", "-c", "[ -f cau-hinh ] && exec sleep 60; exit 1"] }' > manifests/web.json
+CAP=8 timeout 26 python3 kubelet.py &
+sleep 17; touch cau-hinh; wait
+
+# dọn
+pkill -f 'kubelet.py --shim'; pkill -x -f 'sleep 60'
+cd ~ && rm -r ~/ct-4-7
+```
+Phần hai cần một cụm (kind, minikube hay cụm nào cũng được), mở watch giống kubelet của một node:
+```sh
+NODE=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+kubectl create namespace ct47
+timeout 20 kubectl get pods -A --field-selector spec.nodeName=$NODE --watch --output-watch-events &
+sleep 2
+kubectl -n ct47 run hong --image=busybox:1.37 --overrides="{\"spec\":{\"nodeName\":\"$NODE\"}}" -- sh -c 'exit 1'
+wait
+kubectl -n ct47 get pod hong            # cụm thật: CrashLoopBackOff, RESTARTS tăng dần
+kubectl delete namespace ct47
+```
+Trên cụm thử của tôi, các lệnh này chạy được, nhưng kubelet giả nên pod `hong` báo `Running` chứ không chết. Phần `RESTARTS` tăng dần **chưa chạy trên máy này**. Trên node thật, `crictl ps -a` cho thấy đúng thứ kubelet thấy từ runtime (cũng chưa chạy ở đây).
+
+Dựng kubelet bằng tay: <a href="https://github.com/kelseyhightower/kubernetes-the-hard-way">Kubernetes The Hard Way</a>, tài liệu `09-bootstrapping-kubernetes-workers.md`. Tôi mới đọc, chưa làm theo.
+
+@6 Code
+Đối chiếu: `chinh` là `syncLoop`, khối "PLEG" trong đó so hai lần liệt kê, `PodWorker` là pod worker, `shim` là phần việc của containerd.
+```python kubelet.py
+# kubelet thu nhỏ: đọc manifests/*.json, giữ cho tiến trình thật đúng như file ghi.
+# "Runtime" là thư mục run/: mỗi container có một shim và một file trạng thái.
+import glob, hashlib, json, os, signal, subprocess, sys, threading, time
+
+BASE, CAP, RESET = (float(os.environ.get(k, d)) for k, d in (("BASE", 1), ("CAP", 30), ("RESET", 60)))
+T0 = float(os.environ.get("T0") or time.time())
+
+def log(*a): print(f"t={time.time() - T0:5.1f}  " + " ".join(map(str, a)), flush=True)
+
+def ghi(c):                                   # ghi kiểu nguyên tử để người đọc không thấy file dở
+    with open(f"run/{c['id']}.tmp", "w") as f: json.dump(c, f)
+    os.replace(f"run/{c['id']}.tmp", f"run/{c['id']}.json")
+
+def shim(cid):                                # sống độc lập với kubelet, giữ mã thoát
+    c = json.load(open(f"run/{cid}.json"))
+    p = subprocess.Popen(c["command"], stdout=subprocess.DEVNULL)
+    c.update(pid=p.pid, state="running", started=time.time()); ghi(c)
+    ma = p.wait()
+    c.update(state="exited", exit=ma if ma >= 0 else 128 - ma, finished=time.time()); ghi(c)
+
+def liet_ke():                                # "ListContainers"
+    return sorted((json.load(open(f)) for f in glob.glob("run/*.json")), key=lambda c: c["attempt"])
+
+def cho_toi(cid, state, giay):                # đợi container đạt một trạng thái
+    het = time.time() + giay
+    while time.time() < het:
+        if any(c["id"] == cid and c["state"] in state for c in liet_ke()): return True
+        time.sleep(.05)
+    return False
+
+def tao(m, h, attempt):
+    c = dict(id=f"{m['name']}-{h}-{attempt}", name=m["name"], hash=h, attempt=attempt,
+             command=m["command"], grace=m.get("grace", 30) / 10, state="created")
+    ghi(c)
+    subprocess.Popen([sys.executable, sys.argv[0], "--shim", c["id"]], start_new_session=True)
+    cho_toi(c["id"], ("running", "exited"), 5)
+
+def dung(c):                                  # "StopContainer(timeout)"
+    log(f"{c['name']}: SIGTERM, cho {c['grace']:.0f}s")
+    os.kill(c["pid"], signal.SIGTERM)
+    if not cho_toi(c["id"], ("exited",), c["grace"]):
+        log(f"{c['name']}: còn sống, SIGKILL")
+        os.kill(c["pid"], signal.SIGKILL); cho_toi(c["id"], ("exited",), 5)
+    ma = next(x["exit"] for x in liet_ke() if x["id"] == c["id"])
+    log(f"{c['name']}: đã dừng, mã {ma}")
+
+class PodWorker(threading.Thread):            # mỗi pod một luồng
+    def __init__(self, name):
+        super().__init__(daemon=True)
+        self.name_, self.muon, self.co_viec = name, None, threading.Event()
+        self.lui, self.da_bao = {}, None      # lui: hash -> (khoảng chờ, lúc cho chạy lại)
+        self.start()
+
+    def run(self):
+        while True:
+            self.co_viec.wait(.1); self.co_viec.clear()
+            self.dong_bo(self.muon)           # luôn lấy bản mong muốn MỚI NHẤT
+
+    def dong_bo(self, m):
+        ds = [c for c in liet_ke() if c["name"] == self.name_]
+        h = m and hashlib.sha1(json.dumps(m["command"]).encode()).hexdigest()[:6]
+        for c in ds:
+            if c["state"] == "running" and c["hash"] != h: dung(c)
+        if not m:                             # file đã xóa: dọn luôn trạng thái
+            for c in ds: os.remove(f"run/{c['id']}.json")
+            return
+        cu = [c for c in ds if c["hash"] == h]
+        cuoi = cu[-1] if cu else None
+        if cuoi and cuoi["state"] != "exited": return       # đang chạy, không làm gì
+        if cuoi:
+            cho, luc = self.lui.get(h, (None, 0))
+            het_han = cuoi["finished"] - luc > RESET        # chạy đủ lâu thì đếm lại
+            if cho and not het_han and time.time() - cuoi["finished"] < cho:
+                if self.da_bao != cuoi["id"]:
+                    log(f"{self.name_}: CrashLoopBackOff, chờ {cho:g}s"); self.da_bao = cuoi["id"]
+                return
+            self.lui[h] = (BASE if not cho or het_han else min(cho * 2, CAP), time.time())
+        n = ds[-1]["attempt"] + 1 if ds else 0
+        for c in ds[:-1]:                     # chỉ giữ một xác container gần nhất
+            if c["state"] == "exited": os.remove(f"run/{c['id']}.json")
+        sau = f", {time.time() - cuoi['finished']:.1f}s sau khi chết" if cuoi else ""
+        log(f"{self.name_}: start lần {n}{sau}")
+        tao(m, h, n)
+
+def chinh():
+    os.makedirs("run", exist_ok=True)
+    tho, truoc, file_cu = {}, {}, {}
+    log("kubelet chạy, runtime đang có", [c["id"] for c in liet_ke() if c["state"] == "running"])
+    while True:
+        file = {m["name"]: m for m in (json.load(open(f)) for f in glob.glob("manifests/*.json"))}
+        nay = {c["id"]: c for c in liet_ke()}              # PLEG: liệt kê lại, so với lần trước
+        for cid, c in nay.items():
+            if c["state"] == "exited" and truoc.get(cid) != "exited":
+                log(f"PLEG: {c['name']} lần {c['attempt']} đã thoát, mã {c['exit']}")
+                if c["name"] in tho: tho[c["name"]].co_viec.set()
+        truoc = {cid: c["state"] for cid, c in nay.items()}
+        for ten in set(file) | {c["name"] for c in nay.values()}:
+            if ten not in tho: tho[ten] = PodWorker(ten)
+            if file.get(ten) != file_cu.get(ten):
+                log(f"config: {ten} " + ("thêm" if ten not in file_cu else "đổi" if ten in file else "bị xóa"))
+            tho[ten].muon = file.get(ten)
+        file_cu = file
+        time.sleep(.1)
+
+shim(sys.argv[2]) if sys.argv[1:2] == ["--shim"] else chinh()
+```
+!! **Nhớ ba điều.** `CrashLoopBackOff` là đang chờ, sửa cấu hình không làm đồng hồ chạy lại. Kubelet so mong muốn với runtime, nên tắt kubelet không tắt container. Runtime chậm thì cả node đứng, không chỉ một pod.
+===sach
+Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf | 180 | Kubernetes: Up and Running, tr. 180 | Một Job chết liên tục: CrashLoopBackOff, và việc chờ do kubelet lo tại chỗ.
+Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf | 240 | Cloud Native DevOps with Kubernetes, tr. 240 | Đọc cột STATUS; khoảng chờ từ 10 giây, gấp đôi, tới 5 phút.
+Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf | 36 | Kubernetes: Up and Running, tr. 36 | CRI là gì, và kubelet là daemon khởi động container trên mỗi node.
+Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf | 79 | Kubernetes: Up and Running, tr. 79 | Event của kubelet theo thứ tự Pulling, Pulled, Created, Started, rồi chuyện xóa pod.
+Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf | 62 | Cloud Native DevOps with Kubernetes, tr. 62 | Ba thành phần trên node. Sách nói runtime thường là Docker; nay kubelet nói CRI với containerd hoặc CRI-O.
+===anim
+const K = ["sync", "wk", "pleg"];
+CT.scene({
+  el: "#demo", cao: 580,
+  tang: [
+    { ten: "", con: ["control plane"], d: 58, o: [[20, 980]], nhan: [885, 29] },
+    { ten: "", con: ["kubelet"], d: 104, o: [[20, 980]], nhan: [885, 52] },
+    { ten: "", con: ["runtime"], d: 58, o: [[20, 980]], nhan: [885, 29] },
+    { ten: "", con: ["node-1"], d: 100, o: [[20, 980]], nhan: [885, 50] },
+  ],
+  khoi: [
+    ["rec", 0, 180, 29, 156, 36, "bản ghi web", "Object Pod trong API server: mong muốn, đã gán cho node-1.", "tep"],
+    ["api", 0, 440, 29, 150, 40, "API server", "Kubelet watch pod có spec.nodeName là node của nó, và ghi status về đây.", "luc"],
+    ["mir", 0, 700, 29, 156, 36, "mirror pod", "Bản ghi chỉ để nhìn của một static pod.", "tep"],
+    ["pleg", 1, 170, 46, 130, 40, "PLEG", "Liệt kê container từ runtime, so với lần trước, sinh sự kiện.", "so"],
+    ["sync", 1, 430, 46, 140, 40, "syncLoop", "Vòng lặp chính: chờ trên nhiều kênh, có việc thì giao cho pod worker.", "thoi"],
+    ["wk", 1, 680, 46, 164, 40, "pod worker", "Mỗi pod một goroutine. Chỉ giữ bản cập nhật mới nhất.", "rang"],
+    ["cri", 2, 680, 29, 164, 40, "containerd", "Runtime, được gọi qua CRI. Đây là nơi biết container nào đang có.", "rang"],
+    ["file", 3, 170, 50, 156, 40, "file manifest", "Manifest trong thư mục staticPodPath trên đĩa node.", "tep"],
+  ],
+  pod: [
+    ["web", 3, 680, 50, "web", "10.244.1.7", "Sandbox và container của pod web."],
+    ["sp", 3, 440, 50, "api", "static pod", "Static pod: kubelet dựng từ file, không cần API server."],
+  ],
+  duong: {
+    "api>sync": {}, "rec>api": {}, "sync>wk": {}, "wk>cri": {}, "cri>web": {}, "cri>sp": {},
+    "pleg>cri": { xb: -46, l: 6 }, "pleg>sync": {}, "wk>api": { xa: 30, l: -6 }, "file>sync": { cx: 312 }, "sync>api": { xa: -34, xb: -34 }, "api>mir": {},
+  },
+  modes: [
+    { ten: "Nhận pod", phu: "từ bản ghi tới hộp", mau: "coban", hinh: "thu", steps: [
+      { t: "Pod được gán cho node-1", n: "Scheduler ghi spec.nodeName. Watch của kubelet node-1 chỉ nhận pod của node này, nên bản ghi giờ mới tới tay nó.",
+        mat: ["mir", "file", "sp"], co: [], d: [["rec>api"], ["api>sync", "watch: ADDED"]], sang: ["rec"], bang: { ten: "Pod web", h: [["nodeName", "node-1", "duoc"], ["status", "Pending"], ["container", "chưa có"]] } },
+      { t: "syncLoop giao cho pod worker", n: "syncLoop không tự kéo image. Nó tạo một pod worker riêng cho web, để một pod kéo image chậm không chặn các pod khác.",
+        mat: ["mir", "file", "sp"], co: [], d: [["sync>wk", "ADD"]], sang: ["wk"], bang: { ten: "Trong kubelet", h: [["worker của web", "mới tạo"], ["bản đang đợi", "web (1 ô)"]] } },
+      { t: "Dựng sandbox", n: "Worker gọi RunPodSandbox. containerd tạo network namespace, gọi CNI và pod có IP. Chưa có container app nào.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "sandbox" }, d: [["wk>cri", "RunPodSandbox"], ["cri>web", "IP"]], sang: ["web"], bang: { ten: "Runtime", h: [["sandbox", "Ready", "duoc"], ["IP", "10.244.1.7"], ["container", "0"]] } },
+      { t: "Kéo image lỗi thì dừng tại đây", n: "PullImage thất bại: worker dừng ở bước này, báo ImagePullBackOff và hẹn làm lại. Các bước sau không chạy.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "lỗi image" }, mauK: { wk: "do", cri: "do" }, d: [["wk>cri", "PullImage", { loi: 1 }]], mau: "do", bang: { ten: "kubectl get pod", h: [["STATUS", "ImagePullBackOff", "loi"], ["container", "0"]] } },
+      { t: "Có image: tạo và chạy", n: "Lần thử sau kéo được image. Worker gọi CreateContainer rồi StartContainer, và tiến trình app chạy trong sandbox đã có sẵn.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "Running" }, mauK: { wk: "xanh" }, d: [["wk>cri", "Create, Start"], ["cri>web", "start"]], sang: ["web"], bang: { ten: "Runtime", h: [["image", "đã có", "duoc"], ["container", ["0", "1 running"], "duoc"]] } },
+      { t: "PLEG thấy, status được ghi về", n: "Lần liệt kê kế tiếp, PLEG thấy container mới chạy và đánh thức syncLoop. Kubelet ghi status Running về API server.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "Running" }, d: [["pleg>cri", "liệt kê"], ["pleg>sync", "Started"], ["wk>api", "status"]], sang: ["pleg", "rec"], tenK: { rec: "web: Running" }, mauK: { rec: "xanh" }, bang: { ten: "kubectl get pod", h: [["STATUS", ["Pending", "Running"], "duoc"], ["READY", "1/1", "duoc"]] } },
+    ] },
+    { ten: "Chết rồi chờ", phu: "CrashLoopBackOff", mau: "cam", hinh: "thoi", steps: [
+      { t: "Container thoát, PLEG thấy", n: "Tiến trình thoát mã 1. Không ai gọi kubelet. PLEG liệt kê lại, thấy running thành exited và sinh sự kiện.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "exit 1" }, d: [["pleg>cri", "liệt kê"], ["pleg>sync", "Died"]], mau: "do", bang: { ten: "Đồng hồ của web", h: [["lần thoát", "1"], ["khoảng chờ", "0 giây"]] } },
+      { t: "Lần đầu: chạy lại ngay", n: "Chưa có gì trong bảng giãn cách, nên worker tạo container mới ngay, trong sandbox cũ. IP giữ nguyên. Bảng ghi lần sau phải chờ 10 giây.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "Running" }, d: [["sync>wk", "sync"], ["wk>cri", "Create, Start"], ["cri>web"]], bang: { ten: "Đồng hồ của web", h: [["RESTARTS", ["0", "1"]], ["lần sau chờ", "10 giây"], ["IP", "10.244.1.7"]] } },
+      { t: "Chết nữa: phải chờ 10 giây", n: "Thoát lần hai. Worker thấy chưa đủ 10 giây kể từ lúc thoát, nên không gọi runtime. Pod hiện CrashLoopBackOff.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "chờ 10s" }, mauK: { wk: "vang" }, d: [["pleg>sync", "Died"], ["sync>wk", "chưa tới"]], bang: { ten: "Đồng hồ của web", h: [["lần thoát", "2"], ["phải chờ", "10 giây", "loi"], ["STATUS", "CrashLoopBackOff", "loi"]] } },
+      { t: "Lần thoát thứ 7: trần 5 phút", n: "Khoảng chờ đã đi 10, 20, 40, 80, 160 rồi chạm trần 300 giây. Từ đây mỗi 5 phút container mới được thử một lần.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "chờ 300s" }, mauK: { wk: "do" }, d: [["sync>wk", "chưa tới", { loi: 1 }]], mau: "do", bang: { ten: "Đồng hồ của web", h: [["RESTARTS", "6"], ["phải chờ", ["10 giây", "300 giây"], "loi"], ["cộng dồn", "610 giây"]] } },
+      { t: "Sửa ConfigMap: vẫn đứng im", n: "Bạn sửa đúng nguyên nhân. Khóa giãn cách gồm UID, tên, image, resources. ConfigMap không nằm trong đó, nên đồng hồ chạy tiếp.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "vẫn chờ" }, mauK: { wk: "do", rec: "xanh" }, tenK: { rec: "ConfigMap mới" }, d: [["rec>api"]], sang: ["rec"], bang: { ten: "Sau khi sửa", h: [["cấu hình", "đã đúng", "duoc"], ["còn phải chờ", "48 giây", "loi"], ["container mới", "không", "loi"]] } },
+      { t: "Pod mới: UID mới, chạy ngay", n: "rollout restart tạo pod mới. UID khác thì khóa khác, bảng chưa có dòng nào, container chạy ngay với cấu hình đúng.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "Running" }, mauK: { rec: "xanh", wk: "xanh" }, tenK: { rec: "pod mới" }, d: [["rec>api"], ["api>sync", "ADDED"], ["sync>wk"], ["wk>cri"], ["cri>web"]], bang: { ten: "Đồng hồ pod mới", h: [["lần thoát", "0", "duoc"], ["phải chờ", "không", "duoc"]] } },
+    ] },
+    { ten: "Static pod", phu: "không cần API", mau: "vang", hinh: "tron", steps: [
+      { t: "Chỉ có file, chưa có API server", n: "Node control plane vừa bật. Chưa có API server để watch. Kubelet đọc thư mục staticPodPath trên đĩa và thấy một manifest.",
+        an: ["api"], mat: ["rec", "mir"], co: [], d: [["file>sync", "đọc file"]], sang: ["file"], bang: { ten: "Nguồn pod", h: [["API server", "chưa chạy", "loi"], ["file", "1 manifest", "duoc"]] } },
+      { t: "Kubelet dựng API server", n: "Với pod từ file, các bước y hệt: worker, sandbox, container. Thứ được dựng lên lại chính là API server.",
+        an: ["api"], mat: ["rec", "mir"], co: ["sp"], nhan: { sp: "Running" }, d: [["sync>wk", "ADD"], ["wk>cri", "Run, Create"], ["cri>sp"]], sang: ["sp"], bang: { ten: "Runtime", h: [["kube-apiserver", "running", "duoc"], ["ai ra lệnh", "chỉ file"]] } },
+      { t: "Ghi mirror pod", n: "API server đã lên. Kubelet tạo một mirror pod để kubectl get pods nhìn thấy. Tên pod được gắn thêm tên node.",
+        mat: ["rec"], co: ["sp"], nhan: { sp: "Running" }, mauK: { api: "xanh", mir: "xanh" }, d: [["sync>api", "tạo mirror"], ["api>mir"]], sang: ["mir"], bang: { ten: "kubectl get pods", h: [["tên", "apiserver-node-1"], ["loại", "mirror pod"]] } },
+      { t: "Xóa mirror không tắt được", n: "kubectl delete chỉ xóa bản ghi. File vẫn nằm trên đĩa, nên container không bị động tới.",
+        mat: ["rec", "mir"], co: ["sp"], nhan: { sp: "Running" }, d: [["file>sync", "file còn"]], mau: "do", mauK: { file: "do" }, bang: { ten: "Sau kubectl delete", h: [["bản ghi", "đã xóa"], ["container", "vẫn chạy", "loi"]] } },
+      { t: "Kubelet ghi lại mirror", n: "Thấy static pod đang chạy mà thiếu mirror, kubelet tạo lại. Vì thế trong kubectl pod hiện ra lại sau vài giây.",
+        mat: ["rec"], co: ["sp"], nhan: { sp: "Running" }, d: [["sync>api", "tạo lại"], ["api>mir"]], mauK: { mir: "xanh" }, sang: ["mir"], bang: { ten: "kubectl get pods", h: [["apiserver-node-1", "hiện lại", "duoc"]] } },
+      { t: "Chuyển file đi mới tắt", n: "Bỏ manifest ra khỏi thư mục. Kubelet coi như pod bị xóa: StopContainer có thời hạn, rồi dọn sandbox.",
+        an: ["api"], mat: ["rec", "mir"], co: [], tenK: { file: "file đã chuyển" }, mauK: { file: "do", wk: "vang" }, d: [["file>sync", "mất file"], ["sync>wk", "REMOVE"], ["wk>cri", "Stop"]], bang: { ten: "Runtime", h: [["kube-apiserver", ["running", "đã tắt"]], ["kubectl", "không ai trả lời", "loi"]] } },
+    ] },
+    { ten: "Kubelet chết, runtime chậm", phu: "ai giữ sự thật", mau: "do", hinh: "thu", steps: [
+      { t: "Mọi thứ đang chạy", n: "Container do shim của containerd giữ, không phải con của kubelet. Kubelet chỉ hỏi runtime xem đang có gì.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "Running" }, d: [["pleg>cri", "liệt kê"]], bang: { ten: "Node", h: [["container", "1 running", "duoc"], ["node", "Ready", "duoc"]] } },
+      { t: "Kubelet chết, container vẫn chạy", n: "Kubelet bị dừng. Tiến trình web không hay biết gì. Nhưng nếu nó chết bây giờ, không ai chạy lại.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "Running" }, bo: ["pleg>cri"], tenK: { sync: "loop tắt", wk: "worker tắt", pleg: "PLEG tắt" }, mauK: { sync: "do", wk: "do", pleg: "do" }, d: [["cri>web", "vẫn giữ"]], bang: { ten: "Node", h: [["kubelet", "đã tắt", "loi"], ["container", "1 running", "duoc"]] } },
+      { t: "Bật lại: đọc từ runtime", n: "Kubelet mới liệt kê runtime, thấy web đang chạy đúng ý, nên không tạo gì thêm. Bảng giãn cách trong bộ nhớ thì trống.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "Running" }, mauK: { pleg: "xanh" }, d: [["api>sync", "list pod"], ["pleg>cri", "liệt kê"]], bang: { ten: "Sau khi bật", h: [["tạo thêm", "0 container", "duoc"], ["bảng giãn cách", "trống"]] } },
+      { t: "Runtime chậm, liệt kê treo", n: "Đĩa nghẽn, containerd trả lời quá lâu. PLEG không xong được một vòng. Container chết trong lúc này không ai thấy.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "Running" }, tenK: { cri: "containerd ?" }, mauK: { cri: "do", pleg: "vang" }, d: [["pleg>cri", "treo", { loi: 1 }]], mau: "do", bang: { ten: "PLEG", h: [["vòng gần nhất", "40 giây trước", "loi"], ["ngưỡng", "3 phút"]] } },
+      { t: "Quá 3 phút: bỏ đồng bộ", n: "PLEG bị coi là hỏng. syncLoop không đồng bộ pod nào nữa, kể cả pod chẳng liên quan tới container chậm.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "Running" }, tenK: { cri: "containerd ?" }, mauK: { cri: "do", pleg: "do", sync: "do" }, d: [["sync>wk", "bỏ qua", { loi: 1 }]], mau: "do", bang: { ten: "PLEG", h: [["vòng gần nhất", "3m5s trước", "loi"], ["syncLoop", "ngừng đồng bộ", "loi"]] } },
+      { t: "Node NotReady", n: "Kubelet vẫn sống nên báo được: node NotReady, lý do PLEG is not healthy. Container cũ vẫn chạy trên node.",
+        mat: ["mir", "file", "sp"], co: ["web"], nhan: { web: "Running" }, tenK: { cri: "containerd ?" }, mauK: { cri: "do", pleg: "do", sync: "do", api: "vang" }, d: [["sync>api", "NotReady"]], bo: ["api>sync"], mau: "do", bang: { ten: "describe node", h: [["Ready", "False", "loi"], ["reason", "KubeletNotReady", "loi"], ["web", "vẫn Running"]] } },
+    ] },
+  ],
+});
+===start
+function taoKubelet() {
+  return {
+    dongBo(muon, rt, now) {
+      for (const p of muon) for (const c of p.containers) {
+        // thấy không có bản nào đang chạy thì chạy lại ngay
+        const dang = rt.ds().some(x => x.name === c.name && x.state === "running");
+        if (!dang) rt.chay(p.uid, c.name, c.image);
+      }
+    }
+  };
+}
+===sol
+function taoKubelet() {
+  const lui = new Map();                       // khóa -> { cho, luc }: mất khi kubelet khởi động lại
+  return {
+    dongBo(muon, rt, now) {
+      const can = new Map();                   // "uid/tên" -> container mong muốn
+      for (const p of muon) for (const c of p.containers) can.set(p.uid + "/" + c.name, { uid: p.uid, ...c });
+
+      for (const x of rt.ds()) {               // dọn trước
+        const m = can.get(x.uid + "/" + x.name);
+        if (!m) { if (x.state === "running") rt.dung(x.id); rt.xoa(x.id); }
+        else if (x.state === "running" && x.image !== m.image) rt.dung(x.id);
+      }
+
+      const ds = rt.ds();                      // hỏi lại runtime sau khi dọn
+      for (const m of can.values()) {
+        const cu = ds.filter(x => x.uid === m.uid && x.name === m.name && x.image === m.image);
+        if (cu.some(x => x.state === "running")) continue;
+        if (cu.length) {
+          const chet = Math.max(...cu.map(x => x.finishedAt));
+          const khoa = m.uid + "/" + m.name + "/" + m.image;
+          const e = lui.get(khoa);
+          const hetHan = e && chet - e.luc > 600;
+          if (e && !hetHan && now - chet < e.cho) continue;           // CrashLoopBackOff
+          lui.set(khoa, { cho: !e || hetHan ? 10 : Math.min(e.cho * 2, 300), luc: now });
+        }
+        rt.chay(m.uid, m.name, m.image);
+      }
+    }
+  };
+}
+===worker
+function makeRt() {
+  let so = 0; const c = [], nhat = [];
+  return {
+    now: 0, nhat,
+    ds: () => c.map(x => ({ ...x })),
+    chay(uid, name, image) { c.push({ id: "c" + ++so, uid, name, image, state: "running", finishedAt: null }); nhat.push("chay " + uid + "/" + name + " " + image); },
+    dung(id) { const x = c.find(y => y.id === id); ok(x, `dung("${id}"): runtime không có container này.`); ok(x.state === "running", `dung("${id}"): container ${x.uid}/${x.name} không còn chạy.`); x.state = "exited"; x.finishedAt = this.now; nhat.push("dung " + x.uid + "/" + x.name + " " + x.image); },
+    xoa(id) { const i = c.findIndex(y => y.id === id); ok(i >= 0, `xoa("${id}"): runtime không có container này.`); ok(c[i].state !== "running", `xoa("${id}"): container còn đang chạy, phải dung() trước.`); c.splice(i, 1); },
+    chet(uid, name, t) { const x = c.find(y => y.uid === uid && y.name === name && y.state === "running"); ok(x, `Lúc ${t}s không có container ${uid}/${name} đang chạy để cho nó chết.`); x.state = "exited"; x.finishedAt = t; },
+    dang: (uid, name) => c.filter(x => x.uid === uid && x.name === name && x.state === "running")
+  };
+}
+const P = (uid, ...cs) => ({ uid, containers: cs.length ? cs : [{ name: "app", image: "api:1" }] });
+function makeEnv(code) {
+  const f = load(code, ["taoKubelet"]); let meta = "";
+  const moi = () => {
+    const rt = makeRt(); let k = f.taoKubelet(), muon = [P("u1")];
+    const e = {
+      rt, get muon() { return muon; }, set muon(v) { muon = v; },
+      db(t) { rt.now = t; k.dongBo(JSON.parse(JSON.stringify(muon)), rt, t); },
+      lai() { k = f.taoKubelet(); },
+      n: (uid = "u1", name = "app") => rt.dang(uid, name).length,
+      can(t, so, ctx, uid = "u1", name = "app") { e.db(t); const n = e.n(uid, name); ok(n === so, `${ctx}: gọi dongBo lúc now = ${t}, cần ${so} container ${uid}/${name} đang chạy, nhận được ${n}.`); },
+      // chết lúc chet, phải chạy lại đúng sau cho giây
+      vong(chet, cho, ctx, uid = "u1", name = "app") { rt.chet(uid, name, chet); if (cho > 0) { e.can(chet, 0, ctx + `, vừa chết, phải chờ ${cho}s`, uid, name); e.can(chet + cho - 1, 0, ctx + `, mới chờ ${cho - 1}/${cho}s`, uid, name); } e.can(chet + cho, 1, ctx + `, đã chờ đủ ${cho}s`, uid, name); return chet + cho; }
+    };
+    return e;
+  };
+  return { moi, get meta() { return meta; }, set meta(v) { meta = v; } };
+}
+const metaOf = e => e.meta;
+const TESTS = [
+  { name: "Chạy đúng một bản", desc: "Lần đầu tạo mỗi container một bản; gọi lại không tạo thêm.", run(e) {
+    const k = e.moi(); k.muon = [P("u1", { name: "app", image: "api:1" }, { name: "log", image: "log:2" })]; k.db(0); ok(k.n() === 1 && k.n("u1", "log") === 1, "Lần đồng bộ đầu phải chạy cả app và log, mỗi cái một bản."); k.db(1); k.db(2); ok(k.rt.ds().length === 2, `Gọi thêm hai lần, runtime cần vẫn 2 container, nhận được ${k.rt.ds().length}.`); } },
+  { name: "Chết lần đầu chạy lại ngay", desc: "Lần thoát đầu tiên không phải chờ.", run(e) {
+    const k = e.moi(); k.db(0); k.vong(5, 0, "Lần chết đầu"); } },
+  { name: "Gấp đôi tới trần 300", desc: "10, 20, 40, 80, 160, 300, 300 giây.", run(e) {
+    const k = e.moi(); k.db(0); let t = k.vong(1, 0, "Lần chết 1"); const ra = []; [10, 20, 40, 80, 160, 300, 300].forEach((c, i) => { t = k.vong(t + 1, c, `Lần chết ${i + 2}`); ra.push(c); }); e.meta = "khoảng chờ: 0, " + ra.join(", ") + " giây"; } },
+  { name: "Tính từ lúc thoát", desc: "Container sống 100 giây rồi chết vẫn phải chờ kể từ lúc chết.", run(e) {
+    const k = e.moi(); k.db(0); let t = k.vong(1, 0, "Lần chết 1"); t = k.vong(t + 100, 10, "Sống 100 s rồi chết"); k.vong(t + 500, 20, "Sống 500 s rồi chết"); } },
+  { name: "Chạy đủ lâu thì đếm lại", desc: "Thoát sau lần cho chạy lại hơn 600 giây: chạy ngay, rồi lại 10.", run(e) {
+    let k = e.moi(); k.db(0); let t = k.vong(1, 0, "Lần 1"); t = k.vong(t + 1, 10, "Lần 2"); t = k.vong(t + 1, 20, "Lần 3"); t = k.vong(t + 600, 40, "Sống đúng 600 s, chưa được đặt lại"); t = k.vong(t + 601, 0, "Sống 601 s, được đặt lại"); k.vong(t + 1, 10, "Lần chết ngay sau khi đặt lại"); } },
+  { name: "Mỗi container một đồng hồ", desc: "app chết nhiều không làm log phải chờ.", run(e) {
+    const k = e.moi(); k.muon = [P("u1", { name: "app", image: "x:1" }, { name: "log", image: "x:1" })]; k.db(0); let t = k.vong(1, 0, "app lần 1"); t = k.vong(t + 1, 10, "app lần 2"); t = k.vong(t + 1, 20, "app lần 3"); k.rt.chet("u1", "log", t + 1); k.can(t + 1, 1, "log mới chết lần đầu", "u1", "log"); ok(k.n() === 1, "log chết thì app vẫn đúng một bản."); } },
+  { name: "Pod bị xóa thì dọn", desc: "Dừng container đang chạy, xóa cả xác, không đụng pod khác.", run(e) {
+    const k = e.moi(); k.muon = [P("u1"), P("u2")]; k.db(0); k.vong(1, 0, "u1 chết một lần"); k.muon = [P("u2")]; k.db(20); const con = k.rt.ds(); ok(!con.some(x => x.uid === "u1"), `u1 đã xóa: runtime không được còn container nào của u1 (còn ${con.filter(x => x.uid === "u1").length}).`); ok(k.n("u2") === 1 && con.length === 1, "Pod u2 phải còn nguyên một container."); ok(k.rt.nhat.filter(x => x.startsWith("dung u2")).length === 0, "Không được dừng container của u2."); k.muon = []; k.db(30); ok(k.rt.ds().length === 0, "muon rỗng thì runtime phải trống."); } },
+  { name: "Đổi image thì thay ngay", desc: "Dừng bản cũ, chạy bản mới dù đang trong khoảng chờ.", run(e) {
+    let k = e.moi(); k.db(0); k.muon = [P("u1", { name: "app", image: "api:2" })]; k.db(5); let d = k.rt.dang("u1", "app"); ok(d.length === 1 && d[0].image === "api:2", `Đang chạy api:1, đổi sang api:2: cần đúng một bản api:2, nhận được ${d.map(x => x.image).join(", ") || "không có"}.`);
+    k = e.moi(); k.db(0); let t = k.vong(1, 0, "Lần 1"); t = k.vong(t + 1, 10, "Lần 2"); k.rt.chet("u1", "app", t + 1); k.can(t + 2, 0, "Đang chờ 20 s"); k.muon = [P("u1", { name: "app", image: "api:2" })]; k.can(t + 3, 1, "Đổi image lúc đang chờ"); ok(k.rt.dang("u1", "app")[0].image === "api:2", "Bản chạy phải là api:2."); k.vong(t + 10, 0, "api:2 chết lần đầu"); } },
+  { name: "Đổi env không xóa đồng hồ", desc: "Sửa cấu hình: không khởi động lại, không bớt khoảng chờ.", run(e) {
+    const k = e.moi(); k.muon = [P("u1", { name: "app", image: "api:1", env: { DB: "sai" } })]; k.db(0); k.muon = [P("u1", { name: "app", image: "api:1", env: { DB: "khac" } })]; k.db(1); ok(k.rt.nhat.length === 1, "Đổi env khi container đang chạy: không được dừng hay chạy gì."); let t = k.vong(2, 0, "Lần 1"); t = k.vong(t + 1, 10, "Lần 2"); k.rt.chet("u1", "app", t + 1); k.can(t + 2, 0, "Đang chờ 20 s"); k.muon = [P("u1", { name: "app", image: "api:1", env: { DB: "dung" } })]; k.can(t + 3, 0, "Sửa env lúc đang chờ"); k.can(t + 21, 1, "Đủ 20 s"); } },
+  { name: "Pod mới, đếm lại", desc: "Cùng tên container và image nhưng uid khác.", run(e) {
+    const k = e.moi(); k.db(0); let t = k.vong(1, 0, "Lần 1"); t = k.vong(t + 1, 10, "Lần 2"); t = k.vong(t + 1, 20, "Lần 3"); k.muon = [P("u9")]; k.db(t + 1); ok(k.n("u9") === 1, "Pod mới u9 phải chạy ngay, dù container của u1 cùng tên, cùng image."); ok(!k.rt.ds().some(x => x.uid === "u1"), "Container của pod cũ u1 phải được dọn."); k.vong(t + 2, 0, "u9 chết lần đầu", "u9"); } },
+  { name: "Kubelet khởi động lại", desc: "Không tạo trùng; đồng hồ trong bộ nhớ thì mất.", run(e) {
+    const k = e.moi(); k.db(0); k.lai(); k.db(1); k.db(2); ok(k.rt.ds().length === 1 && k.rt.nhat.length === 1, `Kubelet mới thấy container đang chạy thì không làm gì, nhận được: ${k.rt.nhat.slice(1).join("; ")}.`); let t = k.vong(3, 0, "Lần 1"); t = k.vong(t + 1, 10, "Lần 2"); k.rt.chet("u1", "app", t + 1); k.can(t + 2, 0, "Đang chờ 20 s"); k.lai(); k.can(t + 3, 1, "Kubelet vừa khởi động lại, đồng hồ trống"); } }
+];

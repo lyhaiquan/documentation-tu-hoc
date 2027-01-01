@@ -1,0 +1,524 @@
+khoa: he-thong
+id: 2.5
+phan: Tiến trình và tín hiệu
+file: giao-tin-hieu
+short: Giao tín hiệu
+lab: signal.js
+title: Tín hiệu được giao lúc nào: vì sao `printf` trong handler có thể treo chương trình
+lede: Tiến trình vẫn còn đó, CPU 0%, không trả lời ai. Stack cho thấy một handler đang chờ cái khóa mà chính thread ấy đang giữ. Một tín hiệu chen vào đúng lúc là đủ.
+===html
+@1 Vấn đề
+Một dịch vụ có hẹn giờ `SIGALRM` (hay `SIGUSR1` để in trạng thái) thỉnh thoảng đứng im. Không crash, không log, CPU 0%. Bài này tái hiện bằng một chương trình C (mục ⑥) với timer dày 100 µs, một trường hợp cực đoan để lỗi lộ ra nhanh. Vòng chính `malloc`/`free`, handler cũng `malloc`/`free`, giống một handler gọi thư viện log. Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, glibc 2.39, 16 CPU ảo.
+```text
+State:   S (sleeping)
+SigBlk:  0000000000002000      ← SIGALRM (14) đang bị chặn
+ShdPnd:  0000000000002000      ← một SIGALRM nữa đang chờ
+wchan:   [[futex_wait_queue]]
+
+(gdb) bt
+#0  futex_wait (futex_word=<main_arena>)
+#1  __GI___lll_lock_wait_private (futex=<main_arena>)
+#2  __GI___libc_malloc (bytes=3000)
+#3  h (treo.c:13)                  ← handler gọi malloc
+#4  [[<signal handler called>]]
+#5  _int_malloc (av=<main_arena>)     ← main đang ở GIỮA malloc
+#6  __GI___libc_malloc (bytes=3103)
+#7  main (treo.c:35)
+```
+Đọc từ dưới lên. `main` gọi `malloc`, `malloc` lấy khóa `main_arena`. Tín hiệu tới, handler chạy **trên chính thread đó**, gọi `malloc` và xin cùng khóa. Khóa này không đệ quy, nên thread ngủ chờ một người không bao giờ nhả: chính nó.
+
+Một chi tiết làm lỗi này khó bắt. Chạy đúng chương trình đó với **một thread** thì không treo. Thêm một thread thứ hai chỉ ngồi `pause()`, không làm gì, thì treo gần như ngay:
+| Handler gọi | 1 thread (chạy 1–4 giây, 3 lượt) | 2 thread |
+| `malloc`/`free` | chạy tiếp, không thấy gì | treo |
+| `printf` (main cũng `printf`) | chạy tiếp, khoảng 1.900 dòng hỏng trên 10 triệu | treo |
+| `asprintf` | chết sau khoảng 30 ms: hỏng heap | treo |
+Lý do: khi chỉ có một thread, glibc bỏ lệnh khóa nguyên tử (gdb cho thấy cả `__libc_malloc` lẫn `__vfprintf_internal` đều xét cờ `__libc_single_threaded` trước). Không khóa thì không chờ, nhưng handler vẫn sửa cấu trúc đang dở, nên hỏng dữ liệu thay vì treo.
+
+Treo nhanh tới đâu? Không có gdb, cả ba ca 2 thread đều vào `futex_wait_queue` trong khoảng 4–10 ms kể từ lúc khởi động (10 lượt, tính cả nạp chương trình). Dưới gdb, đếm được từ 1 tới 180 tín hiệu trước khi treo. Tín hiệu càng thưa thì càng lâu mới trúng.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: handler chỉ đặt cờ
+Handler chen vào giữa **bất kỳ** lệnh nào, nên chỉ được gọi những hàm chịu được điều đó, gọi là _async-signal-safe_ (danh sách: `man 7 signal-safety`). `write`, `_exit`, `kill`, `sigaction` có trong danh sách. `printf`, `malloc`, `free`, `exit`, `syslog` thì không.
+Cách làm đơn giản và đúng:
+- Handler đặt một biến `volatile sig_atomic_t` rồi thoát. `volatile` buộc vòng lặp đọc lại biến từ bộ nhớ, `sig_atomic_t` là kiểu ghi một phát, không bị cắt giữa chừng.
+- Cần báo ngay thì dùng `write` với chuỗi dựng sẵn.
+- Cất `errno` đầu handler, trả lại cuối handler. `write` lỗi sẽ đổi `errno` của đoạn code bị ngắt.
+- Việc thật (log, giải phóng, đóng file) làm trong vòng lặp chính, khi thấy cờ.
+```text
+$ ./co
+nhan tin hieu                      ← write() trong handler
+ra khoi vong lap sau 3673822894 vong, xu ly o day
+```
+Chỗ yếu: vòng lặp phải tự quay lại để xem cờ. Nếu nó đang ngủ trong `read` hay `poll` thì có khoảng hở giữa "kiểm cờ" và "ngủ". Bài 2.6 xử lý chỗ đó.
+
+@3 Giải pháp nâng cao: nhận tín hiệu như nhận tin nhắn
+Đừng để tín hiệu chen vào. **Chặn** nó ở mọi thread, rồi cho một thread riêng gọi `sigwaitinfo` để lấy ra. Không có handler, không có khung nào dựng lên, thread đó chạy code bình thường nên gọi gì cũng được:
+```c
+pthread_sigmask(SIG_BLOCK, &s, NULL);    // chặn TRƯỚC khi tạo thread: thread con thừa kế mask
+/* ... pthread_create(&t, 0, nghe, &s) ... */
+for (;;) {                               // thân của thread nghe
+  siginfo_t si;
+  if (sigwaitinfo(&s, &si) < 0) continue;
+  printf("tick %d\n", ++n);              // an toàn: không chen vào ai
+}
+```
+Cùng tải như bản treo (timer 100 µs, main vừa `malloc` vừa `printf`), chạy 3 giây, ba lượt:
+```text
+nhan SIGTERM sau 22078 SIGALRM, thoat      (0 dòng hỏng)
+nhan SIGTERM sau 22693 SIGALRM, thoat      (0 dòng hỏng)
+nhan SIGTERM sau 28680 SIGALRM, thoat      (0 dòng hỏng)
+```
+Số `SIGALRM` ít hơn 30.000 lần bắn vì tín hiệu chuẩn bị gộp (mục ④). Nếu chương trình đã có vòng lặp `epoll`, dùng `signalfd` thay cho thread riêng (bài 2.6). `SIGSEGV`, `SIGBUS`, `SIGFPE` do chính lệnh đang chạy gây ra thì không đợi được kiểu này, vẫn phải dùng handler.
+
+@@ Tràn stack: sigaltstack
+Khung tín hiệu cần chỗ trên stack. Nếu `SIGSEGV` là do stack đã tràn thì không còn chỗ, kernel đành giết tiến trình. `sigaltstack` cấp một vùng nhớ riêng, cờ `SA_ONSTACK` bảo kernel dựng khung ở đó.
+
+@4 Cơ chế chi tiết
+@@ Gửi: chỉ ghi sổ
+`kill` không gọi handler. Nó ghi tín hiệu vào sổ chờ của đích rồi về. Có hai sổ (hàm `__send_signal_locked` trong `kernel/signal.c`):
+| Gửi bằng | Ghi vào | Ai nhận được |
+| `kill`, `sigqueue`, timer `setitimer` | `signal->shared_pending` | Một thread bất kỳ trong nhóm không chặn nó |
+| `tgkill`, `pthread_kill`, `raise` | `task->pending` | Đúng thread đó |
+Sau đó `complete_signal` chọn một thread, `signal_wake_up_state` bật cờ `TIF_SIGPENDING` của nó. Đang ngủ kiểu ngắt được thì đánh thức. Đang chạy trên CPU khác thì `kick_process` gửi ngắt liên CPU (IPI) để ép nó vào kernel.
+
+@@ Giao: lúc từ kernel quay về user
+Kernel chỉ giao tín hiệu ở một cửa: ngay trước khi trả CPU về user mode, sau syscall, ngắt hay lỗi trang. Vòng `exit_to_user_mode_loop` (`kernel/entry/common.c`) thấy `TIF_SIGPENDING` thì gọi `arch_do_signal_or_restart`, hàm này gọi `get_signal` để lấy tín hiệu khỏi sổ rồi `handle_signal` để dựng khung.
+
+Thread đang tính toán thuần, không syscall, vẫn nhận được: IPI hoặc tick kéo nó vào kernel, đường ra đi qua cửa đó. Đo thời gian từ `pthread_kill` tới lúc handler chạy (2.000 lần, hai lượt):
+| Thread đích đang | p50 | p99 |
+| Quay vòng ở user | 3,4–3,6 µs | 36–85 µs |
+| Ngủ trong `read` | 48–51 µs | 175–186 µs |
+3,6 µs ngắn hơn nhiều một tick 4 ms, **suy ra** là IPI làm việc. Thread ngủ chậm hơn vì phải đánh thức một CPU ảo, máy thật sẽ ra số khác.
+
+@@ Khung tín hiệu
+`handle_signal` → `x64_setup_rt_frame` viết lên stack user của thread, dưới đỉnh hiện tại (địa chỉ thấp hơn):
+1. Chừa 128 byte _red zone_ mà code đang chạy có thể đang dùng.
+2. Cất trạng thái FPU/vector.
+3. `ucontext`: toàn bộ thanh ghi cũ (có `RIP`, `RSP`) và **mask cũ**.
+4. `siginfo`, và địa chỉ trả về bằng `sa_restorer`.
+
+Rồi nó sửa thanh ghi đã lưu: `RIP` = handler, `RSP` = khung. CPU "quay về" user nhưng đáp vào handler. Đo trên máy này, `ucontext` nằm thấp hơn `RSP` lúc bị ngắt 1.432 byte, con số tùy CPU vì phần FPU/vector khác nhau (`AT_MINSIGSTKSZ` = 1776). Handler `return` thì rơi vào `sa_restorer`, gdb cho thấy đó là hàm của glibc:
+```text
+__restore_rt:  mov $0xf,%rax     ← 15 = rt_sigreturn
+               syscall
+```
+`rt_sigreturn` đọc khung, phục hồi thanh ghi và mask, đoạn code bị ngắt chạy tiếp. `strace` cho thấy cả chu trình:
+```text
+--- SIGALRM {si_signo=SIGALRM, si_code=SI_KERNEL} ---
+write(2, "nhan tin hieu\n", 14)         = 14
+rt_sigreturn({mask=[]})                 = 0
+```
+Số sau `=` không phải kết quả: đó là giá trị `RAX` cũ vừa được phục hồi.
+
+@@ Mask, và thứ tự khi nhiều tín hiệu cùng chờ
+Trước khi vào handler, `signal_delivered` đặt mask mới = mask cũ, cộng `sa_mask`, cộng chính tín hiệu đó (trừ khi có `SA_NODEFER`). Vì vậy `SIGALRM` không tự chen vào chính nó, và dòng `SigBlk: 2000` ở mục ① là đang ở trong handler.
+
+`get_signal` lấy theo thứ tự: tín hiệu đồng bộ do lỗi trước, rồi sổ riêng, rồi sổ chung, trong mỗi sổ số nhỏ trước. Nhưng vòng lặp ở cửa ra đọc lại cờ sau mỗi khung. Còn tín hiệu không bị chặn thì nó dựng **tiếp một khung nữa đè lên**, khi handler đầu chưa chạy lệnh nào. Khung trên cùng chạy trước. Đo: chặn 10, 12, 34, 35, gửi cả bốn, rồi mở:
+```text
+sa_mask rong:   handler chay theo thu tu 35 34 12 10
+sa_mask day du: handler chay theo thu tu 10 12 34 35
+```
+Sách TLPI (trang PDF 498) tả handler số nhỏ chạy trước rồi mới bị chen; trên kernel 6.6 đo ở đây thì không. Đừng viết code dựa vào thứ tự này. Cần thứ tự thì đặt `sa_mask` đủ, hoặc dùng `sigwaitinfo`.
+
+@@ Gộp và xếp hàng
+Sổ chờ của tín hiệu chuẩn (số 1–31) thực chất là một bit: đã bật thì lần gửi sau bị bỏ (`legacy_queue`). Tín hiệu realtime (`SIGRTMIN` trở lên) xếp hàng từng bản, kèm giá trị của `sigqueue`. Gửi 1.000 lần:
+| | Tiến trình nhận đang mở | Đang chặn, mở sau |
+| `SIGUSR1` | handler chạy khoảng 290–315 lần | 1 lần |
+| `SIGRTMIN` | 1.000 lần | 1.000 lần |
+Đừng đếm sự kiện bằng số lần handler `SIGUSR1`/`SIGCHLD` chạy (bài 1.6 khóa Bên dưới lớp vỏ). Hàng đợi realtime cũng có trần (`RLIMIT_SIGPENDING`), đầy thì `sigqueue` trả `EAGAIN`.
+
+@@ Vậy vì sao printf treo?
+Hai cái khóa, hai kiểu.
+**Khóa arena của `malloc`** không đệ quy. Tín hiệu rơi vào bất kỳ đâu trong đoạn giữ khóa mà handler cũng cần khóa đó thì treo. `printf` có thể gọi `malloc` (lần in đầu cấp bộ đệm cho `stdout`), `asprintf` thì luôn gọi.
+**Khóa của `stdout`** lại là khóa **đệ quy**: cùng thread xin lần nữa thì được vào, nên đa số lần `printf` lồng `printf` chỉ làm hỏng dòng. Vẫn treo, vì có một khe. Lấy khóa gồm hai lệnh rời nhau, đây là mã máy trong `__vfprintf_internal`:
+```text
+lock cmpxchg %edx,(%rdi)     ← khóa đã lấy
+jne  ...                     ← [[tín hiệu rơi vào đây]]
+mov  0x88(%r15),%rax
+mov  %r14,0x8(%rax)          ← giờ mới ghi "chủ là tôi"
+```
+Lúc treo, gdb in `_IO_stdfile_1_lock = {lock = 2, cnt = 0, owner = 0x0}`: khóa đã lấy mà chưa có chủ. Handler thấy chủ không phải mình, ngủ chờ. Cả 5 lượt đo đều dừng ở đúng lệnh `jne` này. **Suy ra** ngắt thường được nhận ngay sau một lệnh nguyên tử đắt như `lock cmpxchg`, nên khe bé mà trúng nhiều.
+
+!! Quy tắc: trong handler chỉ gọi hàm có trong `man 7 signal-safety`. "Chạy thử không sao" không chứng minh gì: chương trình một thread che lỗi này đi, tới ngày một thư viện tạo thread nền thì treo.
+
+@5 Lab: viết phần giao tín hiệu của kernel
+Một thread thu nhỏ. Không có CPU thật: `t.pc` là chuỗi cho biết đang chạy gì, `"main"` hoặc `"h10"` (handler của tín hiệu 10).
+|api Có sẵn | Ý nghĩa |
+| `t.pending`, `t.shared` | Mảng `{ sig, val }`: sổ riêng và sổ chung, theo thứ tự gửi |
+| `t.blocked` | `Set` số tín hiệu đang bị chặn |
+| `t.actions[sig]` | `{ mask: [...], nodefer }`: `sa_mask` và cờ `SA_NODEFER` |
+| `t.stack` | Mảng khung, phần tử cuối là khung trên cùng |
+| `SIGRTMIN` | 34. Số nhỏ hơn là tín hiệu chuẩn |
+Ba hàm phải viết:
+1. `gui(t, sig, val, rieng)`: ghi vào `t.pending` nếu `rieng`, ngược lại `t.shared`. Tín hiệu chuẩn đã có trong **sổ đó** thì bỏ bản mới. Không chạy gì cả.
+2. `veUser(t)`: cửa ra về user. Lặp tới khi không còn tín hiệu giao được: chọn trong sổ riêng trước, rồi sổ chung; trong một sổ lấy số nhỏ nhất không bị chặn, cùng số thì bản gửi trước. Đẩy khung `{ sig, val, pc, mask }` (chụp **trước** khi đổi), đổi `t.blocked`, đặt `t.pc = "h" + sig`.
+3. `sigreturn(t)`: bỏ khung trên cùng, phục hồi `pc` và mask. Đây cũng là một lần quay về user.
+
+Code ban đầu chỉ có một sổ, không biết mask và quên khung.
+
+<div id="ide"></div>
+
+?? Gợi ý: vì sao khung phải chụp mask cũ :: `sigreturn` không thể tính ngược. Nếu tín hiệu đã bị chặn từ trước mà bạn chỉ xóa `sig` và `sa_mask` khỏi `blocked`, bạn mở nhầm thứ người ta đang chặn.
+?? Gợi ý: SIGRTMIN cùng số :: Duyệt mảng từ đầu, chỉ đổi lựa chọn khi gặp số **nhỏ hơn hẳn**. Như vậy bản gửi trước được giữ.
+
+@@ Làm lại trên Linux thật (tùy chọn, 20 phút)
+Cần `gcc`, `gdb`, `strace`. Không cần root. Trên Windows dùng WSL2.
+<div class="lab">
+1. `gcc -O1 -g -Wall -pthread treo.c -o treo`
+2. `./treo 0 1 &` rồi `sleep 2; grep State /proc/$!/status; kill $!`: một thread, vẫn chạy.
+3. `./treo 0 2 >/dev/null & sleep 1; grep -E 'State|SigBlk|ShdPnd' /proc/$!/status; cat /proc/$!/wchan; echo; kill -9 $!`
+4. `gdb --args ./treo 1 2`, gõ `run > /dev/null`, đợi 1 giây, nhấn Ctrl+C rồi `bt`.
+5. `gcc -O1 -Wall -pthread dung.c -o dung && ./dung > /dev/null`
+6. `gcc -O1 -Wall co.c -o co && strace ./co`
+7. `gcc -O1 -Wall gop.c -o gop && ./gop`
+</div>
+
+@6 Code
+```c treo.c · tái hiện: ./treo <0 malloc | 1 printf | 2 asprintf> <số thread>
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <unistd.h>
+static volatile sig_atomic_t hits;
+static int mode;
+static void h(int s) {                     // CỐ Ý SAI: gọi hàm không an toàn trong handler
+  (void)s; hits++;
+  if (mode == 0) { void *p = malloc(3000); __asm__ volatile("" :: "r"(p) : "memory"); free(p); }
+  else if (mode == 1) printf("tick %d\n", (int)hits);
+  else { char *m; if (asprintf(&m, "tick %d %2000s", (int)hits, "x") > 0) free(m); }
+}
+static void *idle(void *a) {               // thread thứ hai: chỉ ngồi đó
+  (void)a; sigset_t s; sigfillset(&s); pthread_sigmask(SIG_BLOCK, &s, 0);
+  for (;;) pause();
+}
+int main(int argc, char **argv) {
+  mode = argc > 1 ? atoi(argv[1]) : 0;
+  int threads = argc > 2 ? atoi(argv[2]) : 1;
+  if (threads > 1) {
+    pthread_t t; sigset_t s, o; sigfillset(&s);
+    pthread_sigmask(SIG_BLOCK, &s, &o);    // để tín hiệu luôn rơi vào thread chính
+    pthread_create(&t, 0, idle, 0);
+    pthread_sigmask(SIG_SETMASK, &o, 0);
+  }
+  struct sigaction sa; memset(&sa, 0, sizeof sa);
+  sa.sa_handler = h; sa.sa_flags = SA_RESTART; sigaction(SIGALRM, &sa, 0);
+  struct itimerval it = {{0,100},{0,100}}; setitimer(ITIMER_REAL, &it, 0);
+  unsigned long n = 0;
+  for (;;) {                               // 2000-5000 byte: đi qua đường có khóa
+    void *p = malloc(2000 + n % 3000);
+    __asm__ volatile("" :: "r"(p) : "memory");
+    free(p);
+    if (mode == 1) printf("main %lu\n", n);
+    n++;
+    if ((n & 0xfffff) == 0 && hits > 200000) break;
+  }
+  fprintf(stderr, "khong treo sau %d tin hieu\n", (int)hits);
+  return 0;
+}
+```
+```c co.c · handler đúng: đặt cờ, write, giữ errno
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+static volatile sig_atomic_t dung;
+static void h(int s) {
+  (void)s; dung = 1;
+  int cu = errno;                          /* write() có thể đổi errno của đoạn bị ngắt */
+  static const char m[] = "nhan tin hieu\n";
+  if (write(2, m, sizeof m - 1) < 0) {}
+  errno = cu;
+}
+int main(void) {
+  struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = h; sigaction(SIGALRM, &sa, 0);
+  alarm(1);
+  unsigned long vong = 0;
+  while (!dung) vong++;
+  printf("ra khoi vong lap sau %lu vong, xu ly o day\n", vong);
+  return 0;
+}
+```
+```c dung.c · một thread riêng lấy tín hiệu bằng sigwaitinfo
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+static void *nghe(void *a) {                 /* nhận tín hiệu như nhận tin nhắn */
+  sigset_t *s = a; int n = 0;
+  for (;;) {
+    siginfo_t si;
+    if (sigwaitinfo(s, &si) < 0) continue;
+    if (si.si_signo == SIGTERM) { fprintf(stderr, "nhan SIGTERM sau %d SIGALRM, thoat\n", n); exit(0); }
+    printf("tick %d\n", ++n);                 /* code thường: gọi gì cũng được */
+  }
+}
+int main(void) {
+  static sigset_t s;
+  sigemptyset(&s); sigaddset(&s, SIGALRM); sigaddset(&s, SIGTERM);
+  pthread_sigmask(SIG_BLOCK, &s, 0);          /* chặn TRƯỚC khi tạo thread */
+  pthread_t t; pthread_create(&t, 0, nghe, &s);
+  struct itimerval it = {{0,100},{0,100}}; setitimer(ITIMER_REAL, &it, 0);
+  struct timespec bd, gio; clock_gettime(CLOCK_MONOTONIC, &bd);
+  for (unsigned long n = 0;; n++) {
+    void *p = malloc(2000 + n % 3000);
+    __asm__ volatile("" :: "r"(p) : "memory");
+    free(p);
+    printf("main %lu\n", n);
+    clock_gettime(CLOCK_MONOTONIC, &gio);
+    if (gio.tv_sec - bd.tv_sec >= 3) break;
+  }
+  kill(getpid(), SIGTERM);                    /* gửi cho cả tiến trình */
+  pthread_join(t, 0);
+  return 1;
+}
+```
+```c gop.c · gửi 1000 lần, đếm số lần handler chạy
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static volatile sig_atomic_t dem;
+static void h(int s) { (void)s; dem++; }
+static void thu(int sig, int chan) {
+  int p[2], done[2]; if (pipe(p) || pipe(done)) return;
+  struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = h; sigaction(sig, &sa, 0);
+  sigset_t s, old; sigemptyset(&s); sigaddset(&s, sig);
+  sigprocmask(SIG_BLOCK, &s, &old);
+  dem = 0;
+  pid_t c = fork();
+  if (c == 0) {
+    if (!chan) sigprocmask(SIG_SETMASK, &old, 0);
+    char x = 1; if (write(p[1], &x, 1) != 1) _exit(1);
+    close(done[1]);
+    while (read(done[0], &x, 1) < 0) {}        /* chờ cha gửi xong */
+    sigprocmask(SIG_SETMASK, &old, 0);
+    printf("%-9s %-13s gui 1000, handler chay %d lan\n", sig == SIGUSR1 ? "SIGUSR1" : "SIGRTMIN", chan ? "dang chan:" : "khong chan:", (int)dem);
+    fflush(stdout); _exit(0);
+  }
+  char x; if (read(p[0], &x, 1) != 1) return;
+  for (int i = 0; i < 1000; i++) sigqueue(c, sig, (union sigval){ .sival_int = i });
+  close(done[1]);
+  waitpid(c, 0, 0);
+  sigprocmask(SIG_SETMASK, &old, 0);
+}
+int main(void) {
+  setvbuf(stdout, 0, _IONBF, 0);
+  thu(SIGUSR1, 0); thu(SIGUSR1, 1); thu(SIGRTMIN, 0); thu(SIGRTMIN, 1);
+  return 0;
+}
+```
+===sach
+The Linux Programming Interface (Kerrisk).pdf|456|TLPI · Signals Are Not Queued|Vì sao nhiều lần gửi một tín hiệu chuẩn đang chờ chỉ còn một.
+The Linux Programming Interface (Kerrisk).pdf|466|TLPI · Designing Signal Handlers|Hàm reentrant và async-signal-safe, kèm ví dụ dùng sai.
+The Linux Programming Interface (Kerrisk).pdf|497|TLPI · Timing and Order of Signal Delivery|Tín hiệu chỉ được giao khi chuyển từ kernel về user. Trang kế bàn về thứ tự.
+The Linux Programming Interface (Kerrisk).pdf|512|TLPI · Synchronously Waiting for a Signal|sigwaitinfo: lấy tín hiệu mà không cần handler.
+CSAPP_2016.pdf|792|CSAPP · Writing Signal Handlers|Các nguyên tắc viết handler cho khỏi dính đua.
+===anim
+const TEN = ["fm", "fa", "fs", "fh", "fi"];
+/* b(khung, rip, riêng, chung, mask, khóa, thẻ, thêm): khung = {tên: [chữ, dòng phụ, màu, ô]} */
+const M0 = ["main()", "đang tính", "bo"], MA = ["malloc()", "đang sửa arena", "bo"];
+const KHUNG = ["khung tín hiệu", "RIP cũ · mask cũ", "kem"];
+const KT = ["không ai giữ", "kem", "mo"], KM = ["main() đang giữ", "bo", "khoa"];
+const b = (fr, rip, mask, khoa, k) => ({ fr, rip, mask, khoa, rieng: "trống", chung: "trống", tok: [], ...k });
+const F1 = { fm: M0 }, F2 = { fm: M0, fa: MA }, F3 = { fm: M0, fa: MA, fs: KHUNG };
+const A1 = [["a1", "SIGALRM", 0, "cam"]], LAY = [["a1", "SIGALRM", -1, "cam"]];   // ô -1: đã rời sổ, sang phía thread
+HT.scene({
+  el: "#demo", vb: [960, 600], aria: "Stack của một thread, sổ tín hiệu trong kernel và khóa của malloc",
+  legend: [["bo", "code đang giữ việc dở"], ["coban", "handler"], ["cam", "tín hiệu"], ["kem", "khung kernel dựng"], ["loi", "treo"], ["ok", "xong đúng"]],
+  term: true, chong: [["slab", "pill"]],
+  modes: [
+    { name: "Đường bình thường", sub: "gửi, giao, trở về", steps: [
+      b(F1, "fm", "trống", KT, { v: "Thread đang chạy code của bạn", n: "Stack mọc xuống phía địa chỉ thấp. Lúc này chỉ có khung của main. Kernel đứng bên phải, giữ hai sổ tín hiệu và mask.", term: [T("main() đang chạy", "p")] }),
+      b(F1, "fm", "trống", KT, { chung: "SIGALRM", tok: A1, gui: 1, k: 1, v: "Gửi chỉ là ghi sổ, chưa handler nào chạy",
+        n: "Kernel ghi SIGALRM vào shared_pending, bật TIF_SIGPENDING và đá thread bằng ngắt liên CPU. Người gửi về ngay.", term: [T("kill(pid, SIGALRM) = 0", "p")] }),
+      b({ fm: M0, fs: KHUNG }, "fs", "{14}", KT, { tok: LAY, k: 1, dk: 1, d: 3.6, v: "Sắp về user: dựng khung trên stack user",
+        n: "Ở cửa ra, kernel lấy tín hiệu khỏi sổ, cất thanh ghi và mask cũ vào khung, rồi chặn thêm 14 để handler không tự chen vào chính nó.", term: [T("exit_to_user_mode_loop → handle_signal", "p")] }),
+      b({ fm: M0, fs: KHUNG, fh: ["handler()", "chạy code của bạn", "coban"] }, "fh", "{14}", KT, { v: "RIP đã bị sửa: CPU đáp vào handler",
+        n: "Thread không tạo thêm luồng nào. Vẫn là nó, chạy handler trên chính stack đó, còn main đứng yên giữa chừng.", term: [T("--- SIGALRM ---", "warn")] }),
+      b({ fm: M0, fs: KHUNG }, "fs", "{14}", KT, { k: 1, v: "return rơi vào __restore_rt: gọi rt_sigreturn",
+        n: "Địa chỉ trả về trong khung do kernel đặt, trỏ vào một đoạn nhỏ của glibc chỉ để gọi syscall 15.", term: [T("rt_sigreturn({mask=[]})", "p")] }),
+      b({ fm: ["main()", "chạy tiếp đúng chỗ cũ", "ok"] }, "fm", "trống", KT, { good: 1, v: "Thanh ghi và mask phục hồi, main không hay biết",
+        n: "Kernel đọc lại khung: RIP, RSP, thanh ghi, mask. Khung bị bỏ.", term: [T("main() chạy tiếp", "ok")] }),
+    ] },
+    { name: "malloc trong handler", sub: "khóa chết", steps: [
+      b(F1, "fm", "trống", KT, { v: "main sắp gọi malloc", n: "Chương trình có hai thread, nên malloc phải khóa arena trước khi sửa sổ cấp phát.", term: [T("p = malloc(2543)", "p")] }),
+      b(F2, "fa", "trống", KM, { v: "malloc đã lấy khóa, đang sửa dở",
+        n: "Từ đây tới lúc nhả khóa, cấu trúc bên trong không nhất quán.", term: [T("main_arena: đã khóa", "p")] }),
+      b(F2, "fa", "trống", KM, { chung: "SIGALRM", tok: A1, gui: 1, k: 1, v: "Đúng lúc đó, SIGALRM tới",
+        n: "Kernel không biết gì về khóa của glibc. Nó chỉ thấy một thread sắp về user và có tín hiệu chờ.", term: [T("timer: SIGALRM", "warn")] }),
+      b({ ...F3, fh: ["handler()", "gọi malloc(3000)", "coban"] }, "fh", "{14}", KM, { tok: LAY, d: 3.6, dk: 1, v: "Handler chạy đè lên malloc đang dở",
+        n: "Khung tín hiệu nằm dưới khung của malloc. Muốn malloc chạy tiếp để nhả khóa thì handler phải trả về trước.", term: [T("#4 <signal handler called>", "warn")] }),
+      b({ ...F3, fh: ["handler()", "gọi malloc(3000)", "coban"], fi: ["malloc() lần hai", "ngủ chờ khóa", "loi"] }, "fi", "{14}", ["chờ chính mình", "loi", "khoa"], { dung: 1, bad: 1, v: "Xin khóa mà chính thread này đang giữ",
+        n: "Khóa không đệ quy, nên thread ngủ trong futex. Người nhả khóa là khung malloc phía trên, và nó chỉ chạy lại khi handler xong.", term: [T("futex(main_arena, FUTEX_WAIT, 2)", "err")] }),
+      b({ ...F3, fh: ["handler()", "không bao giờ về", "loi"], fi: ["malloc() lần hai", "ngủ chờ khóa", "loi"] }, "fi", "{14}", ["chờ chính mình", "loi", "khoa"], { chung: "SIGALRM", tok: A1, bad: 1, v: "Treo: CPU 0%, tín hiệu sau nằm chờ mãi",
+        n: "SIGALRM kế tiếp đang bị chặn vì handler chưa xong, nên nằm trong shared_pending. Đây đúng là SigBlk và ShdPnd bằng 0x2000.", term: [T("State: S · wchan: futex_wait_queue", "err")] }),
+    ] },
+    { name: "Gộp và xếp hàng", sub: "chuẩn và realtime", steps: [
+      b(F1, "fm", "{10, 34}", KT, { v: "Chặn SIGUSR1 (10) và SIGRTMIN (34)", n: "Đang chặn thì tín hiệu gửi tới chỉ nằm trong sổ. sa_mask của hai handler trong ví dụ để rỗng.", term: [T("sigprocmask(SIG_BLOCK, {10, 34})", "p")] }),
+      b(F1, "fm", "{10, 34}", KT, { chung: "10", tok: [["u", "10", 0, "cam"]], gui: 1, v: "Gửi SIGUSR1 ba lần: sổ chỉ giữ một",
+        n: "Với tín hiệu chuẩn, sổ chỉ nhớ là có hay không. Lần gửi thứ hai và ba bị bỏ, không lỗi.", term: [T("kill × 3 SIGUSR1 → 1 bản", "warn")] }),
+      b(F1, "fm", "{10, 34}", KT, { chung: "10, 34, 34, 34", tok: [["u", "10", 0, "cam"], ["r1", "34 #1", 1, "coban"], ["r2", "34 #2", 2, "coban"], ["r3", "34 #3", 3, "coban"]], gui: 1, v: "Ba SIGRTMIN: đủ cả ba, theo thứ tự gửi",
+        n: "Tín hiệu realtime là một hàng đợi thật, mỗi bản mang theo giá trị riêng của sigqueue.", term: [T("sigqueue × 3 SIGRTMIN → 3 bản", "ok")] }),
+      b({ fm: M0, fs: ["khung của 10", "trở về main", "kem"] }, "fs", "{10}", KT, { chung: "34, 34, 34", k: 1, dk: 1, tok: [["u", "10", -1, "cam"], ["r1", "34 #1", 1, "coban"], ["r2", "34 #2", 2, "coban"], ["r3", "34 #3", 3, "coban"]], v: "Mở mask: số nhỏ được lấy ra trước",
+        n: "Kernel lấy 10 và dựng khung cho nó. Cờ chờ vẫn bật vì còn 34 không bị chặn, nên nó làm tiếp ngay, handler chưa chạy lệnh nào.", term: [T("get_signal → 10", "p")] }),
+      b({ fm: M0, fs: ["khung của 10", "trở về main", "kem"], fh: ["khung của 34 #1", "trở về handler 10", "kem"], fi: ["handler 34 #1", "chạy TRƯỚC", "coban"] }, "fi", "{10, 34}", KT, { chung: "34, 34", k: 1, d: 3.6, tok: [["r2", "34 #2", 2, "coban"], ["r3", "34 #3", 3, "coban"]], v: "Khung dựng sau nằm trên, handler 34 chạy trước",
+        n: "Khung thứ hai đè lên khung thứ nhất. Đo với sa_mask rỗng ra thứ tự 35 34 12 10, với sa_mask đầy ra 10 12 34 35.", term: [T("handler chạy: 34 rồi mới 10", "warn")] }),
+      b({ fm: M0, fs: ["khung của 10", "trở về main", "kem"], fh: ["khung của 34 #3", "trở về handler 10", "kem"], fi: ["handler 34 #3", "sau #1 và #2", "coban"] }, "fi", "{10, 34}", KT, { v: "34 #2 rồi #3, sau đó mới tới handler của 10",
+        n: "Mỗi lần sigreturn, 34 được mở lại nên bản kế tiếp được giao ngay. Handler của 10 đợi tới khi hàng realtime cạn.", term: [T("thứ tự: 34#1 34#2 34#3 10", "p")] }),
+    ] },
+    { name: "Cách đúng", sub: "cờ hoặc sigwaitinfo", steps: [
+      b(F2, "fa", "trống", KM, { v: "Lại đúng lúc malloc đang giữ khóa", n: "Cùng tình huống nguy hiểm như trước. Lần này handler chỉ đặt cờ.", term: [T("main_arena: đã khóa", "p")] }),
+      b({ ...F3, fh: ["handler()", "flag = 1; write()", "coban"] }, "fh", "{14}", KM, { tok: LAY, d: 3.6, dk: 1, v: "Handler không xin khóa nào",
+        n: "Gán một biến sig_atomic_t và gọi write thẳng vào kernel: cả hai không đụng tới trạng thái dở dang của glibc.", term: [T("write(2, \"nhan tin hieu\")", "p")] }),
+      b({ fm: M0, fa: ["malloc()", "làm nốt, nhả khóa", "ok"] }, "fa", "trống", KT, { k: 1, good: 1, v: "Về được thì malloc nhả khóa như thường",
+        n: "sigreturn đưa CPU về giữa malloc. Vòng lặp chính thấy cờ và làm phần việc nặng khi không giữ gì dở dang.", term: [T("if (flag) { printf(...); }", "ok")] }),
+      b(F2, "fa", "{14}", KM, { phu: ["ngủ trong sigwaitinfo", "kem"], chung: "SIGALRM", tok: A1, gui: 1, v: "Cách hai: chặn 14, không khung nào được dựng",
+        n: "Mọi thread đều chặn SIGALRM. Tín hiệu nằm trong sổ cho tới khi có thread chủ động xin lấy.", term: [T("sigwaitinfo(&s, &si)", "p")] }),
+      b(F2, "fa", "{14}", KM, { phu: ["đang chạy printf", "coban"], tok: LAY, k: 1, v: "Thread nghe lấy tín hiệu, chạy code thường",
+        n: "Nó có thể phải đợi khóa, nhưng người giữ khóa là thread khác và vẫn đang chạy, nên sẽ nhả.", term: [T("thread nghe: printf(\"tick\")", "p")] }),
+      b({ fm: M0 }, "fm", "{14}", KT, { phu: ["printf xong", "ok"], good: 1, v: "Không ai bị chen ngang, không ai treo",
+        n: "Đo cùng tải như bản treo: hơn 22.000 SIGALRM trong 3 giây, không dòng nào hỏng.", term: [T("nhan SIGTERM sau 22078 SIGALRM, thoat", "ok")] }),
+    ] },
+  ],
+  draw(g, S, M) {
+    const Y = i => 66 + i * 74, co = TEN.filter(k => S.fr[k]);          // khung xếp sát nhau theo thứ tự trên stack
+    g.text("hs", 40, 34, "STACK của thread (user)", { align: "left", weight: 800, size: 19 });
+    g.text("hk", 725, 52, "trong KERNEL", { weight: 800, size: 19, tone: "coban" });
+    co.forEach((k, i) => { const f = S.fr[k];
+      g.slab(k, 40, Y(i), 330, 58, { text: f[0], sub: f[1], tone: f[2] }); });
+    g.text("thap", 40, 448, "↓ địa chỉ thấp", { align: "left", size: 16, tone: "socola" });
+    g.pill("rip", 440, Y(co.indexOf(S.rip)) + 29, S.bad ? "ngủ" : "CPU", { tone: S.bad ? "loi" : "bo" });
+    g.orb("ker", 468, 494, { on: S.k || S.gui, r: 24, label: "KERNEL" });
+    if (S.dk && S.fr.fs) g.bolt("ker", "fs", { tone: "bo", at: [.35, .8] });
+    g.slab("q1", 540, 90, 370, 56, { text: "pending riêng", sub: S.rieng, tone: "socola" });
+    g.slab("q2", 540, 166, 370, 56, { text: "shared_pending", sub: S.chung, tone: S.chung === "trống" ? "socola" : "cam" });
+    S.tok.forEach(([k, s, i, tn]) => g.pill(k, i < 0 ? 446 : 585 + i * 100, 262, s, { tone: tn }));
+    if (S.gui && S.tok.length) g.shock(S.tok[S.tok.length - 1][0], { tone: "cam", at: [.35, .8] });
+    g.slab("mask", 540, 312, 370, 56, { text: "mask (đang chặn)", sub: S.mask, tone: "socola" });
+    if (M.name !== "Gộp và xếp hàng") {                                   // khóa này nằm ở user, không phải trong kernel
+      g.text("hu", 725, 394, "bộ nhớ user (glibc)", { weight: 800, size: 19, tone: "bo" });
+      g.slab("lk", 540, 418, 370, 58, { text: "khóa arena của malloc", sub: S.khoa[0], tone: S.khoa[1], icon: S.khoa[2] === "khoa" ? "khoa" : "mo" });
+    }
+    if (S.dung) g.shock("rip", { at: [.4, .9] });
+    if (S.phu) g.slab("phu", 40, 478, 330, 58, { text: "thread nghe (stack riêng)", sub: S.phu[0], tone: S.phu[1] });
+  },
+});
+===start
+// Cách ngây thơ: một sổ, không mask, không khung. Hãy viết lại.
+const SIGRTMIN = 34;
+
+function gui(t, sig, val, rieng) {
+  t.shared.push({ sig, val });
+}
+
+function veUser(t) {
+  const s = t.shared.shift();
+  if (s) t.pc = "h" + s.sig;
+}
+
+function sigreturn(t) {
+  t.pc = "main";
+}
+===sol
+// Lời giải mẫu
+const SIGRTMIN = 34;
+
+function gui(t, sig, val, rieng) {
+  const so = rieng ? t.pending : t.shared;
+  if (sig < SIGRTMIN && so.some(x => x.sig === sig)) return;   // chuẩn: gộp trong CÙNG sổ
+  so.push({ sig, val });
+}
+
+function chon(t) {
+  for (const so of [t.pending, t.shared]) {                    // sổ riêng trước
+    let j = -1;
+    for (let i = 0; i < so.length; i++)
+      if (!t.blocked.has(so[i].sig) && (j < 0 || so[i].sig < so[j].sig)) j = i;
+    if (j >= 0) return so.splice(j, 1)[0];
+  }
+  return null;
+}
+
+function veUser(t) {
+  let s;
+  while ((s = chon(t))) {                                      // còn giao được thì dựng tiếp
+    const a = t.actions[s.sig];
+    t.stack.push({ sig: s.sig, val: s.val, pc: t.pc, mask: new Set(t.blocked) });   // chụp TRƯỚC
+    for (const m of a.mask) t.blocked.add(m);
+    if (!a.nodefer) t.blocked.add(s.sig);
+    t.pc = "h" + s.sig;
+  }
+}
+
+function sigreturn(t) {
+  const f = t.stack.pop();
+  t.pc = f.pc;
+  t.blocked = new Set(f.mask);
+  veUser(t);                                                   // đây cũng là một lần về user
+}
+===worker
+    let last = null;
+    function makeEnv(code) {
+      const fns = load(code, ["gui", "veUser", "sigreturn"]);
+      function boot(acts = {}, blocked = []) {
+        const actions = {};
+        for (const s of [2, 10, 12, 14, 15, 34, 35]) actions[s] = { mask: [], nodefer: false, ...acts[s] };
+        const t = { pending: [], shared: [], blocked: new Set(blocked), actions, stack: [], pc: "main" };
+        const L = so => so.map(x => x.sig + ":" + x.val).sort().join(" ");
+        const M = s => [...s].sort((a, b) => a - b).join(",");
+        const e = {
+          t, L, M,
+          gui: (sig, val = 0, rieng = false) => { fns.gui(t, sig, val, rieng); },
+          ve: () => { fns.veUser(t); last = t; },
+          ret: () => { ok(t.stack.length > 0, "không còn khung nào để sigreturn"); fns.sigreturn(t); last = t; },
+          top: () => t.stack[t.stack.length - 1],
+          chay() {                       // cho các handler chạy lần lượt tới khi về main
+            const order = [];
+            for (let i = 0; i < 40 && t.stack.length; i++) { const f = e.top(); ok(t.pc === "h" + f.sig, "khung trên cùng là của tín hiệu " + f.sig + " mà pc = " + t.pc); order.push(f.sig + (f.val ? "#" + f.val : "")); e.ret(); }
+            ok(t.stack.length === 0, "handler chạy mãi không hết khung");
+            return order.join(" ");
+          },
+        };
+        return e;
+      }
+      return { boot };
+    }
+    const full = [2, 10, 12, 14, 15, 34, 35];
+    const F = Object.fromEntries(full.map(s => [s, { mask: full }]));
+    const TESTS = [
+      { name: "Gửi chỉ là ghi sổ", desc: "gui() không chạy handler, không dựng khung. kill vào shared, tgkill vào pending.",
+        run(e) { const m = e.boot(); m.gui(10, 1); m.gui(12, 2, true); ok(m.t.pc === "main" && m.t.stack.length === 0, "gui() đã chạy handler hoặc dựng khung"); ok(m.L(m.t.shared) === "10:1", "shared phải là 10:1, đang là [" + m.L(m.t.shared) + "]"); ok(m.L(m.t.pending) === "12:2", "pending riêng phải là 12:2, đang là [" + m.L(m.t.pending) + "]"); } },
+      { name: "Tín hiệu chuẩn gộp trong một sổ", desc: "Đang chờ rồi thì bản mới bị bỏ, giữ giá trị đầu. Sổ riêng và sổ chung tách nhau.",
+        run(e) { const m = e.boot(); m.gui(10, 1); m.gui(10, 2); m.gui(12, 5); m.gui(10, 3); ok(m.L(m.t.shared) === "10:1 12:5", "shared phải là 10:1 12:5, đang là [" + m.L(m.t.shared) + "]"); m.gui(10, 7, true); m.gui(10, 8, true); ok(m.L(m.t.pending) === "10:7", "cùng số ở sổ riêng là một bản khác: [10:7], đang là [" + m.L(m.t.pending) + "]"); } },
+      { name: "Realtime xếp hàng theo thứ tự gửi", desc: "Ba SIGRTMIN được giao đủ ba, bản gửi trước chạy trước; số 34 cũng là realtime.",
+        run(e) { const m = e.boot(); m.gui(34, 1); m.gui(34, 2); m.gui(34, 3); ok(m.t.shared.length === 3, "phải còn đủ 3 bản SIGRTMIN, có " + m.t.shared.length); m.ve(); ok(m.t.stack.length === 1, "đang chạy handler 34 thì 34 bị chặn: chỉ 1 khung, có " + m.t.stack.length); const o = m.chay(); ok(o === "34#1 34#2 34#3", "thứ tự phải là 34#1 34#2 34#3, nhận " + o); } },
+      { name: "Khung cất chỗ cũ và mask cũ", desc: "Khung chứa pc, mask TRƯỚC khi đổi; mask mới = cũ + sa_mask + chính nó.",
+        run(e) { const m = e.boot({ 10: { mask: [15] } }, [2]); m.gui(10, 4); m.ve(); const f = m.top(); ok(f && f.sig === 10 && f.val === 4, "phải có một khung {sig: 10, val: 4}"); ok(f.pc === "main", "khung phải cất pc cũ là main, đang là " + f.pc); ok(f.mask && m.M(f.mask) === "2", "mask trong khung phải là mask CŨ {2}, đang là {" + (f.mask ? m.M(f.mask) : "") + "}"); ok(m.M(m.t.blocked) === "2,10,15", "mask mới phải là {2,10,15}, đang là {" + m.M(m.t.blocked) + "}"); ok(m.t.pc === "h10", "pc phải là h10"); ok(m.t.shared.length === 0, "tín hiệu đã giao phải rời sổ"); } },
+      { name: "Bị chặn thì nằm chờ", desc: "Tín hiệu bị chặn không mất, không giao; tín hiệu số lớn hơn không bị chặn vẫn được giao.",
+        run(e) { const m = e.boot({}, [10]); m.gui(10, 1); m.gui(12, 2); m.ve(); ok(m.t.pc === "h12", "phải giao 12, pc đang là " + m.t.pc); ok(m.L(m.t.shared) === "10:1", "10 bị chặn phải còn trong sổ, sổ là [" + m.L(m.t.shared) + "]"); ok(m.t.stack.length === 1, "chỉ một khung"); m.ret(); ok(m.t.pc === "main" && m.L(m.t.shared) === "10:1", "sau sigreturn 10 vẫn bị chặn và vẫn chờ"); m.t.blocked.delete(10); m.ve(); ok(m.t.pc === "h10", "mở chặn rồi về user thì phải giao 10"); } },
+      { name: "sa_mask rỗng: khung chồng, số lớn chạy trước", desc: "Một lần về user dựng đủ các khung; khung cuối nằm trên nên chạy trước.",
+        run(e) { const m = e.boot(); for (const s of [35, 34, 12, 10]) m.gui(s); m.ve(); ok(m.t.stack.length === 4, "một lần veUser phải dựng 4 khung, có " + m.t.stack.length); ok(m.t.stack[0].sig === 10 && m.t.stack[1].pc === "h10", "khung đầu là của 10, khung thứ hai trở về handler của 10"); const o = m.chay(); ok(o === "35 34 12 10", "thứ tự chạy phải là 35 34 12 10, nhận " + o); ok(m.M(m.t.blocked) === "", "mask phải trở lại rỗng"); } },
+      { name: "sa_mask đầy: số nhỏ chạy trước", desc: "Handler chặn hết thì mỗi lần sigreturn mới giao bản kế, theo số tăng dần.",
+        run(e) { const m = e.boot(F); for (const s of [35, 34, 12, 10]) m.gui(s); m.ve(); ok(m.t.stack.length === 1, "chỉ được 1 khung, có " + m.t.stack.length); const o = m.chay(); ok(o === "10 12 34 35", "thứ tự phải là 10 12 34 35, nhận " + o); } },
+      { name: "Sổ riêng trước sổ chung", desc: "12 gửi riêng được lấy trước 10 gửi chung, dù số lớn hơn.",
+        run(e) { const m = e.boot(F); m.gui(10); m.gui(12, 0, true); m.gui(34, 1); m.gui(34, 2, true); m.ve(); const o = m.chay(); ok(o === "12 34#2 10 34#1", "thứ tự phải là 12 34#2 10 34#1, nhận " + o); } },
+      { name: "SA_NODEFER cho tự chen", desc: "Không có cờ thì bản thứ hai đợi; có cờ thì dựng chồng ngay.",
+        run(e) { const m = e.boot(); m.gui(10); m.ve(); m.gui(10); m.ve(); ok(m.t.stack.length === 1, "không có SA_NODEFER: chỉ 1 khung, có " + m.t.stack.length); const n = e.boot({ 10: { nodefer: true, mask: [12] } }); n.gui(10, 1); n.ve(); n.gui(10, 2); n.ve(); ok(n.t.stack.length === 2, "có SA_NODEFER: phải chồng 2 khung, có " + n.t.stack.length); ok(!n.t.blocked.has(10) && n.t.blocked.has(12), "SA_NODEFER chỉ bỏ việc tự chặn, sa_mask vẫn áp dụng"); ok(n.chay() === "10#2 10#1", "bản chen vào phải xong trước"); } },
+      { name: "sigreturn phục hồi đúng mask cũ", desc: "Thứ đã bị chặn từ trước vẫn bị chặn sau khi handler về, kể cả khi nó nằm trong sa_mask.",
+        run(e) { const m = e.boot({ 10: { mask: [2, 15] } }, [2]); m.gui(10); m.ve(); m.ret(); ok(m.M(m.t.blocked) === "2", "mask sau sigreturn phải là {2}, đang là {" + m.M(m.t.blocked) + "}"); ok(m.t.pc === "main" && m.t.stack.length === 0, "phải về main, stack rỗng"); } },
+      { name: "Lồng nhau, gỡ từng lớp", desc: "12 tới khi đang trong handler 10: về đúng handler 10, mask của lớp đó.",
+        run(e) { const m = e.boot({ 10: { mask: [15] } }); m.gui(10); m.ve(); m.gui(12); m.ve(); ok(m.t.pc === "h12" && m.top().pc === "h10", "khung của 12 phải trở về h10"); m.gui(15); m.ve(); ok(m.t.pc === "h12", "15 đang bị chặn bởi sa_mask của 10"); m.ret(); ok(m.t.pc === "h10", "phải về h10, đang ở " + m.t.pc); ok(m.M(m.t.blocked) === "10,15", "trong handler 10 mask là {10,15}, đang là {" + m.M(m.t.blocked) + "}"); m.ret(); ok(m.t.pc === "h15", "rời handler 10 thì 15 được giao ngay trong sigreturn, pc đang là " + m.t.pc); ok(m.top().pc === "main", "khung của 15 trở về main"); m.ret(); ok(m.t.pc === "main" && !m.t.shared.length, "kết thúc ở main, sổ rỗng"); } },
+    ];
+    function metaOf() { return last ? "khung còn trên stack: " + last.stack.length + " · đang chạy: " + last.pc : ""; }

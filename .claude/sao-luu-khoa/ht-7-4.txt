@@ -1,0 +1,917 @@
+khoa: he-thong
+id: 7.4
+phan: IPC và mạng trong kernel
+file: goi-tin-nhan
+short: Đường đi gói nhận
+lab: napi.js
+title: Đường đi của một gói tin nhận: DMA, NAPI, `sk_buff`, tới `recv()`
+lede: Server UDP mất hơn nửa số gói. Bên gửi không báo lỗi, card mạng không báo rơi, log im lặng. Gói đã tới tận cửa rồi bị chính kernel của máy nhận vứt đi, và chỉ một con số ghi lại chuyện đó.
+===html
+@1 Vấn đề
+Một dịch vụ thu số đo qua UDP thiếu dữ liệu, ai cũng nghi mạng. Dựng lại trên một máy: hai network namespace nối bằng một cặp veth, bên nhận tốn 5 µs xử lý mỗi gói, bên gửi bắn 400.000 gói mỗi giây. Chương trình `mat.c` và cách dựng ở mục ⑥.
+```text
+$ ./mat gui 10.0.0.2 200000 100 -r 400000        (namespace gửi)
+gửi 200000 gói 100 byte trong 0.50 giây, send lỗi [[0]]
+$ ./mat nhan -w 5                                (namespace nhận)
+sẵn sàng, rcvbuf = 212992
+nhận [[89469]] gói, socket đếm rơi 110531
+$ ip -s link show v1                             (card của bên nhận, đã cắt)
+    RX:  bytes packets errors dropped  missed
+      28400468  200006      0       0       0
+$ nstat -az UdpInDatagrams UdpRcvbufErrors
+UdpInDatagrams                  89469
+UdpRcvbufErrors                 [[110531]]
+```
+Đọc từ trên xuống:
+- Bên gửi không lỗi: với UDP, `send` thành công chỉ nghĩa là gói đã rời tay.
+- Card nhận đủ 200.006 gói (kể cả vài gói phụ), không rơi gói nào. "Mạng" đã làm xong việc.
+- 89.469 + 110.531 = 200.000. Phần thiếu nằm trọn ở `UdpRcvbufErrors`: gói qua hết kernel rồi bị vứt vì **đệm nhận của socket đầy**.
+
+Máy đo cho cả bài: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo, chạy trong `unshare -Urnm` (không cần root). veth không có DMA hay ngắt, nên số tuyệt đối không đại diện cho card thật.
+
+<div id="demo"></div>
+
+@@ Gói rơi ở đâu, xem số nào
+Mỗi chỗ rơi có bộ đếm riêng.
+
+| chỗ rơi | xem gì | trong bài |
+| Card hết chỗ trong vòng nhận | `ethtool -S`, `missed` của `ip -s link` (tùy driver) | đọc mã |
+| veth bật GRO, vòng 256 ô đầy | bên **gửi**: `TX dropped`, `UdpSndbufErrors` | đo |
+| Hàng backlog của CPU đầy | cột 2 của `/proc/net/softnet_stat` | đọc mã |
+| `tc` ingress vứt | `tc -s filter show dev v1 ingress` | đo |
+| Netfilter vứt | counter của rule `nft`/`iptables` | không đo |
+| Header IP hỏng, sai checksum IP | `IpInHdrErrors`, `IpExtInCsumErrors` | đọc mã |
+| Sai checksum UDP | `UdpInCsumErrors`, `UdpInErrors` | đo |
+| Không ai nghe cổng | `UdpNoPorts` | đo |
+| Đệm socket đầy | `UdpRcvbufErrors`, cột `drops` của `/proc/net/udp`, `d` của `ss` | đo |
+
+Cột 3 của `softnet_stat` (`time_squeeze`) không đếm gói rơi, mà đếm số lượt nhận phải dừng vì hết ngân sách (bài 1.5). `nstat` đếm theo namespace; `softnet_stat` là của từng CPU, cả máy chung.
+
+`ss` cho thấy đệm đang đầy (chạy với `-w 20`, nhìn giữa chừng):
+```text
+$ ss -uam
+State  Recv-Q Send-Q Local Address:Port
+UNCONN 161280 0            0.0.0.0:9000
+	 skmem:(r213248,rb212992,t0,tb212992,f3840,w0,o0,bl0,[[d31108]])
+```
+`rb` là trần của đệm, `r` là phần đang tính vào nó, `d` là số gói đã vứt. `Recv-Q` nhỏ hơn `r` vì gói đã đọc chưa được trừ ngay (mục ④).
+
+Ba chỗ khác đo được:
+- Gửi 1.000 gói tới cổng không ai nghe: `UdpNoPorts` 994. Kernel trả ICMP "port unreachable" nhưng có giới hạn tốc độ, nên socket đã `connect` chỉ thấy **6** lần `send` lỗi.
+- 100 gói cố ý sai checksum UDP: `UdpInCsumErrors` 100, `drops` của socket cũng 100.
+- Rule `tc` vứt 500 gói: `tc -s` ghi `dropped 500`, còn `ip -s link` vẫn ghi 0.
+
+@2 Giải pháp ban đầu: tăng đệm
+```c
+int muon = 212992;
+setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &muon, sizeof muon);
+```
+Kernel **nhân đôi** số bạn xin (trên máy đo đọc lại ra 425984), vì đệm tính cả phần quản lý gói. Trước khi nhân, nó cắt theo `net.core.rmem_max` (máy đo: 212992), nên xin 4 MB cũng chỉ được chừng đó. Muốn hơn thì quản trị viên nâng `rmem_max`, hoặc tiến trình có `CAP_NET_ADMIN` dùng `SO_RCVBUFFORCE`.
+
+Đệm chứa được bao nhiêu gói? Cho bên nhận ngủ, gửi 3.000 gói, rồi đếm phần còn lại:
+
+| payload | mỗi gói tính | đệm mặc định | sau khi xin |
+| 1 hoặc 100 byte | 896 byte | 238 gói | 476 gói |
+| 500 byte | 1280 byte | 167 gói | 333 gói |
+| 1000 hoặc 1400 byte | 2304 byte | 93 gói | 185 gói |
+
+"Mỗi gói tính" là `truesize`: `struct sk_buff` cộng vùng đệm cấp theo nấc cỡ, không phải số byte dữ liệu (suy ra từ `r` chia số gói). Nó đổi theo driver và kernel.
+
+Đệm gấp đôi giúp được gì? Đo hai kiểu tải:
+
+| tải | mặc định | đệm gấp đôi |
+| 20 đợt × 1.000 gói, xử lý 5 µs | nhận 7.896–7.974 | nhận 12.040–13.053 |
+| đều 100.000 gói/s, 200.000 gói, xử lý 20 µs | nhận 96.985 | nhận 96.919 |
+
+Với **đợt dồn**, đệm chứa tạm cho bên nhận đuổi theo; đợt 1.000 gói vẫn lớn hơn sức chứa 476 nên chỉ đỡ chứ không hết. Với **tải đều vượt sức** (tới 100.000, xử lý tối đa 50.000), đệm đầy sau vài mili giây, từ đó chỉ tốc độ đọc quyết định; đệm to chỉ làm gói chờ lâu hơn.
+
+@3 Giải pháp nâng cao: đọc nhanh hơn
+**`recvmmsg`: nhiều gói một syscall.** Đổ 200 gói vào socket rồi đo riêng lúc rút ra (`do.c`): `recv` từng gói 279–328 ns, lô 64 là 287–299 ns mỗi gói. Trên máy này **không nhanh hơn thấy được**: thứ gộp được chỉ là phí vào ra kernel. Máy có phí syscall cao hơn có thể khác.
+
+**Nhiều socket `SO_REUSEPORT`, mỗi thread một socket.** Kernel băm địa chỉ và cổng hai đầu để chọn socket. Đo với 200.000 gói, 400.000 gói/s, xử lý 5 µs:
+
+| cấu hình | 1 luồng gửi | 32 luồng gửi |
+| 1 socket, 1 thread | nhận ~90.000 | nhận ~87.000 |
+| 4 socket, 4 thread | nhận ~90.000 | nhận 191.000–199.000 |
+
+Một "luồng" ở đây là một cặp địa chỉ, cổng: chỉ có một nguồn thì ba socket ngồi không. REUSEPORT chia việc của **ứng dụng**; kernel vẫn nhận gói ở CPU cũ.
+
+**Tách thread đọc** khỏi thread xử lý là dời đệm lên user space: to tùy ý và tự chọn gói để bỏ, nhưng không chữa được tốc độ trung bình thiếu. Bài không đo.
+
+**GSO và `UDP_GRO`.** Qua loopback, gửi 44 đoạn 1400 byte trong một `send` (`UDP_SEGMENT`): bên nhận thường phải `recv` 44 lần (2,05–2,48 GB/s); bật `UDP_GRO` thì một lần `recv` 61.600 byte (9,3–10,6 GB/s), ứng dụng tự cắt lại. Đây là gói lớn đi nguyên qua `lo`, không phải gộp từ card, và số gồm cả chiều gửi.
+
+@4 Cơ chế chi tiết
+Theo mã **kernel 6.6**. Card vật lý lấy ví dụ `e1000`: đọc mã, không phải đo.
+
+@@ Vòng nhận và ngắt
+Driver cấp sẵn buffer và ghi địa chỉ của chúng vào một mảng vòng trong RAM, **RX ring**; mỗi phần tử là một **descriptor**. Gói tới, card tự ghi vào buffer kế tiếp bằng DMA rồi đánh cờ `DD` (xong) trong descriptor, CPU không tham gia bước này. Lúc lấy ra, driver có thể chép gói nhỏ sang `skb` mới để giữ lại buffer (`e1000`: `copybreak`, mặc định 256 byte), gói lớn thì bọc ngay trên buffer cũ. Không còn descriptor trống thì card bỏ gói, và chỉ card biết (`e1000` đọc thanh ghi `MPC` ra `rx_missed_errors`).
+
+Handler ngắt (`e1000_intr`) rất ngắn: đọc nguyên nhân, **che ngắt của card**, `napi_schedule`.
+
+@@ NAPI: ngắt báo, poll lấy
+Mỗi gói một ngắt thì khi gói tới đủ nhanh, CPU chỉ còn trả lời ngắt, không ai xử lý gói đã nhận (**receive livelock**). NAPI đảo lại: một ngắt để đánh thức, rồi che ngắt và **tự đi lấy** theo mẻ.
+
+`net_rx_action` gọi `poll` của từng hàng đợi:
+- Mỗi lượt poll tối đa `weight` gói (mặc định 64).
+- Cả lần chạy tối đa `netdev_budget` = 300 gói, hoặc `netdev_budget_usecs` = 2 jiffies (HZ = 250 thì là 8000 µs). Hết mà còn việc thì `time_squeeze++` và softirq được hẹn lại, rồi có thể rơi vào `ksoftirqd` (bài 1.5).
+- `poll` làm **ít hơn** weight nghĩa là hết gói: gọi `napi_complete_done` rồi mở ngắt. Làm **đủ** weight thì không được gọi: kernel sẽ quay lại.
+
+Giữa lần xem vòng cuối cùng và lúc mở ngắt có một kẽ. `veth_poll` đóng nó bằng cách xem lại:
+```c
+if (done < budget && napi_complete_done(napi, done)) {
+        smp_store_mb(rq->rx_notify_masked, false);      /* mở "ngắt" */
+        if (unlikely(!__ptr_ring_empty(&rq->xdp_ring))) /* xem LẠI */
+                if (napi_schedule_prep(&rq->xdp_napi)) { ... __napi_schedule(); }
+}
+```
+`e1000` không xem lại: nó trông vào card còn giữ nguyên nhân ngắt để báo lại khi được mở (suy từ cách driver viết, bài không kiểm trên phần cứng). veth không có phần cứng đó.
+
+@@ loopback và veth không có card
+Mặc định `lo` và veth là `netif_rx`: xếp `sk_buff` vào **backlog** của CPU hiện tại (tối đa `netdev_max_backlog` = 1000), một NAPI dùng chung cho các thiết bị kiểu này lấy ra. Đo: 500.000 gói gửi từ CPU 2 làm `NET_RX` của CPU 2 tăng đúng 500.000. Cả phần nhận chạy trên CPU của **bên gửi**.
+
+veth chỉ dùng NAPI riêng với vòng 256 ô khi bật GRO (hoặc XDP). Còn phải tắt TSO ở đầu gửi. Đo: 8 tiến trình gửi 800.000 gói, `UdpSndbufErrors` của bên gửi là **644.426** và `TX dropped` của `v0` cũng 644.426. `send` không báo lỗi nào: `udp_send_skb` đổi `ENOBUFS` thành thành công nếu socket không bật `IP_RECVERR`. Các bộ đếm bên nhận đã xem (`nstat`, `ip -s link`, `ethtool -S`) đều không ghi số này.
+
+@@ `sk_buff`: dời con trỏ, không chép
+Mỗi gói đi trong kernel với một `struct sk_buff` mô tả một vùng đệm bằng bốn con trỏ:
+```text
+head          data                          tail            end
+ │  headroom   │ ETH 14 │ IP 20 │ UDP 8 │ payload 100 │ tailroom │ skb_shared_info
+                        ▲ sau khi pull ETH, data trỏ vào đây
+```
+Tầng nào đọc xong header của mình thì `skb_pull`: `data` tiến lên, `len` giảm, **không byte nào bị chép**. Chiều gửi ngược lại, mỗi tầng `skb_push` vào headroom chừa sẵn.
+
+- `skb_shared_info` nằm sau `end`: `frags` (dữ liệu ở trang rời), `gso_size`, `dataref`.
+- `skb_clone` tạo thêm một `sk_buff` cùng trỏ vào vùng dữ liệu cũ (cờ `cloned`, `dataref` tăng). Ai muốn sửa phải chép riêng trước.
+- `truesize` là tổng bộ nhớ phải tính cho socket.
+
+@@ Phân phối, IP, UDP
+Trước đó driver đưa gói qua `napi_gro_receive`: **GRO** gộp các đoạn liên tiếp của cùng một luồng thành một `sk_buff` lớn, để các tầng trên làm một lần thay vì nhiều lần. Đo trên veth, TCP 20 MB, đầu gửi đã tắt TSO/GSO: GRO tắt, `tcpdump` thấy 14.439 gói có dữ liệu, trung bình 1.369 byte; GRO bật, 1.699 gói, trung bình 11.745 byte, lớn nhất 65.160.
+
+`__netif_receive_skb_core` đi theo thứ tự: XDP generic → **bản sao cho `tcpdump`/`AF_PACKET`** → `tc` ingress → `rx_handler` (bridge) → giao theo ethertype cho `ip_rcv`. Vì vậy `tcpdump` thấy gói **không** có nghĩa ứng dụng nhận được: nó đứng trước `tc`, netfilter và đệm socket.
+
+`ip_rcv` kiểm header (độ dài, checksum), cắt phần đệm của Ethernet theo `tot_len`, qua netfilter `PREROUTING`, định tuyến, thấy là gói cho máy này, ghép mảnh nếu cần, qua `LOCAL_IN`, rồi tới UDP. `__udp4_lib_rcv` tra socket trong bảng băm: theo (địa chỉ đích, cổng) trước, không có thì theo `0.0.0.0`; socket đã `connect` đúng người gửi được ưu tiên. Checksum UDP của gói dài hơn 76 byte thường để tới lúc `recv` mới kiểm, nên gói hỏng vẫn chiếm chỗ trong đệm.
+
+@@ Vào hàng socket, đánh thức, `recv`
+`__udp_enqueue_schedule_skb`:
+1. `sk_rmem_alloc > sk_rcvbuf` thì vứt, tăng `drops` và `UdpRcvbufErrors`. Phép so dùng số **trước** khi cộng gói mới, nên `r` vượt `rb` được một gói (213248 so với 212992).
+2. Cộng `truesize`, xếp vào `sk_receive_queue`.
+3. Gọi `sk_data_ready` (`sock_def_readable`): đánh thức người đang ngủ trong `recv` hay `epoll` (bài 3.5 khóa Bên dưới lớp vỏ; bên trong `epoll` ở bài 7.5).
+
+UDP xếp thẳng vào hàng nhận kể cả khi một thread đang ở trong `recv`; chỉ cần spinlock của hàng. `udp_recvmsg` lấy gói đầu, chép payload sang user, giải phóng `skb`. `truesize` không trừ ngay mà dồn tới khoảng 1/4 `rcvbuf` (hoặc khi hàng đọc cạn), để đỡ giành một biến đếm. Vì thế lúc tải nặng đệm dùng được hơi nhỏ hơn, và `Recv-Q` (đã trừ phần dồn) nhỏ hơn `r`.
+
+@@ TCP thì khác
+TCP không được phép làm mất dữ liệu đã hứa nhận, nên:
+- Đệm đầy dần thì nó **thu cửa sổ**, bên gửi chậm lại (`Recv-Q`, cửa sổ: phần 4 khóa Bên dưới lớp vỏ). Khi ép quá vẫn có thể vứt đoạn (`TCPRcvQDrop`), và bên gửi truyền lại.
+- Đoạn đến sai thứ tự nằm ở `out_of_order_queue` chờ lỗ được lấp.
+- Khi tiến trình đang giữ socket (đang trong `recvmsg`, `send`…), softirq không đụng vào trạng thái TCP mà xếp gói vào **socket backlog**; tiến trình xử lý khi nhả socket. Backlog đầy: `TCPBacklogDrop`.
+
+@@ Chia việc cho nhiều CPU
+| cơ chế | làm ở đâu | chia gì |
+| RSS | card | băm luồng ra nhiều RX ring, mỗi ring một ngắt, một CPU |
+| RPS | kernel, sau khi driver lấy gói | băm luồng, chuyển sang backlog của CPU khác bằng ngắt liên CPU |
+| RFS | như RPS | chọn CPU mà ứng dụng của luồng đó đang đọc |
+| XPS | chiều gửi | CPU nào dùng hàng gửi nào |
+
+RSS và RPS giữ một luồng trên một CPU để không đảo thứ tự. RPS ở đây theo `Documentation/networking/scaling.rst`; namespace không đặc quyền không được ghi `rps_cpus` nên bài không đo.
+
+Xa hơn: **busy polling** (`SO_BUSY_POLL`) để thread đang đợi tự gọi `poll`, đổi CPU lấy độ trễ; **XDP** chạy eBPF ngay trong `poll` của driver, trước khi có `sk_buff`.
+
+@5 Lab: viết đường nhận của một card
+Card mô phỏng ghi gói vào ô kế tiếp nếu ô thuộc về card và đặt cờ DONE, không thì bỏ gói. Nó chỉ ngắt khi gói tới **lúc ngắt đang mở**, gói tới lúc ngắt che không được báo lại (cái kẽ của veth). Bộ kiểm cho gói chen vào trước **mỗi** lần bạn chạm phần cứng.
+
+|api Có sẵn | Ý nghĩa |
+| `nic.next`, `nic.size` | ô kế tiếp bạn đọc, số ô (bạn tự tăng `next`) |
+| `nic.done(i)`, `nic.take(i)` | cờ DONE; lấy gói trong ô |
+| `nic.clearDone(i)` | xóa cờ DONE |
+| `nic.giveBack(i)` | trả ô cho card |
+| `nic.irqEnable()`, `irqDisable()` | mở, tắt ngắt của card |
+| `nic.napiSchedule()` | hẹn poll; `true` nếu trước đó chưa hẹn |
+| `nic.napiComplete()` | rời chế độ poll |
+| `nic.stack(goi)` | giao gói lên trên |
+| `doc16(b,i)`, `doc32(b,i)` | đọc số big-endian |
+| `tong16(b,off,len,dau)` | tổng bù một 16 bit; đúng thì ra `0xffff` |
+
+Ba bước:
+1. **NAPI:** `onIrq(nic)` và `poll(nic, budget)`, trả số gói đã giao.
+2. **Phân tích:** `skbPull(skb, n)` (trả `false`, không đổi gì nếu `n > len`), `nhanGoi(skb, sockets)`, `timSocket(...)`. `nhanGoi` trả một trong: `"ok"`, `"bo-qua"` (không phải IPv4/UDP, khung ngắn hơn 14 byte, hay là mảnh), `"IpInHdrErrors"`, `"IpExtInCsumErrors"`, `"IpExtInTruncatedPkts"` (khung cụt hơn `tot_len`), `"UdpInErrors"` (độ dài UDP sai), `"UdpInCsumErrors"`, `"UdpNoPorts"`, `"UdpRcvbufErrors"`.
+3. **Socket:** `vaoHang(sk, skb)` và `doc(sk)` (chính là `recv`).
+
+Trả bộ đếm cụ thể nhất (kernel thật khi sai checksum IP còn tăng cả `IpInHdrErrors`). Thứ tự kiểm IP: đủ 20 byte, version, IHL, checksum header, `tot_len`, mảnh, giao thức. Socket: `ip = 0` là mọi địa chỉ, `peerPort = 0` là chưa `connect`. Lab bỏ bớt: không ghép mảnh, không netfilter, trừ `rmem` ngay khi đọc.
+
+<div id="ide"></div>
+
+?? Gợi ý: thứ tự trong một ô :: Lấy gói ra, xóa DONE, rồi mới trả ô. Trả xong là card có quyền ghi đè ô đó ngay.
+?? Gợi ý: cái kẽ khi mở ngắt :: complete, mở ngắt, rồi xem `nic.done(nic.next)` một lần nữa. Còn gói thì `napiSchedule()`, và nếu chính bạn vừa hẹn được thì tắt ngắt.
+?? Gợi ý: pseudo-header :: Tổng ban đầu: hai nửa 16 bit của địa chỉ nguồn và đích, cộng 17, cộng độ dài UDP. Checksum ghi trong gói bằng 0 nghĩa là không kiểm.
+?? Gợi ý: đệm :: Vứt khi `sk.rmem > sk.rcvbuf` (so trước khi cộng). Cộng `skb.truesize`, không phải `skb.len`.
+
+@@ Làm lại trên Linux thật (tùy chọn, 15 phút)
+Cần `gcc`, `iproute2`, `nstat`; không cần root nếu máy cho tạo user namespace.
+<div class="lab">
+1. `gcc -O1 -Wall mat.c -o mat -lpthread && gcc -O1 -Wall do.c -o do`
+2. `unshare -Urnm bash`, rồi `. ./ns.sh` (dựng hai namespace).
+3. `$N ./mat nhan -w 5 & sleep 0.3; $G ./mat gui 10.0.0.2 200000 100 -r 400000; wait; $N nstat -az UdpRcvbufErrors`
+4. Thêm `-b 212992` vào `nhan`; rồi thêm `-t 4` và `-f 32`. Đoán trước số nào đổi.
+5. `./do` (trong namespace bất kỳ đã `ip link set lo up`).
+</div>
+
+@6 Code
+```bash ns.sh · hai namespace nối bằng veth (chạy trong unshare -Urnm)
+mount -t tmpfs tmpfs /run            # chỉ trong mount namespace này
+ip netns add gui; ip netns add nhan
+ip link add v0 netns gui type veth peer name v1 netns nhan
+ip -n gui addr add 10.0.0.1/24 dev v0;  ip -n gui link set v0 up
+ip -n nhan addr add 10.0.0.2/24 dev v1; ip -n nhan link set v1 up
+ip -n nhan link set lo up
+G="ip netns exec gui"; N="ip netns exec nhan"
+```
+```c mat.c · gửi, nhận, đếm
+/* mat.c: gửi và nhận UDP, đếm xem mất bao nhiêu gói và mất ở đâu.
+   ./mat nhan  [-b RCVBUF] [-w µs xử lý] [-m lô recvmmsg] [-t số socket SO_REUSEPORT] [-s giây ngủ trước khi đọc]
+   ./mat gui   IP SỐ_GÓI CỠ [-r gói/giây] [-d cỡ đợt] [-f số luồng]
+   Bên nhận nghe cổng 9000 và tự thoát khi 1 giây không còn gói. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <linux/sock_diag.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CONG 9000
+#define LO_MAX 64
+static int rcvbuf, xuly_us, lo = 1, so_sock = 1, ngu;
+
+static double giay(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec / 1e9;
+}
+static void ban_viec(int us) {              /* giả lập xử lý một gói */
+  double het = giay() + us / 1e6;
+  while (giay() < het) {}
+}
+
+struct kq { int fd; long goi; };
+static volatile int da_co_goi;
+
+static int mo_socket(void) {
+  int fd = socket(AF_INET, SOCK_DGRAM, 0), mot = 1;
+  struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(CONG) };
+  if (so_sock > 1) setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &mot, sizeof mot);
+  if (rcvbuf) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+  struct timeval tv = { .tv_sec = 1 };
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  if (bind(fd, (void *)&a, sizeof a)) { perror("bind"); exit(1); }
+  return fd;
+}
+
+static void *doc(void *p) {
+  struct kq *k = p;
+  static __thread char vung[LO_MAX][2048];
+  struct mmsghdr m[LO_MAX];
+  struct iovec io[LO_MAX];
+  memset(m, 0, sizeof m);
+  for (int i = 0; i < lo; i++) {
+    io[i] = (struct iovec){ vung[i], sizeof vung[i] };
+    m[i].msg_hdr.msg_iov = &io[i];
+    m[i].msg_hdr.msg_iovlen = 1;
+  }
+  for (;;) {
+    int n;
+    if (lo > 1) n = recvmmsg(k->fd, m, lo, MSG_WAITFORONE, NULL);
+    else n = recv(k->fd, vung[0], sizeof vung[0], 0) >= 0 ? 1 : -1;
+    if (n < 0) { if (da_co_goi) return NULL; continue; }   /* hết 1 giây không có gói */
+    da_co_goi = 1;
+    k->goi += n;
+    if (xuly_us) ban_viec(xuly_us * n);
+  }
+}
+
+static void mem(int fd, unsigned v[SK_MEMINFO_VARS]) {
+  socklen_t l = SK_MEMINFO_VARS * sizeof *v;
+  getsockopt(fd, SOL_SOCKET, SO_MEMINFO, v, &l);
+}
+
+static int nhan(void) {
+  struct kq k[16] = {0};
+  pthread_t t[16];
+  unsigned v[SK_MEMINFO_VARS];
+  for (int i = 0; i < so_sock; i++) k[i].fd = mo_socket();
+  mem(k[0].fd, v);
+  printf("sẵn sàng, rcvbuf = %u\n", v[SK_MEMINFO_RCVBUF]);
+  fflush(stdout);
+  if (ngu) {
+    sleep(ngu);
+    mem(k[0].fd, v);
+    printf("chưa đọc: rmem_alloc = %u, drops = %u\n", v[SK_MEMINFO_RMEM_ALLOC], v[SK_MEMINFO_DROPS]);
+  }
+  for (int i = 0; i < so_sock; i++) pthread_create(&t[i], NULL, doc, &k[i]);
+  long tong = 0, roi = 0;
+  for (int i = 0; i < so_sock; i++) {
+    pthread_join(t[i], NULL);
+    mem(k[i].fd, v);
+    tong += k[i].goi;
+    roi += v[SK_MEMINFO_DROPS];
+    if (so_sock > 1) printf("  socket %d: nhận %ld\n", i, k[i].goi);
+  }
+  printf("nhận %ld gói, socket đếm rơi %ld\n", tong, roi);
+  return 0;
+}
+
+static int gui(int argc, char **argv, long rate, int dot, int luong) {
+  if (argc < 3) return 1;
+  long n = atol(argv[1]);
+  int co = atoi(argv[2]), fd[64];
+  struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(CONG) };
+  inet_pton(AF_INET, argv[0], &a.sin_addr);
+  for (int i = 0; i < luong; i++) {                 /* mỗi socket một cổng nguồn: một luồng */
+    fd[i] = socket(AF_INET, SOCK_DGRAM, 0);
+    if (connect(fd[i], (void *)&a, sizeof a)) { perror("connect"); return 1; }
+  }
+  static char b[65000];
+  long loi = 0;
+  double dau = giay();
+  for (long i = 0; i < n; i++) {
+    if (rate && i % dot == 0)
+      while (giay() < dau + (double)i / rate) {}
+    if (send(fd[i % luong], b, co, 0) != co) loi++;
+  }
+  printf("gửi %ld gói %d byte trong %.2f giây, send lỗi %ld\n", n, co, giay() - dau, loi);
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2) return 1;
+  const char *cheDo = argv[1];
+  argc--, argv++;
+  long rate = 0;
+  int c, dot = 1, luong = 1;
+  while ((c = getopt(argc, argv, "b:w:m:t:s:r:d:f:")) != -1) {
+    long x = atol(optarg);
+    if (c == 'b') rcvbuf = x; else if (c == 'w') xuly_us = x;
+    else if (c == 'm') lo = x < LO_MAX ? x : LO_MAX; else if (c == 't') so_sock = x < 16 ? x : 16;
+    else if (c == 's') ngu = x; else if (c == 'r') rate = x;
+    else if (c == 'd') dot = x; else if (c == 'f') luong = x < 64 ? x : 64;
+  }
+  if (!strcmp(cheDo, "nhan")) return nhan();
+  return gui(argc - optind, argv + optind, rate, dot, luong);
+}
+```
+```c do.c · giá mỗi gói khi đọc, và UDP_GRO
+/* do.c: (1) đổ đầy 200 gói vào socket rồi đo thời gian rút ra: recv từng gói và recvmmsg 64.
+   (2) UDP GSO gửi, có và không bật UDP_GRO bên nhận (qua loopback). */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <netinet/udp.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define N 200
+static double giay(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec / 1e9;
+}
+int main(void) {
+  struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9100) };
+  inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+  int r = socket(AF_INET, SOCK_DGRAM, 0), s = socket(AF_INET, SOCK_DGRAM, 0), mot = 1, to = 212992;
+  setsockopt(r, SOL_SOCKET, SO_RCVBUF, &to, sizeof to);
+  if (bind(r, (void *)&a, sizeof a) || connect(s, (void *)&a, sizeof a)) { perror("bind"); return 1; }
+  static char b[65536], v[64][2048];
+  struct mmsghdr m[64];
+  struct iovec io[64];
+  memset(m, 0, sizeof m);
+  for (int i = 0; i < 64; i++) {
+    io[i] = (struct iovec){ v[i], sizeof v[i] };
+    m[i].msg_hdr.msg_iov = &io[i];
+    m[i].msg_hdr.msg_iovlen = 1;
+  }
+  for (int lan = 0; lan < 3; lan++)
+    for (int lo = 1; lo <= 64; lo *= 64) {
+      double doc = 0;
+      long tong = 0;
+      for (int vong = 0; vong < 2000; vong++) {
+        for (int i = 0; i < N; i++) send(s, b, 100, 0);
+        double t = giay();
+        for (;;) {
+          int n = lo > 1 ? recvmmsg(r, m, lo, MSG_DONTWAIT, NULL)
+                         : (recv(r, v[0], 2048, MSG_DONTWAIT) >= 0 ? 1 : -1);
+          if (n <= 0) break;
+          tong += n;
+        }
+        doc += giay() - t;
+      }
+      printf("lô %2d: %ld gói, %.0f ns mỗi gói khi đọc\n", lo, tong, doc * 1e9 / tong);
+    }
+
+  /* 44 đoạn 1400 byte trong MỘT lần send (GSO) */
+  int doan = 1400;
+  if (setsockopt(s, SOL_UDP, UDP_SEGMENT, &doan, sizeof doan)) { perror("UDP_SEGMENT"); return 1; }
+  for (int gro = 0; gro <= 1; gro++) {
+    setsockopt(r, SOL_UDP, UDP_GRO, &gro, sizeof gro);
+    for (int lan = 0; lan < 3; lan++) {
+      double t = giay();
+      long byte = 0, goi = 0;
+      for (int vong = 0; vong < 4000; vong++) {
+        if (send(s, b, 44 * 1400, 0) < 0) { perror("send"); return 1; }
+        ssize_t k;
+        while ((k = recv(r, b, sizeof b, MSG_DONTWAIT)) > 0) byte += k, goi++;
+      }
+      t = giay() - t;
+      printf("UDP_GRO=%d: %ld lần recv, mỗi lần %ld byte, %.2f GB/s\n", gro, goi, byte / goi, byte / t / 1e9);
+    }
+  }
+  return 0;
+}
+```
+!! Nghi "mạng mất gói" thì đi theo đường của gói và đọc bộ đếm ở từng chặng, ở cả hai đầu. `UdpRcvbufErrors` tăng nghĩa là mạng đã giao hàng: tăng đệm chỉ cứu đợt dồn, còn tải đều vượt sức thì phải đọc nhanh hơn, chia ra hoặc gửi ít đi.
+===sach
+Systems Performance 2nd Ed (Brendan Gregg).pdf|561|Systems Performance · Network Device Drivers, NAPI|Vòng đệm của card, gộp ngắt, NAPI: ngắt khi ít gói, poll khi nhiều.
+Systems Performance 2nd Ed (Brendan Gregg).pdf|562|Systems Performance · RSS, RPS, RFS|Các cách chia việc nhận gói ra nhiều CPU.
+The Linux Programming Interface (Kerrisk).pdf|1236|TLPI · TCP flow control|Cửa sổ TCP đóng lại khi đệm nhận đầy, và SO_RCVBUF. Đối chiếu với UDP là thứ chỉ biết vứt.
+The Linux Programming Interface (Kerrisk).pdf|1206|TLPI · connect trên datagram socket|connect với UDP ghi nhớ đối phương và chỉ nhận gói từ đó, lý do nó được ưu tiên khi tra socket.
+Linux Kernel Development 3rd Ed (Robert Love).pdf|163|Linux Kernel Development · Softirqs|Vì sao mạng dùng softirq. Sách viết cho 2.6.34.
+===anim
+/* Sân khấu: card mạng và vòng nhận; dải byte của một gói với con trỏ data trượt qua từng header;
+   thanh thời gian CPU; đệm socket chia ô; nhiều hàng đợi và nhiều CPU. */
+const LOP = [["eth", 90, 120, "ETH 14"], ["ip", 225, 150, "IP 20"], ["udp", 390, 130, "UDP 8"], ["pl", 535, 300, "payload 100"]];
+const O = i => 190 + i * 118;                  // x của ô vòng nhận
+const TM = (s, c) => [s, c || "p"];
+HT.scene({
+  el: "#demo", vb: [960, 600], aria: "Một gói từ card qua vòng nhận, sk_buff, IP, UDP tới recv; bão ngắt và NAPI; đệm socket đầy; chia việc nhiều CPU",
+  legend: [["bo", "gói tin"], ["coban", "ứng dụng"], ["kem", "header"], ["loi", "rơi hoặc nghẽn"], ["ok", "tới nơi"]],
+  term: true,
+  modes: [
+    { name: "Một gói tới recv()", sub: "data trượt qua header", steps: [
+      { m: 1, at1: "day", v: "Gói tới card mạng", n: "Card vật lý có driver chuẩn bị sẵn một vòng descriptor, mỗi ô chỉ tới một buffer trống trong RAM. Phần này đọc từ mã e1000.", term: [TM("RX ring: 4 ô trống, ngắt đang mở")] },
+      { m: 1, at1: "dma", v: "DMA: card tự ghi vào RAM, CPU chưa biết gì", n: "Card chép gói vào buffer của ô kế tiếp rồi đặt cờ DD. Không CPU nào chép byte nào. Hết ô trống thì card bỏ gói.", term: [TM("desc[0].status = DD", "ok")] },
+      { m: 1, at1: "irq", v: "Ngắt cứng: che ngắt, hẹn NAPI, thoát", n: "Handler không xử lý gói. Nó che ngắt của card và đánh dấu hàng đợi cần được thăm, để việc dài chạy ở softirq.", term: [TM("e1000_intr → napi_schedule", "warn")] },
+      { m: 1, at1: "poll", lop: 0, v: "poll: bọc gói bằng sk_buff, trả ô cho card", n: "net_rx_action gọi poll của driver. sk_buff chỉ là tờ mô tả trỏ vào buffer đã có. Buffer được bọc lại (hay chép ra nếu gói nhỏ), rồi ô trả về cho card.", term: [TM("NET_RX → e1000_clean → napi_gro_receive")] },
+      { m: 1, at1: "poll", lop: 1, tap: 1, v: "skb_pull(14): data tiến qua header Ethernet", n: "tcpdump lấy bản sao ở đây, trước tc và netfilter. Đọc xong ethertype, data chỉ việc dời 14 byte, các byte đứng nguyên.", term: [TM("data += 14, len -= 14")] },
+      { m: 1, at1: "poll", lop: 2, v: "ip_rcv: kiểm, định tuyến, pull 20 byte", n: "Kiểm độ dài và checksum, cắt phần đệm, qua PREROUTING, tìm đường và thấy gói cho máy này, rồi qua LOCAL_IN.", term: [TM("PREROUTING → route → LOCAL_IN")] },
+      { m: 1, at1: "sock", lop: 3, q: 1, v: "UDP tra socket, xếp vào hàng, đánh thức", n: "Socket tìm theo địa chỉ và cổng. Gói được tính truesize vào đệm, nằm chờ, và sk_data_ready đánh thức người đang ngủ.", term: [TM("rmem += 896; sk_data_ready()", "ok")] },
+      { m: 1, at1: "recv", lop: 3, q: 0, good: 1, v: "recv(): chép payload sang user", n: "udp_recvmsg lấy gói đầu hàng, chép 100 byte payload vào buffer của tiến trình rồi giải phóng skb. Header không tới user.", term: [TM("recv() = 100", "ok")] },
+    ] },
+    { name: "Bão ngắt và NAPI", sub: "ai được chạy", steps: [
+      { m: 2, bar: "a a n a a a n a a a", ring: 1, irq: 1, v: "Gói thưa: mỗi gói một ngắt là ổn", n: "Ngắt chen ngang một chút rồi trả CPU cho ứng dụng. Độ trễ thấp, không tốn gì đáng kể.", term: [TM("vài gói mỗi giây")] },
+      { m: 2, bar: "n a n a n a n a n a", ring: 3, irq: 1, v: "Gói dày hơn: ngắt ăn nửa thời gian", n: "Mỗi ngắt có phí vào ra riêng. Ứng dụng bắt đầu không kịp đọc thứ đã nhận.", term: [TM("ngắt liên tiếp", "warn")] },
+      { m: 2, bar: "n n n n n n n n n n", ring: 6, irq: 1, drop: 1, bad: 1, v: "Livelock: bận báo tin, không ai xử lý", n: "Ngắt ưu tiên hơn mọi thứ. Tới một tốc độ, CPU chỉ còn trả lời ngắt, vòng đầy và gói bị bỏ dù CPU chạy hết công suất.", term: [TM("ứng dụng: 0% CPU", "err")] },
+      { m: 2, bar: "n p . . . . . . . .", ring: 6, irq: 0, v: "NAPI: ngắt một lần rồi che ngắt", n: "Ngắt đầu tiên chỉ hẹn poll. Gói tới tiếp nằm yên trong vòng, không gây ngắt mới.", term: [TM("napi_schedule, ngắt TẮT")] },
+      { m: 2, bar: "n p p p a a . . . .", ring: 2, irq: 0, v: "Poll lấy cả mẻ, tối đa weight gói", n: "Một lượt poll lấy tới 64 gói. Cả net_rx_action bị chặn ở 300 gói hoặc 2 jiffies để việc khác được chạy.", term: [TM("work == budget → chưa mở ngắt", "warn")] },
+      { m: 2, bar: "n p p p a a p p a a", ring: 3, irq: 0, v: "Còn gói: ở lại chế độ poll, chia CPU", n: "Hết ngân sách thì time_squeeze tăng, việc được hẹn lại, có thể sang ksoftirqd để bộ lập lịch chia cho ứng dụng.", term: [TM("time_squeeze++ → ksoftirqd", "warn")] },
+      { m: 2, bar: "n p p p a a p p a a", ring: 0, irq: 1, recheck: 1, good: 1, v: "Cạn: complete, mở ngắt, xem lại vòng", n: "Gói có thể tới đúng kẽ giữa lần xem cuối và lúc mở ngắt. veth_poll xem lại vòng sau khi mở để không bỏ quên gói.", term: [TM("napi_complete_done; mở ngắt; xem lại", "ok")] },
+    ] },
+    { name: "Đệm đầy", sub: "chỗ rơi, bộ đếm", steps: [
+      { m: 3, cap: 12, fill: 0, v: "rcvbuf 212992: chứa 238 gói nhỏ", n: "Mỗi ô của thanh đệm là khoảng 20 gói. Mỗi gói 100 byte bị tính 896 byte.", term: [TM("rb212992, r0")] },
+      { m: 3, cap: 12, fill: 8, in: 1, v: "Gói vào nhanh hơn ứng dụng đọc", n: "Bên nhận xử lý 5 µs mỗi gói, gói tới cách nhau 2,5 µs. Phần chênh dồn lại trong đệm.", term: [TM("400.000 vào, 200.000 ra mỗi giây", "warn")] },
+      { m: 3, cap: 12, fill: 12, in: 1, drop: "110531", bad: 1, v: "Đầy: vứt, chỉ một bộ đếm biết", n: "Gói đã qua card, IP, UDP. Tới cửa socket thì bị bỏ. Bên gửi không được báo.", term: [TM("UdpRcvbufErrors 110531", "err")] },
+      { m: 3, cap: 24, fill: 20, in: 1, rb: 1, v: "Đợt dưới 476 gói: đệm gấp đôi chứa đủ", n: "SO_RCVBUF nhân đôi số xin. Suy ra: đợt ngắn hơn sức chứa thì không mất gì. Đợt 1.000 gói đo được vẫn mất 35–40%.", term: [TM("rb425984: 476 gói", "ok")] },
+      { m: 3, cap: 24, fill: 24, in: 1, rb: 1, drop: "tăng tiếp", bad: 1, v: "Tải đều vượt sức: đệm to vẫn đầy", n: "Đo 200.000 gói ở 100.000 gói/s, xử lý 20 µs: nhận 96.985 với đệm mặc định, 96.919 với đệm gấp đôi.", term: [TM("96985 ≈ 96919", "err")] },
+      { m: 3, cap: 24, fill: 4, veth: 1, bad: 1, v: "Rơi trước socket: chỉ bên gửi thấy", n: "veth bật GRO có vòng 256 ô. Vòng đầy thì gói bị bỏ ngay lúc gửi, send vẫn trả thành công, các bộ đếm bên nhận đã xem không ghi gì.", term: [TM("bên gửi: UdpSndbufErrors 644426", "err")] },
+    ] },
+    { name: "Nhiều CPU", sub: "RSS, RPS, REUSEPORT", steps: [
+      { m: 4, q: 1, to: [0, 0, 0, 0], v: "Một hàng đợi: mọi gói vào một CPU", n: "Ngắt của hàng đợi nào thì CPU nhận ngắt đó làm softirq. Ba CPU còn lại ngồi xem.", term: [TM("1 RX ring → CPU 0", "warn")] },
+      { m: 4, q: 4, to: [0, 1, 2, 3], good: 1, v: "RSS: card băm luồng ra bốn vòng", n: "Băm theo địa chỉ và cổng nên gói của một luồng luôn vào cùng vòng, không bị đảo thứ tự.", term: [TM("ethtool -L: nhiều hàng đợi")] },
+      { m: 4, q: 4, to: [2, 2, 2, 2], one: 1, bad: 1, v: "Một luồng duy nhất: RSS không chia được", n: "Cùng địa chỉ và cổng thì cùng một giá trị băm. Muốn chia phải có nhiều luồng từ phía gửi.", term: [TM("1 flow → 1 vòng → 1 CPU", "err")] },
+      { m: 4, q: 1, to: [0, 1, 2, 3], rps: 1, v: "RPS: kernel chia sau khi lấy gói", n: "CPU 0 vẫn lấy gói khỏi card, rồi xếp vào backlog CPU khác và gửi ngắt liên CPU. RFS chọn thêm CPU nơi ứng dụng đang đọc.", term: [TM("rps_cpus: CPU 1-3")] },
+      { m: 4, q: 1, to: [0, 0, 0, 0], so: [1, 1, 1, 1], good: 1, v: "REUSEPORT, 32 luồng: nhận ~191–199 nghìn", n: "Bốn socket cùng cổng, mỗi thread một socket. Kernel băm để chọn socket. Phần nhận gói vẫn ở CPU cũ, phần ứng dụng được chia.", term: [TM("32 flow: 4 socket cùng có việc", "ok")] },
+      { m: 4, q: 1, to: [0, 0, 0, 0], so: [0, 0, 1, 0], one: 1, bad: 1, v: "REUSEPORT, 1 luồng: vẫn ~90.000", n: "Đo thật: ba socket nhận 0 gói. Thêm socket không chia được một luồng.", term: [TM("socket 0: 0, socket 2: 89960", "err")] },
+    ] },
+  ],
+  draw(g, S) {
+    if (S.m === 1) return mot(g, S);
+    if (S.m === 2) return bao(g, S);
+    if (S.m === 3) return dem(g, S);
+    return nhieu(g, S);
+  },
+});
+function mot(g, S) {
+  const s = S.at1;
+  g.disk("card", 80, 150, { r: 46, h: 44, tone: "socola" });
+  g.text("tcard", 80, 64, "CARD", { size: 19, weight: 800 });
+  g.text("tring", 405, 48, "vòng nhận (RX ring) trong RAM", { size: 18, weight: 800 });
+  for (let i = 0; i < 4; i++) g.slab("o" + i, O(i), 74, 104, 56, { text: i === 0 && (s === "dma" || s === "irq") ? "" : "trống", tone: "mo" });
+  g.orb("cpu", 725, 150, { r: 34, on: s === "irq" || s === "poll" || s === "sock" });
+  g.text("tcpu", 725, 66, "CPU", { size: 19, weight: 800 });
+  g.plate("app", 885, 165, 58);
+  g.text("tapp", 885, 62, "ứng dụng", { size: 19, weight: 800, tone: "coban" });
+  if (s === "day") g.block("goi", 80, 250, { r: 30, h: 26, text: "gói", ts: 17, tone: "bo" });
+  if (s === "dma" || s === "irq") g.block("goi", O(0) + 52, 186, { r: 32, h: 22, text: "DD", ts: 18, tone: "bo", lift: 30 });
+  if (s === "dma") { g.wire("dma", "card:r", "goi:l", { tone: "bo" }); g.pulse("dma", { text: "DMA" }); }
+  if (s === "irq") { g.bolt("goi", "cpu", { at: [.3, .8] }); g.shock("cpu", { tone: "bo", at: [.6, .95] }); g.pill("mask", 100, 225, "ngắt: che", { tone: "loi" }); }
+  if (S.lop !== undefined) {
+    g.text("tskb", 90, 262, "buffer của gói, sk_buff trỏ vào:", { size: 18, align: "left", weight: 800 });
+    LOP.forEach(([k, x, w, t], i) => g.slab(k, x, 330, w, 56, { text: t, tone: i < S.lop ? "mo" : i === 3 ? "bo" : "kem" }));
+    const [, x] = LOP[S.lop];
+    g.pill("data", x + 40, 297, "data", { tone: "coban" });
+  }
+  if (S.tap) { g.pill("tap", 720, 262, "tcpdump: bản sao", { tone: "coban" }); g.wire("wtap", "pl:t", "tap:b", { tone: "coban", dash: 1 }); }
+  g.plate("sk", 620, 462, 80);
+  g.text("tsk", 620, 532, "hàng nhận của socket", { size: 18, weight: 800 });
+  if (S.q) { g.block("skb", 620, 450, { r: 40, h: 34, text: "skb", ts: 18, tone: "bo" }); g.shock("app", { tone: "coban", at: [.65, .95] }); g.wire("wake", "sk:r", "app:b", { tone: "coban" }); g.pulse("wake", { tone: "coban", text: "dậy", at: [.45, .9] }); }
+  if (s === "recv") { g.block("user", 885, 153, { r: 38, h: 34, text: "100", ts: 18, tone: "ok", from: "skb", lift: 30 }); }
+}
+function bao(g, S) {
+  const ten = { n: ["ngắt", "loi"], a: ["app", "coban"], p: ["poll", "bo"], ".": ["", "mo"] };
+  g.disk("card", 80, 160, { r: 46, h: 44, tone: "socola" });
+  g.text("tcard", 80, 74, "CARD", { size: 19, weight: 800 });
+  g.text("tring", 470, 60, "gói nằm chờ trong vòng nhận", { size: 18, weight: 800 });
+  for (let i = 0; i < 6; i++) {
+    const x = 210 + i * 104;
+    g.plate("p" + i, x + 26, 170, 44);
+    if (i < S.ring) g.block("g" + i, x + 26, 160, { r: 30, h: 26, tone: "bo", from: "card", lift: 40, thu: .2 });
+  }
+  g.pill("irq", 480, 255, S.irq ? "ngắt của card: MỞ" : "ngắt của card: CHE", { tone: S.irq ? "ok" : "loi" });
+  g.text("tbar", 60, 330, "thời gian của một CPU →", { size: 18, align: "left", weight: 800 });
+  S.bar.split(" ").forEach((c, i) => g.slab("b" + i, 50 + i * 87, 358, 72, 64, { text: ten[c][0], tone: ten[c][1] }));
+  if (S.drop) { g.pill("drop", 820, 255, "card bỏ gói", { tone: "loi" }); g.shock("card", { at: [.35, .9] }); }
+  if (S.recheck) { g.wire("rc", "irq:r", "p5:b", { tone: "ok" }); g.pulse("rc", { tone: "ok", text: "xem", at: [.25, .9] }); }
+  g.text("leg", 480, 478, S.bar.includes("p") ? "1 ngắt, rồi lấy theo mẻ" : "mỗi gói một ngắt", { size: 19, tone: "mo" });
+}
+function dem(g, S) {
+  const n = S.cap;
+  g.block("gui", 90, 140, { r: 46, h: 40, text: "gửi", ts: 19, tone: "bo" });
+  g.plate("nhan", 870, 140, 62);
+  g.block("app", 870, 128, { r: 44, h: 38, text: "app", ts: 19, tone: "coban" });
+  g.text("tb", 480, 228, S.veth ? "đệm socket còn chỗ trống" : S.rb ? "đệm nhận: rb425984" : "đệm nhận: rb212992", { size: 19, weight: 800 });
+  const co = n === 12 ? 36 : 24;
+  g.cells("buf", 480 - n * co / 2, 260, n, 1, { size: co, tones: Array.from({ length: n }, (_, i) => (i < S.fill ? (S.drop && S.fill === n ? "loi" : "bo") : "socola")) });
+  if (S.in) { g.wire("vao", "gui:r", "buf:l", { tone: "bo" }); g.pulse("vao", { at: [.05, .55] }); }
+  if (S.fill && !S.veth) { g.wire("ra", "buf:r", "app:l", { tone: "coban" }); g.pulse("ra", { tone: "coban", at: [.3, .9] }); }
+  if (S.drop) { g.pill("roi", 480, 390, "UdpRcvbufErrors " + S.drop, { tone: "loi" }); g.shock("roi", { at: [.45, .9] }); g.wire("wr", "buf:b", "roi:t", { tone: "loi" }); g.pulse("wr", { tone: "loi", at: [.2, .7] }); }
+  if (S.veth) {
+    g.text("tv", 180, 456, "vòng veth, 256 ô", { size: 19, weight: 800 });
+    g.cells("vr", 60, 395, 8, 1, { size: 30, tones: Array(8).fill("loi") });
+    g.wire("v1", "gui:b", "vr:t", { tone: "loi" }); g.pulse("v1", { tone: "loi" }); g.shock("vr", { at: [.5, .9] });
+    g.pill("snd", 250, 512, "gửi: SndbufErrors 644426", { tone: "loi" });
+    g.pill("rcv", 700, 512, "nhận: không ghi gì", { tone: "mo" });
+  }
+}
+function nhieu(g, S) {
+  g.disk("card", 76, 260, { r: 44, h: 48, tone: "socola" });
+  g.text("tcard", 76, 172, "CARD", { size: 19, weight: 800 });
+  g.text("tq", 270, 40, "hàng nhận", { size: 19, weight: 800 });
+  g.text("tc", 540, 40, "CPU", { size: 19, weight: 800 });
+  const Y = i => 100 + i * 108;
+  for (let i = 0; i < S.q; i++) {
+    const y = S.q === 1 ? 260 : Y(i) + 8;
+    const co1 = !S.one || S.q === 1 || i === 2;
+    g.slab("q" + i, 200, y - 28, 140, 56, { text: "vòng " + i, tone: "kem" });
+    if (co1) { g.wire("cq" + i, "card:r", "q" + i + ":l", { tone: "bo" }); g.pulse("cq" + i, { at: [0, .45] }); }
+  }
+  const dung = new Set(S.rps ? [0, 1, 2, 3] : S.to);
+  for (let i = 0; i < 4; i++) {
+    g.orb("c" + i, 540, Y(i) + 8, { r: 28, on: dung.has(i), text: String(i) });
+  }
+  if (S.rps) {
+    g.wire("r0", "q0:r", "c0:l", { tone: "bo" }); g.pulse("r0", { at: [.2, .5] });
+    for (let i = 1; i < 4; i++) { g.wire("r" + i, "c0:r", "c" + i + ":r", { tone: "coban" }); g.pulse("r" + i, { tone: "coban", at: [.5, .9] }); }
+  } else S.to.forEach((c, i) => { if (i < S.q && (!S.one || S.q === 1 || i === 2)) { g.wire("r" + i, "q" + i + ":r", "c" + c + ":l", { tone: "bo" }); g.pulse("r" + i, { at: [.4, .85] }); } });
+  if (S.so) S.so.forEach((v, i) => {
+    g.slab("s" + i, 700, Y(i) - 20, 190, 56, { text: "socket " + i, tone: v ? "coban" : "mo", icon: null });
+    if (v) { g.wire("so" + i, "c0:r", "s" + i + ":l", { tone: "coban" }); g.pulse("so" + i, { tone: "coban", at: [.5, .95] }); }
+  });
+}
+===start
+// nic: size, next, done(i), take(i), clearDone(i), giveBack(i), irqEnable(), irqDisable(),
+//      napiSchedule() -> true nếu trước đó chưa hẹn, napiComplete(), stack(goi)
+// skb: { buf, data, len, truesize }      sk: { ip, port, peerIp, peerPort, rcvbuf, rmem, queue, wake() }
+// Có sẵn: doc16(buf, i), doc32(buf, i), tong16(buf, off, len, dau) -> tổng bù một đã gấp
+// Bản này chạy được trên đường đẹp: không budget, không kiểm lỗi, offset cố định.
+
+function onIrq(nic) {
+  nic.napiSchedule();
+}
+
+function poll(nic, budget) {
+  let work = 0;
+  while (nic.done(nic.next)) {
+    nic.giveBack(nic.next);
+    const goi = nic.take(nic.next);
+    nic.clearDone(nic.next);
+    nic.next = (nic.next + 1) % nic.size;
+    nic.stack(goi);
+    work++;
+  }
+  nic.irqEnable();
+  nic.napiComplete();
+  return work;
+}
+
+function skbPull(skb, n) {
+  skb.data += n;
+  return true;
+}
+
+function nhanGoi(skb, sockets) {
+  const b = skb.buf;
+  skbPull(skb, 14);
+  const dport = doc16(b, skb.data + 22);
+  skbPull(skb, 28);
+  const sk = timSocket(sockets, 0, 0, 0, dport);
+  if (!sk) return "UdpNoPorts";
+  vaoHang(sk, skb);
+  return "ok";
+}
+
+function timSocket(sockets, saddr, sport, daddr, dport) {
+  return sockets.find(s => s.port === dport) || null;
+}
+
+function vaoHang(sk, skb) {
+  sk.rmem += skb.len;
+  sk.queue.push(skb);
+  sk.wake();
+  return true;
+}
+
+function doc(sk) {
+  const skb = sk.queue.shift();
+  return skb ? skb.buf.slice(skb.data, skb.data + skb.len) : null;
+}
+===sol
+// Lời giải mẫu
+function onIrq(nic) {
+  nic.irqDisable();                 // còn gói tới nữa cũng không ngắt
+  nic.napiSchedule();               // hẹn poll, chưa đụng gói nào
+}
+
+function poll(nic, budget) {
+  let work = 0;
+  while (work < budget && nic.done(nic.next)) {
+    const goi = nic.take(nic.next); // lấy buffer ra TRƯỚC khi trả ô
+    nic.clearDone(nic.next);        // xóa cờ TRƯỚC khi trả ô
+    nic.giveBack(nic.next);         // từ đây card được ghi vào ô này
+    nic.next = (nic.next + 1) % nic.size;
+    nic.stack(goi);
+    work++;
+  }
+  if (work < budget) {              // đúng bằng budget: giữ nguyên chế độ poll
+    nic.napiComplete();
+    nic.irqEnable();
+    // gói tới giữa lần xem cuối và lúc bật ngắt sẽ không báo gì: xem lại
+    if (nic.done(nic.next) && nic.napiSchedule()) nic.irqDisable();
+  }
+  return work;
+}
+
+function skbPull(skb, n) {
+  if (n > skb.len) return false;
+  skb.data += n;                    // chỉ dời con trỏ, byte đứng yên
+  skb.len -= n;
+  return true;
+}
+
+function nhanGoi(skb, sockets) {
+  const b = skb.buf;
+  if (skb.len < 14 || doc16(b, skb.data + 12) !== 0x0800) return "bo-qua";
+  skbPull(skb, 14);
+
+  const ip = skb.data;
+  if (skb.len < 20) return "IpInHdrErrors";
+  const ihl = (b[ip] & 15) * 4;
+  if (b[ip] >> 4 !== 4 || ihl < 20 || ihl > skb.len) return "IpInHdrErrors";
+  if (tong16(b, ip, ihl, 0) !== 0xffff) return "IpExtInCsumErrors";
+  const tong = doc16(b, ip + 2);
+  if (tong > skb.len) return "IpExtInTruncatedPkts";
+  if (tong < ihl) return "IpInHdrErrors";
+  skb.len = tong;                   // cắt phần đệm của Ethernet
+  if (doc16(b, ip + 6) & 0x3fff) return "bo-qua";   // mảnh: bài này không ghép
+  if (b[ip + 9] !== 17) return "bo-qua";
+  const src = doc32(b, ip + 12), dst = doc32(b, ip + 16);
+  skbPull(skb, ihl);
+
+  const udp = skb.data;
+  if (skb.len < 8) return "UdpInErrors";
+  const dai = doc16(b, udp + 4);
+  if (dai < 8 || dai > skb.len) return "UdpInErrors";
+  skb.len = dai;
+  if (doc16(b, udp + 6) !== 0) {    // 0 nghĩa là bên gửi không tính checksum
+    const gia = (src >>> 16) + (src & 0xffff) + (dst >>> 16) + (dst & 0xffff) + 17 + dai;
+    if (tong16(b, udp, dai, gia) !== 0xffff) return "UdpInCsumErrors";
+  }
+  const sport = doc16(b, udp), dport = doc16(b, udp + 2);
+  skbPull(skb, 8);
+
+  const sk = timSocket(sockets, src, sport, dst, dport);
+  if (!sk) return "UdpNoPorts";
+  return vaoHang(sk, skb) ? "ok" : "UdpRcvbufErrors";
+}
+
+function timSocket(sockets, saddr, sport, daddr, dport) {
+  let tot = null, diem = -1;
+  for (const s of sockets) {
+    if (s.port !== dport) continue;
+    if (s.ip !== 0 && s.ip !== daddr) continue;
+    if (s.peerPort !== 0 && (s.peerIp !== saddr || s.peerPort !== sport)) continue;
+    const d = (s.peerPort !== 0 ? 2 : 0) + (s.ip !== 0 ? 1 : 0);
+    if (d > diem) { tot = s; diem = d; }
+  }
+  return tot;
+}
+
+function vaoHang(sk, skb) {
+  if (sk.rmem > sk.rcvbuf) return false;   // đầy: vứt, không đánh thức ai
+  sk.rmem += skb.truesize;                 // tính cả vỏ, không chỉ byte dữ liệu
+  sk.queue.push(skb);
+  sk.wake();                               // sk_data_ready
+  return true;
+}
+
+function doc(sk) {
+  const skb = sk.queue.shift();
+  if (!skb) return null;
+  sk.rmem -= skb.truesize;
+  return skb.buf.slice(skb.data, skb.data + skb.len);   // chép payload sang user
+}
+===worker
+    const stat = { chay: 0 };
+    let last = null;
+    const doc16 = (b, i) => (b[i] << 8) | b[i + 1];
+    const doc32 = (b, i) => ((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]) >>> 0;
+    const tong16 = (b, off, len, dau) => {
+      let s = dau || 0, i = 0;
+      for (; i + 1 < len; i += 2) s += (b[off + i] << 8) | b[off + i + 1];
+      if (i < len) s += b[off + i] << 8;
+      while (s > 0xffff) s = (s & 0xffff) + (s >>> 16);
+      return s;
+    };
+    function makeEnv(code) {
+      const names = ["onIrq", "poll", "skbPull", "nhanGoi", "timSocket", "vaoHang", "doc"];
+      const fns = new Function("doc16", "doc32", "tong16", '"use strict";\n' + code + "\n;return {" + names.map(n => n + ": typeof " + n + ' === "function" ? ' + n + " : null").join(",") + "};")(doc16, doc32, tong16);
+      names.forEach(n => ok(fns[n], "thiếu hàm " + n));
+      return { fns };
+    }
+
+    /* ---------- card mô phỏng: vòng R ô, chỉ ngắt khi gói tới lúc ngắt đang bật ---------- */
+    function chayNic(fns, cfg) {
+      const R = cfg.size, budget = cfg.budget, inject = cfg.inject || {};
+      const o = Array.from({ length: R }, () => ({ cardGiu: true, done: false, goi: null }));
+      let head = 0, ngatBat = true, hen = false, trongIrq = false, buoc = 0, soGoi = 0, soNgat = 0, mat = 0;
+      const nhan = [], vao = [], log = [];
+      const loi = m => { ok(false, m + ". Diễn biến: " + log.slice(-14).join(" → ")); };
+      const toi = () => {
+        const id = ++soGoi, s = o[head];
+        if (!s.cardGiu) { mat++; log.push("gói " + id + " tới: vòng đầy, card bỏ"); return; }
+        s.cardGiu = false; s.done = true; s.goi = { id }; vao.push(id);
+        log.push("gói " + id + " vào ô " + head);
+        head = (head + 1) % R;
+        if (ngatBat && !trongIrq) ngat();
+      };
+      const ngat = () => {
+        soNgat++; log.push("NGẮT"); ok(soNgat < 300, "ngắt liên tục không dứt");
+        trongIrq = true; try { fns.onIrq(nic); } finally { trongIrq = false; }
+      };
+      let dem = 0;
+      const diem = ten => {                      // mỗi lần chạm phần cứng là một chỗ gói có thể chen vào
+        ok(++dem < 4000, "vòng lặp chạm phần cứng quá nhiều lần: poll không dừng?");
+        if (trongIrq) return;
+        const k = inject[buoc++] || 0;
+        for (let i = 0; i < k; i++) toi();
+        log.push(ten);
+      };
+      const chiSo = (i, ten) => ok(Number.isInteger(i) && i >= 0 && i < R, ten + "(" + i + "): chỉ số ô phải trong 0.." + (R - 1));
+      const nic = {
+        size: R, next: 0,
+        done(i) { chiSo(i, "done"); diem("done(" + i + ")"); return o[i].done; },
+        take(i) { chiSo(i, "take"); diem("take(" + i + ")"); if (!o[i].goi) loi("take(" + i + ") khi ô không có gói (đã trả ô rồi mới lấy buffer?)"); const g = o[i].goi; return g; },
+        clearDone(i) { chiSo(i, "clearDone"); diem("clearDone(" + i + ")"); o[i].done = false; o[i].goi = null; },
+        giveBack(i) { chiSo(i, "giveBack"); diem("giveBack(" + i + ")"); o[i].cardGiu = true; },
+        irqDisable() { diem("tắt ngắt"); ngatBat = false; },
+        irqEnable() { diem("bật ngắt"); ngatBat = true; },
+        napiSchedule() { diem("napiSchedule"); const moi = !hen; hen = true; return moi; },
+        napiComplete() { diem("napiComplete"); if (!hen) loi("napiComplete khi không có lượt poll nào đang giữ"); hen = false; this._xong++; },
+        stack(g) { if (!g || typeof g.id !== "number") loi("stack() nhận thứ không phải gói lấy từ take()"); nhan.push(g.id); log.push("giao gói " + g.id); },
+        _xong: 0,
+      };
+      const polls = [];
+      const chayPoll = () => {
+        let n = 0;
+        while (hen) {
+          ok(++n < 60, "poll được hẹn lại mãi không dứt");
+          const truoc = nhan.length, x0 = nic._xong; log.push("poll(" + budget + ")");
+          const w = fns.poll(nic, budget), giao = nhan.length - truoc;
+          if (giao > budget) loi("poll giao " + giao + " gói trong một lượt, quá budget " + budget);
+          if (w !== giao) loi("poll phải trả số gói đã giao (" + giao + "), nhận " + w);
+          if (giao === budget && nic._xong !== x0) loi("làm đủ budget thì không được napiComplete: còn phải poll tiếp");
+          if (giao === budget && ngatBat) loi("làm đủ budget thì không được bật ngắt");
+          if (giao < budget && nic._xong === x0) loi("làm chưa đủ budget mà không napiComplete");
+          polls.push(giao);
+        }
+      };
+      for (let i = 0; i < (cfg.truoc || 0); i++) toi();
+      chayPoll();
+      (cfg.sau || []).forEach(k => { for (let i = 0; i < k; i++) toi(); chayPoll(); });
+      /* mạng im: mọi gói card đã nhận phải tới tay stack, đúng một lần, đúng thứ tự */
+      chayPoll();
+      const thieu = vao.filter(x => !nhan.includes(x));
+      if (thieu.length) loi("mạng đã im mà gói " + thieu.join(", ") + " vẫn nằm trong vòng: không ngắt nào báo nữa");
+      if (nhan.join() !== vao.join()) loi("stack phải nhận đúng " + vao.join(",") + ", đang nhận " + nhan.join(",") + " (trùng hoặc sai thứ tự)");
+      if (!ngatBat) loi("hết việc mà ngắt vẫn tắt: gói sau sẽ không ai biết");
+      stat.chay++;
+      return { nhan, mat, soNgat, polls, soGoi, buoc };
+    }
+
+    /* ---------- dựng khung Ethernet/IPv4/UDP bằng byte thật ---------- */
+    const IP = (a, b, c, d) => ((a << 24) | (b << 16) | (c << 8) | d) >>> 0;
+    const A = IP(10, 0, 0, 1), B = IP(10, 0, 0, 2);
+    function khung(c) {
+      c = Object.assign({ src: A, dst: B, sport: 5000, dport: 9000, noiDung: [104, 105, 33], ihl: 5, dem: 0 }, c);
+      const L4 = 8 + c.noiDung.length, H = c.ihl * 4, tong = c.tong !== undefined ? c.tong : H + L4;
+      const f = new Uint8Array(14 + H + L4 + c.dem);
+      const w16 = (i, v) => { f[i] = v >> 8; f[i + 1] = v & 255; }, w32 = (i, v) => { w16(i, v >>> 16); w16(i + 2, v & 65535); };
+      w16(12, c.eth !== undefined ? c.eth : 0x0800);
+      f[14] = ((c.ver !== undefined ? c.ver : 4) << 4) | (c.ihlGhi !== undefined ? c.ihlGhi : c.ihl);
+      w16(16, tong); w16(20, c.manh || 0); f[22] = 64; f[23] = c.proto || 17; w32(26, c.src); w32(30, c.dst);
+      for (let i = 20; i < H; i++) f[14 + i] = 1;              // tùy chọn IP: NOP
+      w16(24, ~tong16(f, 14, H, 0) & 0xffff);
+      if (c.hongIp) f[22] ^= 1;
+      const u = 14 + H, dai = c.udpDai !== undefined ? c.udpDai : L4;
+      w16(u, c.sport); w16(u + 2, c.dport); w16(u + 4, dai); f.set(c.noiDung, u + 8);
+      for (let i = 0; i < c.dem; i++) f[u + L4 + i] = 0xee;    // byte đệm của Ethernet, không phải 0
+      if (!c.khongSum) {
+        const n = Math.max(0, Math.min(dai, f.length - u));
+        const gia = (c.src >>> 16) + (c.src & 65535) + (c.dst >>> 16) + (c.dst & 65535) + 17 + dai;
+        let s = ~tong16(f, u, n, gia) & 0xffff; w16(u + 6, s || 0xffff);
+      }
+      if (c.hongUdp) f[u + 8] ^= 0x40;
+      return c.cat !== undefined ? f.slice(0, c.cat) : f;
+    }
+    const skbOf = (f, truesize) => ({ buf: f, data: 0, len: f.length, truesize: truesize || 896 });
+    const sock = (c) => { const s = Object.assign({ ten: "s", ip: 0, port: 9000, peerIp: 0, peerPort: 0, rcvbuf: 212992, rmem: 0, queue: [], lanThuc: 0 }, c); s.wake = () => s.lanThuc++; return s; };
+    const chuoi = u => (u ? Array.from(u).join(",") : String(u));
+    function thu(fns, c, mong, moTa, sks) {
+      const ds = sks || [sock()], f = khung(c), goc = chuoi(f), skb = skbOf(f);
+      const r = fns.nhanGoi(skb, ds);
+      ok(r === mong, moTa + ": nhanGoi phải trả \"" + mong + "\", nhận " + JSON.stringify(r));
+      ok(chuoi(f) === goc && skb.buf === f, moTa + ": chỉ được dời data và len, không chép hay sửa byte trong buf");
+      const n = ds.reduce((a, s) => a + s.queue.length, 0);
+      ok(n === (mong === "ok" ? 1 : 0), moTa + ": số gói vào hàng phải là " + (mong === "ok" ? 1 : 0) + ", đang là " + n);
+      return { skb, ds };
+    }
+    const rand = seed => () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8;
+    const TESTS = [
+      { name: "NAPI: một đợt gói, một ngắt", desc: "onIrq tắt ngắt và hẹn poll. 3 gói nằm sẵn: một lượt poll lấy hết, bật ngắt lại.",
+        run(e) { const r = chayNic(e.fns, { size: 4, budget: 8, truoc: 3 }); ok(r.soNgat === 1, "3 gói tới trước khi poll chạy chỉ được gây 1 ngắt, đang " + r.soNgat + " (onIrq quên tắt ngắt?)"); ok(r.mat === 0, "vòng 4 ô không được rơi"); } },
+      { name: "Budget: làm đủ thì ở lại chế độ poll", desc: "7 gói, budget 3: ba lượt poll 3, 3, 1. Chỉ lượt cuối được complete và bật ngắt. Đủ đúng budget cũng phải poll thêm.",
+        run(e) { let r = chayNic(e.fns, { size: 8, budget: 3, truoc: 7 }); ok(r.polls.join() === "3,3,1", "các lượt phải giao 3,3,1 gói, đang " + r.polls.join()); r = chayNic(e.fns, { size: 8, budget: 3, truoc: 6 }); ok(r.polls.join() === "3,3,0", "6 gói, budget 3 phải là 3,3,0, đang " + r.polls.join()); } },
+      { name: "Trả ô cho card: vòng quay nhiều lượt", desc: "Vòng 4 ô, 20 gói tới theo từng cặp. Trả đủ ô thì không rơi gói nào.",
+        run(e) { const r = chayNic(e.fns, { size: 4, budget: 8, sau: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2] }); ok(r.mat === 0 && r.nhan.length === 20, "phải nhận đủ 20 gói, mất " + r.mat + " (quên trả ô?)"); } },
+      { name: "Vòng đầy: card bỏ gói mới", desc: "6 gói tới liền vào vòng 4 ô. 4 gói đầu được giữ, 2 gói sau mất ở card.",
+        run(e) { const r = chayNic(e.fns, { size: 4, budget: 8, truoc: 6, sau: [3] }); ok(r.nhan.join() === "1,2,3,4,7,8,9", "phải nhận 1,2,3,4 rồi 7,8,9, đang " + r.nhan.join()); } },
+      { name: "Gói chen vào mọi kẽ (vét cạn)", desc: "Vòng 1 đến 3 ô, budget 1 đến 3, tối đa 2 gói chen vào giữa bất kỳ hai lần chạm phần cứng.",
+        run(e) { for (const size of [1, 2, 3]) for (const budget of [1, 2, 3]) for (const truoc of [1, size]) { for (let i = 0; i < 24; i++) { chayNic(e.fns, { size, budget, truoc, inject: { [i]: 1 } }); for (let j = i; j < 24; j++) { const inj = { [i]: 1 }; inj[j] = (inj[j] || 0) + 1; chayNic(e.fns, { size, budget, truoc, inject: inj }); } } } last = stat; } },
+      { name: "Gói chen ngẫu nhiên, 6 hạt giống", desc: "Đợt dài, gói tới rải rác giữa các lần chạm phần cứng.",
+        run(e) { for (let s = 1; s <= 6; s++) { const R = rand(s * 977); for (let v = 0; v < 60; v++) { const inject = {}; for (let i = 0; i < 80; i++) if (R() % 100 < 6 + s * 3) inject[i] = 1 + (R() % 2); chayNic(e.fns, { size: 1 + (R() % 5), budget: 1 + (R() % 6), truoc: 1 + (R() % 3), inject, sau: [R() % 4, R() % 7] }); } } last = stat; } },
+      { name: "skb_pull và header IP có tùy chọn", desc: "Gói đúng: data dừng ở byte đầu của payload, len đúng bằng payload. IHL = 8 thì UDP bắt đầu muộn hơn 12 byte.",
+        run(e) { for (const [ihl, nd] of [[5, [104, 105, 33]], [8, [1, 2, 3, 4]], [15, [9]], [5, []]]) { const { skb } = thu(e.fns, { ihl, noiDung: nd }, "ok", "gói đúng, IHL " + ihl); ok(skb.data === 14 + ihl * 4 + 8 && skb.len === nd.length, "IHL " + ihl + ": data/len phải là " + (14 + ihl * 4 + 8) + "/" + nd.length + ", đang " + skb.data + "/" + skb.len); }
+          const s = { buf: new Uint8Array(10), data: 2, len: 5 }; ok(e.fns.skbPull(s, 6) === false && s.data === 2 && s.len === 5, "skbPull quá len phải trả false và không đổi gì"); ok(e.fns.skbPull(s, 5) === true && s.data === 7 && s.len === 0, "skbPull đúng bằng len phải được"); } },
+      { name: "Header IP xấu: loại đúng bộ đếm", desc: "Version, IHL, checksum, tổng độ dài lớn hơn khung hoặc nhỏ hơn header, khung cụt. Không phải IPv4/UDP hay là mảnh thì bo-qua.",
+        run(e) { const f = e.fns;
+          thu(f, { eth: 0x0806 }, "bo-qua", "ARP"); thu(f, { cat: 10 }, "bo-qua", "khung 10 byte"); thu(f, { cat: 14 + 19 }, "IpInHdrErrors", "cụt giữa header IP");
+          thu(f, { ver: 6 }, "IpInHdrErrors", "version 6 trong khung IPv4"); thu(f, { ihlGhi: 4 }, "IpInHdrErrors", "IHL = 4"); thu(f, { noiDung: [], ihlGhi: 15 }, "IpInHdrErrors", "IHL dài hơn khung");
+          thu(f, { hongIp: 1 }, "IpExtInCsumErrors", "sai checksum IP"); thu(f, { ihl: 8, hongIp: 1 }, "IpExtInCsumErrors", "sai checksum IP, có tùy chọn");
+          thu(f, { tong: 200 }, "IpExtInTruncatedPkts", "tot_len lớn hơn khung"); thu(f, { tong: 19 }, "IpInHdrErrors", "tot_len nhỏ hơn header");
+          thu(f, { manh: 0x2000 }, "bo-qua", "mảnh đầu (MF)"); thu(f, { manh: 0x0005 }, "bo-qua", "mảnh cuối (offset)"); thu(f, { manh: 0x4000 }, "ok", "cờ DF không phải là mảnh"); thu(f, { proto: 6 }, "bo-qua", "TCP"); } },
+      { name: "Độ dài UDP và byte đệm", desc: "Khung ngắn bị Ethernet đệm thêm: phải cắt theo tot_len, rồi theo độ dài UDP.",
+        run(e) { const f = e.fns; const { skb } = thu(f, { dem: 15 }, "ok", "có 15 byte đệm"); ok(skb.len === 3, "payload phải dài 3, đang " + skb.len);
+          thu(f, { udpDai: 7 }, "UdpInErrors", "độ dài UDP 7"); thu(f, { udpDai: 50 }, "UdpInErrors", "độ dài UDP quá gói"); thu(f, { udpDai: 18, dem: 15 }, "UdpInErrors", "độ dài UDP lấn vào phần đệm");
+          thu(f, { tong: 27, noiDung: [] }, "UdpInErrors", "UDP chỉ còn 7 byte"); const r = thu(f, { udpDai: 10, noiDung: [7, 8, 9, 9] }, "ok", "độ dài UDP ngắn hơn phần IP"); ok(r.skb.len === 2, "payload phải dài 2 theo độ dài UDP, đang " + r.skb.len); } },
+      { name: "Checksum UDP", desc: "Tính cả pseudo-header (địa chỉ, giao thức, độ dài UDP). 0 nghĩa là không có checksum. Độ dài lẻ.",
+        run(e) { const f = e.fns;
+          for (const nd of [[1], [1, 2], [255, 255, 255], [9, 8, 7, 6, 5]]) thu(f, { noiDung: nd, ihl: 6 }, "ok", "payload " + nd.length + " byte");
+          thu(f, { hongUdp: 1 }, "UdpInCsumErrors", "lật một bit payload"); thu(f, { noiDung: [5, 6, 7], hongUdp: 1, ihl: 7 }, "UdpInCsumErrors", "lật bit, có tùy chọn IP");
+          thu(f, { khongSum: 1 }, "ok", "checksum bằng 0"); thu(f, { khongSum: 1, hongUdp: 1 }, "ok", "checksum bằng 0, không có gì để so");
+          thu(f, { udpDai: 10, noiDung: [7, 8, 9, 9], dem: 4 }, "ok", "độ dài UDP ngắn hơn phần IP"); } },
+      { name: "Tra socket", desc: "Đã connect thắng chưa connect; gắn đúng địa chỉ thắng 0.0.0.0; sai cổng hay sai địa chỉ thì UdpNoPorts.",
+        run(e) { const f = e.fns;
+          const vaoDung = (ds, c, ten) => { thu(f, c, "ok", "tra socket " + ten, ds); const s = ds.find(x => x.queue.length); ok(s.ten === ten, "gói phải vào socket " + ten + ", đang vào " + s.ten); ds.forEach(x => (x.queue.length = 0)); };
+          const moi = () => [sock({ ten: "moi" }), sock({ ten: "dung-ip", ip: B }), sock({ ten: "noi", peerIp: A, peerPort: 5000 }), sock({ ten: "cong-khac", port: 9001 })];
+          vaoDung(moi(), {}, "noi"); vaoDung(moi().reverse(), {}, "noi"); vaoDung(moi(), { sport: 5001 }, "dung-ip"); vaoDung(moi().reverse(), { sport: 5001 }, "dung-ip");
+          vaoDung(moi(), { dst: IP(10, 0, 0, 9), sport: 5001 }, "moi"); vaoDung(moi(), { dport: 9001 }, "cong-khac"); vaoDung([sock({ ten: "noi", peerIp: A, peerPort: 5000 }), sock({ ten: "moi" })], { src: IP(10, 0, 0, 7) }, "moi");
+          thu(f, { dport: 80 }, "UdpNoPorts", "không ai nghe cổng 80"); thu(f, { dst: IP(10, 0, 0, 9) }, "UdpNoPorts", "socket gắn địa chỉ khác", [sock({ ip: B })]); thu(f, {}, "UdpNoPorts", "socket đã connect tới người khác", [sock({ peerIp: A, peerPort: 6000 })]); } },
+      { name: "Đệm tính theo truesize", desc: "rcvbuf 3000, mỗi gói 896: nhận được 4 gói (lúc nhận gói thứ 4 mới dùng 2688). Gói thứ 5 bị vứt và không đánh thức ai.",
+        run(e) { const f = e.fns, s = sock({ rcvbuf: 3000 }), kq = [];
+          for (let i = 0; i < 7; i++) kq.push(f.nhanGoi(skbOf(khung({ noiDung: [i] })), [s]));
+          ok(kq.join() === "ok,ok,ok,ok,UdpRcvbufErrors,UdpRcvbufErrors,UdpRcvbufErrors", "kết quả 7 gói: " + kq.join());
+          ok(s.rmem === 3584, "rmem phải là 4 × 896 = 3584, đang " + s.rmem); ok(s.lanThuc === 4, "chỉ đánh thức khi có gói vào hàng: phải 4 lần, đang " + s.lanThuc);
+          const t = sock({ rcvbuf: 2688 }); for (let i = 0; i < 5; i++) f.nhanGoi(skbOf(khung({})), [t]); ok(t.queue.length === 4, "rmem đúng bằng rcvbuf vẫn nhận thêm một gói: phải 4, đang " + t.queue.length);
+          const u = sock({ rcvbuf: 1 }); ok(f.nhanGoi(skbOf(khung({}), 2304), [u]) === "ok", "hàng rỗng thì luôn nhận được ít nhất một gói"); } },
+      { name: "recv: đúng thứ tự và trả lại chỗ", desc: "Lấy gói cũ nhất, chép đúng payload, trừ đúng truesize; trả chỗ rồi thì nhận tiếp được.",
+        run(e) { const f = e.fns, s = sock({ rcvbuf: 1000 });
+          ok(f.doc(s) === null, "hàng rỗng: doc trả null");
+          f.nhanGoi(skbOf(khung({ noiDung: [1, 1] }), 896), [s]); f.nhanGoi(skbOf(khung({ noiDung: [2], dem: 5 }), 2304), [s]);
+          ok(f.nhanGoi(skbOf(khung({ noiDung: [3] })), [s]) === "UdpRcvbufErrors", "đầy rồi thì gói 3 phải bị vứt");
+          ok(chuoi(f.doc(s)) === "1,1", "lần đọc đầu phải ra payload của gói đến trước"); ok(s.rmem === 2304, "đọc xong gói 1 còn rmem 2304, đang " + s.rmem);
+          ok(chuoi(f.doc(s)) === "2", "lần hai phải ra đúng payload gói 2 (không kèm header hay byte đệm)"); ok(s.rmem === 0, "hàng rỗng thì rmem = 0, đang " + s.rmem);
+          ok(f.nhanGoi(skbOf(khung({ noiDung: [4] })), [s]) === "ok" && chuoi(f.doc(s)) === "4", "đọc xong phải nhận tiếp được"); } },
+    ];
+    function metaOf() { return last ? last.chay + " lượt chạy card" : ""; }

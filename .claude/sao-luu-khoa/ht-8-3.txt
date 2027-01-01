@@ -1,0 +1,1274 @@
+khoa: he-thong
+id: 8.3
+phan: Module, cách ly và quan sát
+file: procfs-sysfs-ioctl
+short: procfs, ioctl
+lab: cua.js
+title: procfs, sysfs, `ioctl`: chọn cửa nào để nói chuyện với kernel
+lede: Cùng một file C, dựng 64 bit thì in đúng số khóa trong module. Dựng 32 bit thì in 861029171, và số đó là bốn ký tự của một mật khẩu vừa gửi vào kernel. Cửa bạn mở giữa kernel và chương trình là một hợp đồng nhị phân.
+===html
+@1 Vấn đề
+Một module giữ một bảng nhỏ khóa → giá trị và cho hỏi thống kê qua `ioctl` trên `/dev/cua`. Cùng file `tool.c`, dựng hai lần, chạy trên cùng một kernel 64 bit:
+```text
+$ ./t64 old
+ver=1 keys=8 bytes=108
+24 byte đầu: 01000000 33435233 08000000 00000000 6c000000 00000000
+byte 4..7 dạng chữ: "3CR3"
+
+$ ./t32 old
+ver=1 keys=861029171 bytes=8
+12 byte sau struct (đặt sẵn 11): 00 00 00 00 6c 00 00 00 00 00 00 00
+byte 4..7 dạng chữ: "3CR3"
+```
+Ba triệu chứng, từ hai nguyên nhân (bố cục lệch và bộ nhớ không xóa):
+1. Bản 32 bit nhận **rác**: `keys` sai, `bytes` hiện số khóa.
+2. Kernel ghi **lố 12 byte** ra sau struct của nó.
+3. Cả hai bản nhận bốn byte `3CR3`, một mảnh của mật khẩu `pw-S3CR3T…`. Trong thí nghiệm, chính `tool` đã gửi mật khẩu đó bằng một lệnh khác (`CUA_LOGIN`) ngay trước đó. Kernel không kiểm ai là người nhận mảnh sót lại.
+
+Và trước khi người viết driver khai `compat_ioctl`, bản 32 bit còn không gọi được gì:
+```text
+$ insmod cua.ko compat=0 && ./t32 new
+ioctl CUA_STAT: Inappropriate ioctl for device
+$ ./t64 new
+ver=2 keys=8 bytes=108
+```
+Làm sao mở một cửa giữa kernel và chương trình mà chương trình cũ, mới, 32 bit, 64 bit đều hiểu đúng? Và khi nào cửa đó không nên là `ioctl`?
+
+Mọi đầu ra module trong bài chạy trong **máy ảo riêng** (bài 8.1), kernel 6.6.87 tự dựng, giả lập bằng QEMU. Không nạp trên máy thật. `/dev/cua` là module riêng của bài này, cùng kiểu thiết bị ký tự ở bài 8.2.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: tự đặt số, chép thẳng struct
+Cách viết đầu tiên của nhiều người: chọn một số làm lệnh, khai struct bằng kiểu quen tay.
+```c cua_uapi.h · bản sai
+#define CUA_STAT_OLD 0x9901                 /* số tự đặt */
+struct cua_stat_old { int ver; long keys; long bytes; };
+```
+```c cua.c · bản sai
+s = kmalloc(sizeof(*s), GFP_KERNEL);        /* không xóa */
+dem(&keys, &bytes);
+s->ver = 1; s->keys = keys; s->bytes = bytes;
+if (copy_to_user(arg, s, sizeof(*s)))       /* sizeof của KERNEL */
+```
+`long` là 8 byte trong kernel 64 bit và 4 byte trong chương trình 32 bit. Cùng một khai báo cho hai bố cục:
+```text
+$ ./t64 layout ; ./t32 layout
+64 bit  cua_stat_old: sizeof 24, keys ở 8, bytes ở 16
+32 bit  cua_stat_old: sizeof 12, keys ở 4, bytes ở 8
+```
+Số `0x9901` không nói gì về cỡ, nên kernel không có cách nào biết người gọi chỉ chừa 12 byte. Nó chép 24. Chương trình 32 bit đọc `keys` ở offset 4, đúng chỗ **lỗ đệm** kernel chèn sau `ver`, và đọc `bytes` ở offset 8, chỗ kernel để `keys`.
+
+Lỗ đệm chứa gì? Bộ nhớ `kmalloc` không được xóa, còn nguyên nội dung người trước bỏ lại. Trong thí nghiệm, người trước là lệnh `CUA_LOGIN` của module: chép 32 byte mật khẩu vào một vùng `kmalloc` rồi `kfree`. Đây là cảnh **dàn dựng** để cùng một ngăn slab (bài 4.5) được dùng lại ngay, máy ảo chạy 1 CPU. Bài 1.3 đã nói chuyện byte đệm với struct trên stack; bản kernel này bật `CONFIG_INIT_STACK_ALL_ZERO` nên stack đã được trình biên dịch xóa, heap thì không.
+
+Hai nguyên nhân độc lập. Khởi động lại với `init_on_alloc=1` (kmalloc luôn xóa):
+```text
+$ ./t32 old
+ver=1 keys=0 bytes=8          ← hết rò, vẫn sai
+```
+Trên bản kernel `kasan` (KASAN và lockdep), cả kịch bản không sinh báo cáo nào. Ở đó bốn byte đệm không còn là mật khẩu mà là rác khác (`09 00 00 00` ở một lần chạy), suy ra KASAN giữ vùng đã `kfree` lại một lúc trước khi cấp lại. Byte chưa gán vẫn bị chép ra mà không ai kêu. KASAN canh truy cập ngoài vùng và sau khi giải phóng; công cụ canh việc chép byte chưa gán là KMSAN, bài chưa thử.
+
+@@ Còn /proc tự viết
+Đường tắt thứ hai: một file trong `/proc` với hàm `read` tự viết. Bỏ quên offset thì `cat` không bao giờ hết:
+```text
+$ timeout 1 cat /proc/cua_dai | head -n 11
+an 10
+binh 11
+…
+moi 7
+an 10          ← lặp lại từ đầu
+binh 11
+```
+Sửa bằng cách in lại cả bảng mỗi lần rồi cắt theo offset (`simple_read_from_buffer`) thì `cat` đúng. Nhưng đọc 20 byte, ai đó xóa khóa `an`, rồi đọc nốt:
+```text
+an 10
+binh 11
+cuong g 13     ← giá trị của cuong mất, dính đuôi của "dung 13"
+giang 14
+```
+Offset 20 là vị trí trong một văn bản **không còn tồn tại**.
+
+@3 Giải pháp nâng cao: đúng cửa, đúng hợp đồng
+@@ Chọn cửa
+|api Cần gì | Cửa hợp nhất |
+| Luồng dữ liệu | `read`, `write`, `poll` trên `/dev` (bài 8.2) |
+| Lệnh có struct | `ioctl` trên fd đó, làm trọn trong một lần gọi |
+| Một núm, một con số | sysfs: một file, một giá trị |
+| Bảng cho người đọc | `/proc` với `seq_file`. Driver mới nên tránh |
+| Soi ruột để gỡ lỗi | debugfs: không hứa giữ nguyên |
+| Kernel chủ động báo | netlink, nhiều bên nghe (bài này chưa thử) |
+| Năng lực lõi | syscall mới. Module không thêm được |
+
+Tài liệu `adding-syscalls.rst` của kernel khuyên: nếu thứ bạn làm trông được như một file thì tạo hệ thống file hoặc thiết bị, vì gói được trong module; thao tác không ra dáng `read`/`write` thì thành `ioctl`, đổi lại API khó nhìn thấu.
+
+@@ ioctl: số lệnh tự mô tả
+Macro `_IO`, `_IOR`, `_IOW`, `_IOWR` gói bốn trường vào 32 bit (bố cục trên x86; vài kiến trúc khác chia khác):
+|api Bit | Trường |
+| 31–30 | hướng, nhìn từ phía chương trình: 0 không có, 1 ghi vào kernel, 2 đọc ra, 3 cả hai |
+| 29–16 | cỡ struct (14 bit) |
+| 15–8 | "loại", một chữ cái của driver |
+| 7–0 | số thứ tự lệnh |
+
+`_IOR('k', 1, struct cua_stat)` ra `0x80186b01`: đọc, 24 byte, `'k'`, lệnh 1. Vì cỡ nằm trong số, struct đổi cỡ thì **số đổi**, kernel trả `ENOTTY` thay vì chép lố. Số này không giúp gì khi hai bố cục cùng cỡ mà khác offset.
+
+@@ Struct giống nhau ở mọi bên
+Bốn luật, phần lớn trong `Documentation/driver-api/ioctl.rst`:
+1. Chỉ dùng kiểu cỡ cố định: `__u32`, `__u64`. Không `long`, không `time_t`.
+2. Con trỏ đi trong `__u64`; kernel đổi lại bằng `u64_to_user_ptr`.
+3. Không để trình biên dịch tự chèn đệm: xếp trường theo cỡ, lỗ nào còn thì khai thành trường và bắt buộc bằng 0. Kernel `memset` trước khi điền.
+4. Chừa đường mở rộng: cờ lạ thì từ chối, struct chỉ dài thêm ở đuôi.
+
+Kiểu cỡ cố định **chưa đủ**: trên i386, `__u64` chỉ căn 4 byte.
+```text
+64 bit  {u32; u64}  : sizeof 16, val ở 8
+32 bit  {u32; u64}  : sizeof 12, val ở 4
+64 bit  cua_stat    : sizeof 24, keys ở 8, bytes ở 16
+32 bit  cua_stat    : sizeof 24, keys ở 8, bytes ở 16   ← {u32 ver, u32 flags, u64, u64}
+```
+Khi bố cục đã trùng nhau, khai `.compat_ioctl = compat_ptr_ioctl` là xong: nó chỉ sửa con trỏ rồi gọi đúng hàm 64 bit. Bố cục khác nhau thì phải tự viết hàm dịch.
+
+@@ Mở rộng mà không đổi số lệnh cũ
+`struct cua_set` bản 1 dài 24 byte, bản 2 thêm `ttl_ms` thành 32. Kernel so **hướng, loại, số**, còn cỡ lấy từ `_IOC_SIZE(cmd)` làm "cỡ mà người gọi biết", rồi đưa cho `copy_struct_from_user`, cũng là hàm `clone3` dùng:
+```c cua.c
+if (usize < CUA_SET_SIZE_VER0) return -EINVAL;
+if (usize > PAGE_SIZE)         return -E2BIG;
+loi = copy_struct_from_user(&a, sizeof(a), arg, usize);
+if (loi) return loi;
+if ((a.flags & ~CUA_NOREPLACE) || a.__pad) return -EINVAL;
+```
+Đo trên module (bản 32 và 64 bit ra y hệt):
+```text
+$ ./t32 set
+bản 1, size 24               → 0
+bản 2, size 32               → 0
+bản 3, size 40, phần lạ = 0  → 0
+bản 3, size 40, phần lạ = 9  → Argument list too long
+size 16 (cụt)                → Invalid argument
+flags = 4 (chưa hiểu)        → Invalid argument
+NOREPLACE khóa đã có         → File exists
+lệnh lạ _IO('k', 9)          → Inappropriate ioctl for device
+```
+Chương trình mới chạy trên kernel cũ vẫn được, miễn nó không dùng tính năng mới (phần lạ toàn 0). Dùng rồi thì nhận `E2BIG`, không bị lặng lẽ bỏ qua.
+
+@@ /proc dài: seq_file
+Bạn khai bốn hàm: `start` (lấy khóa, tìm mục tại `*pos`), `next`, `stop` (nhả khóa), `show` (in một mục). Lõi `seq_file` lo đệm, offset và đọc từng mẩu. `*pos` là **con trỏ do bạn định nghĩa**. Cùng phép thử xóa `an` giữa hai lần đọc:
+```text
+*pos = chỉ số mảng            *pos = id nhỏ nhất chưa in
+cuong 12                      cuong 12
+giang 14    ← mất "dung 13"   dung 13
+                              giang 14
+```
+`seq_file` bảo đảm **nguyên dòng**: phần dở của `cuong` nằm sẵn trong đệm. Nó không bảo đảm cả file là một ảnh chụp: khóa chỉ giữ trong một lần `read`. Đừng bỏ sót hay lặp mục là việc của con trỏ bạn chọn.
+
+@@ sysfs và debugfs
+```c cua.c
+static ssize_t max_keys_store(struct kobject *k, struct kobj_attribute *a,
+                              const char *buf, size_t len)
+{
+    unsigned int v;
+    int loi = kstrtouint(buf, 10, &v);   /* "abc" → -EINVAL */
+    if (loi) return loi;
+    if (v < 1 || v > NKHOA) return -EINVAL;
+    …
+```
+```text
+$ cat /sys/kernel/cua/keys /sys/kernel/cua/max_keys    (sau khi đã xóa "an")
+7
+64
+$ echo 8 > max_keys; cat max_keys
+8
+$ echo abc > max_keys
+sh: write error: Invalid argument
+$ su hocvien -c 'cat /sys/kernel/debug/cua/dump'
+cat: can't open '/sys/kernel/debug/cua/dump': Permission denied
+```
+Mỗi file sysfs thuộc một **kobject** (ở đây là thư mục `/sys/kernel/cua`), quyền đặt theo từng file, `show` in bằng `sysfs_emit`. debugfs thì in gì tùy ý, gốc của nó mặc định chỉ root vào được:
+```text
+$ cat /sys/kernel/debug/cua/dump
+n=9 max=64 sizeof(muc)=40
+[0] id=1 an vlen=10 ttl_ms=0
+…
+```
+
+@4 Cơ chế chi tiết
+@@ Đường đi của một lời gọi ioctl
+```c fs/ioctl.c (v6.6, lược)
+SYSCALL_DEFINE3(ioctl, fd, cmd, arg)
+{
+    error = security_file_ioctl(f.file, cmd, arg);        // LSM xét trước
+    error = do_vfs_ioctl(f.file, fd, cmd, arg);           // lệnh chung
+    if (error == -ENOIOCTLCMD)
+        error = vfs_ioctl(f.file, cmd, arg);              // → unlocked_ioctl của bạn
+}
+```
+`do_vfs_ioctl` bắt trước một loạt lệnh chung (`FIOCLEX`, `FIONBIO`, `FIONREAD` trên file thường…): đặt số trùng là driver không bao giờ thấy. Không có `unlocked_ioctl`, hoặc hàm trả `-ENOIOCTLCMD`, thì chương trình nhận `ENOTTY`, tên lỗi nghe lạ vì gốc nó là "không phải thiết bị đầu cuối".
+
+Chương trình 32 bit đi lối khác, `COMPAT_SYSCALL_DEFINE3(ioctl)`: lệnh chung trước, còn lại giao cho `f_op->compat_ioctl`. Con trỏ đó `NULL` thì `ENOTTY`, dù `unlocked_ioctl` có đủ. Đó là đầu ra `compat=0` ở mục ①.
+
+Khuôn "bỏ hướng và cỡ khi so lệnh" có sẵn trong cây: `kernel/seccomp.c` định nghĩa `EA_IOCTL(cmd)` rồi truyền `_IOC_SIZE(cmd)` cho hàm xử lý.
+
+@@ copy_struct_from_user
+```c include/linux/uaccess.h (v6.6, lược)
+size = min(ksize, usize);  rest = max(ksize, usize) - size;
+if (usize < ksize)
+    memset(dst + size, 0, rest);              // người gọi cũ: phần mới là 0
+else if (usize > ksize) {
+    ret = check_zeroed_user(src + size, rest);
+    if (ret <= 0) return ret ?: -E2BIG;       // người gọi mới dùng thứ ta không biết
+}
+if (copy_from_user(dst, src, size)) return -EFAULT;
+```
+Vì vậy trường mới phải được thiết kế sao cho **0 nghĩa là "như trước"**. `clone3` chặn thêm hai đầu như đoạn mã ở mục ③: ngắn hơn bản đầu thì `EINVAL`, dài hơn một trang thì `E2BIG`.
+
+@@ seq_read_iter
+Mỗi file mở có một đệm, ban đầu một trang. Mỗi lần `read`:
+1. Offset bằng 0 thì quay về bản ghi đầu.
+2. Đệm còn dư từ lần trước thì chép ra trước.
+3. Gọi `start`, `show`. Một bản ghi **đầu** mà tràn đệm thì `stop`, bỏ đệm, cấp đệm **gấp đôi**, làm lại từ `start`.
+4. Gọi tiếp `next`, `show` khi còn thiếu byte. Bản ghi sau mà tràn thì vứt, để lần `read` sau.
+5. Gọi `stop`, chép ra, giữ phần dư.
+
+Suy ra hai điều: `show` có thể bị gọi lại cho cùng bản ghi, nên đừng để nó đổi trạng thái; và một bản ghi khổng lồ (cả bảng in trong một `show`) buộc kernel xin một vùng liền ngày càng lớn. `proc_create_seq` là đường tắt; muốn tự khai thì `proc_create` với `struct proc_ops`.
+
+@@ sysfs đi qua kernfs
+`read` một thuộc tính thường: `kernfs_fop_read_iter` → `seq_read_iter` → `sysfs_kf_seq_show`, hàm này xóa trắng một trang, gọi `show` **một lần** vào đó. Trả từ `PAGE_SIZE` trở lên thì bị cảnh báo và cắt. `sysfs_emit` chặn ở một trang giúp bạn. (`sysfs_kf_read` chỉ dùng cho thuộc tính khai cấp đệm sẵn.) Đó là lý do bảng dài không thuộc về sysfs.
+
+!! LKD (trang 387) khuyên dùng thuộc tính sysfs thay cho `ioctl` mới. Lời đó hợp với một núm, một con số. Lệnh nhiều tham số cần làm nguyên khối thì không chia được ra nhiều file.
+
+@@ "Đừng phá user space"
+Luật của kernel: nâng kernel không được làm hỏng chương trình đang chạy được. Số syscall, số `ioctl`, bố cục struct, tên và định dạng file `/proc`, `/sys` mà chương trình dựa vào đều nằm trong đó. `Documentation/ABI/` xếp giao diện thành `stable`, `testing`, `obsolete`, `removed`. debugfs được tuyên bố không phải ABI, nhưng chính tài liệu của nó dặn: thực tế không đơn giản vậy, cứ thiết kế như sẽ phải giữ mãi. Vì vậy sai lầm ở mục ② rất đắt: khi chương trình 64 bit đã dùng `0x9901`, bạn chỉ được **thêm lệnh mới**, lệnh cũ còn đó, và phải sửa phần rò của nó.
+
+@5 Lab: viết bốn mảnh của cái cửa
+Bốn hàm, theo thứ tự.
+|api Hàm | Làm gì |
+| `giaiMa(cmd)` | tách số lệnh 32 bit thành `{dir, type, nr, size}` |
+| `boCuc(truong, bits)` | offset từng trường, `size` kể cả đệm đuôi, `lo` = tổng byte đệm. Mỗi trường căn theo cỡ của nó, riêng `u64` trên 32 bit căn 4; `long` và `ptr` rộng bằng một từ; struct tròn lên bội của căn lớn nhất |
+| `xuLy(cmd, mem)` | nhận `CUA_SET` (`'k'`, số 2, hướng ghi), trả `"ENOTTY"`, `"EINVAL"`, `"E2BIG"` hoặc struct đã đọc. Struct bản hiện tại 32 byte: `flags`@0, `keyLen`@4, `keyPtr`@8, `valLen`@16, đệm@20, `ttl`@24. Cỡ hợp lệ 24…4096. Chỉ biết cờ 1; `keyLen` 1…15. Thứ tự: lệnh, cỡ, phần lạ, rồi mới tới giá trị |
+| `docSeq(f, bang, cnt)` | một lần `read` |
+
+Luật của `docSeq` (mô hình thu nhỏ của `seq_read_iter`, đệm ban đầu 16 byte, con trỏ là id):
+1. `cnt` bằng 0 trả `""`. `f.pos` bằng 0 thì đặt `f.at = 0`, `f.rest = ""`.
+2. Chép phần dư `f.rest` ra trước, tối đa `cnt`.
+3. Nếu phần dư đã hết: còn thiếu `can` byte. Đi qua các bản ghi có `id >= f.at`. Bản ghi đầu: gấp đôi `f.size` tới khi độ dài **nhỏ hơn** `f.size`, luôn nhận, kể cả khi `can` bằng 0. Bản ghi sau: dừng nếu đệm đã đủ `can` byte, hoặc thêm nó thì độ dài đạt tới `f.size`. Nhận bản ghi nào thì `f.at = id + 1`. `text` rỗng là bản ghi bị bỏ qua.
+4. Chép ra tối đa `can` byte, phần còn lại vào `f.rest`. Cộng số byte trả về vào `f.pos`.
+
+<div id="ide"></div>
+
+?? Gợi ý: số âm :: Trong JS `>>` giữ dấu. Lệnh có hướng đọc đặt bit 31, nên dùng `>>>`.
+?? Gợi ý: phần lạ :: Soi mọi byte từ 32 tới `size`. Còn phần người gọi không gửi thì phải là 0, đừng đọc bộ nhớ user quá `size`.
+?? Gợi ý: phần dư :: Xả xong phần dư mà hết thì vẫn làm bước 3, kể cả khi đã đủ byte: bản ghi kế tiếp được in vào đệm ngay lúc đó.
+
+@@ Làm lại trên Linux thật (tùy chọn, 30 phút)
+Dùng **máy ảo riêng** (cách dựng ở bài 8.1), cần header của kernel máy ảo, `gcc`, `make`, và gói multilib để `gcc -m32`. Không nạp module thử vào máy đang dùng; máy bật Secure Boot sẽ từ chối module chưa ký.
+<div class="lab">
+1. Lưu `cua.c`, `cua_uapi.h`, `Kbuild`, `tool.c` vào một thư mục; `make -C /lib/modules/$(uname -r)/build M=$PWD modules`.
+2. `gcc -O1 -Wall -static -I. tool.c -o t64` và thêm `-m32` cho `t32`.
+3. Máy ảo cần một người dùng thường tên `hocvien`. Chạy `sh chay.sh` bằng root, trong thư mục vừa dựng.
+4. Kernel bản phân phối có thể bật sẵn `CONFIG_INIT_ON_ALLOC_DEFAULT_ON` (xem `/boot/config-$(uname -r)`), khi đó bốn byte đệm ra 0. Muốn thấy rò, khởi động máy ảo với `init_on_alloc=0` và 1 CPU.
+5. Dọn: `rmmod cua`. Lỗ rò của bản sai là thật, đừng để module nạp.
+</div>
+
+@6 Code
+Bốn cửa trong một module. Các chỗ ghi "SAI" là cố ý. Đã chạy trong máy ảo (kernel `thuong` và bản bật KASAN, lockdep).
+```c cua_uapi.h · hợp đồng chung
+/* cua_uapi.h: hợp đồng giữa module và chương trình người dùng */
+#include <linux/types.h>
+#include <linux/ioctl.h>
+
+/* Bản CŨ, sai: số lệnh tự đặt, struct dùng kiểu đổi cỡ theo 32/64 bit */
+#define CUA_STAT_OLD 0x9901
+struct cua_stat_old { int ver; long keys; long bytes; };
+
+/* Bản đúng */
+struct cua_stat { __u32 ver; __u32 flags; __u64 keys; __u64 bytes; };
+struct cua_set {
+	__u32 flags;        /* chỉ biết CUA_NOREPLACE */
+	__u32 key_len;
+	__u64 key_ptr;      /* con trỏ đi trong __u64 */
+	__u32 val_len;
+	__u32 __pad;        /* phải bằng 0 */
+	/* bản 2 thêm ở cuối */
+	__u64 ttl_ms;
+};
+#define CUA_SET_SIZE_VER0 24
+#define CUA_NOREPLACE 1u
+#define CUA_STAT  _IOR('k', 1, struct cua_stat)
+#define CUA_SET   _IOW('k', 2, struct cua_set)
+#define CUA_DEL   _IOW('k', 3, char[16])
+#define CUA_LOGIN _IOW('k', 4, char[32])
+```
+```c cua.c · module bốn cửa
+// cua.c: một bảng khóa nhỏ, mở bốn cửa: ioctl, procfs, sysfs, debugfs
+#include <linux/module.h>
+#include <linux/miscdevice.h>
+#include <linux/fs.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/debugfs.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
+#include <linux/compat.h>
+#include <linux/uaccess.h>
+#include <linux/slab.h>
+#include <linux/mutex.h>
+#include "cua_uapi.h"
+
+#define NKHOA 64
+struct muc { u64 id; u64 ttl_ms; char key[16]; u32 vlen; };
+static u64 id_cuoi;	/* id chỉ tăng, không dùng lại */
+static struct muc bang[NKHOA];
+static unsigned int n, max_keys = NKHOA;
+static DEFINE_MUTEX(khoa);
+
+static int compat = 1;
+module_param(compat, int, 0444);
+
+static int tim(const char *key)
+{
+	unsigned int i;
+	for (i = 0; i < n; i++)
+		if (!strcmp(bang[i].key, key))
+			return i;
+	return -1;
+}
+
+static int dat(const char *key, u32 vlen, u64 ttl_ms, bool noreplace)
+{
+	int i, loi = 0;
+
+	mutex_lock(&khoa);
+	i = tim(key);
+	if (i >= 0 && noreplace)
+		loi = -EEXIST;
+	else if (i >= 0) {
+		bang[i].vlen = vlen;
+		bang[i].ttl_ms = ttl_ms;
+	} else if (n >= max_keys)
+		loi = -ENOSPC;
+	else {
+		bang[n].id = ++id_cuoi;
+		bang[n].ttl_ms = ttl_ms;
+		strscpy(bang[n].key, key, sizeof(bang[n].key));
+		bang[n++].vlen = vlen;
+	}
+	mutex_unlock(&khoa);
+	return loi;
+}
+
+static void dem(u64 *keys, u64 *bytes)
+{
+	unsigned int i;
+
+	mutex_lock(&khoa);
+	*keys = n;
+	for (*bytes = 0, i = 0; i < n; i++)
+		*bytes += bang[i].vlen;
+	mutex_unlock(&khoa);
+}
+
+/* ---------- ioctl ---------- */
+static long stat_cu(void __user *arg)
+{
+	struct cua_stat_old *s;
+	u64 keys, bytes;
+	long loi = 0;
+
+	s = kmalloc(sizeof(*s), GFP_KERNEL);	/* SAI: không xóa */
+	if (!s)
+		return -ENOMEM;
+	dem(&keys, &bytes);
+	s->ver = 1;
+	s->keys = keys;
+	s->bytes = bytes;
+	if (copy_to_user(arg, s, sizeof(*s)))	/* chép cả lỗ đệm */
+		loi = -EFAULT;
+	kfree(s);
+	return loi;
+}
+
+static long stat_moi(void __user *arg)
+{
+	struct cua_stat s;
+
+	memset(&s, 0, sizeof(s));
+	s.ver = 2;
+	dem(&s.keys, &s.bytes);
+	return copy_to_user(arg, &s, sizeof(s)) ? -EFAULT : 0;
+}
+
+static long dat_moi(void __user *arg, size_t usize)
+{
+	struct cua_set a;
+	char key[16];
+	int loi;
+
+	if (usize < CUA_SET_SIZE_VER0)
+		return -EINVAL;
+	if (usize > PAGE_SIZE)
+		return -E2BIG;
+	loi = copy_struct_from_user(&a, sizeof(a), arg, usize);
+	if (loi)
+		return loi;
+	if ((a.flags & ~CUA_NOREPLACE) || a.__pad)
+		return -EINVAL;
+	if (a.key_len == 0 || a.key_len >= sizeof(key))
+		return -EINVAL;
+	if (copy_from_user(key, u64_to_user_ptr(a.key_ptr), a.key_len))
+		return -EFAULT;
+	key[a.key_len] = 0;
+	return dat(key, a.val_len, a.ttl_ms, a.flags & CUA_NOREPLACE);
+}
+
+static long cua_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	void __user *u = (void __user *)arg;
+	char ten[32], *mk;
+	int i;
+
+	/* lệnh mở rộng được: so hướng, loại, số; cỡ do người gọi khai */
+	if (_IOC_TYPE(cmd) == 'k' && _IOC_NR(cmd) == _IOC_NR(CUA_SET) &&
+	    _IOC_DIR(cmd) == _IOC_WRITE)
+		return dat_moi(u, _IOC_SIZE(cmd));
+
+	switch (cmd) {
+	case CUA_STAT_OLD:
+		return stat_cu(u);
+	case CUA_STAT:
+		return stat_moi(u);
+	case CUA_DEL:
+		if (copy_from_user(ten, u, 16))
+			return -EFAULT;
+		ten[15] = 0;
+		mutex_lock(&khoa);
+		i = tim(ten);
+		if (i >= 0)
+			memmove(&bang[i], &bang[i + 1], (--n - i) * sizeof(bang[0]));
+		mutex_unlock(&khoa);
+		return i >= 0 ? 0 : -ENOENT;
+	case CUA_LOGIN:		/* giữ mật khẩu trong kmalloc rồi trả lại */
+		mk = memdup_user(u, 32);
+		if (IS_ERR(mk))
+			return PTR_ERR(mk);
+		OPTIMIZER_HIDE_VAR(mk);
+		kfree(mk);	/* SAI: nên là kfree_sensitive */
+		return 0;
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations fops_compat = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = cua_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+static const struct file_operations fops_thieu = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = cua_ioctl,
+};
+static struct miscdevice thiet_bi = {
+	.minor = MISC_DYNAMIC_MINOR, .name = "cua", .mode = 0666,
+};
+
+/* ---------- /proc viết tay, sai ---------- */
+static int in_ca_bang(char *buf, int cap)
+{
+	unsigned int i;
+	int len = 0;
+
+	mutex_lock(&khoa);
+	for (i = 0; i < n; i++)
+		len += scnprintf(buf + len, cap - len, "%s %u\n",
+				 bang[i].key, bang[i].vlen);
+	mutex_unlock(&khoa);
+	return len;
+}
+
+/* sai 1: không nhìn *ppos, lần nào cũng trả từ đầu */
+static ssize_t dai_read(struct file *f, char __user *ub, size_t cnt, loff_t *ppos)
+{
+	char buf[256];
+	int len = min_t(size_t, in_ca_bang(buf, sizeof(buf)), cnt);
+
+	return copy_to_user(ub, buf, len) ? -EFAULT : len;
+}
+
+/* sai 2: in lại cả bảng mỗi lần đọc rồi cắt theo offset byte */
+static ssize_t cat_read(struct file *f, char __user *ub, size_t cnt, loff_t *ppos)
+{
+	char buf[256];
+	int len = in_ca_bang(buf, sizeof(buf));
+
+	return simple_read_from_buffer(ub, cnt, ppos, buf, len);
+}
+
+static const struct proc_ops dai_ops = { .proc_read = dai_read };
+static const struct proc_ops cat_ops = {
+	.proc_read = cat_read, .proc_lseek = default_llseek,
+};
+
+/* ---------- /proc bằng seq_file ---------- */
+/* cua_idx: *pos là CHỈ SỐ mảng. Nguyên dòng, nhưng xóa một mục là trượt */
+static void *idx_bat_dau(struct seq_file *m, loff_t *pos)
+{
+	mutex_lock(&khoa);
+	return *pos < n ? &bang[*pos] : NULL;
+}
+
+static void *idx_ke(struct seq_file *m, void *v, loff_t *pos)
+{
+	++*pos;
+	return *pos < n ? &bang[*pos] : NULL;
+}
+
+/* cua: *pos là id nhỏ nhất còn chưa in. Xóa hay chèn không làm lệch */
+static void *id_bat_dau(struct seq_file *m, loff_t *pos)
+{
+	unsigned int i;
+
+	mutex_lock(&khoa);	/* giữ tới .stop */
+	for (i = 0; i < n; i++)
+		if (bang[i].id >= *pos)
+			return &bang[i];
+	return NULL;
+}
+
+static void *id_ke(struct seq_file *m, void *v, loff_t *pos)
+{
+	struct muc *e = v;
+
+	*pos = e->id + 1;	/* phải tiến, kể cả khi hết */
+	return ++e < bang + n ? e : NULL;
+}
+
+static void seq_dung(struct seq_file *m, void *v)
+{
+	mutex_unlock(&khoa);
+}
+
+static int seq_in(struct seq_file *m, void *v)
+{
+	struct muc *e = v;
+
+	seq_printf(m, "%s %u\n", e->key, e->vlen);
+	return 0;
+}
+
+static const struct seq_operations idx_ops = {
+	.start = idx_bat_dau, .next = idx_ke, .stop = seq_dung, .show = seq_in,
+};
+static const struct seq_operations id_ops = {
+	.start = id_bat_dau, .next = id_ke, .stop = seq_dung, .show = seq_in,
+};
+
+/* ---------- sysfs: một file một giá trị ---------- */
+static ssize_t keys_show(struct kobject *k, struct kobj_attribute *a, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(n));
+}
+
+static ssize_t max_keys_show(struct kobject *k, struct kobj_attribute *a, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(max_keys));
+}
+
+static ssize_t max_keys_store(struct kobject *k, struct kobj_attribute *a,
+			      const char *buf, size_t len)
+{
+	unsigned int v;
+	int loi = kstrtouint(buf, 10, &v);
+
+	if (loi)
+		return loi;
+	if (v < 1 || v > NKHOA)
+		return -EINVAL;
+	mutex_lock(&khoa);
+	max_keys = v;
+	mutex_unlock(&khoa);
+	return len;
+}
+
+static struct kobj_attribute a_keys = __ATTR_RO(keys);
+static struct kobj_attribute a_max = __ATTR_RW(max_keys);
+static struct attribute *thuoc_tinh[] = { &a_keys.attr, &a_max.attr, NULL };
+static const struct attribute_group nhom = { .attrs = thuoc_tinh };
+static struct kobject *kobj;
+
+/* ---------- debugfs ---------- */
+static int debug_show(struct seq_file *m, void *v)
+{
+	unsigned int i;
+
+	mutex_lock(&khoa);
+	seq_printf(m, "n=%u max=%u sizeof(muc)=%zu\n", n, max_keys, sizeof(struct muc));
+	for (i = 0; i < n; i++)
+		seq_printf(m, "[%u] id=%llu %s vlen=%u ttl_ms=%llu\n", i,
+			   bang[i].id, bang[i].key, bang[i].vlen, bang[i].ttl_ms);
+	mutex_unlock(&khoa);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(debug);
+static struct dentry *thu_muc;
+
+static int __init cua_init(void)
+{
+	static const char *ten[] = { "an", "binh", "cuong", "dung", "giang", "hoa", "khanh", "lan" };
+	int i, loi = -ENOMEM;
+
+	for (i = 0; i < ARRAY_SIZE(ten); i++)
+		dat(ten[i], 10 + i, 0, false);
+
+	kobj = kobject_create_and_add("cua", kernel_kobj);
+	if (!kobj)
+		return -ENOMEM;
+	loi = sysfs_create_group(kobj, &nhom);
+	if (loi)
+		goto go_kobj;
+	loi = -ENOMEM;
+	if (!proc_create_seq("cua", 0444, NULL, &id_ops))
+		goto go_kobj;
+	if (!proc_create_seq("cua_idx", 0444, NULL, &idx_ops))
+		goto go_cua;
+	if (!proc_create("cua_cat", 0444, NULL, &cat_ops))
+		goto go_idx;
+	if (!proc_create("cua_dai", 0444, NULL, &dai_ops))
+		goto go_cat;
+	thu_muc = debugfs_create_dir("cua", NULL);	/* lỗi cũng kệ */
+	debugfs_create_file("dump", 0400, thu_muc, NULL, &debug_fops);
+
+	thiet_bi.fops = compat ? &fops_compat : &fops_thieu;
+	loi = misc_register(&thiet_bi);	/* đăng ký sau cùng */
+	if (!loi)
+		return 0;
+
+	debugfs_remove_recursive(thu_muc);
+	remove_proc_entry("cua_dai", NULL);
+go_cat:
+	remove_proc_entry("cua_cat", NULL);
+go_idx:
+	remove_proc_entry("cua_idx", NULL);
+go_cua:
+	remove_proc_entry("cua", NULL);
+go_kobj:
+	kobject_put(kobj);	/* gỡ luôn các file sysfs bên trong */
+	return loi;
+}
+
+static void __exit cua_exit(void)
+{
+	misc_deregister(&thiet_bi);
+	debugfs_remove_recursive(thu_muc);
+	remove_proc_entry("cua_dai", NULL);
+	remove_proc_entry("cua_cat", NULL);
+	remove_proc_entry("cua_idx", NULL);
+	remove_proc_entry("cua", NULL);
+	kobject_put(kobj);
+}
+module_init(cua_init);
+module_exit(cua_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Bon cua noi chuyen voi kernel");
+```
+```c tool.c · dựng -m64 và -m32
+// tool.c: gọi các cửa của module. Dựng hai bản: gcc -m64 và gcc -m32
+#include <errno.h>
+#include <fcntl.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include "cua_uapi.h"
+
+static void ra(const char *ten, int r)
+{
+	printf("%-28s → %s\n", ten, r == 0 ? "0" : strerror(errno));
+}
+
+static int dat(int fd, const char *key, unsigned len, unsigned flags,
+	       unsigned usize, unsigned long long ttl, unsigned long long extra)
+{
+	struct { struct cua_set a; __u64 them; } x;
+
+	memset(&x, 0, sizeof(x));
+	x.a.flags = flags;
+	x.a.key_len = strlen(key);
+	x.a.key_ptr = (uintptr_t)key;
+	x.a.val_len = len;
+	x.a.ttl_ms = ttl;
+	x.them = extra;
+	return ioctl(fd, _IOC(_IOC_WRITE, 'k', 2, usize), &x);
+}
+
+int main(int argc, char **argv)
+{
+	int fd = open("/dev/cua", O_RDWR);
+	const char *lam = argc > 1 ? argv[1] : "";
+
+	if (fd < 0) {
+		perror("open /dev/cua");
+		return 1;
+	}
+	if (!strcmp(lam, "layout")) {
+		printf("%zu bit  cua_stat_old: sizeof %2zu, keys ở %zu, bytes ở %zu\n",
+		       8 * sizeof(void *), sizeof(struct cua_stat_old),
+		       offsetof(struct cua_stat_old, keys), offsetof(struct cua_stat_old, bytes));
+		printf("        cua_stat    : sizeof %2zu, keys ở %zu, bytes ở %zu\n",
+		       sizeof(struct cua_stat), offsetof(struct cua_stat, keys),
+		       offsetof(struct cua_stat, bytes));
+		struct le { __u32 id; __u64 val; };	/* kiểu cỡ cố định, nhưng lẻ */
+		printf("        {u32; u64}  : sizeof %2zu, val ở %zu\n",
+		       sizeof(struct le), offsetof(struct le, val));
+		printf("        CUA_STAT=%#lx CUA_SET=%#lx\n",
+		       (unsigned long)CUA_STAT, (unsigned long)CUA_SET);
+	} else if (!strcmp(lam, "old")) {
+		struct { struct cua_stat_old s; unsigned char canh[12]; } o;
+		unsigned char mk[32] = "pw-S3CR3T-cua-toi";
+
+		memset(&o, 0x11, sizeof(o));
+		ioctl(fd, CUA_LOGIN, mk);
+		if (ioctl(fd, CUA_STAT_OLD, &o.s))
+			perror("ioctl CUA_STAT_OLD");
+		else {
+			unsigned char *b = (unsigned char *)&o.s;
+			size_t i, so = sizeof(o) < 24 ? sizeof(o) : 24;
+			printf("ver=%d keys=%ld bytes=%ld\n", o.s.ver, o.s.keys, o.s.bytes);
+			printf("24 byte đầu:");
+			for (i = 0; i < so; i++)
+				printf("%s%02x", i % 4 ? "" : " ", b[i]);
+			printf("\n12 byte sau struct (đặt sẵn 11):");
+			for (i = 0; sizeof(o.s) == 12 && i < 12; i++)
+				printf(" %02x", o.canh[i]);
+			if (sizeof(o.s) != 12)
+				printf(" (bản 64 bit: struct dài đủ 24)");
+			printf("\nbyte 4..7 dạng chữ: \"%.4s\"\n", (char *)b + 4);
+		}
+	} else if (!strcmp(lam, "new")) {
+		struct cua_stat s;
+		int r = ioctl(fd, CUA_STAT, &s);
+
+		if (r)
+			perror("ioctl CUA_STAT");
+		else
+			printf("ver=%u keys=%llu bytes=%llu\n", s.ver,
+			       (unsigned long long)s.keys, (unsigned long long)s.bytes);
+	} else if (!strcmp(lam, "set")) {
+		ra("bản 1, size 24", dat(fd, "moi", 5, 0, 24, 0, 0));
+		ra("bản 2, size 32", dat(fd, "moi", 6, 0, 32, 1000, 0));
+		ra("bản 3, size 40, phần lạ = 0", dat(fd, "moi", 7, 0, 40, 0, 0));
+		ra("bản 3, size 40, phần lạ = 9", dat(fd, "moi", 7, 0, 40, 0, 9));
+		ra("size 16 (cụt)", dat(fd, "moi", 7, 0, 16, 0, 0));
+		ra("flags = 4 (chưa hiểu)", dat(fd, "moi", 7, 4, 32, 0, 0));
+		ra("NOREPLACE khóa đã có", dat(fd, "moi", 7, CUA_NOREPLACE, 32, 0, 0));
+		ra("lệnh lạ _IO('k', 9)", ioctl(fd, _IO('k', 9), 0));
+	} else if (!strncmp(lam, "half", 4) && argc > 2) {
+		/* đọc 20 byte, xóa khóa "an", đọc nốt */
+		char buf[64], ten[16] = "an";
+		int f = open(argv[2], O_RDONLY), k;
+
+		k = read(f, buf, 20);
+		printf("--- lần 1 (%d byte)\n%.*s\n--- xóa khóa \"an\", đọc tiếp\n", k, k, buf);
+		ioctl(fd, CUA_DEL, ten);
+		while ((k = read(f, buf, sizeof(buf))) > 0)
+			printf("%.*s", k, buf);
+		close(f);
+	}
+	close(fd);
+	return 0;
+}
+```
+```sh Kbuild
+obj-m := cua.o
+```
+```sh chay.sh · chạy trong máy ảo, quyền root
+insmod cua.ko compat=0
+echo "## compat=0"
+./t32 new
+./t64 new
+rmmod cua
+insmod cua.ko
+echo "## compat=1"
+./t64 layout
+./t32 layout
+./t64 old
+./t32 old
+./t32 new
+./t64 set
+./t32 set
+grep moi /sys/kernel/debug/cua/dump
+echo "## cua_dai"
+timeout 1 cat /proc/cua_dai | head -n 11
+echo "## cua_cat"
+cat /proc/cua_cat
+./t64 half /proc/cua_cat
+rmmod cua; insmod cua.ko
+echo "## seq theo chỉ số"
+./t64 half /proc/cua_idx
+rmmod cua; insmod cua.ko
+echo "## seq theo id"
+./t64 half /proc/cua
+echo "## sysfs"
+S=/sys/kernel/cua
+ls -l $S; cat $S/keys $S/max_keys
+echo 8 > $S/max_keys; cat $S/max_keys
+echo abc > $S/max_keys; echo 999 > $S/max_keys
+echo "## debugfs"
+cat /sys/kernel/debug/cua/dump | head -n 4
+ls -l /sys/kernel/debug/cua/ /proc/cua /dev/cua
+su hocvien -c 'cat /sys/kernel/debug/cua/dump; echo 5 > /sys/kernel/cua/max_keys'
+rmmod cua; ls /proc/cua /sys/kernel/cua
+```
+===sach
+Linux Kernel Programming Part 2 (Kaiwan Billimoria).pdf|69|LKP Part 2 · User-Kernel Communication Pathways|Cả chương đi qua procfs, sysfs, debugfs, netlink, ioctl bằng module chạy được.
+Linux Kernel Programming Part 2 (Kaiwan Billimoria).pdf|74|LKP Part 2 · procfs is off-bounds to driver authors|Vì sao driver mới không nên mở cửa ở /proc.
+The Linux Programming Interface (Kerrisk).pdf|130|The Linux Programming Interface · ioctl()|ioctl nằm ngoài mô hình đọc ghi chung: nhìn từ phía chương trình.
+Linux Kernel Development 3rd Ed (Robert Love).pdf|382|Linux Kernel Development · sysfs|Cây kobject hiện thành thư mục. Sách viết cho 2.6.34.
+Linux Kernel Development 3rd Ed (Robert Love).pdf|387|Linux Kernel Development · sysfs Conventions|Một file một giá trị, và sysfs là ABI (sang trang 388).
+===anim
+const DOOR = [["/dev", 120, 140], ["ioctl", 120, 300], ["sysfs", 120, 460], ["/proc", 840, 140], ["debugfs", 840, 300], ["netlink", 840, 460]];
+const CUA = ["1 MB", "5 ts", "= 8", "chuỗi", "dump", "đầy!"];
+const NHOM = ["pw-S", "3CR3", "T-cu", "a-to", "i···", "····"];
+/* số lệnh: hex, [hướng, cỡ, loại, số] */
+const LENH = c => c.toString(2).padStart(32, "0");
+const O = (k, bytes) => k.flatMap(t => Array(bytes).fill(t));
+HT.scene({
+  el: "#demo", vb: [960, 580], aria: "Số lệnh ioctl tách thành bốn trường, struct có lỗ đệm rò byte, đọc /proc khi bảng đổi, và chọn cửa",
+  legend: [["bo", "trường, dữ liệu đúng"], ["coban", "phía chương trình"], ["kem", "chưa đổi"], ["loi", "rò, lố hoặc sai"], ["ok", "xong đúng"]],
+  term: true,
+  modes: [
+    { name: "Số lệnh ioctl", sub: "32 bit, bốn trường", steps: [
+      { m: 0, c: 0x80186b01, v: "Với kernel, lệnh chỉ là một số 32 bit", n: "Chương trình gọi ioctl(fd, cmd, arg). Kernel chỉ nhận một số và một con số nữa, không kèm kiểu gì. Mọi thỏa thuận phải nằm trong số đó hoặc trong tài liệu.", term: [T("CUA_STAT = 0x80186b01", "p")] },
+      { m: 0, c: 0x80186b01, cut: 1, v: "Cắt thành 2 + 14 + 8 + 8 bit", n: "Các macro _IOR, _IOW ghép hướng, cỡ struct, chữ cái của driver và số thứ tự vào đúng chỗ. Cỡ lấy từ sizeof lúc biên dịch.", term: [T("_IOR('k', 1, struct cua_stat)", "p")] },
+      { m: 0, c: 0x80186b01, cut: 1, f: ["2", "24 byte", "'k'", "1"], goi: 24, chep: 24, good: 1, v: "Đọc ra, 24 byte, loại k, lệnh 1", n: "Cả bản 32 và 64 bit đều ra đúng số này vì struct của chúng cùng 24 byte. Đó là điều kiện để một hàm xử lý phục vụ được cả hai.", term: [T("t32 layout: CUA_STAT=0x80186b01", "ok")] },
+      { m: 0, c: 0x40206b02, cut: 1, f: ["1", "32 byte", "'k'", "2"], goi: 32, chep: 32, v: "CUA_SET: ghi vào, người gọi biết 32 byte", n: "Kernel có thể so hướng, loại, số rồi lấy cỡ làm phiên bản của người gọi. Bản cũ gửi 24, bản mới gửi 40, cùng một lệnh.", term: [T("CUA_SET = 0x40206b02", "p")] },
+      { m: 0, c: 0x9901, cut: 1, f: ["0", "0 byte", "0x99", "1"], goi: 12, chep: 24, lo: 1, bad: 1, v: "Số tự đặt: cỡ bằng 0, không ai kiểm được", n: "0x9901 không nói người gọi chừa bao nhiêu byte. Kernel chép sizeof của chính nó, 24 byte, vào một struct 12 byte.", term: [T("CUA_STAT_OLD = 0x9901", "err")] },
+      { m: 0, c: 0x800c6b01, cut: 1, f: ["2", "12 byte", "'k'", "1"], goi: 12, tuchoi: 1, v: "Struct khác cỡ thì ra số khác", n: "Giả sử bản 32 bit có struct 12 byte khai bằng _IOR. Số của nó không khớp lệnh nào, nên nhận ENOTTY thay vì bị ghi lố. Cùng cỡ mà lệch offset thì cách này không bắt được.", term: [T("→ Inappropriate ioctl for device", "warn")] },
+    ] },
+    { name: "Lỗ đệm", sub: "một struct, hai cách đọc", steps: [
+      { m: 1, k: O(["loi"], 24), chu: 1, v: "CUA_LOGIN: mật khẩu nằm trong kmalloc", n: "Một lệnh khác chép 32 byte mật khẩu vào vùng kmalloc-32. Đây là 24 byte đầu của vùng đó.", term: [T("ioctl(fd, CUA_LOGIN, mk)", "p")] },
+      { m: 1, k: O(["mo"], 24), chu: 1, free: 1, v: "kfree trả vùng, phần lớn byte còn đó", n: "kfree không xóa (trừ khi bật init_on_free, hay gọi kfree_sensitive). SLUB chỉ ghi một con trỏ danh sách trống vào giữa vùng, từ byte 16. Byte 4 tới 7 còn nguyên.", term: [T("kfree(mk)", "warn")] },
+      { m: 1, k: [...O(["bo"], 4), ...O(["loi"], 4), ...O(["bo"], 16)], ten: 1, v: "kmalloc dùng lại, bốn byte đệm không ai ghi", n: "Kernel gán ver, keys, bytes. Trình biên dịch chừa bốn byte sau ver để keys nằm ở offset 8. Bốn byte đó vẫn là của người trước.", term: [T("s->ver=1; s->keys=8; s->bytes=108", "p")] },
+      { m: 1, k: [...O(["bo"], 4), ...O(["loi"], 4), ...O(["bo"], 16)], ten: 1, u64: 1, bad: 1, v: "Bản 64 bit: số đúng, kèm 3CR3", n: "copy_to_user chép đủ sizeof, kể cả lỗ. Chương trình không cần làm gì sai để nhận được mảnh mật khẩu.", term: [T("keys=8 bytes=108 · đệm = 33 43 52 33", "err")] },
+      { m: 1, k: [...O(["bo"], 4), ...O(["loi"], 4), ...O(["bo"], 16)], ten: 1, u64: 1, u32: 1, bad: 1, v: "Bản 32 bit: keys đọc vào lỗ, 12 byte bị ghi lố", n: "Khung 12 byte đặt keys ở offset 4, đúng lỗ đệm, và bytes ở offset 8, chỗ của keys. Phần từ byte 12 trở đi đè lên biến bên cạnh.", term: [T("keys=861029171 bytes=8", "err")] },
+      { m: 1, fix: 1, k: [...O(["ok"], 4), ...O(["kem"], 4), ...O(["ok"], 16)], good: 1, v: "u32, u32, u64, u64 và memset: hai bản trùng nhau", n: "Lỗ được khai thành trường flags, struct được xóa trước khi điền. Cả 32 và 64 bit đọc cùng offset, không byte nào lạ.", term: [T("ver=2 keys=8 bytes=108 (cả t32 và t64)", "ok")] },
+    ] },
+    { name: "/proc đổi giữa chừng", sub: "ba kiểu con trỏ", steps: [
+      { m: 2, del: 0, out: [], cur: null, buf: "", v: "Bảng trong kernel, chưa ai đọc", n: "Mỗi mục in ra một dòng. File trong /proc không có nội dung sẵn: chữ được sinh lúc read.", term: [T("open(\"/proc/…\")", "p")] },
+      { m: 2, del: 0, out: ["an 10", "binh 11", "cuong "], cur: 2, buf: "12", v: "read(20) cắt ngang dòng cuong", n: "Người đọc xin 20 byte. seq_file giữ phần còn lại của dòng cuong trong đệm; bản viết tay chỉ nhớ offset 20.", term: [T("read(fd, buf, 20) = 20", "p")] },
+      { m: 2, del: 1, out: ["an 10", "binh 11", "cuong "], cur: 2, buf: "12", v: "Có người xóa khóa an", n: "Các mục phía sau dồn lên một ô. Văn bản mà offset 20 trỏ vào giờ đã khác.", term: [T("ioctl(fd, CUA_DEL, \"an\")", "warn")] },
+      { m: 2, del: 1, kieu: "byte", out: ["an 10", "binh 11", "cuong g 13", "giang 14"], bad: 1, v: "Offset byte: cuong mất giá trị, dính đuôi dung", n: "In lại cả bảng rồi bỏ 20 byte đầu. 20 byte đầu của bản mới đã nuốt luôn nửa đầu dòng dung.", term: [T("cuong g 13", "err")] },
+      { m: 2, del: 1, kieu: "cs", out: ["an 10", "binh 11", "cuong 12", "giang 14"], cur: 3, bad: 1, v: "Chỉ số mảng: nguyên dòng, nhưng sót dung", n: "seq_file xả phần dư 12 trước. Sau đó hỏi mục số 3, mà sau khi dồn thì số 3 là giang.", term: [T("*pos = 3 → giang", "err")] },
+      { m: 2, del: 1, kieu: "id", out: ["an 10", "binh 11", "cuong 12", "dung 13", "giang 14"], cur: 2, good: 1, v: "Con trỏ theo id: không sót, không lặp", n: "Mỗi mục có id chỉ tăng. Hỏi mục đầu tiên có id từ 4 trở lên thì xóa hay chèn trước đó không làm lệch.", term: [T("*pos = id ≥ 4 → dung", "ok")] },
+    ] },
+    { name: "Chọn cửa", sub: "việc nào đi đâu", steps: [
+      { m: 3, to: 0, req: "chép 1 MB mẫu đo", v: "Luồng byte: read/write trên /dev", n: "Đã có sẵn chặn, poll, splice và mọi công cụ làm việc với file. Đừng bọc dữ liệu vào ioctl.", term: [T("cat /dev/… > mau.bin", "p")] },
+      { m: 3, to: 1, req: "đặt khóa: 5 tham số", v: "Lệnh có cấu trúc, làm trọn một lần: ioctl", n: "Nhiều tham số phải tới cùng lúc và cần trả lỗi cho đúng lần gọi đó. Đổi lại công cụ shell không gọi được.", term: [T("ioctl(fd, CUA_SET, &a)", "p")] },
+      { m: 3, to: 2, req: "đổi max_keys", v: "Một con số: một file sysfs", n: "echo và cat là đủ, quyền đặt theo từng file, không phải dựng bộ phân tích chuỗi.", term: [T("echo 8 > /sys/kernel/cua/max_keys", "ok")] },
+      { m: 3, to: 4, req: "đổ cả bảng để soi lỗi", v: "Gỡ lỗi: debugfs, không hứa gì", n: "In định dạng nào cũng được và đổi lúc nào cũng được về nguyên tắc. Gốc chỉ root vào. Đừng để chương trình thật dựa vào.", term: [T("cat /sys/kernel/debug/cua/dump", "p")] },
+      { m: 3, to: 5, req: "báo: bảng vừa đầy", v: "Kernel chủ động nói trước: netlink", n: "read, ioctl, sysfs đều đợi chương trình hỏi. Netlink đẩy tin tới các bên đăng ký. Một lựa chọn khác là fd có poll.", term: [T("socket(AF_NETLINK, …)", "p")] },
+      { m: 3, to: 3, req: "mọi lệnh bằng chuỗi vào /proc", bad: 1, v: "Dồn hết vào /proc: tự rước việc phân tích chuỗi", n: "Kiểu dữ liệu, phiên bản, mã lỗi đều phải tự chế. Định dạng in ra trở thành ABI và chỉ cần thêm một cột là làm hỏng script của người khác.", term: [T("echo 'set k=v ttl=3' > /proc/…", "err")] },
+    ] },
+  ],
+  draw(g, S) {
+    if (S.m === 0) {
+      const bit = LENH(S.c >>> 0), Z = 25, NH = [["dir", 0, 2, "bo"], ["size", 2, 16, "coban"], ["type", 16, 24, "kem"], ["nr", 24, 32, "cam"]];
+      g.slab("hex", 340, 30, 280, 56, { text: "0x" + (S.c >>> 0).toString(16).padStart(8, "0"), tone: S.bad ? "loi" : "socola", ts: 24, mono: 1 });
+      NH.forEach(([t, a, b, tn], k) => {
+        const x = S.cut ? 59 + a * Z + k * 14 : 80 + a * Z, w = (b - a) * Z;
+        g.cells("g" + k, x, 150, b - a, 1, { size: Z, tones: [...bit.slice(a, b)].map(v => (S.cut ? tn : v === "1" ? "kem" : "mo")) });
+        for (let i = a; i < b; i++) g.text("b" + i, x + (i - a) * Z + Z / 2, 198, bit[i], { size: 17, weight: 800, mono: 1 });
+        if (S.cut) g.text("t" + k, x + w / 2, 122, t, { size: 19, weight: 800 });
+        if (S.f) g.slab("f" + k, x + 2, 256, w - 11, 56, { text: S.f[k], tone: S.bad ? "loi" : tn, ts: 20, at: [.2, .55] });
+      });
+      if (!S.f) {
+        g.block("prog", 200, 440, { r: 56, h: 42, text: "cmd", tone: "coban", name: "chương trình" });
+        g.orb("kn", 760, 400, { r: 42, on: S.cut ? 1 : 0 });
+        g.text("tk", 760, 500, "kernel", { size: 19, weight: 800 });
+        g.wire("w0", "prog:r", "kn:l", { tone: "bo", muiten: 1 }); g.pulse("w0", { text: S.cut ? "4 trường" : "32 bit", tone: "bo" });
+        return;
+      }
+      const PX = 14, X = 300;
+      g.text("lc", 150, 376, "người gọi chừa", { size: 19, weight: 800, tone: "coban" });
+      g.text("lk", 150, 466, "kernel chép", { size: 19, weight: 800, tone: "bo" });
+      g.slab("chua", X, 350, S.goi * PX, 52, { text: S.goi + " byte", tone: "coban", ts: 19 });
+      if (S.tuchoi) { g.pill("tc", 480, 466, "ENOTTY: không chép byte nào", { tone: "ok" }); g.shock("tc", { tone: "ok" }); return; }
+      g.slab("chep", X, 440, (S.lo ? S.goi : S.chep) * PX - (S.lo ? 9 : 0), 52, { text: (S.lo ? S.goi : S.chep) + " byte", tone: S.lo ? "bo" : "ok", ts: 19 });
+      if (S.lo) { g.slab("lo", X + S.goi * PX, 440, (S.chep - S.goi) * PX, 52, { text: "lố " + (S.chep - S.goi), tone: "loi", ts: 19 }); g.shock("lo"); }
+      return;
+    }
+    if (S.m === 1) {
+      const X = 204, Z = 29;
+      g.text("lk", 100, 165, "kernel", { size: 19, weight: 800, tone: "bo" });
+      g.cells("ker", X, 150, 24, 1, { size: Z, tones: S.k });
+      [0, 4, 8, 12, 16, 20].forEach((v, i) => g.text("o" + i, X + v * Z + 6, 70, String(v), { size: 17 }));
+      if (S.chu) NHOM.forEach((t, i) => g.text("c" + i, X + i * 4 * Z + 2 * Z, 116, t, { size: 18, weight: 700, mono: 1, tone: S.free ? "mo" : "loi" }));
+      const truong = (id, y, a, b, ten, tone) => g.slab(id, X + a * Z + 2, y, (b - a) * Z - 10, 44, { text: ten, tone, ts: 17 });
+      if (!S.u64 && !S.fix) {
+        g.block("prog", 150, 440, { r: 56, h: 42, text: "tool", tone: "coban", name: "chương trình" });
+        g.plate("slab", 620, 400, 120); g.text("ts", 620, 500, "ngăn kmalloc-32", { size: 19, weight: 800 });
+        if (!S.ten) {
+          g.block("vung", 620, 388, { r: 62, h: 48, text: S.free ? "trống" : "mk", tone: S.free ? "kem" : "loi", ghost: S.free, from: "prog", lift: 70 });
+          g.wire("wp", "prog:r", "vung:l", { tone: S.free ? "kem" : "loi", muiten: !S.free }); if (!S.free) g.pulse("wp", { tone: "loi", text: "32 byte" });
+        } else {
+          g.block("vung", 620, 388, { r: 62, h: 48, text: "stat", tone: "bo" });
+          g.wire("wp", "prog:r", "vung:l", { tone: "bo", muiten: 1 }); g.pulse("wp", { tone: "bo", text: "old" });
+          g.shock("vung", { tone: "bo" });
+        }
+      }
+      if (S.ten) { truong("kv", 96, 0, 4, "ver", "bo"); truong("kd", 96, 4, 8, "3CR3", "loi"); truong("kk", 96, 8, 16, "keys = 8", "bo"); truong("kb", 96, 16, 24, "bytes = 108", "bo"); }
+      if (S.u64) {
+        g.text("l6", 100, 295, "64 bit", { size: 19, weight: 800, tone: "coban" });
+        g.cells("u6", X, 280, 24, 1, { size: Z, tones: S.k });
+        g.wire("w6", "ker:b", "u6:t", { muiten: 1 }); g.pulse("w6", { tone: "bo" });
+      }
+      if (S.u32) {
+        g.text("l3", 100, 435, "32 bit", { size: 19, weight: 800, tone: "coban" });
+        g.cells("u3", X, 420, 24, 1, { size: Z, tones: [...S.k.slice(0, 12), ...O(["loi"], 12)] });
+        truong("a", 466, 0, 4, "ver", "coban"); truong("b", 466, 4, 8, "keys!", "loi"); truong("c", 466, 8, 12, "bytes", "loi"); truong("d", 466, 12, 24, "lố: đè biến khác", "loi");
+        g.shock("d", { at: [.5, .9] });
+      }
+      if (S.fix) {
+        truong("kv", 96, 0, 4, "ver", "ok"); truong("kd", 96, 4, 8, "flags", "kem"); truong("kk", 96, 8, 16, "keys", "ok"); truong("kb", 96, 16, 24, "bytes", "ok");
+        g.text("l6", 100, 295, "64 bit", { size: 19, weight: 800, tone: "coban" }); g.cells("u6", X, 280, 24, 1, { size: Z, tones: S.k });
+        g.text("l3", 100, 435, "32 bit", { size: 19, weight: 800, tone: "coban" }); g.cells("u3", X, 420, 24, 1, { size: Z, tones: S.k });
+        g.wire("w6", "ker:b", "u6:t", { tone: "ok", muiten: 1 }); g.pulse("w6", { tone: "ok" });
+        g.wire("w3", "u6:b", "u3:t", { tone: "ok", muiten: 1 }); g.pulse("w3", { tone: "ok", at: [.3, .9] });
+      }
+      return;
+    }
+    if (S.m === 2) {
+      const ROW = [["an", 10], ["binh", 11], ["cuong", 12], ["dung", 13], ["giang", 14]];
+      g.text("h1", 160, 50, "bảng trong kernel", { size: 19, weight: 800, tone: "bo" });
+      g.text("h3", 780, 50, "người đọc nhận", { size: 19, weight: 800, tone: "coban" });
+      ROW.forEach(([k, v], i) => {
+        if (S.del && i === 0) return;
+        const j = S.del ? i - 1 : i;
+        g.slab("r" + k, 60, 90 + j * 76, 200, 50, { text: k + " " + v, tone: S.kieu === "cs" && k === "dung" ? "loi" : "socola", ts: 20, mono: 1 });
+      });
+      S.out.forEach((t, i) => g.slab("o" + i, 670, 90 + i * 76, 220, 50, { text: t, mono: 1, ts: 20, tone: i === 2 && S.kieu === "byte" ? "loi" : (i === 3 && S.kieu === "cs") ? "loi" : S.good ? "ok" : "coban" }));
+      if (S.buf && !S.kieu) { g.text("h2", 465, 420, "đệm seq_file", { size: 19, weight: 800 }); g.slab("dem", 385, 450, 160, 50, { text: S.buf + "↵", mono: 1, ts: 20, tone: "kem" }); }
+      if (S.kieu === "cs" || S.kieu === "id") {
+        g.text("h2", 465, 420, "đệm seq_file", { size: 19, weight: 800 }); g.slab("dem", 385, 450, 160, 50, { text: "đã xả", tone: "mo", ts: 19 });
+        g.wire("wd", "dem:r", "o2:l", { tone: "kem", muiten: 1 }); g.pulse("wd", { tone: "kem", text: "12↵", at: [.05, .5] });
+      }
+      const ten = S.kieu === "byte" ? "offset = 20" : S.kieu === "cs" ? "chỉ số 3" : S.kieu === "id" ? "id ≥ 4" : null;
+      if (ten) g.pill("cur", 465, 200, ten, { tone: S.good ? "ok" : "loi" });
+      if (S.kieu === "cs") { g.wire("wc", "cur:l", "rgiang:r", { tone: "loi", muiten: 1 }); g.pulse("wc", { tone: "loi" }); g.shock("rdung", { at: [.5, .9] }); }
+      if (S.kieu === "id") { g.wire("wc", "cur:l", "rdung:r", { tone: "ok", muiten: 1 }); g.pulse("wc", { tone: "ok" }); }
+      if (S.kieu === "byte") { g.shock("o2", { at: [.45, .9] }); g.wire("wb", "rdung:r", "o2:l", { tone: "loi", muiten: 1 }); g.pulse("wb", { tone: "loi" }); }
+      if (S.cur !== null && S.cur !== undefined && !S.kieu && !S.del) { g.wire("wr", "rcuong:r", "o2:l", { tone: "bo", muiten: 1 }); g.pulse("wr", { tone: "bo" }); }
+      return;
+    }
+    DOOR.forEach(([t, x, y], i) => {
+      g.plate("p" + i, x, y, 76);
+      g.text("n" + i, x, y + 66, t, { size: 20, weight: 800, tone: S.to === i ? (S.bad ? "loi" : "bo") : undefined });
+    });
+    g.block("prog", 480, 150, { r: 52, h: 38, text: "tool", tone: "coban" });
+    g.text("rq", 480, 250, S.req, { size: 19, weight: 800, tone: S.bad ? "loi" : "coban" });
+    g.orb("kn", 480, 420, { r: 40, on: 1 });
+    g.text("tk", 480, 510, "module", { size: 19, weight: 800 });
+    const [, x, y] = DOOR[S.to], trai = S.to < 3, day = S.to === 5, q = "q" + S.to;
+    g.block(q, x, y - 12, { r: 46, h: 34, text: CUA[S.to], ts: 17, tone: S.bad ? "loi" : day ? "bo" : "coban", from: day ? "kn" : "prog", lift: 30, at: [0, .5] });
+    g.wire("w2", day ? "kn:r" : q + (trai ? ":r" : ":l"), day ? q + ":l" : trai ? "kn:l" : "kn:r", { tone: S.bad ? "loi" : "bo", muiten: 1 });
+    g.pulse("w2", { tone: S.bad ? "loi" : "bo", at: [.5, .9] });
+    if (S.bad) g.shock(q, { at: [.55, .95] });
+  },
+});
+===start
+// Bốn hàm, làm lần lượt. Bản này chạy được nhưng sai.
+
+// ── 1. Giải mã số lệnh ioctl ──
+// cmd: số 32 bit. Trả { dir, type, nr, size }
+function giaiMa(cmd) {
+  return { dir: 0, type: 0, nr: cmd, size: 0 };
+}
+
+// ── 2. Bố cục struct ──
+// truong: ["u32", "long", …] (u8 u16 u32 u64 int long ptr); bits: 32 hoặc 64
+// Trả { off: [offset từng trường], size, lo: tổng byte đệm }
+function boCuc(truong, bits) {
+  const CO = { u8: 1, u16: 2, u32: 4, u64: 8, int: 4, long: 8, ptr: 8 };
+  let at = 0;
+  const off = truong.map(t => { const o = at; at += CO[t]; return o; });
+  return { off, size: at, lo: 0 };
+}
+
+// ── 3. Nhận lệnh CUA_SET ──
+// mem: Uint8Array, struct trong bộ nhớ user (dài ít nhất bằng size ghi trong cmd)
+// Trả tên lỗi ("ENOTTY", "EINVAL", "E2BIG") hoặc { flags, keyLen, keyPtr, valLen, ttl }
+const u32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+const u64 = (b, o) => u32(b, o) + u32(b, o + 4) * 2 ** 32;
+function xuLy(cmd, mem) {
+  return { flags: u32(mem, 0), keyLen: u32(mem, 4), keyPtr: u64(mem, 8), valLen: u32(mem, 16), ttl: u64(mem, 24) };
+}
+
+// ── 4. read() trên một file seq_file ──
+// f = { pos, at, rest, size }; bang = [{ id, text }] xếp theo id tăng; cnt = số byte xin
+function docSeq(f, bang, cnt) {
+  let het = bang.map(r => r.text).join("");
+  const out = het.slice(f.pos, f.pos + cnt);
+  f.pos += out.length;
+  return out;
+}
+===sol
+function giaiMa(cmd) {
+  cmd = cmd >>> 0;
+  return { dir: cmd >>> 30, type: (cmd >>> 8) & 0xff, nr: cmd & 0xff, size: (cmd >>> 16) & 0x3fff };
+}
+
+function boCuc(truong, bits) {
+  const tu = bits / 8;
+  const CO = { u8: 1, u16: 2, u32: 4, u64: 8, int: 4, long: tu, ptr: tu };
+  const len = (x, a) => Math.ceil(x / a) * a;
+  let at = 0, max = 1, dung = 0;
+  const off = truong.map(t => {
+    const a = t === "u64" ? tu : CO[t];        // i386: u64 chỉ căn 4
+    max = Math.max(max, a);
+    const o = len(at, a);
+    at = o + CO[t];
+    dung += CO[t];
+    return o;
+  });
+  const size = len(at, max);
+  return { off, size, lo: size - dung };
+}
+
+const u32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+const u64 = (b, o) => u32(b, o) + u32(b, o + 4) * 2 ** 32;
+function xuLy(cmd, mem) {
+  const c = giaiMa(cmd);
+  if (c.type !== 0x6b || c.nr !== 2 || c.dir !== 1) return "ENOTTY";
+  const usize = c.size;
+  if (usize < 24) return "EINVAL";
+  if (usize > 4096) return "E2BIG";
+  for (let i = 32; i < usize; i++) if (mem[i]) return "E2BIG";
+  const a = new Uint8Array(32);                 // phần thiếu là 0
+  a.set(mem.subarray(0, Math.min(usize, 32)));
+  if ((u32(a, 0) & ~1) !== 0 || u32(a, 20) !== 0) return "EINVAL";
+  const keyLen = u32(a, 4);
+  if (keyLen === 0 || keyLen >= 16) return "EINVAL";
+  return { flags: u32(a, 0), keyLen, keyPtr: u64(a, 8), valLen: u32(a, 16), ttl: u64(a, 24) };
+}
+
+function docSeq(f, bang, cnt) {
+  if (cnt === 0) return "";
+  if (f.pos === 0) { f.at = 0; f.rest = ""; }
+  let out = f.rest.slice(0, cnt);               // 1. xả phần còn dư
+  f.rest = f.rest.slice(out.length);
+  if (f.rest === "") {
+    const can = cnt - out.length;
+    let buf = "";
+    for (const r of bang) {                     // 2. in bản ghi mới từ con trỏ
+      if (r.id < f.at) continue;
+      if (buf !== "") {
+        if (buf.length >= can || buf.length + r.text.length >= f.size) break;
+      } else {
+        while (r.text.length >= f.size) f.size *= 2;
+      }
+      buf += r.text;
+      f.at = r.id + 1;
+    }
+    out += buf.slice(0, can);
+    f.rest = buf.slice(can);
+  }
+  f.pos += out.length;
+  return out;
+}
+===worker
+    const NAMES = ["giaiMa", "boCuc", "xuLy", "docSeq"];
+    function makeEnv(code) {
+      const f = load(code, NAMES);
+      const may = n => { ok(f[n], "thiếu hàm " + n); return f[n]; };
+      return { may, code };
+    }
+    const rnd = seed => () => ((seed = (seed * 48271) % 2147483647) / 2147483647);
+    const J = x => JSON.stringify(x);
+    const SEEDS = [7, 19, 31, 53, 97];
+
+    /* ── đối chiếu: viết theo lối khác với lời giải ── */
+    const mIoc = c => { const s = (c >>> 0).toString(2).padStart(32, "0"), n = (i, j) => parseInt(s.slice(i, j), 2); return { dir: n(0, 2), size: n(2, 16), type: n(16, 24), nr: n(24, 32) }; };
+    function mLayout(t, bits) {
+      const W = bits === 64 ? { size: [8, 8], al: [8, 8] } : { size: [4, 4], al: [4, 4] };
+      const D = { u8: [1, 1], u16: [2, 2], u32: [4, 4], int: [4, 4], u64: [8, bits === 64 ? 8 : 4], long: [W.size[0], W.al[0]], ptr: [W.size[0], W.al[0]] };
+      const bytes = [], off = [];
+      for (const k of t) { while (bytes.length % D[k][1]) bytes.push(0); off.push(bytes.length); for (let i = 0; i < D[k][0]; i++) bytes.push(1); }
+      const big = Math.max(1, ...t.map(k => D[k][1]));
+      while (bytes.length % big) bytes.push(0);
+      return { off, size: bytes.length, lo: bytes.filter(b => !b).length };
+    }
+    const num = (mem, o, n) => { let v = 0; for (let i = n - 1; i >= 0; i--) v = v * 256 + (mem[o + i] || 0); return v; };
+    function mSet(cmd, mem) {
+      const c = mIoc(cmd);
+      if (!(c.dir === 1 && c.type === 107 && c.nr === 2)) return "ENOTTY";
+      if (c.size < 24) return "EINVAL";
+      if (c.size > 4096 || Array.from(mem.slice(32, c.size)).some(x => x !== 0)) return "E2BIG";
+      const k = Array.from({ length: 32 }, (_, i) => (i < c.size ? mem[i] : 0));
+      const r = { flags: num(k, 0, 4), keyLen: num(k, 4, 4), keyPtr: num(k, 8, 8), valLen: num(k, 16, 4), ttl: num(k, 24, 8) };
+      return r.flags > 1 || num(k, 20, 4) || r.keyLen < 1 || r.keyLen > 15 ? "EINVAL" : r;
+    }
+    const newF = size => ({ pos: 0, at: 0, rest: "", size: size || 16 });
+    function mRead(f, bang, cnt) {
+      if (!cnt) return "";
+      if (!f.pos) Object.assign(f, { at: 0, rest: "" });
+      const xa = Math.min(cnt, f.rest.length);
+      let out = f.rest.substring(0, xa);
+      f.rest = f.rest.substring(xa);
+      if (!f.rest) {
+        const can = cnt - xa, q = bang.filter(r => r.id >= f.at && r.text.length);
+        if (q.length) {
+          while (f.size <= q[0].text.length) f.size += f.size;
+          let j = 1, len = q[0].text.length;
+          while (j < q.length && len < can && len + q[j].text.length < f.size) len += q[j++].text.length;
+          const buf = q.slice(0, j).map(r => r.text).join("");
+          f.at = q[j - 1].id + 1;
+          out += buf.substring(0, can);
+          f.rest = buf.substring(can);
+        }
+      }
+      f.pos += out.length;
+      return out;
+    }
+
+    /* một struct CUA_SET trong bộ nhớ user */
+    const IOW = (size, nr, type, dir) => (((dir === undefined ? 1 : dir) << 30) | (size << 16) | ((type === undefined ? 107 : type) << 8) | (nr === undefined ? 2 : nr)) >>> 0;
+    function struct(o) {
+      const v = { size: 32, len: 40, flags: 0, keyLen: 3, keyPtr: 4096, valLen: 5, pad: 0, ttl: 0, extra: [], ...o };
+      const m = new Uint8Array(Math.max(v.len, v.size, 32));
+      const put = (at, x, n) => { for (let i = 0; i < n; i++) { m[at + i] = x % 256; x = Math.floor(x / 256); } };
+      put(0, v.flags, 4); put(4, v.keyLen, 4); put(8, v.keyPtr, 8); put(16, v.valLen, 4); put(20, v.pad, 4); put(24, v.ttl, 8);
+      for (const [at, b] of v.extra) m[at] = b;
+      return m;
+    }
+    const thuSet = (fn, o, cmd) => {
+      const mem = struct(o), c = cmd === undefined ? IOW(o.size === undefined ? 32 : o.size) : cmd;
+      const want = mSet(c, mem), got = fn(c, mem.slice());
+      ok(J(got) === J(want), "xuLy(cmd=0x" + c.toString(16) + ", struct " + J(o) + ") phải trả " + J(want) + ", bạn trả " + J(got));
+    };
+
+    /* seq: chạy một dãy thao tác trên hai bên, trả câu báo lỗi đầu tiên */
+    function runSeq(code, ops, size) {
+      const fn = makeEnv(code).may("docSeq");
+      let bang = [], id = 0;
+      const them = len => { id++; bang.push({ id, text: len ? (String.fromCharCode(96 + ((id - 1) % 26) + 1).repeat(len - 1) + "\n") : "" }); };
+      const A = newF(size), B = newF(size), log = [];
+      for (const [op, x] of ops) {
+        if (op === "them") { them(x); log.push("thêm #" + id + " (" + x + " byte)"); }
+        else if (op === "xoa" && bang.length) { const r = bang.splice(x % bang.length, 1)[0]; log.push("xóa #" + r.id); }
+        else if (op === "lseek0") { A.pos = 0; B.pos = 0; log.push("lseek(0)"); }
+        else if (op === "doc") {
+          const want = mRead(B, bang.slice(), x), got = fn(A, bang.map(r => ({ id: r.id, text: r.text })), x);
+          log.push("read(" + x + ")");
+          if (got !== want) return log.join("; ") + " → phải trả " + J(want) + ", bạn trả " + J(got);
+        }
+      }
+      return null;
+    }
+    function genSeq(seed, n) {
+      const r = rnd(seed), int = m => Math.floor(r() * m);
+      const ops = [["them", 3], ["them", 5], ["them", 4]];
+      for (let i = 0; i < n; i++) {
+        const x = r();
+        ops.push(x < .22 ? ["them", int(8) === 0 ? 17 + int(20) : int(7) === 0 ? 0 : 2 + int(9)] : x < .34 ? ["xoa", int(20)] : x < .39 ? ["lseek0", 0] : ["doc", int(6) === 0 ? 40 + int(40) : int(12)]);
+      }
+      return ops;
+    }
+    const shrink = (ops, bad) => {
+      let cur = ops;
+      for (let step = Math.ceil(cur.length / 2); step >= 1; step = Math.floor(step / 2))
+        for (let i = 0; i < cur.length;) { const t = [...cur.slice(0, i), ...cur.slice(i + step)]; if (bad(t)) cur = t; else i += step; }
+      return cur;
+    };
+    const chay = (fn) => { try { return fn(); } catch (x) { return "ném lỗi: " + (x.fail || x.message); } };
+    const seqOk = (code, ops, size) => { const e = chay(() => runSeq(code, ops, size)); ok(!e, e); };
+
+    const so = (got, want, ten) => ok(J(got) === J(want), ten + " phải là " + J(want) + ", bạn trả " + J(got));
+    const gm = (f, c) => { const g = f(c), w = mIoc(c); so([g.dir, g.type, g.nr, g.size], [w.dir, w.type, w.nr, w.size], "giaiMa(0x" + (c >>> 0).toString(16) + ") = [dir, type, nr, size]"); };
+    const bc = (f, t, bits) => { const g = f(t.slice(), bits), w = mLayout(t, bits); so([g.off, g.size, g.lo], [w.off, w.size, w.lo], "boCuc(" + J(t) + ", " + bits + ") = [off, size, lo]"); };
+
+    const TESTS = [
+      { name: "Số lệnh của bài", desc: "CUA_STAT = 0x80186b01, CUA_SET = 0x40206b02, và số tự đặt 0x9901", run(env) {
+        const f = env.may("giaiMa");
+        for (const c of [0x80186b01, 0x40206b02, 0x9901]) gm(f, c);
+      } },
+      { name: "Đủ bốn hướng, cỡ lớn", desc: "_IO, _IOW, _IOR, _IOWR; trường size rộng 14 bit; bit cao nhất không làm số âm", run(env) {
+        const f = env.may("giaiMa");
+        for (const c of [0x00006b09, 0xc0f86441, 0x7fff0102, 0xffffffff, -2145883391]) gm(f, c);
+      } },
+      { name: "cua_stat_old ở 32 và 64 bit", desc: "{int; long; long}: 12 byte và 24 byte", run(env) {
+        const f = env.may("boCuc");
+        bc(f, ["int", "long", "long"], 32); bc(f, ["int", "long", "long"], 64); bc(f, ["ptr", "u32"], 32); bc(f, ["ptr", "u32"], 64);
+      } },
+      { name: "Đệm cuối và u64 trên i386", desc: "đệm ở đuôi struct; u64 chỉ căn 4 byte trên 32 bit", run(env) {
+        const f = env.may("boCuc");
+        for (const t of [["u32", "u64"], ["u64", "u32"], ["u32", "u64", "u32"], ["u8"], ["u16", "u8"], ["u8", "u32", "u8", "u16"], ["long", "u8"], []]) { bc(f, t, 32); bc(f, t, 64); }
+      } },
+      { name: "Bố cục: ngẫu nhiên 5 hạt giống", desc: "struct sinh ngẫu nhiên, 1–6 trường", run(env) {
+        const f = env.may("boCuc"), T = ["u8", "u16", "u32", "u64", "int", "long", "ptr"];
+        for (const s of SEEDS) { const r = rnd(s); for (let i = 0; i < 150; i++) { const t = Array.from({ length: 1 + Math.floor(r() * 6) }, () => T[Math.floor(r() * 7)]); bc(f, t, r() < .5 ? 32 : 64); } }
+      } },
+      { name: "Ba đời struct", desc: "người cũ gửi 24 byte, bản hiện tại 32, người mới gửi dài hơn nhưng phần lạ toàn 0", run(env) {
+        const f = env.may("xuLy");
+        thuSet(f, { size: 32, flags: 1, ttl: 1000 });
+        thuSet(f, { size: 24, ttl: 77, extra: [[30, 9]] });
+        thuSet(f, { size: 28, ttl: 0x0102030405 });
+        thuSet(f, { size: 40, ttl: 2 });
+        thuSet(f, { size: 4096, len: 4100 });
+        thuSet(f, { size: 40, len: 64, extra: [[50, 1]] });
+      } },
+      { name: "Từ chối đúng lỗi, đúng thứ tự", desc: "cụt, quá một trang, phần lạ khác 0, cờ lạ, đệm khác 0, key_len ngoài 1–15, lệnh lạ", run(env) {
+        const f = env.may("xuLy");
+        thuSet(f, { size: 16 }); thuSet(f, { size: 23 }); thuSet(f, { size: 24 }); thuSet(f, { size: 4097, len: 4200 });
+        thuSet(f, { size: 40, extra: [[32, 1]] }); thuSet(f, { size: 40, extra: [[39, 1]] }); thuSet(f, { size: 40, flags: 4, extra: [[36, 1]] });
+        thuSet(f, { flags: 2 }); thuSet(f, { flags: 0x80000000 }); thuSet(f, { flags: 3 }); thuSet(f, { pad: 1 }); thuSet(f, { pad: 0x01000000 });
+        thuSet(f, { keyLen: 0 }); thuSet(f, { keyLen: 15 }); thuSet(f, { keyLen: 16 }); thuSet(f, { keyLen: 259 });
+        thuSet(f, {}, IOW(32, 9)); thuSet(f, {}, IOW(32, 1)); thuSet(f, {}, IOW(32, 2, 0x6c)); thuSet(f, {}, IOW(32, 2, 107, 2)); thuSet(f, {}, IOW(32, 2, 107, 3)); thuSet(f, {}, 0x9901);
+      } },
+      { name: "CUA_SET: ngẫu nhiên 5 hạt giống", desc: "khi sai, in struct đơn giản nhất làm sai", run(env) {
+        const f = env.may("xuLy");
+        for (const s of SEEDS) {
+          const r = rnd(s), pick = a => a[Math.floor(r() * a.length)];
+          let xau = null;
+          for (let i = 0; i < 400; i++) {
+            const o = { size: pick([0, 8, 23, 24, 25, 31, 32, 32, 32, 33, 40, 64]), len: 64 };
+            if (r() < .2) o.flags = pick([1, 2, 5]);
+            if (r() < .15) o.pad = pick([1, 256]);
+            if (r() < .25) o.keyLen = pick([0, 1, 15, 16, 200]);
+            if (r() < .3) o.ttl = pick([1, 4294967296]);
+            if (r() < .3) o.extra = [[24 + Math.floor(r() * 40), 1]];
+            const e = chay(() => { thuSet(f, o); return null; });
+            if (e && (!xau || J(o).length < xau[0])) xau = [J(o).length, e];
+          }
+          ok(!xau, "hạt " + s + ": " + (xau && xau[1]));
+        }
+      } },
+      { name: "read từng mẩu", desc: "phần chưa chép nằm lại trong đệm; xả xong vẫn còn thiếu thì in tiếp", run(env) {
+        env.may("docSeq");
+        seqOk(env.code, [["them", 4], ["them", 6], ["them", 3], ["doc", 0], ["doc", 1], ["doc", 1], ["doc", 2], ["doc", 7], ["doc", 30], ["doc", 30], ["them", 3], ["doc", 30]]);
+      } },
+      { name: "Bảng đổi giữa hai lần read", desc: "xóa một mục đã in không được làm mất mục chưa in; phần đã vào đệm vẫn là bản cũ", run(env) {
+        env.may("docSeq");
+        seqOk(env.code, [["them", 6], ["them", 8], ["them", 9], ["them", 8], ["them", 8], ["doc", 20], ["xoa", 0], ["doc", 20], ["doc", 40]]);
+        seqOk(env.code, [["them", 4], ["them", 5], ["them", 6], ["doc", 4], ["xoa", 0], ["xoa", 0], ["doc", 3], ["doc", 9], ["them", 4], ["doc", 9]]);
+        seqOk(env.code, [["them", 6], ["them", 6], ["them", 3], ["doc", 4], ["doc", 2], ["xoa", 1], ["doc", 30], ["doc", 30]]);
+      } },
+      { name: "Đọc lại từ đầu", desc: "pos bằng 0 thì quên con trỏ và phần dư", run(env) {
+        env.may("docSeq");
+        seqOk(env.code, [["them", 4], ["them", 5], ["doc", 6], ["lseek0", 0], ["doc", 3], ["doc", 20], ["lseek0", 0], ["xoa", 0], ["doc", 20]]);
+      } },
+      { name: "Bản ghi lớn hơn đệm", desc: "đệm bắt đầu 16 byte, gấp đôi khi bản ghi đầu không vừa; bản ghi sau không vừa thì để lần sau; bản ghi rỗng thì bỏ qua", run(env) {
+        env.may("docSeq");
+        seqOk(env.code, [["them", 16], ["them", 2], ["doc", 50], ["doc", 50]]);
+        seqOk(env.code, [["them", 70], ["them", 5], ["doc", 10], ["doc", 200], ["doc", 200]]);
+        seqOk(env.code, [["them", 9], ["them", 7], ["them", 4], ["doc", 100], ["them", 2], ["doc", 100], ["doc", 100]]);
+        seqOk(env.code, [["them", 0], ["them", 3], ["them", 0], ["them", 0], ["them", 4], ["them", 0], ["doc", 100], ["doc", 100]]);
+        seqOk(env.code, [["them", 20], ["doc", 100], ["lseek0", 0], ["them", 8], ["doc", 100]]);
+        seqOk(env.code, [["them", 40], ["doc", 100], ["them", 9], ["them", 9], ["them", 9], ["doc", 100], ["doc", 100]]);
+      } },
+      { name: "seq_file: ngẫu nhiên 5 hạt giống", desc: "thêm, xóa, lseek, read cỡ bất kỳ; khi sai, in dãy thao tác đã rút gọn", run(env) {
+        env.may("docSeq");
+        for (const s of SEEDS) for (let v = 0; v < 40; v++) {
+          const ops = genSeq(s * 1000 + v + 1, 24), bad = o => chay(() => runSeq(env.code, o));
+          if (bad(ops)) { const g = shrink(ops, bad); ok(false, "hạt " + s + ": " + bad(g)); }
+        }
+      } },
+    ];

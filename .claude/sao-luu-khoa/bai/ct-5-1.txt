@@ -1,0 +1,483 @@
+khoa: container
+id: 5.1
+phan: Dựng cụm bằng tay
+file: ban-ve-cum
+short: Bản vẽ của cụm
+lab: ban-ve-cum.js
+title: Bản vẽ của cụm: bốn máy, mười chương trình, ai nói chuyện với ai
+lede: Tường lửa chỉ mở cổng 6443 từ worker về server. Node vẫn Ready, pod vẫn chạy, mà `kubectl logs` thì treo. Muốn hiểu vì sao, bạn cần biết chương trình nào nằm ở đâu và bên nào mở kết nối tới bên nào.
+===html
+@1 Vấn đề
+Đội mạng nhận yêu cầu "cho worker nối về server" và mở đúng một cổng: 6443, chiều từ worker tới API server. Mọi thứ trông ổn. Cho tới khi có người cần đọc log:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo, cổng 10250 của node-0 bị chặn
+$ kubectl get nodes
+NAME     STATUS   ROLES    AGE   VERSION
+node-0   Ready    <none>   88s   v1.37.4
+$ kubectl get pods -o wide
+NAME   READY   STATUS    RESTARTS   AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+web    1/1     Running   0          84s   10.200.0.2   node-0   <none>           <none>
+$ kubectl logs web
+Error from server: Get "https://node-0:10250/containerLogs/default/web/web": dial tcp 192.168.50.20:10250: [[i/o timeout]]
+$ kubectl exec web -- hostname
+error: unable to upgrade connection: error dialing backend: dial tcp 192.168.50.20:10250: [[i/o timeout]]
+```
+Node `Ready`, pod `Running`, hai lệnh xem không hé lộ gì về tường lửa. `logs` mất 31 giây mới trả lỗi, `exec` mất 61 giây.
+
+Câu hỏi của bài: cụm gồm những chương trình nào, đặt ở máy nào, **ai mở kết nối tới ai**, và vì sao một đường bị chặn mà node vẫn khỏe.
+
+Cụm đo trong phần này dựng theo kiểu <a href="https://github.com/kelseyhightower/kubernetes-the-hard-way">Kubernetes The Hard Way</a> (giấy phép CC BY-NC-SA 4.0; bài này viết lại bằng lời khác): máy `server` chạy etcd, API server, controller-manager, scheduler; `node-0` và `node-1` là hai máy ảo chạy containerd, kubelet, kube-proxy thật. Máy `jumpbox` được gộp vào `server`. Hard Way dùng 1.32 và Debian 12; cụm này là 1.37.4, nhân 6.8. Tôi mô phỏng tường lửa công ty bằng một luật `iptables` chặn cổng 10250 trên `node-0`.
+<div id="demo"></div>
+@2 Giải pháp ban đầu: vẽ bản vẽ
+Hard Way dùng bốn máy. Đếm chương trình **chạy liên tục** thì được đúng mười: bốn trên `server`, ba trên mỗi worker.
+| Máy | Chạy liên tục | Chỉ là lệnh, gọi xong thì thoát |
+| `jumpbox` | không có gì | `kubectl`, `openssl`, `ssh` |
+| `server` | etcd, kube-apiserver, kube-controller-manager, kube-scheduler | `etcdctl`, `kubectl` |
+| `node-0` | containerd, kubelet, kube-proxy | `runc`, plugin CNI, `crictl` |
+| `node-1` | containerd, kubelet, kube-proxy | như `node-0` |
+`runc` và plugin CNI hay bị tưởng là dịch vụ. Chúng chỉ là file chạy: containerd gọi, làm xong việc rồi thoát (<a href="1-9-docker-run-toi-tien-trinh.html">bài 1.9</a>). Thứ ở lại sau mỗi pod là một `containerd-shim` và container `pause` (<a href="3-6-pod.html">bài 3.6</a>). Liệt kê tiến trình trên `node-0` khi nó có hai pod thì thấy đúng vậy:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo, node-0 có hai pod
+$ ps   # node-0
+      1 containerd
+      2 containerd-shim
+      1 kube-proxy
+      1 kubelet
+      4 nginx
+      2 pause
+```
+Sau đó vẽ đường. Mỗi dòng dưới đây đọc là "bên trái gọi, bên phải nghe". Tường lửa quan tâm đúng điều đó.
+| Bên mở kết nối | Tới cổng | Bên gọi chứng minh mình bằng | Mở lúc nào |
+| `kubectl` | API server, 6443 | chứng chỉ client `admin` | mỗi lệnh |
+| controller-manager, scheduler | API server, 6443 | chứng chỉ client trong kubeconfig | suốt |
+| kubelet, kube-proxy | API server, 6443 | `system:node:node-0`, `system:kube-proxy` | suốt |
+| API server | etcd, 2379 | không có gì: HTTP trần trên `127.0.0.1` | suốt |
+| API server | kubelet, **10250** | chứng chỉ client `kubernetes` | khi `logs`, `exec`, `port-forward` |
+Các thành phần không gọi thẳng nhau. Scheduler không biết kubelet ở đâu; nó ghi vào API server, kubelet đang theo dõi thì thấy (<a href="4-1-apply-toi-container.html">bài 4.1</a>). Riêng dòng cuối đi **ngược** lại. Đó chính là dòng đội mạng bỏ sót.
+
+@3 Giải pháp nâng cao: công cụ làm hộ bước nào
+Hard Way có 12 bài lab, mỗi bài một việc. Công cụ dựng cụm không bỏ việc nào đi, chúng làm hộ. Biết nó làm hộ gì thì khi hỏng mới biết tìm ở đâu.
+| Việc (số lab của Hard Way) | kubeadm | kind | k3s | Dịch vụ quản lý sẵn |
+| Máy, tên máy (01, 03) | bạn lo | container trên một máy | bạn lo | nhà cung cấp; worker thường là máy ảo trong tài khoản bạn |
+| Tải chương trình (02) | bạn cài containerd, kubelet | có sẵn trong image node | một nhị phân | có sẵn |
+| Chứng chỉ, kubeconfig (04, 05, 10) | tự sinh | tự sinh | tự sinh | tự sinh |
+| Khóa mã hóa Secret (06) | bạn tự thêm | bạn tự thêm | cờ `--secrets-encryption` | tùy nơi |
+| etcd (07) | static pod | static pod | mặc định **SQLite** | bạn không thấy |
+| Control plane (08) | static pod | static pod | gói trong một tiến trình | bạn không thấy |
+| Worker (09) | `kubeadm join` | `kind` lo | `k3s agent` | nhóm node |
+| Route pod (11) | cài CNI | `kindnetd` | Flannel kèm sẵn | CNI của nhà cung cấp |
+`kind` dùng kubeadm bên trong, chỉ thay máy bằng container. **static pod** là pod mà kubelet tự đọc từ file trên đĩa, không cần API server, nên chạy được chính API server (<a href="4-7-kubelet.html">bài 4.7</a>). kubeadm còn cài CoreDNS và kube-proxy, còn mạng pod thì bạn phải chọn và cài.
+
+Câu chuyện ở đầu bài cũng có lời giải bằng kiến trúc, không phải mở thêm cổng: cho **node gọi ra trước**, rồi đi ngược trên đường đã mở. Tài liệu k3s nói agent mở một đường hầm về server và mọi lưu lượng tới kubelet đi trong đó. Tài liệu Kubernetes có Konnectivity làm việc tương tự: agent ở phía node mở kết nối về phía control plane. Tôi chưa chạy thử cả hai. Cụm Hard Way và cụm kubeadm mặc định thì không có: phải mở 10250 từ control plane tới mọi node.
+
+@4 Cơ chế chi tiết
+@@ Nhìn tận mắt: ai đang nối tới ai
+`ss -tlnp` cho biết ai **đang nghe**. `ss -tnp` cho biết kết nối **đang mở**. Trên `server`, lúc cụm ngồi yên với vài pod:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo (dòng ss đã rút gọn còn địa chỉ nghe và tên)
+$ ss -tlnp   # server
+127.0.0.1:2379 etcd
+127.0.0.1:2380 etcd
+*:6443 kube-apiserver
+*:10257 kube-controller
+*:10259 kube-scheduler
+$ ss -tnp   # server: bên gọi -> bên nghe (số kết nối)
+      1 etcd 127.0.0.1 -> 127.0.0.1:2379
+     69 kube-apiserver 127.0.0.1 -> 127.0.0.1:2379
+      2 kube-controller 192.168.50.1 -> 192.168.50.1:6443
+      1 kube-scheduler 192.168.50.1 -> 192.168.50.1:6443
+```
+(`ss` cắt tên tiến trình ở 15 ký tự nên `kube-controller-manager` hiện cụt.) Chỉ API server nói chuyện với etcd, và nó mở rất nhiều kết nối. Dòng `etcd -> etcd` là etcd tự gọi mình. Không có dòng nào tới 10250. Cổng 2380 dành cho các thành viên etcd nói với nhau; cụm này có một thành viên nên không ai gọi.
+
+Còn trên worker:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo (bỏ cổng 99 là cổng điều khiển của máy thử)
+$ ss -tlnp   # node-0
+127.0.0.1:44931 containerd
+*:10256 kube-proxy
+127.0.0.1:10249 kube-proxy
+*:10250 kubelet
+127.0.0.1:10248 kubelet
+$ ss -tnp   # node-0: kết nối đang mở
+0      0      192.168.50.20:36180 192.168.50.1:6443  users:(("kube-proxy",pid=215,fd=7))
+0      0      192.168.50.20:58576 192.168.50.1:6443  users:(("kubelet",pid=213,fd=9))
+```
+Mỗi worker chỉ giữ hai kết nối ra ngoài, đều về 6443. Cổng lạ của containerd chỉ nghe trên `127.0.0.1`: đó là máy chủ streaming mà kubelet chuyển `exec` tới.
+
+@@ Chiều ngược: 10250
+Trước khi có lệnh `logs` nào, đếm kết nối tới 10250 trên `server` ra 0. Mở một `kubectl logs -f` thì nó hiện ra, và bên mở là API server:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo
+$ ss -tnp | grep :10250    # trên server, lúc đang logs -f
+ESTAB 0      0               192.168.50.1:36494          192.168.50.20:10250 users:(("kube-apiserver",pid=369,fd=84))
+```
+`kubectl` không bao giờ tới thẳng node. Nó gọi API server ở 6443, API server tự mở kết nối tới kubelet, kubelet đọc log của container rồi dòng chữ chảy ngược lại. Kubelet còn gọi ngược về 6443 để hỏi "người này có được đọc không" (SubjectAccessReview, <a href="4-2-api-server.html">bài 4.2</a> nói về bước phân quyền).
+
+Nên khi chặn 10250, mọi việc đi đường 6443 vẫn chạy. Kubelet vẫn gia hạn Lease, tức nhịp tim của node (<a href="4-8-node-chet.html">bài 4.8</a>). Tôi giữ chặn hơn một phút:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo, cổng 10250 vẫn bị chặn
+[giây 0 sau khi chặn]
+lease renewTime: 2026-12-30T15:31:30.050001Z
+[giây 65 sau khi chặn]
+lease renewTime: 2026-12-30T15:32:32.146894Z
+```
+Lease vẫn tăng, nên `Ready` là đúng theo định nghĩa của nó: kubelet còn **gọi được về**. `Ready` không hề thử chiều ngược.
+
+**Bẫy khi chẩn đoán:** đặt `--request-timeout` ngắn thì bạn mất luôn manh mối.
+```text đo trên Kubernetes v1.37.4, worker là máy ảo
+$ kubectl logs web --request-timeout=5s
+Unable to connect to the server: net/http: request canceled (Client.Timeout exceeded while awaiting headers)
+```
+Thông báo này nghe như API server chết. Thật ra `kubectl` bỏ cuộc trước khi API server kịp báo nó không tới được kubelet. Gặp nó thì bỏ cờ đi và chờ. Kiểm cả đường bằng một lệnh, chạy từ bất cứ đâu dùng được `kubectl`:
+```sh
+kubectl get --raw /api/v1/nodes/node-0/proxy/healthz   # ok = API server tới được kubelet
+```
+
+`logs` chưa phải đường đi xuống duy nhất trong một cụm thật. API server còn tự gọi **admission webhook** và các API server mở rộng (như metrics-server), mà chúng chạy thành pod trên worker. Vì vậy control plane cần đường tới mạng pod, và lab 11 của Hard Way thêm route pod cả trên `server`, không chỉ trên hai worker. Cụm thử cũng có các route đó. Quên chúng thì mọi thứ trong bài này vẫn chạy, và lỗi chỉ hiện vào ngày bạn cài webhook đầu tiên. Phần này tôi suy từ tài liệu, chưa dựng webhook để đo.
+
+Khi vẽ tường lửa, ghi đủ từng chiều: `jumpbox` tới `server` (6443), worker tới `server` (6443), `server` tới worker (10250 và mạng pod), worker với worker (mạng pod), và khách tới worker (NodePort). Chiều nào bị chặn cũng hỏng một kiểu riêng; trong số đó, chiều worker tới `server` làm node đổi sang `NotReady`.
+
+@@ Bảng cổng
+Đối chiếu trang "Ports and Protocols" của tài liệu, cộng cái vừa đo:
+| Cổng | Ai nghe | Ai cần tới được |
+| 6443 | API server | mọi bên |
+| 2379 | etcd, cho client | API server |
+| 2380 | etcd, giữa các thành viên | etcd khác |
+| 10250 | kubelet | control plane (và thứ thu số đo nếu có) |
+| 10257, 10259 | controller-manager, scheduler | chỉ máy của chúng |
+| 10256 | kube-proxy, health check | bộ cân bằng tải |
+| 30000–32767 | NodePort | khách của Service |
+NodePort có một điểm lạ. Service `web` được cấp cổng 31218, `curl` vào thì trả 200, nhưng `ss -tlnp` ở trên không có dòng 31218 nào. Không chương trình nào nghe: kube-proxy chỉ viết luật vào nhân (<a href="7-2-service.html">bài 7.2</a>). Đừng dùng `ss` để kiểm NodePort.
+
+@@ Ba dải địa chỉ
+| Dải | Cụm này | Ai cấp | Nằm trên card mạng? |
+| Node | `192.168.50.0/24` | mạng của bạn | có, `eth0` |
+| Pod | `10.200.0.0/16`, mỗi node một `/24` | controller-manager chia, CNI phát | có, `cni0` và veth |
+| Service | `10.32.0.0/24` | API server | **không ở đâu cả** |
+```text đo trên Kubernetes v1.37.4, worker là máy ảo, kube-proxy chế độ nftables
+$ ip -br -4 addr   # node-0
+lo               UNKNOWN        127.0.0.1/8
+eth0             UP             192.168.50.20/24
+cni0             UP             10.200.0.1/24
+$ ip route   # node-0
+default via 192.168.50.1 dev eth0
+10.200.0.0/24 dev cni0 proto kernel scope link src 10.200.0.1
+10.200.1.0/24 via 192.168.50.21 dev eth0
+$ ip addr | grep -c 10.32.0.   # node-0
+0
+$ curl 10.32.0.46   # từ node-0
+HTTP 200
+$ ping -c 2 10.32.0.46   # từ node-0
+ping: sendto: Operation not permitted
+```
+IP Service chỉ tồn tại trong luật lọc gói. `curl` đúng cổng thì luật đổi đích sang một pod. `ping` không phải cổng nào đã khai, và kube-proxy chế độ nftables từ chối, nên lệnh gửi báo lỗi ngay. Đừng lấy `ping` ClusterIP làm phép thử sức khỏe. Hard Way cấu hình kube-proxy chế độ iptables, nơi kết quả `ping` có thể khác; tôi chưa đo.
+
+Tính chỗ trước khi chọn dải. `/16` cắt thành `/24` được 256 node. Mỗi `/24` có 254 địa chỉ, `cni0` giữ một, còn 253; nhưng kubelet mặc định chỉ nhận 110 pod một node, nên giới hạn đó tới trước. Dải Service `/24` cho chừng 250 Service. File `kube-apiserver.service` của Hard Way không khai dải Service, xem <a href="7-2-service.html">bài 7.2</a> về chuyện đó.
+
+@@ Chỗ dễ hỏng: dải trùng mạng công ty
+Ba dải không được đè lên nhau, và không được đè lên bất cứ mạng nào node cần tới: VPN, mạng văn phòng, database. Tôi giả làm một phần mềm VPN nhận `10.200.1.0/25`:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo
+$ ip route get 10.200.1.2   # node-0
+10.200.1.2 dev vpn0 src 192.168.50.20 uid 0
+$ ip route | grep 10.200.1   # node-0
+10.200.1.0/25 dev vpn0 scope link
+10.200.1.0/24 via 192.168.50.21 dev eth0
+$ kubectl exec thu -- wget -T 5 http://10.200.1.2
+wget: download timed out
+$ kubectl get nodes
+NAME     STATUS   ROLES    AGE   VERSION
+node-0   Ready    <none>   70s   v1.37.4
+node-1   Ready    <none>   70s   v1.37.4
+```
+Nhân chọn route **tiền tố dài nhất**, nên `/25` thắng `/24`, gói tới pod bên `node-1` chui vào VPN. Cả hai node vẫn `Ready`. Cách nhận ra: `ip route get <IP pod>` trên node gửi, xem `dev` có phải card bạn chờ đợi không.
+
+@@ Control plane chết thì sao
+Tắt API server rồi gọi NodePort của cả hai node, và từ một pod gọi thẳng pod ở node kia:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo, API server đã tắt
+$ kubectl get pods --request-timeout=10s
+The connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?
+$ curl http://192.168.50.20:31218
+HTTP 200
+$ curl http://192.168.50.21:31218
+HTTP 200
+$ wget 10.200.1.2   # từ pod thu (node-0) sang web-1, gọi thẳng crictl
+được
+```
+Đường dữ liệu gồm luật trong nhân, route và tiến trình container; không cái nào hỏi API server cho từng gói. Cái mất là **thay đổi**: không tạo pod mới, không thay pod chết, danh sách endpoint đứng yên. Phép đo này ngắn, chỉ vài giây; chuyện gì xảy ra khi mất lâu thì theo tài liệu và các bài 4.x.
+
+@5 Lab: kiểm bản vẽ trước khi dựng
+Bạn viết bộ kiểm một bản vẽ cụm: nói được vẽ sai chỗ nào và sẽ thấy triệu chứng gì. `cum` có dạng:
+```js
+{ may: { server: { chay: ["etcd", "kube-apiserver", …] },
+         "node-0": { chay: ["containerd", "kubelet", "kube-proxy"], pod: "10.200.0.0/24" }, … },
+  dai: { node: "192.168.50.0/24", service: "10.32.0.0/24" },
+  chan: [ { tu: "server", toi: "node-0", cong: 10250 } ] }   // luật tường lửa: tu không mở được kết nối tới toi:cong
+```
+|api Bạn viết | Việc phải làm |
+| `chong(a, b)` | `true` nếu hai dải CIDR có ít nhất một địa chỉ chung |
+| `kiemBanVe(cum)` | trả `{ loi: [...], hong: [...] }`, thứ tự trong mảng không quan trọng |
+Địa chỉ ghi trong CIDR có thể không phải địa chỉ đầu dải: `10.200.1.200/24` chỉ cả dải `10.200.1.0/24`.
+
+`loi` là lỗi trong bản vẽ:
+
+- `server` cần đúng `etcd`, `kube-apiserver`, `kube-controller-manager`, `kube-scheduler`; mọi máy khác là node, cần đúng `containerd`, `kubelet`, `kube-proxy`. Thiếu: `"thieu:<máy>:<chương trình>"`. Thừa: `"thua:<máy>:<chương trình>"`.
+- So mọi cặp dải theo thứ tự `node`, `service`, `pod:<máy>`; chồng thì ghi `"chong:<tên trước>:<tên sau>"`, ví dụ `"chong:service:pod:node-0"`.
+
+`hong` là phép thử sẽ hỏng. "Có API" nghĩa là `server` có cả `etcd` và `kube-apiserver`.
+
+- `"kubectl"`: không có API, hoặc `jumpbox` bị chặn tới `server:6443`.
+- `"ready:<node>"`: node thiếu `kubelet` hay `containerd`, không có API, hoặc node đó bị chặn tới `server:6443`.
+- `"logs:<node>"`: `kubectl` hỏng, hoặc node thiếu `kubelet` hay `containerd`, hoặc `server` bị chặn tới `<node>:10250`.
+- `"nodeport:<node>"`: node thiếu `kube-proxy` (coi Service và pod đã có sẵn).
+- `"pod-moi"`: không có API, thiếu `kube-scheduler` hay `kube-controller-manager`, hoặc không node nào Ready.
+
+Đây là mô hình rút gọn: nó không xét CNI, route hay DNS.
+<div id="ide"></div>
+?? Gợi ý 1: so hai dải :: Đổi mỗi dải thành một đoạn số [đầu, cuối]. Dùng nhân và chia, đừng dùng toán tử bit: trong JavaScript phép dịch bit cho số âm khi địa chỉ từ 128 trở lên.
+?? Gợi ý 2: hai đoạn chồng nhau :: Đầu của đoạn này không vượt cuối đoạn kia, theo cả hai phía.
+?? Gợi ý 3: chiều của luật :: Luật chặn có chiều. `node-0` không bao giờ cần gọi `server:10250`, nên chặn chiều đó không hỏng gì.
+@@ Làm lại trên máy thật
+**Không cần cụm, không cần root** (đã chạy trong WSL2, mọi thay đổi nằm trong một network namespace riêng và mất khi lệnh thoát). Đây là phần "dải trùng":
+```sh
+unshare -Urn bash -c '
+ip link set lo up
+ip link add eth0 type dummy; ip addr add 192.168.50.20/24 dev eth0; ip link set eth0 up
+ip route add default via 192.168.50.1
+ip route add 10.200.1.0/24 via 192.168.50.21
+echo "== trước"; ip route get 10.200.1.2
+ip link add vpn0 type dummy; ip link set vpn0 up
+ip route add 10.200.1.0/25 dev vpn0
+echo "== sau khi VPN thêm 10.200.1.0/25"; ip route get 10.200.1.2; ip route get 10.200.1.200
+'
+```
+```text đo trên Ubuntu 24.04 trong WSL2
+== trước
+10.200.1.2 via 192.168.50.21 dev eth0 src 192.168.50.20 uid 0
+…
+== sau khi VPN thêm 10.200.1.0/25
+10.200.1.2 dev vpn0 src 192.168.50.20 uid 0
+…
+10.200.1.200 via 192.168.50.21 dev eth0 src 192.168.50.20 uid 0
+```
+Địa chỉ `.200` nằm ngoài `/25` nên vẫn đi đường cũ: lỗi chỉ hiện với một nửa số địa chỉ.
+
+**Có cụm kind** (chưa chạy trên máy này, vì Docker đang tắt):
+```sh
+kind create cluster --name ban-ve
+kubectl get pods -n kube-system -o wide     # control plane là static pod
+docker exec ban-ve-control-plane ss -tlnp   # các cổng đang nghe
+docker exec ban-ve-control-plane ss -tnp    # ai đang nối tới ai
+kind delete cluster --name ban-ve
+```
+**Có bốn máy:** làm theo Hard Way từ tài liệu 01 (tôi đọc tài liệu, không chạy trên bốn máy thật). Dựng xong lab 09 thì chạy script ở mục ⑥ trước khi giao cụm cho ai.
+
+@6 Code
+Script soát đường gọi. Chạy trên **đúng máy ở đầu gọi**, vì tường lửa phân biệt chiều. Nó chỉ mở kết nối TCP rồi đóng, không cần cài gì. Nó chỉ thử hai chiều, worker tới `server:6443` và `server` tới `node:10250`; đường từ `jumpbox`, mạng pod và NodePort phải thử riêng.
+```sh soat-duong.sh
+#!/usr/bin/env bash
+# soat-duong.sh server | node   chạy trên đúng máy ở đầu gọi
+thu() {                                   # thu <máy> <cổng> <ai cần>
+  if timeout 3 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null
+  then echo "OK    $1:$2   $3"; else echo "HONG  $1:$2   $3"; fi
+}
+case $1 in
+  server) for n in node-0 node-1; do thu $n 10250 "logs, exec, port-forward"; done ;;
+  node)   thu server 6443 "kubelet, kube-proxy" ;;
+esac
+```
+Kết quả trên cụm thử, sau khi chặn 10250 của `node-0`:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo, cổng 10250 của node-0 bị chặn
+$ bash soat-duong.sh server    # trên server
+HONG  node-0:10250   logs, exec, port-forward
+OK    node-1:10250   logs, exec, port-forward
+$ bash soat-duong.sh node      # trên node-0
+OK    server:6443   kubelet, kube-proxy
+```
+Script chỉ thử TCP. Muốn thử cả chứng chỉ và quyền, dùng `kubectl get --raw /api/v1/nodes/<node>/proxy/healthz` cho từng node: nó đi đúng đường của `logs`. Trả `ok` là thông. Khi bị chặn, nó nói rõ chỗ nghẽn:
+```text đo trên Kubernetes v1.37.4, worker là máy ảo, cổng 10250 của node-0 bị chặn
+$ kubectl get --raw /api/v1/nodes/node-0/proxy/healthz
+Error from server (ServiceUnavailable): error trying to reach service: dial tcp 192.168.50.20:10250: [[i/o timeout]]
+```
+!! **Nhớ ba điều.** Hầu hết mũi tên trong cụm đi **vào** API server. `logs`, `exec`, `port-forward` đi ngược, từ API server tới cổng 10250. Node `Ready` chỉ chứng minh chiều đi vào.
+===sach
+Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf | 61 | Cloud Native DevOps with Kubernetes, chương 3, tr. PDF 61–63 | Thành phần của control plane và node; control plane chết thì pod vẫn chạy. Sách còn nhắc Docker và rkt làm runtime, nay đã khác.
+Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf | 72 | Cloud Native DevOps with Kubernetes, tr. PDF 72–75 | kops, Kubespray, kubeadm và khi nào nên dùng dịch vụ quản lý sẵn.
+Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf | 40 | Kubernetes: Up and Running, chương Deploying a Kubernetes Cluster, tr. PDF 40–47 | Các cách có một cụm: dịch vụ đám mây, minikube, kind. Bản phát hành sớm, còn thiếu chỗ.
+Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf | 52 | Kubernetes: Up and Running, tr. PDF 52–53 | kube-proxy và DNS của cụm. Hard Way không cài DNS.
+===anim
+const X0 = 20, X1 = 510;
+const may = [0, 1].flatMap(i => { const X = i ? X1 : X0; return [
+  ["kl" + i, 2, X + 75, 94, 112, 38, "kubelet", "Nhận pod từ API server, gọi containerd, báo trạng thái về. Nghe cổng 10250 cho logs và exec.", "rang"],
+  ["cr" + i, 2, X + 212, 94, 124, 38, "containerd", "Kéo image và chạy container qua runc. Kubelet gọi nó qua unix socket.", "rang"],
+  ["kp" + i, 2, X + 300, 22, 124, 36, "kube-proxy", "Theo dõi Service rồi viết luật vào nhân. Gói tin của khách không đi qua tiến trình này.", "bien"]]; });
+CT.scene({
+  el: "#demo", cao: 580,
+  tang: [
+    { ten: "jumpbox và khách", d: 48, o: [[20, 980]], nhan: [30, 25] },
+    { ten: "server 192.168.50.1", d: 100, o: [[20, 980]], nhan: [180, 82] },
+    { ten: "", con: ["node-0 (.20)", "node-1 (.21)"], d: 132, o: [[20, 490], [510, 980]], nhan: [120, 22] },
+    { ten: "mạng giữa các máy", d: 46, o: [[20, 980]], nhan: [150, 23] },
+  ],
+  khoi: [
+    ["ban", 0, 400, 25, 120, 36, "kubectl", "Lệnh bạn gõ ở jumpbox. Chỉ biết địa chỉ API server.", "lenh"],
+    ["khach", 0, 810, 25, 100, 36, "Khách", "Người dùng dịch vụ, gọi vào NodePort của một node.", "vien"],
+    ["etcd", 1, 110, 50, 110, 40, "etcd", "Kho lưu mọi object. Chỉ API server nói chuyện với nó, cổng 2379.", "tru"],
+    ["api", 1, 400, 50, 140, 40, "API server", "Cửa duy nhất, cổng 6443. Mọi thành phần khác gọi vào đây.", "luc"],
+    ["kcm", 1, 640, 24, 190, 36, "controller-mgr", "kube-controller-manager: các vòng reconcile. Gọi vào API server.", "rang"],
+    ["sched", 1, 640, 76, 150, 36, "scheduler", "Chọn node cho pod mới. Gọi vào API server.", "thoi"],
+    ["vpn", 3, 410, 23, 100, 30, "vpn0", "Card mạng ảo của một phần mềm VPN, nhận dải 10.200.1.0/25.", "xien"],
+    ...may,
+  ],
+  pod: [
+    ["p0", 2, X0 + 390, 94, "web-0", "10.200.0.3", "Pod nginx trên node-0."],
+    ["p1", 2, X1 + 390, 94, "web-1", "10.200.1.2", "Pod nginx trên node-1."],
+  ],
+  duong: {
+    "ban>api": {}, "api>etcd": {}, "kcm>api": {}, "sched>api": {},
+    "kl0>api": { xb: -30 }, "kl1>api": { xb: 30, l: 7 }, "kp0>api": { xb: -8, l: -7 }, "kp1>api": { xb: 52, l: -7 },
+    "api>kl0": { xa: -52, xb: 26, l: 8 },
+    "kl0>cr0": {}, "cr0>p0": {}, "cr1>p1": {},
+    "khach>kp1": {}, "kp1>p1": {},
+    "p0>p1": { kieu: "mang", qua: 3, xa: 22 }, "p0>vpn": {},
+  },
+  modes: [
+    { ten: "Đặt từng chương trình", phu: "ai gọi ai", mau: "coban", hinh: "thu", giau: ["3.0"], co: [], steps: [
+      { t: "etcd và API server", n: "server có trước. API server mở kết nối tới etcd trên cùng máy, cổng 2379. Không chương trình nào khác được chạm vào etcd.", an: ["kcm", "sched"], mat: ["khach", "vpn", "kl0", "cr0", "kp0", "kl1", "cr1", "kp1"], d: [["api>etcd", "2379"]], bang: { ten: "Đang chạy", h: [["server", "2 chương trình"], ["worker", "chưa có gì"]] } },
+      { t: "controller-manager và scheduler", n: "Hai chương trình này không nghe lệnh của ai. Chúng tự gọi vào API server ở 6443 rồi theo dõi: có gì mới cần làm không.", mat: ["khach", "vpn", "kl0", "cr0", "kp0", "kl1", "cr1", "kp1"], mau: "vang", d: [["kcm>api", "6443"], ["sched>api", "", { ss: 1 }]], bang: { ten: "Đang chạy", h: [["server", "4 chương trình"], ["đang nghe", "6443, 2379, 2380"]] } },
+      { t: "Mỗi worker: containerd và kubelet", n: "Kubelet tìm tới API server, đăng ký node, rồi giữ kết nối để nghe việc. containerd không gọi đi đâu trong cụm.", mat: ["khach", "vpn", "kp0", "kp1"], d: [["kl0>api", "6443"], ["kl1>api", "6443", { ss: 1 }], ["kl0>cr0", "", { ss: 1 }]], bang: { ten: "Đang chạy", h: [["server", "4"], ["mỗi worker", "2"], ["node", "Ready", "duoc"]] } },
+      { t: "Thêm kube-proxy: đủ mười", n: "kube-proxy cũng tự gọi về 6443. Bốn mũi tên từ worker đều đi lên. Tường lửa chỉ mở 6443 thì cả bốn đều chạy.", mat: ["khach", "vpn"], mau: "xanh", d: [["kp0>api", "6443"], ["kp1>api", "6443", { ss: 1 }]], bang: { ten: "Đếm chương trình", h: [["server", "4"], ["node-0", "3"], ["node-1", "3"], ["cộng", "10", "duoc"]] } },
+      { t: "kubectl apply: pod hiện ra", n: "kubectl chỉ ghi vào API server. Kubelet đang theo dõi thấy pod của node mình, bảo containerd chạy. Không ai gọi xuống node.", mat: ["khach", "vpn"], co: ["p0", "p1"], sang: ["p0"], d: [["ban>api", "6443"], ["kl0>api", "pod mới", { ve: 1, o: .7 }], ["kl0>cr0"], ["cr0>p0"]], bang: { ten: "Sau apply", h: [["pod", "Running", "duoc"], ["ai gọi xuống node", "không ai"]] } },
+      { t: "logs: mũi tên đi xuống", n: "Để lấy log, API server tự mở kết nối tới kubelet ở cổng 10250. Đây là đường duy nhất trong bản vẽ đi từ server tới worker.", mat: ["khach", "vpn"], co: ["p0", "p1"], mau: "vang", d: [["ban>api", "logs web-0"], ["api>kl0", "10250"]], bang: { ten: "Kết nối tới 10250", h: [["lúc ngồi yên", "0"], ["khi logs -f", "1", "duoc"]] } },
+    ] },
+    { ten: "Chặn 10250", phu: "Ready mà không logs", mau: "coban", hinh: "thu", giau: ["3.0"], co: ["p0", "p1"], steps: [
+      { t: "Nhịp tim vẫn về", n: "Kubelet gia hạn Lease qua kết nối nó tự mở tới 6443. Tường lửa cho chiều này qua, nên control plane thấy node khỏe.", mat: ["khach", "vpn"], d: [["kl0>api", "gia hạn Lease"]], bang: { ten: "node-0", h: [["Ready", "True", "duoc"], ["cổng 10250", "bị chặn", "loi"]] } },
+      { t: "kubectl logs đi nửa đường", n: "API server nhận lệnh, rồi thử mở kết nối tới node-0:10250. Gói SYN bị bỏ, không có hồi âm, nên nó chờ tới hết hạn.", mat: ["khach", "vpn"], mau: "do", d: [["ban>api", "logs web-0"], ["api>kl0", "10250", { loi: 1 }]], mauK: { kl0: "do" }, bang: { ten: "Trên server", h: [["socket", "SYN-SENT"], ["đích", "192.168.50.20:10250"]] } },
+      { t: "31 giây sau: i/o timeout", bo: ["api>kl0"], n: "Lỗi trả về nêu đúng địa chỉ và cổng. Đặt --request-timeout=5s thì kubectl bỏ cuộc trước, và bạn không bao giờ thấy dòng này.", mat: ["khach", "vpn"], mau: "do", mauK: { kl0: "do" }, d: [["ban>api", "i/o timeout", { ve: 1 }]], bang: { ten: "Thời gian chờ", h: [["logs", "31 s", "loi"], ["exec", "61 s", "loi"], ["timeout 5s", "lỗi mơ hồ", "loi"]] } },
+      { t: "Hơn một phút vẫn Ready", bo: ["api>kl0"], n: "Ready chỉ nói kubelet còn gọi được về. Nó không thử chiều ngược, nên không cảnh báo gì về 10250.", mat: ["khach", "vpn"], d: [["kl0>api", "vẫn gia hạn"]], mauK: { kl0: "do" }, bang: { ten: "Lease node-0", h: [["giây 0", "15:31:30"], ["giây 65", "15:32:32", "duoc"], ["Ready", "True", "duoc"]] } },
+      { t: "Mở cổng 10250: chạy lại", n: "Gỡ luật chặn, cùng lệnh đó trả log ngay. Cụm không phải khởi động lại gì.", mat: ["khach", "vpn"], mau: "xanh", d: [["ban>api"], ["api>kl0", "10250"], ["api>kl0", "", { ve: 1 }]], mauK: { kl0: "xanh" }, bang: { ten: "kubectl exec", h: [["kết quả", "web", "duoc"]] } },
+    ] },
+    { ten: "Mất API server", phu: "pod vẫn phục vụ", mau: "coban", hinh: "thu", giau: ["3.0"], co: ["p0", "p1"], steps: [
+      { t: "Khách vào qua NodePort", tenK: { kp1: "luật nhân" }, n: "Gói của khách gặp luật trong nhân node-1, được đổi đích sang pod. kube-proxy đã viết luật từ trước, gói không đi qua nó.", mat: ["vpn"], d: [["khach>kp1", "NodePort"], ["kp1>p1"]], bang: { ten: "curl node-1", h: [["kết quả", "HTTP 200", "duoc"]] } },
+      { t: "API server chết", n: "Mọi kết nối về 6443 đứt. Kubelet và kube-proxy thử lại, còn những gì đã viết vào nhân và container đang chạy thì ở nguyên.", mat: ["vpn"], mau: "do", mauK: { api: "do" }, tenK: { api: "đã tắt" }, d: [["kl0>api", "", { loi: 1 }], ["kl1>api", "bị từ chối", { loi: 1, ss: 1 }]], bang: { ten: "kubectl get pods", h: [["kết quả", "refused", "loi"]] } },
+      { t: "NodePort vẫn trả 200", bo: ["kl0>api", "kl1>api", "kp0>api", "kp1>api"], n: "Không gói nào cần hỏi API server. Đường dữ liệu chỉ cần luật trong nhân, route và tiến trình web.", mat: ["vpn"], mau: "xanh", mauK: { api: "do" }, tenK: { api: "đã tắt", kp1: "luật nhân" }, d: [["khach>kp1", "NodePort"], ["kp1>p1"]], bang: { ten: "Trong lúc đã tắt", h: [["node-0:31218", "200", "duoc"], ["node-1:31218", "200", "duoc"], ["pod mới", "không tạo được", "loi"]] } },
+      { t: "Bật lại", n: "Kubelet và kube-proxy tự nối lại. Trong lúc API server vắng mặt, pod nào chết thì không ai tạo pod thay.", mat: ["vpn"], d: [["kl0>api", "6443"], ["kl1>api", "", { ss: 1 }], ["kp1>api", "", { ss: 1 }]], bang: { ten: "Sau khi bật", h: [["kubectl", "trả lời lại", "duoc"]] } },
+    ] },
+    { ten: "Dải địa chỉ chồng", phu: "VPN nhận mất pod", mau: "coban", hinh: "thu", co: ["p0", "p1"], steps: [
+      { t: "Pod gọi pod khác node", n: "node-0 có route 10.200.1.0/24 đi qua node-1. Gói từ web-0 theo đó mà sang web-1.", mat: ["vpn", "khach"], d: [["p0>p1", "tới 10.200.1.2"]], bang: { ten: "ip route get", h: [["dev", "eth0"], ["via", "192.168.50.21"]] } },
+      { t: "VPN nhận một nửa dải đó", n: "Phần mềm VPN thêm route 10.200.1.0/25 vào vpn0. Không ai báo lỗi, vì với nhân đây là một route hợp lệ.", mat: ["khach"], mau: "vang", sang: ["vpn"], bo: ["p0>p1"], d: [["p0>vpn", ""]], bang: { ten: "Route trên node-0", h: [["10.200.1.0/24", "eth0"], ["10.200.1.0/25", "vpn0", "loi"]] } },
+      { t: "Gói chui vào VPN", n: "Nhân chọn tiền tố dài nhất, /25 thắng /24. Gói tới web-1 đi vào vpn0 và mất. wget hết hạn.", mat: ["khach"], mau: "do", d: [["p0>vpn", "", { loi: 1 }]], mauK: { vpn: "do" }, bang: { ten: "Trên node-0", h: [["đích", "10.200.1.2"], ["wget", "timed out", "loi"], ["ip route get", "dev vpn0", "loi"]] } },
+      { t: "Node vẫn Ready", n: "Kubelet gọi API server qua mạng node, không dính tới dải pod. Cả hai node xanh trong khi pod không tới được nhau.", mat: ["khach"], mauK: { vpn: "do" }, d: [["kl0>api", "6443"], ["kl1>api", "", { ss: 1 }]], bang: { ten: "kubectl get nodes", h: [["node-0", "Ready"], ["node-1", "Ready"]] } },
+      { t: "Gỡ route: thông lại", n: "Xóa vpn0, route /24 lại là đường dài nhất. Cách tránh thật là chọn dải pod không đụng mạng nào của công ty, trước khi dựng.", mat: ["vpn", "khach"], mau: "xanh", d: [["p0>p1", "tới 10.200.1.2"]], bang: { ten: "wget", h: [["mã thoát", ["1", "0"], "duoc"]] } },
+    ] },
+  ],
+});
+===start
+function chong(a, b) {                      // hai dải có chung địa chỉ nào không
+  return a === b;                           // /16 chứa /24 thì sao?
+}
+
+const CAN = {
+  server: ["etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler"],
+  node: ["containerd", "kubelet", "kube-proxy"]
+};
+
+function kiemBanVe(cum) {                   // { loi: [...], hong: [...] }
+  const loi = [], hong = [];
+  const nodes = Object.keys(cum.may).filter(t => t !== "server");
+
+  for (const ct of CAN.server)
+    if (!cum.may.server.chay.includes(ct)) loi.push("thieu:server:" + ct);
+
+  // đoán bừa: có luật chặn nào dính tới node thì coi node hỏng
+  for (const t of nodes)
+    if (cum.chan.some(l => l.tu === t || l.toi === t)) hong.push("ready:" + t);
+
+  return { loi, hong };
+}
+===sol
+// "a.b.c.d/n" -> [địa chỉ đầu, địa chỉ cuối] dạng số
+function khoang(cidr) {
+  const [ip, n] = cidr.split("/");
+  const so = ip.split(".").reduce((s, x) => s * 256 + Number(x), 0);
+  const co = 2 ** (32 - Number(n));
+  const dau = Math.floor(so / co) * co;
+  return [dau, dau + co - 1];
+}
+
+function chong(a, b) {                      // hai dải có chung địa chỉ nào không
+  const [a1, a2] = khoang(a), [b1, b2] = khoang(b);
+  return a1 <= b2 && b1 <= a2;
+}
+
+const CAN = {
+  server: ["etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler"],
+  node: ["containerd", "kubelet", "kube-proxy"]
+};
+
+function kiemBanVe(cum) {                   // { loi: [...], hong: [...] }
+  const loi = [], hong = [];
+  const nodes = Object.keys(cum.may).filter(t => t !== "server");
+  const co = (may, ct) => cum.may[may].chay.includes(ct);
+  const chan = (tu, toi, cong) => cum.chan.some(l => l.tu === tu && l.toi === toi && l.cong === cong);
+
+  for (const [may, m] of Object.entries(cum.may)) {
+    const can = may === "server" ? CAN.server : CAN.node;
+    for (const ct of can) if (!co(may, ct)) loi.push("thieu:" + may + ":" + ct);
+    for (const ct of m.chay) if (!can.includes(ct)) loi.push("thua:" + may + ":" + ct);
+  }
+
+  const dai = [["node", cum.dai.node], ["service", cum.dai.service],
+    ...nodes.map(t => ["pod:" + t, cum.may[t].pod])];
+  dai.forEach(([t1, d1], i) => dai.slice(i + 1).forEach(([t2, d2]) => {
+    if (chong(d1, d2)) loi.push("chong:" + t1 + ":" + t2);
+  }));
+
+  const api = co("server", "etcd") && co("server", "kube-apiserver");
+  const kubectl = api && !chan("jumpbox", "server", 6443);
+  if (!kubectl) hong.push("kubectl");
+
+  const song = nodes.filter(t => co(t, "kubelet") && co(t, "containerd") && api && !chan(t, "server", 6443));
+  for (const t of nodes) {
+    if (!song.includes(t)) hong.push("ready:" + t);
+    if (!kubectl || !co(t, "kubelet") || !co(t, "containerd") || chan("server", t, 10250)) hong.push("logs:" + t);
+    if (!co(t, "kube-proxy")) hong.push("nodeport:" + t);
+  }
+  if (!api || !co("server", "kube-scheduler") || !co("server", "kube-controller-manager") || !song.length) hong.push("pod-moi");
+  return { loi, hong };
+}
+===worker
+const SV = ["etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler"], ND = ["containerd", "kubelet", "kube-proxy"];
+function taoCum() {
+  return { may: { server: { chay: SV.slice() }, "node-0": { chay: ND.slice(), pod: "10.200.0.0/24" }, "node-1": { chay: ND.slice(), pod: "10.200.1.0/24" } },
+    dai: { node: "192.168.50.0/24", service: "10.32.0.0/24" }, chan: [] };
+}
+const bo = (c, may, ct) => { c.may[may].chay = c.may[may].chay.filter(x => x !== ct); return c; };
+const luat = (c, tu, toi, cong) => { c.chan.push({ tu, toi, cong }); return c; };
+function makeEnv(code) {
+  const f = load(code, ["chong", "kiemBanVe"]); let meta = "";
+  const xep = a => a.slice().sort().join(", ") || "(rỗng)";
+  const soat = (c, khoa, can, nhan) => { const r = f.kiemBanVe(c); ok(r && Array.isArray(r.loi) && Array.isArray(r.hong), `${nhan}: kiemBanVe phải trả về { loi: [...], hong: [...] }.`); ok(xep(r[khoa]) === xep(can), `${nhan}: ${khoa} cần [${xep(can)}], nhận [${xep(r[khoa])}].`); };
+  return { ...f, soat, get meta() { return meta; }, set meta(v) { meta = v; } };
+}
+const metaOf = e => e.meta;
+const TESTS = [
+  { name: "Dải trùng, dải chứa nhau", desc: "Hai dải chồng nhau khi có ít nhất một địa chỉ chung, bên nào chứa bên nào cũng tính.", run(e) {
+    for (const [a, b, c] of [["10.200.0.0/24", "10.200.0.0/24", true], ["10.200.0.0/16", "10.200.1.0/24", true], ["10.200.1.0/24", "10.200.0.0/16", true], ["10.200.0.0/24", "10.200.1.0/24", false], ["10.0.0.0/8", "10.32.0.0/24", true], ["10.32.0.0/24", "192.168.0.0/16", false]]) ok(e.chong(a, b) === c, `chong("${a}", "${b}") cần ${c}, nhận ${e.chong(a, b)}.`); } },
+  { name: "Mép của dải", desc: "Địa chỉ viết lệch đầu dải, /23, /32, và địa chỉ từ 128 trở lên.", run(e) {
+    for (const [a, b, c] of [["10.200.1.200/24", "10.200.1.0/25", true], ["10.0.0.5/32", "10.0.0.5/32", true], ["10.200.0.0/23", "10.200.1.0/24", true], ["10.200.0.0/23", "10.200.2.0/24", false], ["192.168.50.20/32", "192.168.50.0/24", true], ["192.168.50.255/32", "192.168.51.0/32", false], ["0.0.0.0/0", "192.168.1.0/24", true], ["128.0.0.0/1", "192.168.0.0/16", true]]) ok(e.chong(a, b) === c, `chong("${a}", "${b}") cần ${c}, nhận ${e.chong(a, b)}.`); } },
+  { name: "Cụm đúng", desc: "Đủ chương trình, không chồng dải, không chặn: hai danh sách đều rỗng.", run(e) { e.soat(taoCum(), "loi", [], "Cụm đúng"); e.soat(taoCum(), "hong", [], "Cụm đúng"); } },
+  { name: "Thiếu và đặt nhầm chỗ", desc: "Mỗi máy thiếu gì, thừa gì đều được kể, kể cả node thứ hai.", run(e) {
+    const c = bo(taoCum(), "node-1", "kube-proxy"); c.may["node-0"].chay.push("etcd"); e.soat(c, "loi", ["thieu:node-1:kube-proxy", "thua:node-0:etcd"], "node-1 thiếu kube-proxy, node-0 có etcd");
+    const d = bo(taoCum(), "server", "kube-scheduler"); d.may.server.chay.push("kubelet"); e.soat(d, "loi", ["thieu:server:kube-scheduler", "thua:server:kubelet"], "server thiếu scheduler, chạy thêm kubelet"); } },
+  { name: "Chồng dải trong cụm", desc: "So mọi cặp: node, service, pod của từng node.", run(e) {
+    const c = taoCum(); c.may["node-1"].pod = "10.200.0.0/24"; e.soat(c, "loi", ["chong:pod:node-0:pod:node-1"], "Hai node cùng dải pod");
+    const d = taoCum(); d.dai.service = "10.200.0.0/16"; e.soat(d, "loi", ["chong:service:pod:node-0", "chong:service:pod:node-1"], "Dải Service trùm dải pod");
+    const g = taoCum(); g.dai.node = "10.0.0.0/8"; e.soat(g, "loi", ["chong:node:service", "chong:node:pod:node-0", "chong:node:pod:node-1"], "Mạng node là 10.0.0.0/8"); } },
+  { name: "Chặn 10250", desc: "Chỉ logs hỏng. Node vẫn Ready, pod mới vẫn lên. Đúng như đã đo.", run(e) { e.soat(luat(taoCum(), "server", "node-0", 10250), "hong", ["logs:node-0"], "Chặn server → node-0:10250"); e.soat(luat(taoCum(), "server", "node-1", 10250), "hong", ["logs:node-1"], "Chặn server → node-1:10250"); e.meta = "chặn 10250: chỉ logs hỏng, node vẫn Ready"; } },
+  { name: "Chặn 6443", desc: "Node mất đường về server thì NotReady; NodePort đã có luật thì vẫn chạy.", run(e) {
+    e.soat(luat(taoCum(), "node-0", "server", 6443), "hong", ["ready:node-0"], "Chặn node-0 → server:6443");
+    e.soat(luat(luat(taoCum(), "node-0", "server", 6443), "node-1", "server", 6443), "hong", ["ready:node-0", "ready:node-1", "pod-moi"], "Cả hai node mất đường về"); } },
+  { name: "Chiều và cổng", desc: "Luật chặn chỉ đúng một chiều, một cổng. Chặn đường không ai đi thì không hỏng gì.", run(e) {
+    for (const [tu, toi, cong] of [["node-0", "server", 2379], ["server", "node-0", 6443], ["node-0", "server", 10250], ["node-1", "node-0", 10250]]) e.soat(luat(taoCum(), tu, toi, cong), "hong", [], `Chặn ${tu} → ${toi}:${cong}`); } },
+  { name: "Đường của bạn tới API", desc: "Chặn jumpbox → server:6443 thì kubectl (và logs) hỏng, cụm vẫn khỏe.", run(e) { e.soat(luat(taoCum(), "jumpbox", "server", 6443), "hong", ["kubectl", "logs:node-0", "logs:node-1"], "Chặn jumpbox → server:6443"); } },
+  { name: "Mất control plane", desc: "Mất API server hoặc etcd: kubectl, Ready, logs, pod mới đều hỏng. NodePort vẫn chạy.", run(e) {
+    for (const ct of ["kube-apiserver", "etcd"]) e.soat(bo(taoCum(), "server", ct), "hong", ["kubectl", "ready:node-0", "ready:node-1", "logs:node-0", "logs:node-1", "pod-moi"], "Không có " + ct); } },
+  { name: "Mất scheduler hoặc controller", desc: "Chỉ pod mới hỏng.", run(e) { for (const ct of ["kube-scheduler", "kube-controller-manager"]) e.soat(bo(taoCum(), "server", ct), "hong", ["pod-moi"], "Không có " + ct); } },
+  { name: "Thiếu chương trình trên node", desc: "Thiếu kubelet hay containerd: node đó NotReady và không đọc được log. Thiếu kube-proxy: chỉ NodePort của node đó.", run(e) {
+    for (const ct of ["kubelet", "containerd"]) e.soat(bo(taoCum(), "node-0", ct), "hong", ["ready:node-0", "logs:node-0"], "node-0 không có " + ct);
+    e.soat(bo(taoCum(), "node-1", "kube-proxy"), "hong", ["nodeport:node-1"], "node-1 không có kube-proxy"); } }
+];

@@ -1,0 +1,11 @@
+const show = r => console.log(r.down.map(d => d.name + "@" + d.at.toFixed(2) + "<" + d.via).join("  "), "| err", r.err.join(","), "| ok", r.ok.join(","));
+show(simulate(G, { recommend: 8000 }));
+show(simulate(G, {}));
+console.log(bestCut(G, { recommend: 8000 }));
+const cut = { services: G.services, calls: G.calls.map(e => e.from === "product" ? { ...e, breaker: true, soft: true } : e) }; show(simulate(cut, { recommend: 8000 }));
+const br = { services: G.services, calls: G.calls.map(e => e.from === "product" ? { ...e, breaker: true } : e) }; show(simulate(br, { recommend: 8000 }));
+const down = simulate(G, { recommend: 8000 }).down.map(d => d.name);
+console.log(recover(G, down));
+const loop = { services: G.services, calls: [...G.calls, C("recommend","product",2000,3,{share:.2})] };
+show(simulate(loop, {})); show(simulate(loop, { recommend: 8000 })); console.log(recover(loop, down));
+console.log(recover({ services: G.services, calls: loop.calls.map(e => e.from === "recommend" ? { ...e, breaker: true } : e) }, down));

@@ -1,0 +1,571 @@
+khoa: he-thong
+id: 1.2
+phan: Vào kernel: syscall, ngắt và thời gian
+file: vdso
+short: vDSO
+lab: vdso.js
+title: vDSO: vì sao `clock_gettime` không cần vào kernel
+lede: Một chương trình hỏi giờ một triệu lần. `strace`, công cụ liệt kê mọi system call, không thấy lần nào. Kernel giữ đồng hồ, vậy chương trình đọc nó bằng cách gì?
+===html
+@1 Vấn đề
+Chương trình này gọi `clock_gettime` một triệu lần (mã ở mục ⑥):
+```c mot_trieu.c · phần chính
+for (int i = 0; i < 1000000; i++) {
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    tong += ts.tv_nsec;
+}
+```
+Đồng hồ hệ thống do kernel quản. Vào kernel thì phải qua system call (bài 1.1), và `strace` ghi lại mọi system call. Chạy thử:
+```text
+$ strace -f -e trace=clock_gettime ./mot_trieu
+xong, 5
++++ exited with 0 +++
+$ strace -c ./mot_trieu          ← dòng cuối của bảng tổng
+100.00    0.000000           0        34         1 total
+```
+Cả chương trình chỉ có [[34]] system call, đều là việc khởi động và in ra. Không có lời gọi `clock_gettime` nào. Đổi đồng hồ sang `CLOCK_THREAD_CPUTIME_ID` và gọi 1.000 lần thì `strace` đếm đúng [[1000]]. Cùng một hàm, loại đồng hồ này vào kernel, loại kia không.
+
+Đo thời gian mỗi lần gọi (lấy lượt nhanh nhất trong 5 lượt, mỗi lượt 5 triệu lần). Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo, nguồn đồng hồ `tsc`.
+```text
+MONOTONIC qua vDSO                      21,5 ns/lần
+MONOTONIC bằng syscall thật            138,5 ns/lần
+MONOTONIC_COARSE qua vDSO                5,6 ns/lần
+THREAD_CPUTIME_ID (vDSO không lo)      227,7 ns/lần
+```
+Suy ra: một triệu lần qua vDSO tốn khoảng 22 ms, đi bằng syscall tốn khoảng 139 ms. WSL2 là máy ảo, máy thật và cấu hình vá lỗi CPU khác sẽ cho số syscall khác.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: lần nào cũng hỏi kernel
+Cách thẳng nhất là một system call: `syscall(SYS_clock_gettime, …)`. CPU đổi sang quyền kernel, kernel đọc đồng hồ, chép kết quả ra bộ nhớ của bạn, rồi quay về. Đúng và đơn giản.
+
+Cái giá là phần đi và về, lớn hơn nhiều so với việc đọc đồng hồ. Trong khi đó hàm lấy giờ được gọi ở mọi nơi: mỗi dòng log, mỗi timeout, mỗi lần đo độ trễ. Phần này đã tả ngắn ở bài 3.1 khóa Bên dưới lớp vỏ. Bài này mở nắp xem bên trong.
+
+Cách "tự nhớ giờ" (một thread cập nhật biến chung, các thread khác đọc) thì rẻ, nhưng giờ cũ đi giữa hai lần cập nhật và phải tốn một thread thức liên tục. Kernel cũng làm đúng ý tưởng đó, chỉ là tốt hơn.
+
+@3 Giải pháp nâng cao: kernel đặt đồng hồ sau một ô kính
+Lúc `execve`, kernel ánh xạ thêm hai vùng vào mọi tiến trình:
+```text
+$ grep -E "v(var|dso)" /proc/self/maps
+7fff7d580000-7fff7d584000 r--p 00000000 00:00 0      [vvar]
+7fff7d584000-7fff7d586000 r-xp 00000000 00:00 0      [vdso]
+```
+- `[vdso]` (8 KB ở máy này): một thư viện ELF nhỏ do kernel cung cấp, có quyền chạy. `ldd` hiện nó là `linux-vdso.so.1`, dù không có file nào trên đĩa. Trong đó có `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`, `__vdso_getcpu`, `__vdso_clock_getres`.
+- `[vvar]` (16 KB): dữ liệu, **chỉ đọc** với bạn. Trang đầu chứa số liệu đồng hồ; các trang sau dành cho đồng hồ của máy ảo và time namespace. Kernel ghi vào cùng khung RAM đó qua ánh xạ riêng của nó.
+
+Khi bạn gọi `clock_gettime`, glibc nhảy vào hàm trong `[vdso]`. Đó là lời gọi hàm bình thường, chạy ở quyền user. Hàm đọc trang `vvar`, đọc bộ đếm chu kỳ của CPU (TSC) bằng một lệnh máy, rồi tính:
+```text
+ns = (nsec_gốc + (TSC − cycle_last) × mult) >> shift
+giờ = sec_gốc + ns
+```
+Kernel không cần ghi giờ hiện tại liên tục. Nó chỉ ghi một **mốc**: "lúc TSC bằng `cycle_last` thì giờ là `sec`, `nsec`". Phần trôi qua sau mốc do chính chương trình đếm bằng TSC.
+
+@@ Đọc thẳng trang đó để kiểm chứng
+Chương trình `nhin_vvar.c` (mục ⑥) tìm `[vvar]` trong `/proc/self/maps`, đọc mốc và tự tính giờ, không gọi hàm nào của thư viện:
+```text
+clock_mode 1  mult 5393912  shift 24  => 0.321502 ns mỗi nhịp TSC
+tự tính       335642385011
+clock_gettime 335642385078  (lệch 67 ns)
+sau 1 giây: seq 103722 -> 103784, cycle_last tăng 3122840596 nhịp
+44992335 lần đọc: 1 vòng quay chờ, 219 lần đọc lại, 0 lần giờ lùi
+```
+- `mult / 2^shift` = 5.393.912 / 16.777.216 = 0,321502 ns một nhịp, tức TSC chạy khoảng 3,11 GHz. Phép chia được thay bằng nhân rồi dịch bit cho rẻ. Kernel có thể chỉnh nhẹ `mult` để bám theo NTP (lượt đo khác ra 5393910).
+- 67 ns lệch là thời gian trôi giữa hai lần đọc liên tiếp.
+- `seq`, `lần đọc lại` sẽ được giải thích ở mục ④.
+
+Bố cục trang này là chi tiết nội bộ của kernel. Ví dụ ở bản 6.15 `struct vdso_data` đã tách thành `vdso_time_data` và `vdso_clock`. Code thật chỉ nên gọi `clock_gettime`.
+
+@@ Đồng hồ thô còn rẻ hơn
+`CLOCK_MONOTONIC_COARSE` bỏ luôn bước đọc TSC: nó trả nguyên mốc kernel ghi ở tick gần nhất. Vì vậy chỉ tốn 5,6 ns, nhưng giờ nhảy từng nấc:
+```text
+độ phân giải MONOTONIC        1 ns
+độ phân giải MONOTONIC_COARSE 4000000 ns
+COARSE nhảy mỗi lần 4000000 ns
+```
+4 ms là một tick với `CONFIG_HZ=250` của kernel này. Hợp cho timestamp log hay hạn timeout tính bằng giây. Không dùng để đo độ trễ dưới vài chục ms: hai lần đọc trong cùng tick ra hiệu bằng 0.
+
+@4 Cơ chế chi tiết
+@@ Ai ghi trang vvar, lúc nào
+Timekeeper của kernel cộng dồn thời gian ở mỗi tick và khi giờ bị chỉnh (`settimeofday`, NTP). Mỗi lần như thế `timekeeping_update()` gọi `update_vsyscall()` (`kernel/time/vsyscall.c`) để chép mốc mới ra trang. Kernel 6.6 ghi các trường này:
+| Trường | Ý nghĩa |
+| `seq` | số thứ tự: lẻ là đang ghi |
+| `clock_mode` | đọc bộ đếm kiểu nào: TSC, đồng hồ của máy ảo, hay không đọc được |
+| `cycle_last` | giá trị bộ đếm tại mốc |
+| `mult`, `shift` | đổi nhịp ra nano giây |
+| `basetime[clock].sec`, `.nsec` | giờ tại mốc; `nsec` đã dịch trái `shift` bit |
+`seq` tăng 2 mỗi lần cập nhật. Máy này đo được từ 62 tới 500 mỗi giây ở các lượt khác nhau, tức 31 tới 250 lần cập nhật. Trần 250 là `HZ`; thấp hơn vì kernel tắt tick trên CPU đang rảnh (`CONFIG_NO_HZ_IDLE=y`).
+
+@@ Bài toán: đọc nhiều trường trong lúc người khác đang sửa
+Mốc gồm nhiều trường, CPU không đọc hết trong một lệnh. Kernel trên CPU khác có thể sửa giữa chừng. Lấy `cycle_last` mới ghép với `nsec` cũ thì giờ sai, có thể **chạy lùi**.
+
+Khóa mutex không dùng được: chương trình user đang giữ khóa mà bị tạm dừng thì kernel phải chờ nó để cập nhật đồng hồ. Cách giải là **seqcount**: người ghi không bao giờ chờ, người đọc tự phát hiện mình đọc hỏng.
+```c include/vdso/helpers.h (6.6) · rút gọn
+vdso_write_begin:  seq = seq + 1;  smp_wmb();      // lẻ: đang ghi
+                   ... ghi các trường ...
+vdso_write_end:    smp_wmb();  seq = seq + 1;      // chẵn: xong
+```
+```c lib/vdso/gettimeofday.c (6.6) · do_hres, rút gọn
+do {
+    while ((seq = READ_ONCE(vd->seq)) & 1)   // 1. chờ số chẵn
+        cpu_relax();                          //    lệnh pause
+    smp_rmb();
+    cycles = __arch_get_hw_counter(...);      // 2. đọc bộ đếm
+    ns = vdso_ts->nsec;                       // 3. đọc mốc và tính
+    ns += vdso_calc_delta(cycles, vd->cycle_last, vd->mask, vd->mult);
+    ns = vdso_shift_ns(ns, vd->shift);
+    sec = vdso_ts->sec;
+} while (vdso_read_retry(vd, seq));           // 4. seq đổi thì làm lại
+```
+Cả hai điều kiện đều cần. Kiểm **lẻ** bắt trường hợp bắt đầu đọc giữa lúc ghi: nếu người ghi chưa xong thì `seq` không đổi, phép so ở bước 4 vẫn khớp. Kiểm **đổi** bắt trường hợp ghi bắt đầu sau khi bạn đã đọc `seq`.
+
+Trong lượt đo trên, 45 triệu lần đọc chỉ có 219 lần phải đọc lại, cỡ một lần cho mỗi tick. Người đọc không ghi gì vào trang nên 16 CPU cùng đọc cũng không giành nhau cache line.
+
+@@ Rào bộ nhớ: thứ tự đọc phải đúng như code viết
+Compiler và CPU được phép đổi thứ tự đọc ghi (bài 5.6). Nếu `seq` lần hai bị đọc sớm hơn dữ liệu thì phép kiểm vô nghĩa. `smp_wmb()` giữ thứ tự ghi, `smp_rmb()` giữ thứ tự đọc; trên x86 hai rào này chỉ cần chặn compiler. Riêng `rdtsc` có thể bị CPU chạy sớm, nên kernel dùng `rdtsc_ordered()`: `lfence; rdtsc` hoặc `rdtscp` tùy CPU. Bản `vDSO` ở máy này dùng `rdtscp`.
+
+@@ Phép tính có hai chỗ phải cẩn thận
+- **Bộ đếm hơi lùi.** TSC giữa các socket có thể lệch nhẹ, nên `TSC − cycle_last` ra âm. Bản x86 của `vdso_calc_delta` coi hiệu âm là 0.
+- **Nhân tràn 64 bit.** Với `mult` ở trên, `delta × mult` vượt 2^64 khi mốc cũ hơn khoảng 3,4 × 10^12 nhịp, tức cỡ 18 phút (suy ra). Tick 4 ms thì không tới được, trừ khi máy ảo bị treo lâu. Kernel x86 bản 6.15 có thêm `max_cycles` để chặn (tùy chọn `GENERIC_VDSO_OVERFLOW_PROTECT`); 6.6 chưa có.
+
+`nsec` cộng thêm có thể vượt một giây, nên đoạn cuối chia cho 10^9 và đẩy phần nguyên sang `tv_sec`. Phép chia này nằm **ngoài** vòng đọc để vòng đọc ngắn.
+
+@@ Khi nào vẫn phải vào kernel
+vDSO chỉ làm được khi user đọc được bộ đếm. Cái đó tùy **nguồn đồng hồ** kernel đang dùng:
+```text
+$ cat /sys/devices/system/clocksource/clocksource0/current_clocksource
+tsc
+$ cat /sys/devices/system/clocksource/clocksource0/available_clocksource
+tsc hyperv_clocksource_tsc_page hyperv_clocksource_msr acpi_pm
+```
+| Nguồn (kernel 6.6, x86) | `clock_gettime` |
+| `tsc` | đọc TSC ngay trong vDSO |
+| `kvm-clock`, `xen` | trong vDSO nếu hypervisor báo TSC ổn định, không thì syscall |
+| `hyperv_clocksource_tsc_page` | trong vDSO |
+| `hyperv_clocksource_msr`, `acpi_pm`, `hpet` | syscall |
+Ở hàng cuối bảng, và khi `kvm-clock` hay `xen` không báo TSC ổn định, hàm đọc bộ đếm của vDSO trả giá trị báo "không dùng được", và vDSO tự làm một lệnh `syscall`. Chương trình vẫn chạy đúng, chỉ chậm đi. `acpi_pm` và `hpet` còn phải đọc một thiết bị nên chậm hơn nữa; máy này không đổi được nguồn để đo.
+
+Ngoài ra:
+- Đồng hồ CPU (`CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`) luôn vào kernel: số liệu nằm trong dữ liệu riêng của bộ lập lịch. Đo được 227,7 ns.
+- Tiến trình trong **time namespace** vẫn chạy trong vDSO: kernel đổi trang `vvar` của nó, vDSO cộng thêm độ lệch của namespace.
+- `seccomp` và `strace` không thấy lời gọi qua vDSO. Lọc `clock_gettime` bằng seccomp chỉ tác động lên đường syscall.
+
+!! Dịch vụ đột nhiên tốn nhiều CPU `sys` sau khi chuyển sang máy ảo khác: xem `current_clocksource` và chạy `strace -c -f -p <pid>` vài giây. Thấy `clock_gettime` hay `gettimeofday` đứng đầu là vDSO đang rơi về syscall. Đừng đổi nguồn đồng hồ trên production chỉ vì nó nhanh hơn: kernel bỏ `tsc` khi thấy nó không ổn định là có lý do.
+
+@5 Lab: tự viết vòng đọc seqcount
+Bạn viết `docGio(mem)`, phần lõi của `clock_gettime`. Kernel giả trong lab ghi trang **xen vào giữa từng lần đọc** của bạn, theo nhiều nhịp khác nhau.
+|api Có sẵn | Ý nghĩa |
+| `mem.doc("seq")` | đọc một trường của trang, trả BigInt |
+| `mem.doc(tên)` | `clock_mode`, `cycle_last`, `mult`, `shift`, `sec`, `nsec` |
+| `mem.rdtsc()` | bộ đếm chu kỳ, BigInt |
+| `mem.nhan(a, b)` | nhân như `u64` trong C: tràn 64 bit là mất phần cao |
+| `mem.syscall()` | hỏi kernel thật, trả `{ sec, nsec }` |
+Yêu cầu:
+1. Trả `{ sec, nsec }` kiểu BigInt, `nsec` từ 0 tới 999.999.999.
+2. `ns = (nsec + (tsc − cycle_last) × mult) >> shift`, rồi cộng `sec`. `nsec` trong trang đã dịch trái `shift` bit.
+3. Không bao giờ trả kết quả ghép từ hai lần cập nhật. Đọc bộ đếm **trong** vòng đọc.
+4. `clock_mode` bằng 0 nghĩa là không đọc được bộ đếm: trả `mem.syscall()`.
+5. Bộ đếm nhỏ hơn `cycle_last` thì coi như chưa trôi nhịp nào.
+6. Đúng cả khi mốc cũ tới hàng chục phút. Dùng `mem.nhan` cho phép nhân với `mult`, và tách `delta` để tích không tràn. Lab làm kỹ hơn kernel 6.6 ở điểm này.
+
+Lab chạy các lệnh đọc đúng thứ tự bạn viết, nên không kiểm được rào bộ nhớ. Code ban đầu đọc thẳng, không có `seq`.
+
+<div id="ide"></div>
+
+?? Gợi ý: khung vòng lặp :: `for (;;) { đọc seq; nếu lẻ thì continue; đọc mọi thứ; đọc lại seq; nếu khác thì continue; rồi mới tính và return }`.
+?? Gợi ý: nhân không tràn :: Tách `q = delta >> shift` và `r = delta & ((1n << shift) - 1n)`. Khi đó `ns = nhan(q, mult) + ((nhan(r, mult) + nsec) >> shift)`, đúng tới từng nano giây.
+
+@@ Làm lại trên Linux thật (tùy chọn, 10 phút)
+Cần `gcc` và `strace`. Trên Windows dùng WSL2.
+<div class="lab">
+1. Lưu ba file ở mục ⑥. `gcc -O1 -Wall mot_trieu.c -o mot_trieu && strace -c ./mot_trieu`.
+2. `gcc -O1 -Wall do_gio.c -o do_gio && ./do_gio`. Chạy vài lần, lấy số ổn định.
+3. `gcc -O1 -Wall nhin_vvar.c -o nhin_vvar && ./nhin_vvar`. Chỉ đúng trên x86-64 với bố cục kiểu 6.6 và nguồn đồng hồ `tsc`; kernel khác có thể in số vô nghĩa hoặc bị segfault.
+4. `cat /sys/devices/system/clocksource/clocksource0/current_clocksource` trên từng loại máy bạn đang chạy dịch vụ.
+</div>
+
+@6 Code
+```c mot_trieu.c · một triệu lần hỏi giờ
+#include <stdio.h>
+#include <time.h>
+
+int main(void) {
+    struct timespec ts;
+    long long tong = 0;
+    for (int i = 0; i < 1000000; i++) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        tong += ts.tv_nsec;
+    }
+    printf("xong, %lld\n", tong % 10);
+    return 0;
+}
+```
+```c do_gio.c · đo bốn đường lấy giờ
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+
+#define N 5000000L
+
+static long long ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+static void do_mot(const char *ten, clockid_t clk, int that) {
+    struct timespec ts;
+    double best = 1e18;
+    for (int lan = 0; lan < 5; lan++) {
+        long long t0 = ns();
+        for (long i = 0; i < N; i++) {
+            if (that) syscall(SYS_clock_gettime, clk, &ts);
+            else      clock_gettime(clk, &ts);
+        }
+        double moi = (double)(ns() - t0) / N;
+        if (moi < best) best = moi;
+    }
+    printf("%-36s %7.1f ns/lần\n", ten, best);
+}
+
+int main(void) {
+    do_mot("MONOTONIC qua vDSO", CLOCK_MONOTONIC, 0);
+    do_mot("MONOTONIC bằng syscall thật", CLOCK_MONOTONIC, 1);
+    do_mot("MONOTONIC_COARSE qua vDSO", CLOCK_MONOTONIC_COARSE, 0);
+    do_mot("THREAD_CPUTIME_ID (vDSO không lo)", CLOCK_THREAD_CPUTIME_ID, 0);
+
+    struct timespec r, a, b;
+    clock_getres(CLOCK_MONOTONIC, &r);
+    printf("độ phân giải MONOTONIC        %ld ns\n", r.tv_nsec);
+    clock_getres(CLOCK_MONOTONIC_COARSE, &r);
+    printf("độ phân giải MONOTONIC_COARSE %ld ns\n", r.tv_nsec);
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &a);
+    do clock_gettime(CLOCK_MONOTONIC_COARSE, &b);
+    while (a.tv_nsec == b.tv_nsec && a.tv_sec == b.tv_sec);
+    a = b;
+    do clock_gettime(CLOCK_MONOTONIC_COARSE, &b);
+    while (a.tv_nsec == b.tv_nsec && a.tv_sec == b.tv_sec);
+    printf("COARSE nhảy mỗi lần %lld ns\n",
+           (b.tv_sec - a.tv_sec) * 1000000000LL + b.tv_nsec - a.tv_nsec);
+    return 0;
+}
+```
+```c nhin_vvar.c · đọc thẳng trang vvar (x86-64, kernel 6.6)
+/* Đọc thẳng trang vvar của kernel 6.6 x86-64 và tự tính CLOCK_MONOTONIC.
+   Bố cục này là chi tiết nội bộ, đổi theo phiên bản kernel: chỉ để học. */
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <x86intrin.h>
+
+struct moc { uint64_t sec, nsec; };          /* struct vdso_timestamp */
+struct du_lieu {                             /* phần đầu struct vdso_data */
+    uint32_t seq;
+    int32_t  clock_mode;
+    uint64_t cycle_last, mask;
+    uint32_t mult, shift;
+    struct moc basetime[12];
+};
+
+static const volatile struct du_lieu *tim_vvar(void) {
+    char dong[256];
+    unsigned long dau = 0;
+    FILE *f = fopen("/proc/self/maps", "r");
+    while (fgets(dong, sizeof dong, f))
+        if (strstr(dong, "[vvar]\n")) sscanf(dong, "%lx", &dau);
+    fclose(f);
+    return dau ? (const volatile struct du_lieu *)(dau + 128) : NULL;
+}
+
+#define rao() __asm__ __volatile__("" ::: "memory")   /* đủ cho x86 */
+
+static long quay_le, doc_lai;                /* đếm: vòng quay chờ seq chẵn, lần đọc lại */
+
+static uint64_t doc_dong_ho(const volatile struct du_lieu *d) {
+    uint32_t seq;
+    uint64_t sec, ns, delta;
+    do {
+        while ((seq = d->seq) & 1) quay_le++;        /* lẻ: kernel đang ghi */
+        rao();
+        _mm_lfence();
+        delta = __rdtsc() - d->cycle_last;
+        if ((int64_t)delta < 0) delta = 0;
+        ns  = d->basetime[CLOCK_MONOTONIC].nsec + delta * d->mult;
+        ns >>= d->shift;
+        sec = d->basetime[CLOCK_MONOTONIC].sec;
+        rao();
+    } while (d->seq != seq && ++doc_lai);
+    return sec * 1000000000ULL + ns;
+}
+
+int main(void) {
+    const volatile struct du_lieu *d = tim_vvar();
+    if (!d || d->clock_mode != 1) { puts("không phải chế độ TSC"); return 1; }
+
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);       /* làm nóng: lần đầu còn phải nạp trang */
+    doc_dong_ho(d);
+    uint64_t a = doc_dong_ho(d);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t b = ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+    printf("clock_mode %d  mult %u  shift %u  => %.6f ns mỗi nhịp TSC\n",
+           d->clock_mode, d->mult, d->shift, (double)d->mult / (1u << d->shift));
+    printf("tự tính       %llu\nclock_gettime %llu  (lệch %lld ns)\n",
+           (unsigned long long)a, (unsigned long long)b, (long long)(b - a));
+
+    uint32_t s0 = d->seq;
+    uint64_t c0 = d->cycle_last;
+    sleep(1);
+    printf("sau 1 giây: seq %u -> %u, cycle_last tăng %llu nhịp\n",
+           s0, d->seq, (unsigned long long)(d->cycle_last - c0));
+
+    /* đọc liên tục 1 giây, đếm số lần phải làm lại */
+    quay_le = doc_lai = 0;
+    long so_lan = 0;
+    uint64_t dau = doc_dong_ho(d), truoc = dau, gio;
+    long lui = 0;
+    do {
+        gio = doc_dong_ho(d);
+        lui += gio < truoc;
+        truoc = gio;
+        so_lan++;
+    } while (gio - dau < 1000000000ULL);
+    printf("%ld lần đọc: %ld vòng quay chờ, %ld lần đọc lại, %ld lần giờ lùi\n",
+           so_lan, quay_le, doc_lai, lui);
+    return 0;
+}
+```
+===sach
+Linux Kernel Development 3rd Ed (Robert Love).pdf|227|Linux Kernel Development · Sequential Locks|Seqlock trong kernel: vì sao người ghi được ưu tiên, người đọc tự làm lại.
+Linux Kernel Development 3rd Ed (Robert Love).pdf|247|Linux Kernel Development · The Time of Day|Sách viết cho 2.6.34 (xtime, xtime_lock). 6.6 đã thay bằng timekeeper và trang vDSO, ý tưởng seq vẫn vậy.
+The Linux Programming Interface (Kerrisk).pdf|535|The Linux Programming Interface · POSIX clocks|Các loại đồng hồ của clock_gettime và độ phân giải.
+The Linux Programming Interface (Kerrisk).pdf|1052|The Linux Programming Interface · /proc/PID/maps|Đọc từng dòng maps, có dòng [vdso].
+Systems Performance 2nd Ed (Brendan Gregg).pdf|133|Systems Performance · User-mode syscalls|vDSO là một cách tránh chi phí đổi chế độ.
+===anim
+const Y = [66, 126, 186, 246, 306];
+/* một mốc: [seq, cycle_last, ns mỗi nhịp, giờ gốc]; số minh họa */
+const CU = [["seq 40", "bo"], ["cycle_last 1000", "bo"], ["2 ns mỗi nhịp", "kem"], ["gốc 500 ns", "bo"]];
+const DANG1 = [["seq 41", "coban"], CU[1], CU[2], CU[3]];
+const DANG2 = [["seq 41", "coban"], ["cycle_last 1400", "coban"], CU[2], CU[3]];
+const MOI = [["seq 42", "coban"], ["cycle_last 1400", "coban"], CU[2], ["gốc 1300 ns", "coban"]];
+const S1 = ["seq = 40", "bo"], C1 = ["cycle = 1000", "bo"], M1 = ["ns/nhịp = 2", "kem"], G1 = ["gốc = 500", "bo"];
+const C2 = ["cycle = 1400", "coban"], G2 = ["gốc = 1300", "coban"], S2 = ["seq = 42", "coban"];
+HT.scene({
+  el: "#demo", vb: [960, 618], aria: "Ứng dụng đọc trang vvar qua ô kính trong lúc kernel ghi mốc thời gian mới",
+  legend: [["bo", "mốc cũ"], ["coban", "mốc mới"], ["loi", "đọc hỏng"], ["kem", "không đổi"]],
+  term: true, 
+  modes: [
+    { name: "Đọc yên ổn", sub: "không vào kernel", steps: [
+      { row: CU, tsc: 1100, app: [], w: [0, 1, 2, 3], v: "Kernel ghi mốc, ứng dụng chỉ được nhìn",
+        n: "Trang vvar là ô kính trong bức tường: kernel ghi được, tiến trình chỉ đọc. Trên đó không phải giờ hiện tại mà là một mốc: lúc bộ đếm bằng 1000 thì giờ là 500 ns. Số ở đây là minh họa.",
+        term: [T("maps: [vvar] r--p   [vdso] r-xp", "p")] },
+      { row: CU, tsc: 1100, app: [S1], r: [0], v: "Bước 1: đọc seq. 40 là số chẵn",
+        n: "clock_gettime là một hàm trong vDSO, chạy ở quyền user. Việc đầu tiên là chép số thứ tự. Số chẵn nghĩa là lúc này kernel không ghi.",
+        term: [T("seq = 40 (chẵn)", "p")] },
+      { row: CU, tsc: 1100, app: [S1, C1, M1, G1], r: [1,2,3], v: "Bước 2: chép mốc ra khỏi ô kính",
+        n: "Đọc cycle_last, hệ số đổi nhịp ra nano giây và giờ gốc. Đây chỉ là các lệnh đọc bộ nhớ, không có lời gọi nào sang kernel.",
+        term: [T("cycle_last 1000 · 2 ns/nhịp · gốc 500 ns", "p")] },
+      { row: CU, tsc: 1100, app: [S1, C1, M1, G1], kq: ["500 + 100 × 2 = 700", "bo"], tick: 1, v: "Bước 3: đọc TSC, tính phần trôi sau mốc",
+        n: "Bộ đếm chu kỳ của CPU đọc được bằng một lệnh máy. Nó đã đi 100 nhịp kể từ mốc, mỗi nhịp 2 ns, nên giờ là 500 + 200. Nhờ vậy kernel không cần ghi giờ liên tục.",
+        term: [T("rdtscp → 1100", "p")] },
+      { row: CU, tsc: 1100, app: [S1, C1, M1, G1, ["đọc lại = 40", "ok"]], kq: ["giờ = 700 ns", "ok"], good: 1, r: [4], v: "Bước 4: seq không đổi, kết quả dùng được",
+        n: "Đọc seq lần nữa. Vẫn 40 nên trong suốt lúc chép không ai sửa mốc. Máy đo tốn 21,5 ns cho cả chuỗi, so với 138,5 ns nếu đi bằng syscall.",
+        term: [T("clock_gettime: 21,5 ns · strace không thấy gì", "ok")] },
+    ] },
+    { name: "Đụng lúc đang ghi", sub: "seqcount bắt được", steps: [
+      { row: CU, tsc: 1400, app: [S1], r: [0], v: "Ứng dụng vừa đọc seq = 40",
+        n: "Lần đọc này xui: nó bắt đầu ngay trước một tick. Lúc đọc seq, mọi thứ vẫn yên, nên chờ số chẵn không giúp được gì.",
+        term: [T("seq = 40 (chẵn), bắt đầu đọc", "p")] },
+      { row: DANG1, tsc: 1400, app: [S1], w: [0], v: "Tick tới: kernel đổi seq thành lẻ trước",
+        n: "update_vsyscall tăng seq trước khi đụng vào dữ liệu. Ai bắt đầu đọc từ đây sẽ thấy số lẻ và quay tại chỗ bằng lệnh pause, chưa đọc gì cả.",
+        term: [T("kernel: seq 40 → 41", "warn")] },
+      { row: DANG2, tsc: 1450, app: [S1, C2, M1, G1], w: [1], bad: 1, r: [1,2,3], v: "Sổ tay lẫn hai màu: cycle mới, gốc cũ",
+        n: "Kernel mới sửa xong cycle_last, chưa tới giờ gốc. Ứng dụng chép đúng lúc đó và cầm một cặp số chưa từng cùng tồn tại. Nó chưa biết điều này.",
+        term: [T("đọc: cycle_last 1400 (mới), gốc 500 (cũ)", "warn")] },
+      { row: MOI, tsc: 1480, app: [S1, C2, M1, G1], w: [3, 0], v: "Kernel ghi nốt, seq thành 42",
+        n: "Giờ gốc mới là 1300 ns, đúng bằng giờ cũ kéo dài tới nhịp 1400. Ghi xong kernel mới tăng seq lần nữa. Kernel không hề chờ người đọc.",
+        term: [T("kernel: gốc 1300 · seq 41 → 42", "p")] },
+      { row: MOI, tsc: 1490, app: [["seq = 40", "mo"], ["cycle = 1400", "mo"], ["ns/nhịp = 2", "mo"], ["gốc = 500", "mo"], ["đọc lại = 42", "loi"]], shock: 1, bad: 1, r: [4], v: "42 khác 40: vứt hết, đọc lại",
+        n: "Phép so seq lộ ra có người sửa giữa chừng. Ứng dụng không cần biết sửa trường nào: bỏ cả bản chép và chạy lại vòng lặp.",
+        term: [T("seq 42 ≠ 40 → retry", "err")] },
+      { row: MOI, lan: 2, tsc: 1500, app: [S2, C2, M1, G2, ["đọc lại = 42", "ok"]], kq: ["1300 + 100 × 2 = 1500", "ok"], tick: 1, good: 1, r: [0,1,3,4], v: "Lần hai: một màu, kết quả đúng",
+        n: "Giá của một lần đụng là đọc thêm một vòng, cỡ vài chục ns. Đo được 219 lần đọc lại trên 45 triệu lần đọc.",
+        term: [T("giờ = 1500 ns (mốc cũ cũng cho 500 + 500×2)", "ok")] },
+    ] },
+    { name: "Quên kiểm seq", sub: "giờ chạy lùi", steps: [
+      { row: CU, tsc: 1100, app: [C1, M1, G1], kq: ["giờ = 700 ns", "bo"], tick: 1, r: [1,2,3], v: "Bản sai đọc thẳng. Lần này may: 700 ns",
+        n: "Một bản tự viết bỏ seq vì thấy thừa. Khi kernel đang rảnh tay thì kết quả đúng, nên test một lần không lộ ra gì.",
+        term: [T("t1 = 700 ns", "p")] },
+      { row: DANG2, tsc: 1450, app: [], w: [1], v: "Tick: kernel mới sửa được cycle_last",
+        n: "Kernel đang ở giữa lần cập nhật. Trang lúc này có cycle_last của mốc mới và giờ gốc của mốc cũ.",
+        term: [T("t1 = 700 ns", "p")] },
+      { row: DANG2, tsc: 1450, w: [], app: [C2, M1, G1], kq: ["500 + 50 × 2 = 600", "loi"], tick: 1, bad: 1, r: [1,2,3], v: "Ghép mốc mới với giờ cũ: 600 ns",
+        n: "Hiệu TSC − cycle_last tính từ mốc mới nên rất nhỏ, còn giờ gốc vẫn của mốc cũ. Phần thời gian giữa hai mốc biến mất.",
+        term: [T("t2 = 600 ns", "err")] },
+      { row: MOI, tsc: 1450, app: [C2, M1, G1], kq: ["t2 − t1 = −100 ns", "loi"], shock: 2, bad: 1, v: "Đồng hồ đơn điệu vừa chạy lùi",
+        n: "Đáp án đúng là 1400 ns. Code đo độ trễ nhận số âm, code so timeout bằng số không dấu thấy một khoảng khổng lồ. Lỗi chỉ hiện khi trúng đúng tick nên rất khó lặp lại.",
+        term: [T("độ trễ = -100 ns", "err")] },
+    ] },
+    { name: "Phải vào kernel", sub: "nguồn đồng hồ khác", steps: [
+      { row: CU, tsc: 1100, app: [], v: "Bình thường: nguồn đồng hồ là tsc",
+        n: "vDSO làm được vì tiến trình tự đọc được TSC. Không phải nguồn đồng hồ nào cũng vậy.",
+        term: [T("current_clocksource: tsc", "p")] },
+      { row: [["seq 42", "coban"], ["clock_mode: 0", "coban"], ["", "mo"], ["", "mo"]], tsc: 0, app: [], w: [1], v: "Ví dụ: kernel chuyển sang acpi_pm",
+        n: "acpi_pm là một thiết bị, chỉ kernel đọc được. Kernel ghi vào trang rằng không có bộ đếm nào cho user dùng.",
+        term: [T("current_clocksource: acpi_pm", "warn")] },
+      { row: [["seq 42", "coban"], ["clock_mode: 0", "coban"], ["", "mo"], ["", "mo"]], tsc: 0, app: [S2, ["mode = 0", "coban"]], r: [0,1], v: "vDSO thấy không tự đọc được",
+        n: "Hàm vẫn được gọi như cũ. Nó đọc trang, thấy không dùng được bộ đếm và bỏ đường nhanh.",
+        term: [T("clock_mode = NONE", "warn")] },
+      { row: [["seq 42", "coban"], ["clock_mode: 0", "coban"], ["", "mo"], ["", "mo"]], tsc: 0, app: [S2, ["mode = 0", "coban"]], kq: ["lệnh syscall", "bo"], sc: 1, v: "vDSO tự làm một lệnh syscall",
+        n: "CPU đổi sang quyền kernel, đi xuyên bức tường. Chương trình không phải sửa gì, chỉ chậm hơn. Lúc này strace thấy được clock_gettime.",
+        term: [T("strace: clock_gettime(CLOCK_MONOTONIC, …)", "warn")] },
+      { row: [["seq 42", "coban"], ["clock_mode: 0", "coban"], ["", "mo"], ["", "mo"]], tsc: 0, app: [S2, ["mode = 0", "coban"]], kq: ["kernel trả giờ", "coban"], sc: 2, v: "Đúng giờ, nhưng trả giá đi và về",
+        n: "Kernel đọc thiết bị rồi chép kết quả ra cho bạn. Riêng phần đi và về đã là 138,5 ns trên máy đo, đọc thiết bị còn cộng thêm (không đo được ở đây).",
+        term: [T("mỗi lần gọi là một lần vào kernel", "err")] },
+    ] },
+  ],
+  draw(g, S) {
+    const X = [110, 260, 410, 560], YT = 260, YD = 446;
+    const TEN = ["seq", "cycle_last", "ns mỗi nhịp", "giờ gốc (ns)"];
+    if (S.row[1][0].startsWith("clock")) TEN[1] = "clock_mode";
+    const so = t => (t.match(/\d+$|\d+(?= ns)/) || t.match(/\d+/) || [""])[0];
+    g.text("h1", 110, 30, "TRANG VVAR", { weight: 800, size: 19 });
+    g.text("h2", 335, 552, "SỔ TAY CỦA ỨNG DỤNG", { weight: 800, tone: "bo", size: 18 });
+    X.forEach((x, i) => { g.plate("pt" + i, x, YT, 66); g.plate("pd" + i, x, YD, 66); g.text("ten" + i, x, 514, TEN[i], { size: 16, mono: 1 }); });
+    S.row.forEach(([t, tone], i) => g.block("row" + i, X[i], YT - 12, { r: 44, text: t ? so(t.replace("2 ns mỗi nhịp", "2")) : "", tone, ghost: t ? 0 : 1 }));
+    (S.app || []).forEach(([t, tone]) => {
+      if (t.startsWith("đọc")) { g.pill("lai", 110, 338, "đọc lại: " + so(t), { tone, from: "row0", lift: 0, at: S.lan ? [.65, .9] : [.1, .6] }); return; }
+      const j = t.startsWith("seq") ? 0 : /^cycle|^mode/.test(t) ? 1 : t.startsWith("ns") ? 2 : 3;
+      g.block("app" + j + "_" + (S.lan || 1), X[j], YD - 12, { r: 44, text: so(t), tone, from: "row" + j, lift: 0, at: [.1, .65] });
+    });
+    g.text("fn", 794, 28, S.w ? "update_vsyscall()" : S.sc ? "sys_clock_gettime" : "KERNEL", { size: 18, weight: 800, mono: !!(S.w || S.sc), tone: "coban" });
+    g.orb("ker", 794, 112, { r: 32, on: S.w || S.sc ? 1 : 0 });
+    g.slab("wall", 660, 212, 268, 58, { text: "ranh giới user/kernel", tone: "socola" });
+    if (S.kq) g.slab("kq", 648, 340, 292, 56, { text: S.kq[0], tone: S.kq[1], mono: 1, at: [.55, .8] });
+    g.clock("tsc", 794, 470, 36, (S.tsc % 800) / 800, { name: S.tsc ? "TSC " + S.tsc : "TSC" });
+    (S.w || []).forEach(i => { g.wire("ww" + i, "ker:l", "row" + i + ":t", { tone: "coban" }); g.pulse("ww" + i, { tone: "coban", at: [.05, .5] }); });
+    if (S.tick) { g.wire("wt", "tsc:t", "kq:b", { tone: "bo" }); g.pulse("wt", { text: String(S.tsc), at: [.1, .55] }); }
+    if (S.shock === 1) g.shock("lai", { at: [.6, .95] });
+    if (S.shock === 2) g.shock("kq", { at: [.6, .95] });
+    if (S.sc) { g.wire("sc", "kq:t", "ker:b", { tone: S.sc === 1 ? "bo" : "coban" }); g.pulse("sc", { text: S.sc === 1 ? "syscall" : "giờ", tone: S.sc === 1 ? "bo" : "coban", rev: S.sc === 2, at: [.15, .75] });
+      if (S.sc === 1) g.shock("ker", { tone: "bo", at: [.7, .95] }); }
+  },
+});
+===start
+// Đọc thẳng, không kiểm seq. Chạy được khi kernel đứng yên.
+function docGio(mem) {
+  const tsc = mem.rdtsc();
+  const delta = tsc - mem.doc("cycle_last");
+  const ns = (mem.nhan(delta, mem.doc("mult")) + mem.doc("nsec")) >> mem.doc("shift");
+  return { sec: mem.doc("sec"), nsec: ns };
+}
+===sol
+// Lời giải mẫu
+function docGio(mem) {
+  for (;;) {
+    const seq = mem.doc("seq");
+    if (seq & 1n) continue;                        // kernel đang ghi
+    if (mem.doc("clock_mode") === 0n) return mem.syscall();
+    const tsc = mem.rdtsc();
+    const last = mem.doc("cycle_last");
+    const mult = mem.doc("mult"), shift = mem.doc("shift");
+    let sec = mem.doc("sec");
+    const goc = mem.doc("nsec");
+    if (mem.doc("seq") !== seq) continue;          // bị sửa giữa chừng
+
+    const delta = tsc > last ? tsc - last : 0n;
+    const q = delta >> shift, r = delta & ((1n << shift) - 1n);
+    let ns = mem.nhan(q, mult) + ((mem.nhan(r, mult) + goc) >> shift);
+    sec += ns / 1000000000n;
+    ns %= 1000000000n;
+    return { sec, nsec: ns };
+  }
+}
+===worker
+    let last = null;
+    const G = 1000000000n, MULT = 5393910n, SHIFT = 24n;
+    const ORDER = ["clock_mode", "cycle_last", "mult", "shift", "sec", "nsec"];   // thứ tự ghi như update_vsyscall
+    /* o: start = lần đọc mà kernel bắt đầu ghi; every = số lần đọc giữa hai bước ghi (0 = ghi trọn một lúc);
+       pre = số bước kernel đã ghi xong trước khi docGio được gọi; start2 = bắt đầu lần ghi thứ hai; toNone = lần ghi này đổi sang clock_mode 0 */
+    function makeEnv(code) {
+      const fns = load(code, ["docGio"]);
+      const stat = { reads: 0, calls: 0 };
+      function run(o = {}) {
+        ok(fns.docGio, "cần có hàm docGio(mem)");
+        const C0 = o.cycle0 ?? 5000000n;
+        const page = { seq: 40n, clock_mode: o.mode0 ?? 1n, cycle_last: C0, mult: MULT, shift: SHIFT, sec: o.sec ?? 70n, nsec: (o.nsec ?? 250000n) << SHIFT };
+        let tsc = C0 + (o.since ?? 3000n), ops = 0, queue = [], wait = 0, unstable = false, updates = 0, sys = false, lastT = null, lastBad = false;
+        const snaps = [{ ...page }];
+        const plan = () => {
+          updates++;
+          const next = { ...page };
+          if (o.toNone) { next.clock_mode = 0n; }
+          else {
+            const c = tsc > page.cycle_last ? tsc : page.cycle_last;
+            const total = page.sec * (G << SHIFT) + page.nsec + (c - page.cycle_last) * page.mult;
+            next.cycle_last = c; next.sec = total / (G << SHIFT); next.nsec = total % (G << SHIFT); next.mult = page.mult + 3n;
+          }
+          queue = [() => (page.seq += 1n), ...ORDER.map(f => () => (page[f] = next[f])), () => { page.seq += 1n; snaps.push({ ...page }); }];
+          wait = 0; if (o.toNone) unstable = true;
+        };
+        const tickKernel = () => {
+          ok(++ops <= 3000, "docGio() đọc hơn 3000 lần mà chưa trả về: vòng lặp không thoát được");
+          if (ops === o.start || (o.start2 && ops >= o.start2 && updates === 1 && !queue.length)) plan();
+          if (!queue.length) return;
+          if (!o.every) { while (queue.length) queue.shift()(); return; }
+          if (wait > 0) { wait--; return; }
+          queue.shift()(); wait = o.every - 1;
+        };
+        const mem = {
+          doc(name) { ok(name in page, "mem.doc: không có trường " + JSON.stringify(name)); tickKernel(); tsc += 100n; return page[name]; },
+          rdtsc() { tickKernel(); tsc += 100n; lastBad = unstable; lastT = unstable ? tsc + 9000000000000n : tsc - (o.wobble ?? 0n); return lastT; },
+          nhan(a, b) { ok(typeof a === "bigint" && typeof b === "bigint", "mem.nhan nhận hai BigInt"); return BigInt.asUintN(64, a * b); },
+          syscall() { sys = true; return { sec: 4242n, nsec: 424242n }; },
+        };
+        if (o.pre) { plan(); for (let i = 0; i < o.pre; i++) queue.shift()(); wait = o.every; }
+        const r = fns.docGio(mem);
+        stat.reads += ops; stat.calls++; last = stat;
+        ok(r && typeof r.sec === "bigint" && typeof r.nsec === "bigint", "phải trả { sec, nsec } kiểu BigInt");
+        ok(r.nsec >= 0n && r.nsec < G, "nsec = " + r.nsec + " nằm ngoài 0 … 999999999");
+        const got = r.sec * G + r.nsec;
+        if (sys && got === 4242n * G + 424242n) { ok(page.clock_mode === 0n || o.toNone, "gọi syscall dù vDSO đọc được bộ đếm"); return r; }
+        ok(o.mode0 !== 0n, "clock_mode = 0 thì phải trả kết quả của mem.syscall()");
+        ok(lastT !== null, "chưa đọc mem.rdtsc()");
+        ok(!lastBad, "dùng giá trị TSC đọc sau khi kernel đã đổi nguồn đồng hồ: phải trả kết quả của mem.syscall()");
+        const at = s => s.sec * G + (((lastT > s.cycle_last ? lastT - s.cycle_last : 0n) * s.mult + s.nsec) >> s.shift);
+        const fit = snaps.some(s => s.clock_mode !== 0n && (o.wobble ? true : lastT >= s.cycle_last) && at(s) === got);
+        ok(fit, "trả " + r.sec + "s " + r.nsec + "ns, không khớp mốc nào kernel đã ghi trọn (đáng lẽ khoảng " + (at(snaps[snaps.length - 1]) / G) + "s " + (at(snaps[snaps.length - 1]) % G) + "ns)");
+        return r;
+      }
+      const sweep = (base, starts, everys, label) => { for (const every of everys) for (let start = 1; start <= starts; start++) {
+        try { run({ ...base, every, start }); } catch (x) { throw { fail: label + " (kernel bắt đầu ghi ở lần đọc " + start + ", " + (every ? "mỗi bước ghi cách " + every + " lần đọc" : "ghi trọn một lúc") + "): " + (x.fail || x.message) }; } } };
+      const giua = (base, pres, everys, label) => { for (const every of everys) for (const pre of pres) {
+        try { run({ ...base, every, pre }); } catch (x) { throw { fail: label + " (bạn bắt đầu đọc khi kernel đã ghi " + pre + " bước, mỗi bước sau cách " + every + " lần đọc): " + (x.fail || x.message) }; } } };
+      return { run, sweep, giua, stat };
+    }
+    const TESTS = [
+      { name: "Đọc khi kernel đứng yên", desc: "Một mốc, không ai ghi: giờ = sec + ((nsec + delta × mult) >> shift), đúng tới từng ns.",
+        run(e) { e.run({}); e.run({ since: 12345678n }); e.run({ sec: 9n, nsec: 1n, since: 1n }); } },
+      { name: "Vượt qua ranh giới giây", desc: "nsec cộng thêm vượt 10^9 thì chuyển sang sec, kể cả khi vượt nhiều giây.",
+        run(e) { e.run({ nsec: 999999990n }); e.run({ nsec: 999000000n, since: 10000000n }); e.run({ nsec: 500000000n, since: 8000000000n }); } },
+      { name: "Mốc đã cũ hàng chục phút", desc: "Máy ảo bị treo 20 phút và 2 giờ: delta × mult không được tràn 64 bit.",
+        run(e) { e.run({ since: 3732000000000n }); e.run({ since: 22400000000000n, nsec: 999999999n }); } },
+      { name: "Bộ đếm hơi lùi", desc: "TSC nhỏ hơn cycle_last vài chục nhịp: coi như chưa trôi nhịp nào.",
+        run(e) { const r = e.run({ since: 0n, wobble: 5000n }); ok(r.sec === 70n && r.nsec === 250000n, "phải trả đúng giờ tại mốc 70s 250000ns, nhận " + r.sec + "s " + r.nsec + "ns"); } },
+      { name: "Kernel ghi trọn giữa hai lần đọc", desc: "Cả lần cập nhật xảy ra giữa hai lệnh đọc của bạn, ở mọi vị trí.",
+        run(e) { e.sweep({}, 14, [0], "ghi xen"); e.sweep({ nsec: 999999990n }, 14, [0], "ghi xen ở ranh giới giây"); } },
+      { name: "Bắt đầu đọc giữa lúc ghi", desc: "Kernel ghi rất chậm: seq đứng ở số lẻ lâu hơn cả một lượt đọc của bạn.",
+        run(e) { e.giua({}, [1, 2, 3, 4, 5, 6, 7], [12, 40], "đang ghi dở"); e.sweep({}, 14, [12, 40], "ghi chậm"); e.sweep({ nsec: 999999000n, since: 90000n }, 14, [12], "ghi chậm ở ranh giới giây"); } },
+      { name: "Ghi xen từng trường", desc: "Kernel và bạn chạy xen kẽ, mỗi bên vài lệnh một.",
+        run(e) { e.giua({}, [1, 2, 3, 4], [1, 2, 3, 4], "đang ghi dở"); e.sweep({}, 14, [1, 2, 3, 4], "xen kẽ"); } },
+      { name: "Hai lần cập nhật liên tiếp", desc: "Đọc lại lần hai cũng có thể đụng tick: phải lặp tới khi sạch.",
+        run(e) { for (let gap = 2; gap <= 30; gap++) e.sweep({ start2: gap }, 12, [0, 1], "cập nhật thứ hai từ lần đọc " + gap); } },
+      { name: "Nguồn đồng hồ không dùng được", desc: "clock_mode = 0: trả kết quả của mem.syscall().",
+        run(e) { const r = e.run({ mode0: 0n }); ok(r.sec === 4242n, "phải trả đúng kết quả của mem.syscall()"); } },
+      { name: "Đổi nguồn đồng hồ giữa chừng", desc: "Kernel đổi clock_mode thành 0 trong lúc bạn đọc, và TSC từ đó không còn tin được.",
+        run(e) { e.sweep({ toNone: true }, 14, [0, 1, 3, 12], "đổi nguồn"); } },
+    ];
+    function metaOf() { return last ? "đã chạy " + last.calls + " lịch xen kẽ · " + last.reads + " lần đọc" : ""; }

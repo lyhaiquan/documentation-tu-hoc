@@ -1,0 +1,1346 @@
+khoa: he-thong
+id: 8.6
+phan: Module, cách ly và quan sát
+file: kprobe-ftrace-ebpf
+short: kprobe, ftrace, eBPF
+lab: ebpf.js
+title: kprobe, ftrace và eBPF: gắn code vào kernel mà không làm nó sập
+lede: Thỉnh thoảng một lời gọi `read` mất gần 40 ms. `strace` thấy nó chậm nhưng không thấy vì sao. Muốn thêm `printk` thì phải build lại. Kernel đang chạy có sẵn chỗ để bạn cắm vào và hỏi.
+===html
+@1 Vấn đề
+Module thí nghiệm `kho86` (mục ⑥) tạo `/dev/kho86`. `read` lấy một mutex, tăng bộ đếm, trả 8 byte. Chương trình `khach` gọi `read` 400 lần, mỗi lần cách 5 ms:
+```text
+$ ./khach 400
+khach: 400 lần read, 7 lần quá 10 ms
+
+$ strace -T -e trace=read ./khach 400
+read(3, "\221\1\0\0\0\0\0\0", 8)        = 8 <0.042645>
+read(3, "\256\1\0\0\0\0\0\0", 8)        = 8 <0.038926>
+read(3, "\222\1\0\0\0\0\0\0", 8)        = 8 <0.001110>     ← lần bình thường
+…
+khach: 400 lần read, 15 lần quá 10 ms
+```
+`strace` xác nhận: thỉnh thoảng `read` mất 37–43 ms. Nhưng nó đứng ở cửa system call, không nói được trong kernel đã xảy ra gì. Nó cũng làm chương trình chạy lâu hơn, nên số lần chậm trong một lượt tăng từ 7 lên 15.
+
+**Máy đo** (số trong bài lấy ở đây, trừ chỗ ghi khác): máy ảo QEMU chạy kernel 6.6.87 tự dựng, 2 CPU, **giả lập phần mềm** (TCG, không KVM). Cách dựng ở bài 8.1. Thời gian tuyệt đối trong máy này không đại diện cho máy thật; chỉ nên tin số đếm, thứ tự lớn nhỏ và thứ tự sự việc. Module chỉ chạy trong máy ảo riêng, không nạp trên máy thật.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: printk và strace
+**`printk`**: thêm `pr_info` quanh `mutex_lock` rồi đọc `dmesg`. Được, nếu đó là module của bạn: sửa, build, `rmmod`, `insmod`, và trạng thái đang lỗi mất theo. Nếu đoạn cần xem nằm trong lõi kernel thì phải build lại kernel và khởi động lại. Và bạn phải đoán đúng chỗ trước khi thêm.
+
+**`strace`** không cần sửa gì, nhưng đắt. `ptrace` dừng tiến trình ở lối vào và lối ra của **mọi** system call, đánh thức `strace`, rồi mới cho chạy tiếp; `-e trace=read` chỉ lọc phần in ra (strace có tùy chọn `--seccomp-bpf` đi kèm `-f` để bớt dừng). Đo 5.000 lần `read` liền nhau (không có luồng nền), ba lượt:
+|api Cách quan sát | µs mỗi `read` | Chậm |
+| không gì | 1,7 · 1,7 · 1,8 | 1 |
+| `strace` | 679 · 625 · 627 | 350–410× |
+| kprobe event | 6,6 · 4,5 · 3,2 | 1,8–4× |
+| eBPF, map | 6,2 · 4,9 · 6,1 | 2,9–3,7× |
+| `function_graph` | 23 · 16 · 19 | 10–14× |
+`strace` ở đây là `strace -e trace=read`; hai dòng kprobe và eBPF đều gắn cả lúc vào lẫn lúc ra.
+Số chuyển ngữ cảnh của chính tiến trình: **10.016** khi có `strace`, **0** ở mọi cách còn lại. Đó là gốc của cái giá. Trên WSL2 (ảo hóa phần cứng, `/dev/zero`, 100.000 lần) `strace` chậm 700–850 lần: máy khác, tỉ lệ khác, vẫn hàng trăm lần. Cách đọc `strace` từ phía ứng dụng có ở bài 3.1 khóa Bên dưới lớp vỏ.
+
+@3 Giải pháp nâng cao: cắm vào kernel đang chạy
+Bốn cửa dưới đây đều điều khiển qua **tracefs** (`/sys/kernel/tracing`), cần root, không build lại gì.
+
+@@ function_graph: thời gian nằm ở đâu
+```text
+# echo kho86_doc > set_graph_function
+# echo function_graph > current_tracer
+# echo 10000 > tracing_thresh          ← chỉ in hàm chạy quá 10.000 µs
+ 0) * 37495.60 us |            } /* schedule */
+ 0) * 38780.00 us |          } /* schedule_preempt_disabled */
+ 0) * 38854.22 us |        } /* __mutex_lock.constprop.0 */
+ 0) * 38868.76 us |      } /* __mutex_lock_slowpath */
+ 0) * 38909.18 us |    } /* mutex_lock */
+ 0) * 38920.89 us |  } /* kho86_doc [kho86] */
+```
+Đọc từ dưới lên: gần hết 38,9 ms của `kho86_doc` nằm trong `mutex_lock`, và gần hết trong đó là `schedule`. Tiến trình không tính toán gì, nó **ngủ chờ khóa**.
+
+@@ kprobe event: hỏi tiếp bằng đối số và bộ lọc
+Ai đang giữ khóa? Đặt một **kprobe** ở cửa đường chậm của mutex. Trường đầu tiên của `struct mutex` là `owner`, trỏ tới `task_struct` của người giữ (vài bit thấp làm cờ); `comm` là tên, ở offset 1896 trên **kernel này** (kiểm bằng `gdb vmlinux`, build khác sẽ khác).
+```text
+# echo 'p:cho __mutex_lock_slowpath chu=+1896(+0($arg1)):string' > kprobe_events
+# echo 'comm == "khach"' > events/kprobes/cho/filter
+# echo 'p:vao kho86_doc len=$arg3' >> kprobe_events
+# echo 'r:ra kho86_doc ret=$retval' >> kprobe_events
+ khach-72 [000] 33.338722: vao: (kho86_doc+0x4/0xb0 [kho86]) len=0x8
+ khach-72 [000] 33.339533: cho: (__mutex_lock_slowpath+0x0/0x10) chu="kho86_don"
+ khach-72 [001] 33.378442: ra:  (vfs_read+0xaf/0x350 <- kho86_doc) ret=8
+# cat kprobe_profile            (tên, số lần trúng, số lần lỡ)
+  cho   5   0      vao  300   0      ra   300   0
+```
+Năm lần chờ, đúng bằng năm lần chậm mà `khach` tự đếm trong lượt đó. Thủ phạm là luồng `kho86_don`: nó giữ khóa rồi `msleep`.
+
+@@ Tracepoint và uprobe
+**Tracepoint** là điểm người viết kernel đặt sẵn, có tên trường rõ ràng, ổn định hơn tên hàm. Lọc `sched_switch` theo `prev_comm == "khach"` cho 205 lần bị đẩy khỏi CPU, trong đó 4 lần `prev_state=D` (ngủ không ngắt được, bài 3.4), khớp 4 lần chậm.
+
+**uprobe** làm điều tương tự với chương trình user: `p:ux /lab/khach:0x1a49 v=%di:u64` in đối số của hàm `xu_ly` mỗi lần nó chạy. `0x1a49` là vị trí trong file, lấy từ `nm` trừ địa chỉ nạp.
+
+@@ eBPF: tính ngay trong kernel
+Cả bốn cách trên sinh **một bản ghi cho mỗi sự kiện**. eBPF cho phép chạy một đoạn chương trình nhỏ ngay tại probe và chỉ giữ kết quả. `nap.c` gắn hai chương trình: lúc vào ghi thời điểm vào một map băm theo thread, lúc ra tính hiệu, lấy log2 rồi cộng 1 vào một trong 32 ô:
+```text
+# ./nap tre kho86_doc ./khach 800
+khach: 800 lần read, 16 lần quá 10 ms
+     µs           : số lần
+      8 → 15      : 55     |***
+     16 → 31      : 413    |******************************
+     32 → 63      : 197    |**************
+     64 → 127     : 34     |**
+    128 → 255     : 52     |***
+     …              (256 → 2047: 33 lần; 2048 → 32767: không lần nào)
+  32768 → 65535   : 16     |*
+tổng 800 lần, đọc từ user: 32 ô × 8 byte = 256 byte
+```
+Hai cụm tách hẳn: đường thường và đường chờ khóa, với đúng 16 lần. Một số trung bình sẽ giấu mất cụm thứ hai (bài 10.2 khóa Bên dưới lớp vỏ). Cùng 5.000 lần gọi, kprobe event sinh 10.000 dòng, 895.523 byte; eBPF cho user đọc 256 byte. Trên máy này giá **mỗi lần trúng** của hai cách tương đương nhau; eBPF thắng ở khối lượng dữ liệu và ở khả năng tính toán, không phải ở riêng cái bẫy.
+
+Viết tương đương bằng `bpftrace` và libbpf (**chưa chạy**, máy này không có hai công cụ đó):
+```sh chưa chạy
+bpftrace -e 'kprobe:kho86_doc { @t[tid] = nsecs; }
+  kretprobe:kho86_doc /@t[tid]/ { @us = hist((nsecs - @t[tid]) / 1000); delete(@t[tid]); }'
+```
+```c vao.bpf.c · libbpf, chưa biên dịch
+SEC("kprobe/kho86_doc")
+int vao(void *ctx)
+{
+	__u64 tid = bpf_get_current_pid_tgid(), t = bpf_ktime_get_ns();
+	bpf_map_update_elem(&dau, &tid, &t, BPF_ANY);	// dau: map kiểu HASH
+	return 0;
+}
+```
+
+@4 Cơ chế chi tiết
+@@ 5 byte để dành: DYNAMIC_FTRACE
+Kernel được build để mỗi hàm theo dõi được bắt đầu bằng một lời gọi tới `__fentry__`. Với `CONFIG_DYNAMIC_FTRACE`, mọi lời gọi đó được thay bằng **nop 5 byte**, và địa chỉ của chúng được ghi vào một bảng. Bật theo dõi hàm nào thì chỉ hàm đó được vá. In byte thật bằng module `xem86`:
+```text
+nguyên bản          f3 0f 1e fa | 0f 1f 44 00 00 | 55 | 48 c7 c7 a0 10 38 c0
+                    endbr64       nop 5 byte      push  mov $khoa, %rdi
+kprobe ở đầu hàm    f3 0f 1e fa | e8 e7 7f 00 00 | …       → call (trampoline ftrace)
+function_graph bật  cũng thành e8 … (call)
+```
+Vá một lệnh 5 byte trong khi CPU khác có thể đang chạy qua đó phải làm từng bước (`text_poke_bp_batch`): ghi `int3` vào byte đầu, đồng bộ mọi CPU; ghi 4 byte sau; đồng bộ; ghi byte đầu mới; đồng bộ. CPU nào đến giữa chừng gặp `int3` và được handler giả lập lệnh cần chạy.
+
+`function_graph` cần cả lúc ra. Nó đổi **địa chỉ trả về** trên stack thành một đoạn của riêng nó, cất địa chỉ thật đi.
+
+@@ kprobe: ba dạng
+Hàm chung: chèn một bẫy vào **bất kỳ lệnh nào** kernel cho phép, chạy handler với toàn bộ thanh ghi.
+1. **Trên ftrace** (đầu hàm): dùng chỗ 5 byte ở trên, không có ngoại lệ. `kprobes/list` ghi `kho86_doc+0x4 [FTRACE]`: kernel tự dời `+0` qua `endbr64`.
+2. **int3** (giữa hàm). Ở `kho86_doc+0xa`: byte `48` thành `cc`. Lệnh gốc được chép ra một ô nháp, sau nó là một `int3` nữa. Trúng bẫy thì handler chạy, CPU chạy **bản chép**, gặp `int3` thứ hai, kernel sửa con trỏ lệnh về lệnh kế. Lệnh nhảy, gọi, `ret` thì giả lập. Kernel 6.6 trên x86 không bật cờ TF để chạy từng bước như sách cũ tả. Kernel không có `CONFIG_PREEMPTION` thì có thể thay `int3` thứ hai bằng lệnh nhảy về (máy ảo này có bật).
+3. **Tối ưu** (`OPTPROBES`): sau một độ trễ ngắn, nếu đoạn 5 byte đè được an toàn (nằm trọn trong hàm, không lệnh nào nhảy vào giữa, hàm không có nhảy gián tiếp), `cc` thành `jmp`:
+```text
+tắt tối ưu   55 | cc c7 c7 a0 10 38 c0    kho86_doc+0xa
+bật, 1 giây  55 | e9 e1 bf 00 00 38 c0    kho86_doc+0xa [OPTIMIZED]
+gỡ probe     55 | 48 c7 c7 a0 10 38 c0    trả nguyên
+```
+
+**kretprobe** không vá lệnh `ret`. Lúc vào hàm, `arch_rethook_prepare` cất `stack[0]` (địa chỉ trả về) và ghi vào đó địa chỉ `arch_rethook_trampoline`. Số chỗ cất có hạn; hết chỗ thì lần đó bị lỡ.
+
+**Chỗ cấm**: mã nằm trên đường xử lý bẫy được đánh dấu `NOKPROBE_SYMBOL` hoặc nằm trong đoạn `__kprobes`. Máy ảo này có 519 dòng trong `kprobes/blacklist`; đặt vào `kprobe_int3_handler` nhận `Invalid argument`.
+
+@@ eBPF: một máy ảo nhỏ trong kernel
+|api Thành phần | Chi tiết |
+| 11 thanh ghi 64 bit | `r0` giá trị trả về, `r1`–`r5` đối số (mất sau lời gọi), `r6`–`r9` được giữ, `r10` con trỏ stack chỉ đọc |
+| Stack | 512 byte |
+| Helper | hàm kernel cho phép gọi: `bpf_ktime_get_ns`, `bpf_map_lookup_elem`, `bpf_probe_read_kernel`… |
+| Map | dữ liệu sống ngoài một lần chạy: băm, mảng, per-CPU, ring buffer (`BPF_MAP_TYPE_RINGBUF`, để đẩy sự kiện ra ngoài) |
+| JIT | dịch bytecode sang mã máy: chương trình "ra" 384 byte thành 259 byte |
+| BTF, CO-RE | BTF mô tả kiểu dữ liệu của kernel đang chạy; libbpf dùng nó sửa offset trường lúc nạp, để một file chạy được trên nhiều bản (không phải gõ 1896 bằng tay) |
+
+@@ Verifier: chứng minh trước, chạy sau
+Lúc `BPF_PROG_LOAD`, verifier đi qua **mọi đường thực thi**, ghi cho mỗi thanh ghi một **kiểu** (số, con trỏ stack, con trỏ vào map, "map hoặc NULL"…) và với số thì một **khoảng giá trị**. Gặp nhánh, nó đi cả hai, mỗi bên thu hẹp khoảng theo điều kiện. Trạng thái đã xét rồi được cắt tỉa (`is_state_visited`). Vòng lặp được phép nếu nó kiểm ra là dừng; trần là **1 triệu lệnh đã xét** (người không có `CAP_BPF` còn bị giới hạn chương trình 4.096 lệnh). Log thật, lược bớt dòng:
+```text lỗi 1 · con trỏ map chưa kiểm NULL
+5: (85) call bpf_map_lookup_elem#1    ; R0_w=map_value_or_null(id=1,…)
+6: (79) r0 = *(u64 *)(r0 +0)
+R0 invalid mem access 'map_value_or_null'
+```
+```text lỗi 2 · đọc ngoài biên (giá trị map 64 byte, chỉ số & 63)
+1: (57) r6 &= 63                      ; R6_w=scalar(umax=63,…)
+9: (0f) r0 += r6                      ; R0_w=map_value(…,vs=64,umax=63,…)
+10: (79) r0 = *(u64 *)(r0 +0)
+invalid access to map value, value_size=64 off=63 size=8
+R0 max value is outside of the allowed memory range
+(đổi mặt nạ thành & 56: nhận)
+```
+```text lỗi 3 · vòng lặp
+1: (15) if r0 == 0x0 goto pc-1        ; R0_w=0      (in 7 lần trong log)
+infinite loop detected at insn 1
+
+r1 += 1; if r1 != 0 goto -2           (đổi mãi nhưng không dừng)
+BPF program is too large. Processed 1000001 insn
+```
+Vòng 1.000 lần thì được nhận. Ghi ở `r10-520` bị từ chối (`invalid write to stack`). Bản nháp đầu của `nap.c` còn bị chặn vì hai lỗi khác: một lệnh nhảy ra ngoài chương trình, và một lệnh không bao giờ tới được.
+
+@@ Vì sao module sai thì sập, còn eBPF sai thì bị từ chối
+Module là mã máy chạy với toàn quyền; không ai xem trước, lỗi lộ ra lúc chạy thành Oops hoặc treo (bài 8.1, 8.7). eBPF là bytecode mà kernel đọc được và phải chấp nhận trước khi chạy, chỉ được chạm bộ nhớ qua những con đường verifier chứng minh được, và chỉ gọi helper được liệt kê. Đổi lại bạn bị bó tay: chương trình đúng nhưng verifier không chứng minh nổi vẫn bị từ chối. Đây cũng không phải bảo đảm tuyệt đối: verifier là mã kernel và có thể có lỗi.
+
+@@ Quyền
+Nạp chương trình gắn vào kprobe hay tracepoint cần `CAP_BPF` **và** `CAP_PERFMON` (hoặc `CAP_SYS_ADMIN`). Người thường còn bị `kernel.unprivileged_bpf_disabled` chặn. Đo trong máy ảo, giá trị mặc định là 2:
+```text
+uid 0,    nạp kprobe:        được
+uid 1000, nạp socket filter: Operation not permitted       (sysctl = 2)
+uid 1000, nạp socket filter: được                          (sau echo 0)
+uid 1000, nạp kprobe:        Operation not permitted       (dù sysctl = 0)
+```
+Giá trị 1 thì khóa tới lần khởi động sau; 2 thì quản trị viên còn đổi được. Lý do tắt mặc định ghi trong Kconfig: BPF cho người thường có thể bị lợi dụng cho tấn công kênh phụ qua thực thi suy đoán trên phần cứng chưa được vá.
+
+@5 Lab: viết một verifier nhỏ
+Trước hết là phía "map" (histogram log2), rồi ba mảnh của verifier. Tập lệnh rút gọn, mỗi lệnh là một mảng; `x` là số hoặc `"r3"`:
+|api Lệnh | Ý nghĩa |
+| `["mov", d, x]`, `["add", d, x]` | chép, cộng (số mod 2³²) |
+| `["and", d, k]`, `["rsh", d, k]` | and, dịch phải với hằng `k` |
+| `["input", d]` | số chưa biết 0–255 |
+| `["load", d, p, off, n]` | đọc `n` byte ở `p + off` |
+| `["store", p, off, x, n]` | ghi `x`, dài `n` byte |
+| `["lookup"]` | khóa ở `r1`, kết quả ở `r0`; `r1`–`r5` mất giá trị |
+| `["jeq", r, k, off]` | nếu `r == k` nhảy `off` lệnh; cũng có `jne`, `jlt`, `jge` |
+| `["ja", off]`, `["exit"]` | nhảy; thoát |
+Stack 64 byte (offset −64 … −1), giá trị map 16 byte, giới hạn **1.000 lệnh đã xét** trên mọi đường. `r10` là con trỏ stack, chỉ đọc; lúc vào mọi thanh ghi khác chưa gán. Luật:
+- `verify(prog)` trả `{ok: true, n}` hoặc `{ok: false, pc, why}`. `why`: `"uninit"` (dùng thanh ghi chưa gán), `"uninit_stack"` (đọc byte stack chưa ghi), `"oob"` (ngoài biên), `"null"` (đọc, ghi qua kết quả lookup chưa kiểm), `"type"` (sai loại giá trị), `"r0"` (thoát khi `r0` không phải số), `"pc"` (chạy ra ngoài), `"limit"`.
+- `checkAccess(p, off, n, init, isLoad)` trả `null` hoặc `why`. `refine(lo, hi, op, k)` trả `[khi nhảy, khi đi tiếp]`, mỗi phần là `[lo, hi]` hẹp nhất, hoặc `null` nếu không thể xảy ra.
+- `and`: số đã biết chắc thì tính đúng, còn lại ra 0 … min(hi, k). `rsh`: dịch cả hai cận.
+- `lookup` đòi `r1` là số. Sau khi kiểm, đường NULL biến thanh ghi thành **số 0**; đường kia thành con trỏ map ở offset 0.
+- Cộng: số + số ra khoảng; tràn khỏi 0 … 2³²−1 thì không biết gì. Con trỏ stack chỉ cộng số **hằng**; con trỏ map cộng cả khoảng. Con trỏ chưa kiểm NULL không cộng được.
+- Không ghi con trỏ vào bộ nhớ. Đọc stack phải là byte đã ghi. Đọc `n` byte ra số 0 … 2^(8n)−1, tối đa 32 bit.
+- So sánh chỉ dùng cho số, và cho kết quả lookup với `jeq`/`jne` 0. Kiểm xong thì **mọi bản chép** của con trỏ đó đổi theo.
+- Đi nhánh không nhảy trước hay sau tùy bạn; nhánh không thể xảy ra thì bỏ.
+
+Viết theo thứ tự: `bucket` và `histogram`, `checkAccess`, `refine`, rồi `step` và `verify`. Bộ kiểm chạy thật chương trình bạn **nhận** với mọi đầu vào: nhận một chương trình lỗi là trượt, và nó in chương trình ngắn nhất gây ra.
+
+<div id="ide"></div>
+
+?? Gợi ý: log2 không vòng theo giá trị :: Thử các bậc 16, 8, 4, 2, 1: nếu `v >= 2^k` thì chia `v` cho `2^k` và cộng `k`. Đây đúng là chuỗi lệnh trong `nap.c`.
+?? Gợi ý: nhánh :: Trạng thái gồm 11 thanh ghi và tập byte đã ghi. Mỗi nhánh phải có bản riêng của cả hai.
+?? Gợi ý: NULL :: Cho mỗi lần lookup một `id`. Khi kiểm, đổi mọi thanh ghi mang `id` đó, không chỉ thanh ghi đang so sánh.
+
+@@ Làm lại trên Linux thật (tùy chọn)
+Dùng **máy ảo riêng** dựng theo bài 8.1 (`dung.sh`, `chay.sh`), bản kernel thường. Máy bật Secure Boot sẽ từ chối module chưa ký.
+<div class="lab">
+1. Lưu `kho86.c`, `xem86.c`, `Makefile` vào `m/`, chạy `make -C ~/may-ao/dung-thuong M=$PWD/m modules`.
+2. Trong `thi/`: chép `m/*.ko`; `gcc -static -O1 -Wall` cho `khach.c`, `dogia.c`, `nap.c`; `nm khach > thi/khach.sym`.
+3. Máy ảo chỉ có busybox: chép `strace` và các thư viện `ldd $(which strace)` liệt kê vào `thi/st/`.
+4. Lấy offset `comm` bằng `gdb -batch -ex 'p/d (long)&((struct task_struct*)0)->comm' ~/may-ao/dung-thuong/vmlinux`, sửa dòng `CHU=`. Kiểm lại offset trong `chay.sh` của `kho86_doc+0xa` bằng `objdump -d m/kho86.ko`.
+5. Lưu `thi.sh` (mục ⑥) thành `thi/chay.sh`, rồi `bash chay.sh -t 300 thi`.
+</div>
+
+@6 Code
+```c kho86.c · chạy trong máy ảo riêng, không nạp trên máy thật
+// kho86: /dev/kho86, read() lấy một khóa mutex; luồng nền thỉnh thoảng giữ khóa đó khi "dọn"
+#include <linux/delay.h>
+#include <linux/fs.h>
+#include <linux/kthread.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/uaccess.h>
+
+static int nghi = 300;           // ms giữa hai lần dọn, 0 = không có luồng nền
+module_param(nghi, int, 0444);
+static int giu = 40;             // ms giữ khóa mỗi lần dọn
+module_param(giu, int, 0444);
+
+static DEFINE_MUTEX(khoa);
+static u64 so_lan;
+static struct task_struct *luong;
+
+static noinline void kho86_don(void)
+{
+	mutex_lock(&khoa);
+	msleep(giu);
+	mutex_unlock(&khoa);
+}
+
+static int kho86_nen(void *p)
+{
+	while (!kthread_should_stop()) {
+		msleep_interruptible(nghi);
+		kho86_don();
+	}
+	return 0;
+}
+
+static noinline ssize_t kho86_doc(struct file *f, char __user *buf, size_t n, loff_t *off)
+{
+	u64 v;
+
+	mutex_lock(&khoa);
+	v = ++so_lan;
+	mutex_unlock(&khoa);
+	if (n > sizeof(v))
+		n = sizeof(v);
+	return copy_to_user(buf, &v, n) ? -EFAULT : n;
+}
+
+static const struct file_operations fops = { .owner = THIS_MODULE, .read = kho86_doc };
+static struct miscdevice tb = { .minor = MISC_DYNAMIC_MINOR, .name = "kho86", .fops = &fops, .mode = 0444 };
+
+static int __init kho86_vao(void)
+{
+	if (nghi) {
+		luong = kthread_run(kho86_nen, NULL, "kho86_don");
+		if (IS_ERR(luong))
+			return PTR_ERR(luong);
+	}
+	return misc_register(&tb);
+}
+
+static void __exit kho86_ra(void)
+{
+	misc_deregister(&tb);
+	if (luong)
+		kthread_stop(luong);
+}
+
+module_init(kho86_vao);
+module_exit(kho86_ra);
+MODULE_LICENSE("GPL");
+```
+```c xem86.c · in byte mã của kernel, chỉ trong máy ảo
+// xem86: in N byte mã của kernel tại một địa chỉ rồi tự từ chối nạp
+#include <linux/module.h>
+#include <linux/uaccess.h>
+
+static unsigned long dc;
+module_param(dc, ulong, 0);
+static int n = 16;
+module_param(n, int, 0);
+
+static int __init xem_vao(void)
+{
+	u8 b[32];
+
+	if (n > 32 || copy_from_kernel_nofault(b, (void *)dc, n))
+		return -EFAULT;
+	pr_err("byte %pS: %*ph\n", (void *)dc, n, b);
+	return -ECANCELED;
+}
+module_init(xem_vao);
+MODULE_LICENSE("GPL");
+```
+```sh Makefile
+obj-m += kho86.o xem86.o
+```
+```c khach.c
+// khach: đọc /dev/kho86 mỗi 5 ms, đếm số lần chậm
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+
+static double ms(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+__attribute__((noinline)) void xu_ly(unsigned long v) { __asm__ volatile("" : : "r"(v) : "memory"); }
+
+int main(int c, char **v)
+{
+	int fd = open("/dev/kho86", O_RDONLY), n = c > 1 ? atoi(v[1]) : 400, cham = 0;
+	unsigned long x = 0;
+	if (fd < 0) { perror("open"); return 1; }
+	for (int i = 0; i < n; i++) {
+		double a = ms();
+		if (read(fd, &x, sizeof x) != sizeof x) { perror("read"); return 1; }
+		double d = ms() - a;
+		if (d > 10) cham++;
+		xu_ly(x);
+		usleep(5000);
+	}
+	printf("khach: %d lần read, %d lần quá 10 ms\n", n, cham);
+	return 0;
+}
+```
+```c dogia.c
+// dogia: N lần read liền nhau, in thời gian và số lần bị chuyển ngữ cảnh
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static long dem_ctx(void)
+{
+	FILE *f = fopen("/proc/self/status", "r");
+	char d[128];
+	long tong = 0;
+	while (f && fgets(d, sizeof d, f))
+		if (strstr(d, "ctxt_switches"))
+			tong += atol(strchr(d, ':') + 1);
+	if (f) fclose(f);
+	return tong;
+}
+
+int main(int c, char **v)
+{
+	const char *p = c > 2 ? v[2] : "/dev/kho86";
+	int fd = open(p, O_RDONLY), n = c > 1 ? atoi(v[1]) : 20000;
+	unsigned long x;
+	struct timespec a, b;
+	if (fd < 0) { perror("open"); return 1; }
+	long c0 = dem_ctx();
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	for (int i = 0; i < n; i++)
+		if (read(fd, &x, sizeof x) != sizeof x) { perror("read"); return 1; }
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	long c1 = dem_ctx();
+	printf("%d read: %.0f ns/lần, chuyển ngữ cảnh %ld\n", n,
+	       ((b.tv_sec - a.tv_sec) * 1e9 + (b.tv_nsec - a.tv_nsec)) / n, c1 - c0);
+	return 0;
+}
+```
+```c nap.c · nạp eBPF bằng syscall bpf()
+// nap.c: nạp chương trình eBPF viết tay bằng syscall bpf(), không cần libbpf hay clang
+#include <errno.h>
+#include <linux/bpf.h>
+#include <linux/perf_event.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define LENH(c, d, s, o, i) ((struct bpf_insn){ .code = (c), .dst_reg = (d), .src_reg = (s), .off = (o), .imm = (i) })
+#define MOV(d, s)	LENH(BPF_ALU64 | BPF_MOV | BPF_X, d, s, 0, 0)
+#define MOVI(d, i)	LENH(BPF_ALU64 | BPF_MOV | BPF_K, d, 0, 0, i)
+#define ALUI(op, d, i)	LENH(BPF_ALU64 | (op) | BPF_K, d, 0, 0, i)
+#define ALU(op, d, s)	LENH(BPF_ALU64 | (op) | BPF_X, d, s, 0, 0)
+#define LDX(sz, d, s, o) LENH(BPF_LDX | (sz) | BPF_MEM, d, s, o, 0)
+#define STX(sz, d, s, o) LENH(BPF_STX | (sz) | BPF_MEM, d, s, o, 0)
+#define STI(sz, d, o, i) LENH(BPF_ST | (sz) | BPF_MEM, d, 0, o, i)
+#define CONG(d, s)	LENH(BPF_STX | BPF_DW | BPF_ATOMIC, d, s, 0, BPF_ADD)	// cộng nguyên tử
+#define NHAY(op, d, i, o) LENH(BPF_JMP | (op) | BPF_K, d, 0, o, i)
+#define GOI(ham)	LENH(BPF_JMP | BPF_CALL, 0, 0, 0, ham)
+#define THOAT		LENH(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)
+#define MAP(d, fd)	LENH(BPF_LD | BPF_DW | BPF_IMM, d, BPF_PSEUDO_MAP_FD, 0, fd), LENH(0, 0, 0, 0, 0)
+
+static char nhat_ky[1 << 16];
+
+static long bpf(int cmd, union bpf_attr *a) { return syscall(SYS_bpf, cmd, a, sizeof *a); }
+
+static int tao_map(int loai, int khoa, int gtri, int so)
+{
+	union bpf_attr a = { .map_type = loai, .key_size = khoa, .value_size = gtri, .max_entries = so };
+	int fd = bpf(BPF_MAP_CREATE, &a);
+	if (fd < 0) { perror("BPF_MAP_CREATE"); exit(1); }
+	return fd;
+}
+
+static int nap(struct bpf_insn *p, int n, int muc)
+{
+	union bpf_attr a = { .prog_type = BPF_PROG_TYPE_KPROBE, .insns = (uintptr_t)p, .insn_cnt = n,
+			     .license = (uintptr_t)"GPL", .log_buf = (uintptr_t)nhat_ky,
+			     .log_size = sizeof nhat_ky, .log_level = muc };
+	nhat_ky[0] = 0;
+	return bpf(BPF_PROG_LOAD, &a);
+}
+
+// gắn chương trình vào kprobe (hoặc kretprobe) của một hàm, qua perf_event_open
+static void gan(int prog, const char *ham, int ve)
+{
+	struct perf_event_attr a = { .size = sizeof a, .config = ve, .config1 = (uintptr_t)ham };
+	FILE *f = fopen("/sys/bus/event_source/devices/kprobe/type", "r");
+	if (!f || fscanf(f, "%u", &a.type) != 1) { perror("kprobe pmu"); exit(1); }
+	fclose(f);
+	int fd = syscall(SYS_perf_event_open, &a, -1, 0, -1, 0);
+	if (fd < 0) { perror("perf_event_open"); exit(1); }
+	if (ioctl(fd, PERF_EVENT_IOC_SET_BPF, prog) || ioctl(fd, PERF_EVENT_IOC_ENABLE, 0)) { perror("gắn"); exit(1); }
+}
+
+#define N(p) (int)(sizeof(p) / sizeof((p)[0]))
+
+static void in_kich_thuoc(const char *ten, int fd)
+{
+	struct bpf_prog_info in = {0};
+	union bpf_attr a = { .info = { .bpf_fd = fd, .info_len = sizeof in, .info = (uintptr_t)&in } };
+	if (!bpf(BPF_OBJ_GET_INFO_BY_FD, &a))
+		printf("%s: %u byte bytecode → %u byte mã máy (JIT)\n", ten, in.xlated_prog_len, in.jited_prog_len);
+}
+
+static int do_tre(const char *ham, char **lenh)
+{
+	int dau = tao_map(BPF_MAP_TYPE_HASH, 8, 8, 1024);	// thread → lúc vào
+	int cot = tao_map(BPF_MAP_TYPE_ARRAY, 4, 8, 32);	// histogram log2 theo µs
+
+	struct bpf_insn vao[] = {
+		GOI(BPF_FUNC_ktime_get_ns), STX(BPF_DW, 10, 0, -8),
+		GOI(BPF_FUNC_get_current_pid_tgid), STX(BPF_DW, 10, 0, -16),
+		MAP(1, dau), MOV(2, 10), ALUI(BPF_ADD, 2, -16), MOV(3, 10), ALUI(BPF_ADD, 3, -8), MOVI(4, 0),
+		GOI(BPF_FUNC_map_update_elem), MOVI(0, 0), THOAT,
+	};
+#define BAC(k) NHAY(BPF_JLT, 7, 1 << (k), 2), ALUI(BPF_RSH, 7, k), ALUI(BPF_ADD, 8, k)
+	struct bpf_insn ra[] = {
+		GOI(BPF_FUNC_get_current_pid_tgid), STX(BPF_DW, 10, 0, -8),
+		MAP(1, dau), MOV(2, 10), ALUI(BPF_ADD, 2, -8), GOI(BPF_FUNC_map_lookup_elem),
+		NHAY(BPF_JEQ, 0, 0, 30),			// không thấy lúc vào: thôi
+		LDX(BPF_DW, 6, 0, 0),
+		GOI(BPF_FUNC_ktime_get_ns), ALU(BPF_SUB, 0, 6), ALUI(BPF_DIV, 0, 1000), MOV(7, 0), MOVI(8, 0),
+		BAC(16), BAC(8), BAC(4), BAC(2), BAC(1),	// r8 = log2(r7), không vòng lặp
+		STX(BPF_W, 10, 8, -12),
+		MAP(1, cot), MOV(2, 10), ALUI(BPF_ADD, 2, -12), GOI(BPF_FUNC_map_lookup_elem),
+		NHAY(BPF_JEQ, 0, 0, 2),				// verifier bắt buộc phải kiểm NULL
+		MOVI(1, 1), CONG(0, 1),
+		MOVI(0, 0), THOAT,
+	};
+	int a = nap(vao, N(vao), 1), b = nap(ra, N(ra), 1);
+	if (a < 0 || b < 0) { printf("%s%s\n", nhat_ky, strerror(errno)); return 1; }
+	in_kich_thuoc("vào", a);
+	in_kich_thuoc("ra ", b);
+	fflush(stdout);
+	gan(a, ham, 0);
+	gan(b, ham, 1);
+	if (!fork()) { execv(lenh[0], lenh); perror(lenh[0]); _exit(127); }
+	wait(NULL);
+
+	uint64_t v[32], tong = 0, lon = 1;
+	for (uint32_t i = 0; i < 32; i++) {
+		union bpf_attr q = { .map_fd = cot, .key = (uintptr_t)&i, .value = (uintptr_t)&v[i] };
+		if (bpf(BPF_MAP_LOOKUP_ELEM, &q)) return 1;
+		tong += v[i];
+		if (v[i] > lon) lon = v[i];
+	}
+	printf("     µs           : số lần\n");
+	int dau_i = 0, cuoi = 31;
+	while (dau_i < 31 && !v[dau_i]) dau_i++;
+	while (cuoi > 0 && !v[cuoi]) cuoi--;
+	for (int i = dau_i; i <= cuoi; i++) {
+		printf("%7u → %-7u : %-6llu |", i ? 1u << i : 0, (2u << i) - 1, (unsigned long long)v[i]);
+		for (int k = 0; k < (int)(v[i] * 30 / lon); k++) putchar('*');
+		printf("\n");
+	}
+	printf("tổng %llu lần, đọc từ user: 32 ô × 8 byte = 256 byte\n", (unsigned long long)tong);
+	return 0;
+}
+
+// muc: 1 = log từng lệnh, 4 = chỉ thông báo và thống kê (vòng lặp dài sẽ tràn log)
+static void thu(const char *ten, struct bpf_insn *p, int n, int muc)
+{
+	int fd = nap(p, n, muc), e = errno;
+	printf("=== %s\n", ten);
+	if (fd >= 0) { printf("nhận (%d lệnh)\n", n); close(fd); return; }
+	// log dài thì chỉ giữ phần đầu và phần cuối
+	size_t d = strlen(nhat_ky);
+	if (d > 1800) printf("%.600s\n[… lược …]\n%s", nhat_ky, nhat_ky + d - 900);
+	else fputs(nhat_ky, stdout);
+	printf("→ %s\n", strerror(e));
+}
+
+static void sai(void)
+{
+	int m = tao_map(BPF_MAP_TYPE_ARRAY, 4, 64, 1);	// một ô 64 byte
+#define TRA STI(BPF_W, 10, -4, 0), MAP(1, m), MOV(2, 10), ALUI(BPF_ADD, 2, -4), GOI(BPF_FUNC_map_lookup_elem)
+	struct bpf_insn null[] = { TRA, LDX(BPF_DW, 0, 0, 0), THOAT };
+	thu("con trỏ map chưa kiểm NULL", null, N(null), 1);
+#define DOC(mat_na) LDX(BPF_DW, 6, 1, 112) /* ctx->di */, ALUI(BPF_AND, 6, mat_na), TRA, \
+	NHAY(BPF_JEQ, 0, 0, 2), ALU(BPF_ADD, 0, 6), LDX(BPF_DW, 0, 0, 0), MOVI(0, 0), THOAT
+	struct bpf_insn bien[] = { DOC(63) };
+	thu("đọc ngoài biên: chỉ số & 63", bien, N(bien), 1);
+	struct bpf_insn vua[] = { DOC(56) };
+	thu("sửa lại: chỉ số & 56", vua, N(vua), 4);
+	struct bpf_insn lap[] = { MOVI(0, 0), NHAY(BPF_JEQ, 0, 0, -1), THOAT };
+	thu("vòng lặp không đổi gì", lap, N(lap), 1);
+	struct bpf_insn dai[] = { MOVI(1, 0), ALUI(BPF_ADD, 1, 1), NHAY(BPF_JNE, 1, 0, -2), MOVI(0, 0), THOAT };
+	thu("vòng lặp có đổi nhưng không dừng", dai, N(dai), 4);
+	struct bpf_insn co[] = { MOVI(1, 0), ALUI(BPF_ADD, 1, 1), NHAY(BPF_JLT, 1, 1000, -2), MOVI(0, 0), THOAT };
+	thu("vòng lặp 1000 vòng", co, N(co), 4);
+	struct bpf_insn tran[] = { STI(BPF_DW, 10, -520, 0), MOVI(0, 0), THOAT };
+	thu("ghi quá 512 byte stack", tran, N(tran), 1);
+}
+
+int main(int c, char **v)
+{
+	if (c > 3 && !strcmp(v[1], "tre"))
+		return do_tre(v[2], v + 3);
+	if (c > 1 && !strcmp(v[1], "sai")) { sai(); return 0; }
+	struct bpf_insn p[] = { MOVI(0, 0), THOAT };
+	union bpf_attr a = { .prog_type = c > 2 ? BPF_PROG_TYPE_SOCKET_FILTER : BPF_PROG_TYPE_KPROBE,
+			     .insns = (uintptr_t)p, .insn_cnt = 2, .license = (uintptr_t)"GPL" };
+	int fd = bpf(BPF_PROG_LOAD, &a);
+	printf("uid %d, nạp %s: %s\n", (int)getuid(), c > 2 ? "socket filter" : "kprobe",
+	       fd < 0 ? strerror(errno) : "được");
+	return 0;
+}
+```
+```sh thi.sh · kịch bản chạy trong máy ảo
+# Lưu thành thi/chay.sh. Chạy bằng root TRONG máy ảo (bài 8.1). Cần: kho86.ko xem86.ko khach dogia nap, thư mục st/ chứa strace
+T=/sys/kernel/tracing
+STR="./st/ld-linux-x86-64.so.2 --library-path ./st ./st/strace"
+CHU=1896	# offsetof(struct task_struct, comm) của kernel này
+insmod kho86.ko
+
+echo "### 1 khach, strace"
+./khach 400
+$STR -T -e trace=read -o st.txt ./khach 400
+grep '<0\.0[1-9]' st.txt | head -3; grep -m2 '<0\.00' st.txt
+
+echo "### 2 function_graph, chỉ in hàm chạy quá 10 ms"
+echo 0 > $T/options/funcgraph-irqs
+echo kho86_doc > $T/set_graph_function
+echo function_graph > $T/current_tracer
+echo 10000 > $T/tracing_thresh
+./khach 150
+head -11 $T/trace
+echo 0 > $T/tracing_thresh; echo nop > $T/current_tracer; echo > $T/set_graph_function; echo > $T/trace
+
+echo "### 3 kprobe events"
+echo "p:cho __mutex_lock_slowpath chu=+$CHU(+0(\$arg1)):string" > $T/kprobe_events
+echo 'comm == "khach"' > $T/events/kprobes/cho/filter
+echo 'p:vao kho86_doc len=$arg3' >> $T/kprobe_events
+echo 'r:ra kho86_doc ret=$retval' >> $T/kprobe_events
+echo 1 > $T/events/kprobes/enable
+./khach 300
+echo 0 > $T/events/kprobes/enable
+grep -m1 -B2 -A2 'cho:' $T/trace
+cat $T/kprobe_profile
+echo > $T/trace; echo > $T/kprobe_events
+
+echo "### 4 tracepoint, uprobe"
+echo 'prev_comm == "khach"' > $T/events/sched/sched_switch/filter
+echo 1 > $T/events/sched/sched_switch/enable; ./khach 200; echo 0 > $T/events/sched/sched_switch/enable
+grep -c ' ==> ' $T/trace; grep -c 'prev_state=D' $T/trace; grep -m1 'prev_state=D' $T/trace
+echo > $T/trace
+OFF=0x$(grep ' xu_ly$' khach.sym | cut -c12-16)	# địa chỉ trong file tĩnh trừ 0x400000
+echo "p:ux /lab/khach:$OFF v=%di:u64" > $T/uprobe_events
+echo 1 > $T/events/uprobes/ux/enable; ./khach 20; grep -m2 ux: $T/trace
+echo 0 > $T/events/uprobes/ux/enable; echo > $T/uprobe_events; echo > $T/trace
+
+echo "### 5 byte mã của kho86_doc"
+A=$(grep ' kho86_doc\s*\[' /proc/kallsyms | cut -d' ' -f1)
+B() { echo "-- $1"; insmod xem86.ko dc=0x$A n=20 2>/dev/null; }
+L=/sys/kernel/debug/kprobes/list; O=/proc/sys/debug/kprobes-optimization
+B "nguyên bản"
+echo 'p:dau kho86_doc' > $T/kprobe_events; echo 1 > $T/events/kprobes/enable
+B "kprobe ở đầu hàm"; grep kho86 $L
+echo 0 > $T/events/kprobes/enable; echo > $T/kprobe_events
+echo 0 > $O
+echo 'p:giua kho86_doc+0xa' > $T/kprobe_events; echo 1 > $T/events/kprobes/enable
+B "kprobe +0xa, tắt tối ưu"; grep kho86 $L
+echo 1 > $O; sleep 1
+B "bật tối ưu, chờ 1 giây"; grep kho86 $L
+echo 0 > $T/events/kprobes/enable; echo > $T/kprobe_events
+B "gỡ hết"; echo > $T/trace
+echo 'p:x kprobe_int3_handler' > $T/kprobe_events || echo "kprobe_int3_handler: bị từ chối"
+grep -c . /sys/kernel/debug/kprobes/blacklist
+
+echo "### 6 verifier"
+./nap sai
+
+echo "### 7 quyền"
+cat /proc/sys/kernel/unprivileged_bpf_disabled
+./nap; su hocvien -c ./nap; su hocvien -c './nap q sf'
+echo 0 > /proc/sys/kernel/unprivileged_bpf_disabled; echo "sysctl = 0"
+su hocvien -c ./nap; su hocvien -c './nap q sf'
+
+echo "### 8 histogram của khach"
+./nap tre kho86_doc ./khach 800
+
+echo "### 9 giá của mỗi công cụ, 5000 lần read, không luồng nền"
+rmmod kho86; insmod kho86.ko nghi=0
+for lan in 1 2 3; do
+echo "-- lượt $lan"
+echo -n "không gì     "; ./dogia 5000
+echo -n "strace       "; $STR -e trace=read -o st.txt ./dogia 5000
+echo 'p:v kho86_doc' > $T/kprobe_events; echo 'r:r kho86_doc $retval' >> $T/kprobe_events
+echo 8192 > $T/buffer_size_kb; echo 1 > $T/events/kprobes/enable
+echo -n "kprobe event "; ./dogia 5000; echo 0 > $T/events/kprobes/enable
+echo "             $(grep -vc '^#' $T/trace) dòng, $(wc -c < $T/trace) byte chữ"; echo > $T/trace; echo > $T/kprobe_events
+echo kho86_doc > $T/set_graph_function; echo function_graph > $T/current_tracer
+echo -n "function_graph "; ./dogia 5000; echo nop > $T/current_tracer; echo > $T/set_graph_function; echo > $T/trace
+echo -n "eBPF         "; ./nap tre kho86_doc ./dogia 5000 | grep read
+done
+rmmod kho86
+```
+===sach
+Systems Performance 2nd Ed (Brendan Gregg).pdf|752|Systems Performance · Ftrace Function Tracing|Theo dõi hàm bằng tracefs, và chi phí của nó.
+Systems Performance 2nd Ed (Brendan Gregg).pdf|758|Systems Performance · kprobes|kprobe event, đối số và bộ lọc.
+Systems Performance 2nd Ed (Brendan Gregg).pdf|763|Systems Performance · Ftrace function_graph|Cách đọc cây gọi và các ký hiệu độ trễ (trang 764).
+Systems Performance 2nd Ed (Brendan Gregg).pdf|790|Systems Performance · Chương 15 BPF|BCC và bpftrace, hai lớp dùng eBPF phổ biến.
+===anim
+const TD = (s, c) => [s, c || "p"];
+HT.scene({
+  el: "#demo", vb: [960, 580], aria: "Kernel vá byte của hàm khi gắn kprobe, cây gọi hàm của function_graph, verifier xét từng đường đi, và gom số liệu trong map so với đẩy từng sự kiện ra ngoài",
+  legend: [["kem", "lệnh và dữ liệu của kernel"], ["bo", "phần công cụ vừa gắn vào"], ["coban", "công cụ, user space"], ["loi", "bị từ chối, mất dữ liệu"], ["ok", "xong đúng"]],
+  term: true,
+  modes: [
+    { name: "Vá mã tại chỗ", sub: "ftrace, int3, jmp", steps: [
+      { m: 0, nop: 0, cpu: 1, v: "Lúc không ai nhìn: 5 byte chẳng làm gì", n: "Kernel build sẵn mỗi hàm có một chỗ trống 5 byte sau endbr64. CPU đi qua nó gần như không mất gì.", term: [TD("byte: f3 0f 1e fa | 0f 1f 44 00 00 | 55 | 48 c7 c7 …")] },
+      { m: 0, nop: 1, cpu: 1, call: 1, v: "Gắn ở đầu hàm: nop thành call ftrace", n: "kprobe đặt đúng đầu hàm không cần ngắt. Kernel dùng lại chỗ 5 byte của ftrace: đổi nó thành một lệnh call. Danh sách kprobe ghi [FTRACE].", term: [TD("kho86_doc+0x4  kho86 [FTRACE]", "ok")] },
+      { m: 0, nop: 0, int3: 1, cpu: 2, v: "Giữa hàm: ghi đè byte đầu bằng int3", n: "Giữa hàm không có chỗ trống sẵn. Kernel chép lệnh gốc ra một ô nháp, rồi thay đúng một byte đầu bằng cc. Một byte thì ghi một lần, CPU khác không bao giờ đọc nửa lệnh.", term: [TD("kho86_doc+0xa: 48 → cc", "warn")] },
+      { m: 0, nop: 0, int3: 1, cpu: 2, trap: 1, v: "CPU chạm cc: ngắt, gọi handler", n: "int3 sinh ngoại lệ. Kernel tra bảng kprobe theo địa chỉ, chạy handler của bạn với toàn bộ thanh ghi lúc đó.", term: [TD("int3 → kprobe_int3_handler → handler")] },
+      { m: 0, nop: 0, int3: 1, cpu: 3, slot: 1, v: "Chạy lệnh gốc ở ô nháp, rồi int3 lần nữa", n: "Kernel không trả lại byte cũ rồi vá lại, vì CPU khác sẽ lọt qua lúc đó. Nó chạy bản chép ở ô nháp. Sau bản chép là một int3 thứ hai, ở đó kernel sửa con trỏ lệnh về lệnh kế. Lệnh nhảy, gọi, ret thì giả lập.", term: [TD("ô nháp: 48 c7 c7 … | cc")] },
+      { m: 0, nop: 0, jmp: 1, cpu: 3, slot: 1, good: 1, v: "Tối ưu: int3 thành jmp, hết ngắt", n: "Nếu đoạn 5 byte bị đè đủ an toàn, một lát sau kernel thay cả 5 byte bằng jmp tới đoạn đệm. Cùng handler, không còn tốn một lần ngoại lệ.", term: [TD("kho86_doc+0xa  kho86 [OPTIMIZED]", "ok"), TD("đoạn đệm: gọi handler → mov gốc → jmp về")] },
+      { m: 0, nop: 1, call: 1, cpu: 1, ret: 1, v: "kretprobe: tráo địa chỉ trả về", n: "Một hàm có nhiều đường ra nên không vá từng lệnh ret. Lúc vào hàm, kernel cất địa chỉ trả về và ghi vào stack địa chỉ một đoạn trung gian. Hàm ret thì rơi vào đó.", term: [TD("stack[0] = arch_rethook_trampoline", "warn")] },
+      { m: 0, nop: 0, cpu: 1, bad: 1, deny: 1, v: "Chỗ cấm: đặt vào chính đường xử lý int3", n: "Probe nằm trong mã xử lý int3 sẽ tự gọi lại mình mãi. Kernel giữ một danh sách đen, ghi probe vào đó bị từ chối ngay.", term: [TD("echo 'p:x kprobe_int3_handler' > kprobe_events", "p"), TD("write error: Invalid argument", "err")] },
+    ] },
+    { name: "Cây gọi hàm", sub: "function_graph", steps: [
+      { m: 1, d0: 1, ask: 1, v: "strace: biết read mất 39 ms, hết", n: "strace chỉ đứng ở cửa system call. Nó đo được lúc vào và lúc ra, còn trong kernel đã đi đâu thì không thấy.", term: [TD("read(3, …, 8) = 8 <0.038926>", "warn")] },
+      { m: 1, d0: 2, v: "function_graph ghi cả lúc vào và lúc ra", n: "Mỗi hàm được gắn hai đầu: lúc vào qua chỗ nop, lúc ra bằng cách tráo địa chỉ trả về. Thụt lề là quan hệ gọi.", term: [TD("echo kho86_doc > set_graph_function")] },
+      { m: 1, d0: 6, v: "Đi sâu tới schedule: tiến trình đang ngủ", n: "mutex_lock không lấy được khóa thì đi đường chậm, và cuối cùng tự nhường CPU. Toàn bộ thời gian nằm ở đây.", term: [TD("mutex_lock → … → schedule")] },
+      { m: 1, d0: 6, lock: 1, v: "Luồng kho86_don đang giữ khóa và ngủ", n: "Luồng nền lấy khóa rồi msleep(40) trong lúc dọn. Ai gọi read trong khoảng này phải đứng chờ.", term: [TD("kho86_don: mutex_lock; msleep(40)")] },
+      { m: 1, d0: 6, lock: 1, dur: 1, v: "Đóng ngoặc từ trong ra: số gần bằng nhau", n: "Đồng hồ của tầng ngoài gần như không hơn gì tầng trong cùng. Vậy không tầng nào tốn thời gian tính toán lớn: gần như tất cả là ngủ trong schedule.", term: [TD("* 37495 us } /* schedule */", "warn"), TD("* 38920 us } /* kho86_doc */", "warn")] },
+      { m: 1, d0: 6, lock: 1, dur: 1, who: 1, good: 1, v: "kprobe đọc luôn chủ khóa: kho86_don", n: "Ở cửa đường chậm, kprobe lần theo đối số: mutex, trường owner, task_struct, tên. Lọc comm = khach nên chỉ in khi chính chương trình của bạn phải chờ.", term: [TD("cho: (__mutex_lock_slowpath) chu=\"kho86_don\"", "ok")] },
+    ] },
+    { name: "Verifier", sub: "xét trước khi chạy", steps: [
+      { m: 2, at: 0, r6: "chưa biết", r0: "chưa gán", v: "Đọc đối số: r6 có thể là bất cứ số nào", n: "Verifier không chạy chương trình. Nó đi qua từng lệnh và ghi mỗi thanh ghi đang là loại gì, nằm trong khoảng nào.", term: [TD("0: r6 = *(u64 *)(r1 +112)   ; R6=scalar()")] },
+      { m: 2, at: 1, r6: "0 … 63", r0: "chưa gán", v: "r6 &= 63: khoảng thu về 0 tới 63", n: "Phép and với hằng số cho biết chắc cận trên. Đây là cách bạn chứng minh cho verifier rằng chỉ số không vượt.", term: [TD("1: r6 &= 63   ; umax=63")] },
+      { m: 2, at: 2, r6: "0 … 63", r0: "map hoặc NULL", v: "lookup trả con trỏ, hoặc NULL", n: "Kiểu của r0 ghi rõ cả hai khả năng. Đọc qua nó lúc này bị từ chối ngay.", term: [TD("call bpf_map_lookup_elem#1"), TD("R0=map_value_or_null", "warn")] },
+      { m: 2, at: 3, r6: "0 … 63", r0: "map value", nul: 1, v: "Rẽ hai đường: mỗi đường một trạng thái", n: "Sau if r0 == 0, verifier đi cả hai. Đường NULL thoát luôn. Đường còn lại biết r0 là con trỏ thật.", term: [TD("if r0 == 0x0 goto pc+2", "p")] },
+      { m: 2, at: 4, r6: "0 … 63", r0: "map value", nul: 1, bar: 63, bad: 1, v: "Đọc 8 byte tại 63: thò ra ngoài 64", n: "Verifier xét trường hợp xấu nhất của khoảng, không phải giá trị lúc chạy. Chỉ cần một số trong khoảng gây tràn là từ chối cả chương trình.", term: [TD("invalid access to map value, value_size=64 off=63 size=8", "err")] },
+      { m: 2, at: 4, r6: "0 … 56", r0: "map value", nul: 1, bar: 56, good: 1, v: "Sửa mặt nạ thành 56: vừa khít, được nhận", n: "56 + 8 = 64. Cùng đoạn mã, chỉ khác một hằng số, nay chứng minh được là an toàn.", term: [TD("sửa lại: chỉ số & 56 → nhận (13 lệnh)", "ok")] },
+      { m: 2, at: 5, r6: "0 … 63", r0: "0", loop: 1, bad: 1, v: "Vòng lặp: trạng thái lặp y hệt", n: "Quay lại cùng lệnh với cùng trạng thái thì không có gì sẽ đổi, nên không bao giờ dừng. Vòng lặp có đổi nhưng quá dài thì đụng trần 1 triệu lệnh.", term: [TD("infinite loop detected at insn 1", "err")] },
+    ] },
+    { name: "Gom ở đâu", sub: "sự kiện hay map", steps: [
+      { m: 3, s: 0, v: "strace: mỗi lần gọi dừng tiến trình 2 lần", n: "ptrace dừng tiến trình lúc vào và lúc ra system call, đánh thức strace, rồi mới cho chạy tiếp. 5.000 lần read thành 10.016 lần chuyển ngữ cảnh.", term: [TD("strace: chuyển ngữ cảnh 10016 (không strace: 0)", "warn")] },
+      { m: 3, s: 1, n1: 5, v: "kprobe event: mỗi lần ghi một dòng", n: "Không còn dừng tiến trình. Nhưng từng sự kiện được chép vào vòng đệm, và bạn phải lấy hết ra để đọc.", term: [TD("10000 dòng, 895523 byte chữ")] },
+      { m: 3, s: 1, n1: 8, full: 1, bad: 1, v: "Đầy thì mặc định đè lên bản ghi cũ nhất", n: "Vòng đệm có cỡ cố định. Đọc không kịp thì mất phần cũ. Đúng lúc bạn muốn tìm một sự kiện hiếm, nó có thể đã bị đè.", term: [TD("buffer_size_kb · options/overwrite", "warn")] },
+      { m: 3, s: 2, h: [1, 0, 0], v: "eBPF: chỉ cộng 1 vào một ô", n: "Chương trình eBPF chạy ngay tại probe, tính log2 của thời gian rồi cộng vào ô tương ứng của map. Không có bản ghi nào sinh ra.", term: [TD("call bpf_map_lookup_elem; lock *(u64 *)(r0) += r1")] },
+      { m: 3, s: 2, h: [4, 3, 1], v: "Gọi bao nhiêu lần, map vẫn 32 ô", n: "Bộ nhớ không phụ thuộc số sự kiện, nên không thể tràn. Cái giá là mất chi tiết từng lần gọi.", term: [TD("32 ô × 8 byte = 256 byte", "ok")] },
+      { m: 3, s: 2, h: [4, 3, 1], out: 1, good: 1, v: "User đọc 256 byte, thấy hai đỉnh", n: "800 lần read của khach: phần lớn mất vài chục µs, 16 lần mất 32 tới 65 ms. Đúng bằng số lần khach tự đếm là chậm.", term: [TD("16 → 31 µs : 413", "p"), TD("32768 → 65535 µs : 16", "warn")] },
+    ] },
+  ],
+  draw(g, S) {
+    if (S.m === 0) {
+      const I = [["endbr64", "f3 0f 1e fa", 40, 170], [S.call ? "call" : "nop 5 byte", S.call ? "e8 e7 7f 00 00" : "0f 1f 44 00 00", 222, 200], ["push", "55", 434, 90],
+        [S.jmp ? "jmp" : S.int3 ? "int3" : "mov", S.jmp ? "e9 e1 bf 00 00" : S.int3 ? "cc c7 c7 …" : "48 c7 c7 …", 536, 200]];
+      I.forEach(([ten, byte, x, w], i) => g.slab("i" + i, x, 140, w, 62, { text: byte, sub: ten, tone: (i === 1 && S.call) || (i === 3 && (S.int3 || S.jmp)) ? "bo" : "kem", mono: 1 }));
+      g.slab("i4", 748, 140, 172, 62, { text: "…", sub: "lệnh kế", tone: "kem" });
+      g.text("ham", 40, 44, "kho86_doc: các byte đang nằm trong RAM", { size: 20, weight: 800, align: "left" });
+      const X = [125, 322, 636, 830];
+      g.pill("cpu", X[S.cpu], 98, "CPU", { tone: S.bad ? "loi" : "coban" });
+      g.plate("hd", 190, 430, 110);
+      if (!S.deny) g.block("h", 190, 418, { r: 62, h: 40, text: S.call && !S.ret ? "ftrace" : "handler", ts: 18, tone: S.call || S.trap || S.jmp || S.slot ? "bo" : "kem" });
+      if (S.nop === 1 && !S.ret) { g.wire("wc", "i1:b", "h:t", { tone: "bo" }); g.pulse("wc", { tone: "bo" }); }
+      if (S.trap) { g.shock("i3"); g.wire("wt", "i3:b", "h:r", { tone: "loi", muiten: 1 }); g.pulse("wt", { tone: "loi" }); }
+      if (S.slot) {
+        g.plate("sl", 620, 430, 130);
+        g.slab("copy", 490, 330, 260, 62, { text: S.jmp ? "handler, rồi mov" : "mov gốc, rồi cc", sub: S.jmp ? "đoạn đệm" : "ô nháp", tone: "coban", mono: 1 });
+        g.wire("wb", "copy:r", "i4:b", { tone: "ok", muiten: 1 }); g.pulse("wb", { tone: "ok" });
+        g.wire("wn", S.jmp ? "i3:b" : "h:r", "copy:l", { tone: "bo", muiten: 1 }); g.pulse("wn", { tone: "bo" });
+        if (S.jmp) { g.wire("wg", "copy:b", "h:r", { tone: "bo", muiten: 1 }); g.pulse("wg", { tone: "bo", at: [.45, .9] }); }
+      }
+      if (S.jmp) g.shock("i3", { tone: "ok" });
+      if (S.ret) {
+        g.slab("st", 470, 300, 420, 62, { text: "rethook_trampoline", sub: "ô địa chỉ trả về trên stack", tone: "bo", mono: 1 });
+        g.slab("old", 470, 440, 420, 62, { text: "vfs_read+0xaf", sub: "địa chỉ thật, cất riêng", tone: "coban", mono: 1 });
+        g.wire("ws", "st:b", "old:t", { tone: "bo", muiten: 1 }); g.pulse("ws", { tone: "bo" });
+        g.wire("wr", "st:l", "h:t", { tone: "bo", muiten: 1 }); g.pulse("wr", { tone: "bo", at: [.4, .9] });
+      }
+      if (S.deny) {
+        g.block("h", 190, 418, { r: 54, h: 40, text: "int3", ts: 18, tone: "loi" });
+        g.slab("dn", 450, 330, 440, 62, { text: "kprobe_int3_handler", sub: "trong danh sách đen", tone: "loi", mono: 1 });
+        g.pill("ev", 670, 450, "EINVAL", { tone: "loi" }); g.shock("dn");
+      }
+      return;
+    }
+    if (S.m === 1) {
+      const F = [["kho86_doc", "38,92"], ["mutex_lock", "38,91"], ["__mutex_lock_slowpath", "38,87"], ["__mutex_lock", "38,85"], ["schedule_preempt_disabled", "38,78"], ["schedule", "37,50"]];
+      F.slice(0, S.d0).forEach(([ten, ms], i) => {
+        const y = 66 + i * 76;
+        g.slab("f" + i, 30 + i * 34, y, 370, 54, { text: ten, mono: 1, tone: i === 5 ? "bo" : i === 0 ? "coban" : "kem" });
+        if (S.dur) g.pill("d" + i, 668, y + 27, ms + " ms", { tone: "bo", at: [(5 - i) * .08, .3 + (5 - i) * .08] });
+      });
+      g.text("tt", 30, 36, "khach gọi read", { size: 20, weight: 800, align: "left", tone: "coban" });
+      if (S.ask) {
+        g.pill("q", 600, 93, "bên trong: ?", { tone: "loi" }); g.shock("f0");
+        g.block("se", 420, 360, { r: 62, h: 46, text: "strace", ts: 18, tone: "coban" });
+        g.wire("ws", "se:t", "f0:b", { tone: "coban", muiten: 1 }); g.pulse("ws", { tone: "coban", stop: .8 });
+      }
+      if (!S.lock) g.clock("ck", 830, 260, 66, S.ask ? .65 : S.d0 === 2 ? .2 : .5, { name: "read đang chạy" });
+      if (S.lock) {
+        g.block("kh", 830, 190, { r: 48, h: 40, text: "khóa", ts: 18, tone: "loi" });
+        g.block("ow", 830, 420, { r: 62, h: 44, text: "don", ts: 19, tone: "bo" });
+        g.text("own", 830, 466, "kho86_don", { size: 19, weight: 800, mono: 1 });
+        g.wire("wo", "ow:t", "kh:b", { tone: "bo", muiten: 1 }); g.pulse("wo", { tone: "bo" });
+      }
+      if (S.who) g.shock("ow", { tone: "ok" });
+      return;
+    }
+    if (S.m === 2) {
+      const L = ["r6 = đối số", S.r6 === "0 … 56" ? "r6 &= 56" : "r6 &= 63", "lookup", "if r0 == 0", "đọc r0 + r6", "goto −1"];
+      L.forEach((s, i) => g.slab("l" + i, 30, 50 + i * 74, 230, 54, { text: s, mono: 1, tone: i === S.at ? (S.bad ? "loi" : S.good ? "ok" : "bo") : "kem", al: i === 5 && !S.loop ? .35 : 1 }));
+      g.orb("vf", 330, 77 + S.at * 74, { r: 26, on: 1 });
+      g.slab("R6", 440, 50, 230, 62, { text: S.r6, sub: "r6", tone: "coban" });
+      g.slab("R0", 690, 50, 240, 62, { text: S.r0, sub: "r0", tone: S.r0 === "map hoặc NULL" ? "bo" : "coban" });
+      if (S.nul) { g.slab("p0", 440, 170, 230, 62, { text: "thoát, xong", sub: "đường r0 = NULL", tone: "ok" }); g.slab("p1", 690, 170, 240, 62, { text: "đi tiếp", sub: "đường r0 khác NULL", tone: "bo" }); g.wire("w0", "R0:b", "p0:t", { tone: "ok" }); g.wire("w1", "R0:b", "p1:t", { tone: "bo" }); g.pulse("w0", { tone: "ok" }); g.pulse("w1", { tone: "bo" }); }
+      const x0 = 440, k = 6.6;
+      if (!S.loop) {
+        g.text("mt", x0, 290, "giá trị map: 64 byte", { size: 19, weight: 800, align: "left" });
+        g.slab("map", x0, 310, 64 * k, 54, { text: "byte 0 … 63", tone: S.r0 === "map value" ? "kem" : "mo" });
+      }
+      if (S.bar !== undefined) {
+        g.slab("acc", x0 + S.bar * k, 400, 8 * k, 46, { text: "8 B", tone: S.bad ? "loi" : "ok" });
+        g.text("acct", S.bar === 63 ? 900 : 860, 480, "byte " + S.bar + " … " + (S.bar + 7), { size: 19, weight: 800, align: "right", mono: 1 });
+        if (S.bad) g.shock("acc");
+      }
+      if (S.loop) { g.pill("lp", 560, 450, "cùng trạng thái: từ chối", { tone: "loi" }); g.shock("l5"); g.wire("wl", "l5:r", "vf:b", { tone: "loi", dash: 1, muiten: 1 }); g.pulse("wl", { tone: "loi" }); }
+      return;
+    }
+    g.text("tk", 40, 44, "kernel", { size: 20, weight: 800, align: "left", tone: "bo" });
+    g.text("tu", 920, 44, "user space", { size: 20, weight: 800, align: "right", tone: "coban" });
+    g.orb("kn", 150, 190, { r: 42, on: 1 });
+    g.block("usr", 820, 230, { r: 56, h: 46, text: S.s === 0 ? "strace" : "bạn", ts: 18, tone: "coban" });
+    if (S.s === 0) {
+      g.block("proc", 480, 420, { r: 56, h: 46, text: "khach", ts: 18, tone: "kem" });
+      g.wire("a", "proc:l", "kn:b", { tone: "kem" }); g.wire("b", "kn:r", "usr:l", { tone: "coban" });
+      g.pulse("a", { tone: "bo", at: [0, .3] }); g.pulse("b", { tone: "bo", at: [.3, .55] }); g.pulse("b", { tone: "coban", rev: 1, at: [.55, .75] }); g.pulse("a", { tone: "coban", rev: 1, at: [.75, 1] });
+      g.pill("stop", 480, 300, "dừng: vào và ra", { tone: "loi" });
+      return;
+    }
+    if (S.s === 1) {
+      for (let i = 0; i < 8; i++) g.slab("ev" + i, 60 + i * 106, 340, 96, 54, { text: i < S.n1 ? (S.full && i < 2 ? "#" + (9 + i) : "#" + (i + 1)) : "", tone: i < S.n1 ? (S.full && i < 2 ? "loi" : "bo") : "mo" });
+      g.text("rb", 480, 450, "vòng đệm của tracefs", { size: 19, weight: 800 });
+      g.wire("p", "kn:b", "ev" + Math.max(0, S.full ? 1 : S.n1 - 1) + ":t", { tone: S.full ? "loi" : "bo", muiten: 1 }); g.pulse("p", { tone: S.full ? "loi" : "bo" });
+      g.wire("q", "ev7:t", "usr:b", { tone: "coban", muiten: 1 }); g.pulse("q", { tone: "coban" });
+      if (S.full) { g.shock("ev0"); g.shock("ev1"); }
+      return;
+    }
+    const lbl = ["16–31 µs", "32–63 µs", "32–65 ms"], x = [290, 450, 610], n = [["413", "197", "16"], ["1", "", ""]];
+    S.h.forEach((v, i) => {
+      g.plate("pl" + i, x[i], 420, 66);
+      g.block("col" + i, x[i], 408, { r: 40, h: 14 + v * 38, text: S.out ? n[0][i] : "", ts: 17, tone: i === 2 ? "bo" : "kem", al: v ? 1 : .3 });
+      g.text("cl" + i, x[i], 500, lbl[i], { size: 19, weight: 800, mono: 1 });
+    });
+    g.wire("p", "kn:r", "col0:t", { tone: "bo", muiten: 1 }); g.pulse("p", { tone: "bo" });
+    if (S.out) { g.wire("q", "col2:r", "usr:b", { tone: "coban", muiten: 1 }); g.pulse("q", { text: "256 B", tone: "coban" }); }
+  },
+});
+===start
+const STACK = 64, VSIZE = 16, MAXU = 4294967295, BUDGET = 1000;
+// Giá trị trong thanh ghi: {t:"none"} chưa gán · {t:"num", lo, hi} · {t:"fp", off} con trỏ stack
+//   {t:"map", lo, hi} con trỏ vào giá trị map · {t:"mapn", id} kết quả lookup chưa kiểm NULL
+// Bản này nhận gần như mọi thứ: nó chỉ đi thẳng một đường và không kiểm gì.
+
+// ── 1. histogram log2 ──
+function bucket(v) {
+  return 0;
+}
+function histogram(values) {
+  return new Array(32).fill(0);
+}
+
+// ── 2. một lần đọc/ghi: trả null nếu hợp lệ, hoặc "uninit" "null" "oob" "uninit_stack" "type" ──
+function checkAccess(p, off, size, init, isLoad) {
+  return null;
+}
+
+// ── 3. hai nhánh của một lệnh so sánh: [khoảng khi nhảy, khoảng khi đi tiếp]; null = không xảy ra ──
+function refine(lo, hi, op, imm) {
+  return [[lo, hi], [lo, hi]];
+}
+
+// ── 4. đi mọi nhánh ──
+const num = (lo, hi) => ({ t: "num", lo, hi });
+
+// chạy một lệnh trên trạng thái s = { r: [11 thanh ghi], init: Set các byte stack đã ghi }
+// trả về tên lỗi (chuỗi), hoặc danh sách [pc, trạng thái] kế tiếp
+function step(s, pc, ins, newId) {
+  const [op, a, b] = ins, R = s.r;
+  const val = x => (typeof x === "string" ? R[+x.slice(1)] : num(x, x));
+  if (op === "mov") R[+a.slice(1)] = val(b);
+  if (op === "exit") return [];
+  return [[pc + 1, s]];
+}
+
+function verify(prog) {
+  const r = Array.from({ length: 11 }, () => ({ t: "none" }));
+  r[10] = { t: "fp", off: 0 };
+  let todo = [[0, { r, init: new Set() }]], n = 0, id = 0;
+  while (todo.length) {
+    const [pc, s] = todo.pop();
+    if (pc >= prog.length) break;
+    n++;
+    const out = step(s, pc, prog[pc], () => ++id);
+    if (typeof out === "string") return { ok: false, pc, why: out };
+    todo.push(...out);
+  }
+  return { ok: true, n };
+}
+===sol
+const STACK = 64, VSIZE = 16, MAXU = 4294967295, BUDGET = 1000;
+
+// ── 1. histogram log2, như chương trình eBPF ở mục ③ ──
+function bucket(v) {
+  let b = 0;
+  for (const k of [16, 8, 4, 2, 1])
+    if (v >= 2 ** k) { v = Math.floor(v / 2 ** k); b += k; }
+  return b;
+}
+function histogram(values) {
+  const h = new Array(32).fill(0);
+  for (const v of values) h[bucket(v)]++;
+  return h;
+}
+
+// ── 2. một lần đọc/ghi có hợp lệ không ──
+function checkAccess(p, off, size, init, isLoad) {
+  if (p.t === "none") return "uninit";
+  if (p.t === "mapn") return "null";
+  if (p.t === "fp") {
+    const o = p.off + off;
+    if (o < -STACK || o + size > 0) return "oob";
+    if (isLoad)
+      for (let i = o; i < o + size; i++) if (!init.has(i)) return "uninit_stack";
+    return null;
+  }
+  if (p.t === "map") return p.lo + off < 0 || p.hi + off + size > VSIZE ? "oob" : null;
+  return "type";
+}
+
+// ── 3. thu hẹp khoảng [lo, hi] theo hai nhánh ──
+function refine(lo, hi, op, imm) {
+  const r = (a, b) => (a <= b ? [a, b] : null);
+  const eq = () => (imm >= lo && imm <= hi ? [imm, imm] : null);
+  const ne = () => r(lo === imm ? lo + 1 : lo, hi === imm ? hi - 1 : hi);
+  const lt = () => r(lo, Math.min(hi, imm - 1));
+  const ge = () => r(Math.max(lo, imm), hi);
+  if (op === "jeq") return [eq(), ne()];
+  if (op === "jne") return [ne(), eq()];
+  if (op === "jlt") return [lt(), ge()];
+  return [ge(), lt()];
+}
+
+// ── 4. đi mọi nhánh ──
+const num = (lo, hi) => ({ t: "num", lo, hi });
+const clip = (lo, hi) => (lo < 0 || hi > MAXU ? num(0, MAXU) : num(lo, hi));
+
+// chạy một lệnh trên trạng thái s; trả về tên lỗi, hoặc danh sách [pc, trạng thái] kế tiếp
+function step(s, pc, ins, newId) {
+  const [op, a, b, c, d] = ins, R = s.r;
+  const val = x => (typeof x === "string" ? R[+x.slice(1)] : num(x, x));
+  const set = (x, v) => { R[+x.slice(1)] = v; };
+  const next = [[pc + 1, s]];
+  if (["mov", "add", "and", "rsh", "input", "load"].includes(op) && a === "r10") return "type";
+  if (op === "mov") {
+    const v = val(b);
+    if (v.t === "none") return "uninit";
+    set(a, { ...v });
+  } else if (op === "add") {
+    const x = val(a), y = val(b);
+    if (x.t === "none" || y.t === "none") return "uninit";
+    if (y.t !== "num") return "type";
+    if (x.t === "num") set(a, clip(x.lo + y.lo, x.hi + y.hi));
+    else if (x.t === "fp" && y.lo === y.hi) set(a, { t: "fp", off: x.off + y.lo });
+    else if (x.t === "map") set(a, { t: "map", lo: x.lo + y.lo, hi: x.hi + y.hi });
+    else return "type";
+  } else if (op === "and" || op === "rsh") {
+    const x = val(a);
+    if (x.t === "none") return "uninit";
+    if (x.t !== "num") return "type";
+    if (op === "rsh") set(a, num(Math.floor(x.lo / 2 ** b), Math.floor(x.hi / 2 ** b)));
+    else if (x.lo === x.hi) set(a, clip((x.lo & b) >>> 0, (x.lo & b) >>> 0));
+    else set(a, num(0, Math.min(x.hi, b)));
+  } else if (op === "input") {
+    set(a, num(0, 255));
+  } else if (op === "load") {
+    const p = val(b), why = checkAccess(p, c, d, s.init, true);
+    if (why) return why;
+    set(a, num(0, 2 ** Math.min(8 * d, 32) - 1));
+  } else if (op === "store") {
+    const p = val(a), v = val(c);
+    if (v.t === "none") return "uninit";
+    const why = checkAccess(p, b, d, s.init, false);
+    if (why) return why;
+    if (v.t !== "num") return "type";
+    if (p.t === "fp") for (let i = 0; i < d; i++) s.init.add(p.off + b + i);
+  } else if (op === "lookup") {
+    if (R[1].t === "none") return "uninit";
+    if (R[1].t !== "num") return "type";
+    R[0] = { t: "mapn", id: newId() };
+    for (let i = 1; i <= 5; i++) R[i] = { t: "none" };
+  } else if (op === "ja") {
+    return [[pc + 1 + a, s]];
+  } else if (op === "exit") {
+    return R[0].t === "num" ? [] : "r0";
+  } else {
+    const x = val(a), target = pc + 1 + c;
+    const copy = () => ({ r: s.r.map(v => ({ ...v })), init: new Set(s.init) });
+    if (x.t === "none") return "uninit";
+    if (x.t === "mapn") {
+      if ((op !== "jeq" && op !== "jne") || b !== 0) return "type";
+      const settle = (st, isNull) => {
+        st.r = st.r.map(v => (v.t === "mapn" && v.id === x.id ? (isNull ? num(0, 0) : { t: "map", lo: 0, hi: 0 }) : v));
+        return st;
+      };
+      const taken = settle(copy(), op === "jeq");
+      return [[target, taken], [pc + 1, settle(s, op !== "jeq")]];
+    }
+    if (x.t !== "num") return "type";
+    const [yes, no] = refine(x.lo, x.hi, op, b), out = [];
+    if (yes) { const t = copy(); t.r[+a.slice(1)] = num(yes[0], yes[1]); out.push([target, t]); }
+    if (no) { set(a, num(no[0], no[1])); out.push([pc + 1, s]); }
+    return out;
+  }
+  return next;
+}
+
+function verify(prog) {
+  const r = Array.from({ length: 11 }, () => ({ t: "none" }));
+  r[10] = { t: "fp", off: 0 };
+  const todo = [[0, { r, init: new Set() }]];
+  let n = 0, id = 0;
+  while (todo.length) {
+    const [pc, s] = todo.pop();
+    if (pc < 0 || pc >= prog.length) return { ok: false, pc, why: "pc" };
+    if (++n > BUDGET) return { ok: false, pc, why: "limit" };
+    const out = step(s, pc, prog[pc], () => ++id);
+    if (typeof out === "string") return { ok: false, pc, why: out };
+    todo.push(...out);
+  }
+  return { ok: true, n };
+}
+===worker
+    const NAMES = ["bucket", "histogram", "checkAccess", "refine", "verify"];
+    function makeEnv(code) {
+      const f = load(code, NAMES);
+      const need = n => { ok(f[n], "thiếu hàm " + n); return f[n]; };
+      return { f, need, code };
+    }
+    const rnd = seed => () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const R = n => "r" + n;
+    const show = p => p.map((x, i) => i + ": " + x.join(" ")).join(" | ");
+    const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+    /* ---- chạy thật một chương trình: giá trị cụ thể, lỗi thật ---- */
+    function run(prog, v, nullMode) {
+      const reg = new Array(11), stack = new Map(), maps = [];
+      let inputs = 0, pc = 0;
+      reg[10] = { p: "fp", off: 0 };
+      const val = x => (typeof x === "string" ? reg[+x.slice(1)] : x);
+      const set = (x, y) => { reg[+x.slice(1)] = y; };
+      const at = (q, off, size) => {
+        if (q === undefined) return "uninit";
+        if (typeof q !== "object") return q === 0 ? "null" : "type";
+        const o = q.off + off;
+        if (q.p === "fp") return o < -64 || o + size > 0 ? "oob" : { mem: stack, o };
+        return o < 0 || o + size > 16 ? "oob" : { mem: maps[q.key], o };
+      };
+      for (let n = 0; n < 5000; n++) {
+        if (pc < 0 || pc >= prog.length) return "pc";
+        const [op, a, b, c, d] = prog[pc++];
+        if (op === "mov") { const y = val(b); if (y === undefined) return "uninit"; set(a, y); }
+        else if (op === "add") {
+          const x = val(a), y = val(b);
+          if (x === undefined || y === undefined) return "uninit";
+          if (typeof y !== "number") return "type";
+          if (typeof x === "number") set(a, (((x + y) % 4294967296) + 4294967296) % 4294967296);
+          else set(a, { ...x, off: x.off + y });
+        } else if (op === "and") { if (typeof val(a) !== "number") return "type"; set(a, (val(a) & b) >>> 0); }
+        else if (op === "rsh") { if (typeof val(a) !== "number") return "type"; set(a, Math.floor(val(a) / 2 ** b)); }
+        else if (op === "input") set(a, inputs++ ? (v * 7 + 3) % 256 : v);
+        else if (op === "load") {
+          const m = at(val(b), c, d); if (typeof m === "string") return m;
+          let x = 0;
+          for (let i = Math.min(d, 4) - 1; i >= 0; i--) { const byte = m.mem.get(m.o + i); if (byte === undefined) return "uninit_stack"; x = x * 256 + byte; }
+          for (let i = 4; i < d; i++) if (!m.mem.has(m.o + i)) return "uninit_stack";
+          set(a, x);
+        } else if (op === "store") {
+          const x = val(c); if (x === undefined) return "uninit";
+          const m = at(val(a), b, d); if (typeof m === "string") return m;
+          if (typeof x !== "number") return "type";
+          for (let i = 0; i < d; i++) m.mem.set(m.o + i, i < 4 ? Math.floor(x / 256 ** i) % 256 : 0);
+        } else if (op === "lookup") {
+          const k = reg[1]; if (typeof k !== "number") return "uninit";
+          let res = 0;
+          if (!nullMode && k < 4) {
+            if (!maps[k]) maps[k] = new Map(Array.from({ length: 16 }, (_, i) => [i, (v + i * 37) % 256]));
+            res = { p: "map", off: 0, key: k };
+          }
+          reg[0] = res; for (let i = 1; i <= 5; i++) reg[i] = undefined;
+        } else if (op === "ja") pc += a;
+        else if (op === "exit") return typeof reg[0] === "number" ? null : "r0";
+        else {
+          const x = val(a); if (x === undefined) return "uninit";
+          /* con trỏ không bao giờ bằng số */
+          const y = typeof x === "number" ? x : NaN;
+          const yes = op === "jeq" ? y === b : op === "jne" ? y !== b : op === "jlt" ? y < b : y >= b;
+          if (yes) pc += c;
+        }
+      }
+      return "limit";
+    }
+
+    /* ---- mô hình đối chiếu: đệ quy, trạng thái bất biến, kiểu viết khác hẳn ---- */
+    function refVerify(prog) {
+      let budget = 1000, ids = 0;
+      const N = v => ["n", v[0], v[1]];
+      function go(pc, reg, st) {
+        for (;;) {
+          if (pc < 0 || pc >= prog.length || --budget < 0) return false;
+          const [op, a, b, c, d] = prog[pc++];
+          const get = x => (typeof x === "string" ? reg[+x.slice(1)] : ["n", x, x]);
+          const put = (x, v) => { const i = +x.slice(1); if (i === 10) return false; reg = reg.slice(); reg[i] = v; return true; };
+          const fits = (q, off, size, read) => {
+            if (!q) return false;
+            if (q[0] === "f") { const lo = q[1] + off; if (lo < -64 || lo + size > 0) return false; for (let i = 0; read && i < size; i++) if (!st.includes(lo + i)) return false; return true; }
+            return q[0] === "m" && q[1] + off >= 0 && q[2] + off + size <= 16;
+          };
+          if (op === "mov") { const y = get(b); if (!y || !put(a, y)) return false; }
+          else if (op === "add") {
+            const x = get(a), y = get(b); let z;
+            if (!x || !y || y[0] !== "n") return false;
+            if (x[0] === "n") z = x[1] + y[1] < 0 || x[2] + y[2] > 4294967295 ? N([0, 4294967295]) : N([x[1] + y[1], x[2] + y[2]]);
+            else if (x[0] === "f" && y[1] === y[2]) z = ["f", x[1] + y[1]];
+            else if (x[0] === "m") z = ["m", x[1] + y[1], x[2] + y[2]];
+            else return false;
+            if (!put(a, z)) return false;
+          } else if (op === "and") { const x = get(a); if (!x || x[0] !== "n") return false; const k = (x[1] & b) >>> 0; if (!put(a, x[1] === x[2] ? N([k, k]) : N([0, Math.min(b, x[2])]))) return false; }
+          else if (op === "rsh") { const x = get(a); if (!x || x[0] !== "n" || !put(a, N([Math.floor(x[1] / 2 ** b), Math.floor(x[2] / 2 ** b)]))) return false; }
+          else if (op === "input") { if (!put(a, N([0, 255]))) return false; }
+          else if (op === "load") { if (!fits(get(b), c, d, true) || !put(a, N([0, 256 ** Math.min(d, 4) - 1]))) return false; }
+          else if (op === "store") {
+            const q = get(a), x = get(c); if (!x || x[0] !== "n" || !fits(q, b, d, false)) return false;
+            if (q[0] === "f") st = st.concat(Array.from({ length: d }, (_, i) => q[1] + b + i));
+          } else if (op === "lookup") {
+            if (!reg[1] || reg[1][0] !== "n") return false;
+            reg = reg.slice(); reg[0] = ["q", ++ids]; for (let i = 1; i < 6; i++) reg[i] = null;
+          } else if (op === "ja") pc += a;
+          else if (op === "exit") return !!reg[0] && reg[0][0] === "n";
+          else {
+            const x = get(a); if (!x) return false;
+            if (x[0] === "q") {
+              if ((op !== "jeq" && op !== "jne") || b !== 0) return false;
+              const as = v => reg.map(r => (r && r[0] === "q" && r[1] === x[1] ? v : r));
+              const nul = as(["n", 0, 0]), ptr = as(["m", 0, 0]);
+              if (!go(pc + c, op === "jeq" ? nul : ptr, st)) return false;
+              reg = op === "jeq" ? ptr : nul;
+              continue;
+            }
+            if (x[0] !== "n") return false;
+            const [lo, hi] = [x[1], x[2]];
+            const cut = (p, q) => (p <= q ? ["n", p, q] : null);
+            const same = b >= lo && b <= hi ? ["n", b, b] : null, other = cut(lo + (lo === b), hi - (hi === b));
+            const below = cut(lo, Math.min(hi, b - 1)), above = cut(Math.max(lo, b), hi);
+            const [yes, no] = op === "jeq" ? [same, other] : op === "jne" ? [other, same] : op === "jlt" ? [below, above] : [above, below];
+            const i = +a.slice(1), sub = v => { const r = reg.slice(); r[i] = v; return r; };
+            if (yes && !go(pc + c, sub(yes), st)) return false;
+            if (!no) return true;
+            reg = sub(no);
+          }
+        }
+      }
+      const r0 = new Array(11).fill(null); r0[10] = ["f", 0];
+      return go(0, r0, []);
+    }
+
+    /* ---- sinh chương trình ngẫu nhiên từ các mảnh, có mảnh đúng và mảnh sai ---- */
+    function gen(seed) {
+      const rand = rnd(seed), pick = a => a[Math.floor(rand() * a.length)];
+      const P = [["mov", R(0), 0], ["mov", R(6), 0]];
+      const regs = () => R(pick([0, 2, 3, 6, 7, 8]));
+      const parts = 2 + Math.floor(rand() * 4);
+      for (let k = 0; k < parts; k++) {
+        const kind = Math.floor(rand() * 8);
+        if (kind === 0) P.push(["input", R(6)], [pick(["and", "rsh"]), R(6), pick([3, 7, 8, 15, 2])]);
+        else if (kind === 1) {
+          const off = pick([-64, -16, -8, -4, -2, -1, -65, -60]), size = pick([1, 2, 4, 8]);
+          P.push(["store", R(10), off, pick([1, 200, R(6), R(0), R(7)]), size]);
+          if (rand() < 0.6) P.push(["load", regs(), R(10), off + pick([0, 0, 0, 1, -1]), pick([size, size, 1, 4])]);
+        } else if (kind === 2) {
+          P.push(["mov", R(1), pick([0, 1, 3, R(6)])], ["lookup"]);
+          if (rand() < 0.3) P.push(["mov", R(7), R(0)]);
+          const q = pick([R(0), R(0), R(0), R(7)]);
+          if (rand() < 0.85) {
+            const body = [["load", R(8), R(0), pick([0, 8, 12, 15, 16, -1]), pick([1, 4, 8])]];
+            if (rand() < 0.5) body.push(["add", R(0), pick([1, 4, 8, -4, R(6)])], ["load", R(8), R(0), pick([0, 0, 4]), pick([1, 4])]);
+            if (rand() < 0.3) body.push(["store", R(0), pick([0, 14]), pick([5, R(6)]), pick([1, 4])]);
+            P.push([pick(["jeq", "jeq", "jne"]), q, 0, body.length], ...body);
+            if (rand() < 0.7) P.push(["mov", R(0), 1]);
+          } else P.push(["load", R(8), q, 0, 4], ["mov", R(0), 2]);
+        } else if (kind === 3) {
+          const body = [["mov", R(2), R(10)], ["add", R(2), -16], ["add", R(2), R(6)], ["store", R(2), 0, 9, 1]];
+          P.push(["input", R(6)], [pick(["jlt", "jge", "jeq", "jne"]), R(6), pick([1, 8, 16, 17, 200]), pick([1, 2])], ["mov", R(6), pick([1, 4])], ["mov", R(3), R(6)]);
+          if (rand() < 0.3) P.push(...body);
+          else P.push(["mov", R(1), 0], ["lookup"], ["jeq", R(0), 0, 2], ["add", R(0), R(6)], ["load", R(8), R(0), pick([0, -1, 1]), 1], ["mov", R(0), 0]);
+        } else if (kind === 4) {
+          P.push(["input", R(6)]);
+          if (rand() < 0.5) P.push(["and", R(6), pick([15, 31])]);
+          const lim = pick([8, 9, 16, 17]);
+          P.push([pick(["jlt", "jge"]), R(6), lim, 0]);
+          const at = P.length - 1;
+          const use = [["mov", R(1), 2], ["mov", R(9), R(6)], ["lookup"], ["jeq", R(0), 0, 2], ["add", R(0), R(9)], ["load", R(8), R(0), 0, pick([1, 2])], ["mov", R(0), 0]];
+          if (P[at][0] === "jlt") P.splice(at + 1, 0, ["ja", use.length]);
+          P[at][3] = P[at][0] === "jlt" ? 1 : use.length;
+          P.push(...use);
+        } else if (kind === 5) {
+          P.push(["mov", R(7), 0], ["add", R(7), 1], [pick(["jlt", "jlt", "jne"]), R(7), pick([3, 5, 40, 2000]), -2]);
+        } else if (kind === 6) P.push(pick([["mov", R(3), R(5)], ["mov", R(0), R(10)], ["add", R(6), R(10)], ["mov", R(2), R(3)], ["exit"], ["store", R(10), -8, R(10), 8]]));
+        else P.push([pick(["jeq", "jlt"]), R(6), pick([0, 2]), 1], ["mov", regs(), pick([0, 7])]);
+      }
+      if (rand() < 0.93) P.push(["mov", R(0), 0], ["exit"]);
+      return P;
+    }
+    /* thay dần từng lệnh bằng "ja 0" (không làm gì) khi lỗi vẫn còn, giữ nguyên độ lệch nhảy */
+    function shrink(prog, fails) {
+      let p = prog.map(x => x.slice());
+      for (let again = true; again; ) {
+        again = false;
+        for (let i = 0; i < p.length; i++) {
+          if (p[i][0] === "ja" && p[i][1] === 0) continue;
+          const q = p.slice(); q[i] = ["ja", 0];
+          if (fails(q)) { p = q; again = true; }
+        }
+      }
+      return p.filter(x => !(x[0] === "ja" && x[1] === 0)).length + " lệnh có nghĩa: " + show(p);
+    }
+    const SEEDS = [1, 2, 3, 4, 5];
+
+    /* chương trình viết tay: [tên, lệnh, "ok" hoặc [pc, why]] */
+    function expect(e, list) {
+      const v = e.need("verify");
+      for (const [ten, prog, want] of list) {
+        const r = v(prog);
+        const got = r && r.ok ? "ok" : [r && r.pc, r && r.why];
+        ok(eq(got, want), ten + ": cần " + JSON.stringify(want) + ", nhận " + JSON.stringify(got) + " · " + show(prog));
+      }
+    }
+    const END = [["mov", R(0), 0], ["exit"]];
+    const LOOKUP = [["mov", R(1), 0], ["lookup"]];
+    const guard = (...body) => [...LOOKUP, ["jeq", R(0), 0, body.length], ...body, ...END];
+
+    const TESTS = [
+      { name: "log2: đúng ô ở mọi mốc", desc: "0 và 1 vào ô 0; 2^k tới 2^(k+1)−1 vào ô k", run(e) {
+        const b = e.need("bucket");
+        for (const [v, k] of [[0, 0], [1, 0], [2, 1], [3, 1], [4, 2], [7, 2], [8, 3], [1023, 9], [1024, 10], [65535, 15], [65536, 16], [2147483647, 30], [2147483648, 31], [4294967295, 31]])
+          ok(b(v) === k, "bucket(" + v + ") phải là " + k + ", nhận " + b(v));
+        for (let k = 1; k < 32; k++) ok(b(2 ** k) === k && b(2 ** k - 1) === Math.max(0, k - 1), "sai ở mốc 2^" + k);
+      } },
+      { name: "histogram: gom trong chỗ", desc: "32 ô, tổng bằng số mẫu, không giữ từng mẫu", run(e) {
+        const h = e.need("histogram");
+        ok(eq(h([]), new Array(32).fill(0)), "rỗng phải là 32 số 0");
+        const rand = rnd(9), vals = [0, 0, 1].concat(Array.from({ length: 500 }, () => Math.floor(2 ** (rand() * 32)) % 4294967296));
+        const want = new Array(32).fill(0);
+        for (const v of vals) { let k = 0; while (k < 31 && v >= 2 ** (k + 1)) k++; want[k]++; }
+        const got = h(vals);
+        ok(eq(got, want), "histogram sai: " + JSON.stringify(got));
+      } },
+      { name: "Đọc/ghi: biên stack và map", desc: "tính cả size; đọc stack chưa ghi là lỗi", run(e) {
+        const c = e.need("checkAccess"), all = new Set(Array.from({ length: 64 }, (_, i) => i - 64));
+        const T = (p, off, size, init, load, want) => { const g = c(p, off, size, init, load); ok(g === want, "checkAccess(" + JSON.stringify(p) + ", " + off + ", " + size + (load ? ", đọc" : ", ghi") + ") phải là " + want + ", nhận " + g); };
+        const fp = o => ({ t: "fp", off: o }), map = (lo, hi) => ({ t: "map", lo, hi });
+        T(fp(0), -8, 8, all, true, null); T(fp(0), -64, 8, all, false, null); T(fp(0), -65, 1, all, false, "oob");
+        T(fp(0), -4, 8, all, false, "oob"); T(fp(0), 0, 1, all, false, "oob"); T(fp(-60), -4, 4, all, true, null); T(fp(-60), -8, 4, all, true, "oob");
+        T(fp(0), -8, 8, new Set([-8, -7, -6, -5]), true, "uninit_stack");
+        T(fp(0), -8, 8, new Set(), false, null); T(fp(-8), 4, 4, new Set([-4, -3, -2, -1]), true, null);
+        T(map(0, 0), 0, 8, new Set(), true, null); T(map(0, 0), 8, 8, new Set(), true, null); T(map(0, 0), 9, 8, new Set(), true, "oob");
+        T(map(0, 0), -1, 1, new Set(), true, "oob"); T(map(0, 8), 0, 8, new Set(), true, null); T(map(0, 9), 0, 8, new Set(), true, "oob");
+        T(map(-4, 0), 0, 1, new Set(), true, "oob"); T(map(4, 8), -4, 1, new Set(), false, null);
+        T({ t: "mapn", id: 1 }, 0, 1, all, true, "null"); T({ t: "num", lo: 0, hi: 0 }, 0, 1, all, true, "type"); T({ t: "none" }, 0, 1, all, true, "uninit");
+      } },
+      { name: "Thu hẹp khoảng ở cả hai nhánh", desc: "so với liệt kê từng giá trị", run(e) {
+        const f = e.need("refine");
+        for (let lo = 0; lo < 6; lo++) for (let hi = lo; hi < 7; hi++) for (let imm = 0; imm < 8; imm++) for (const op of ["jeq", "jne", "jlt", "jge"]) {
+          const sides = [[], []];
+          for (let x = lo; x <= hi; x++) sides[(op === "jeq" ? x === imm : op === "jne" ? x !== imm : op === "jlt" ? x < imm : x >= imm) ? 0 : 1].push(x);
+          const want = sides.map(s => (s.length ? [s[0], s[s.length - 1]] : null)), got = f(lo, hi, op, imm);
+          ok(eq(got, want), "refine(" + lo + ", " + hi + ', "' + op + '", ' + imm + ") phải là " + JSON.stringify(want) + ", nhận " + JSON.stringify(got));
+        }
+      } },
+      { name: "Đường thẳng: chưa gán, r0, rơi khỏi cuối", desc: "báo đúng lệnh và đúng loại lỗi", run(e) {
+        expect(e, [
+          ["tối thiểu", END, "ok"],
+          ["đọc r3 chưa gán", [["mov", R(2), R(3)], ...END], [0, "uninit"]],
+          ["cộng vào r3 chưa gán", [["add", R(3), 1], ...END], [0, "uninit"]],
+          ["thoát khi r0 chưa gán", [["exit"]], [0, "r0"]],
+          ["trả con trỏ stack ra ngoài", [["mov", R(0), R(10)], ["exit"]], [1, "r0"]],
+          ["không có exit", [["mov", R(0), 0]], [1, "pc"]],
+          ["nhảy ra ngoài", [["ja", 5], ...END], [6, "pc"]],
+          ["ghi đè r10", [["mov", R(10), 0], ...END], [0, "type"]],
+          ["r1 lúc vào chưa gán trong lab", [["mov", R(0), R(1)], ["exit"]], [0, "uninit"]],
+        ]);
+      } },
+      { name: "Con trỏ: cộng, đọc, không được rò", desc: "stack chỉ cộng hằng; không cất con trỏ vào bộ nhớ", run(e) {
+        expect(e, [
+          ["r2 = r10 − 8 rồi ghi", [["mov", R(2), R(10)], ["add", R(2), -8], ["store", R(2), 0, 7, 8], ["load", R(0), R(2), 0, 8], ["exit"]], "ok"],
+          ["đọc stack chưa ghi", [["load", R(0), R(10), -8, 8], ["exit"]], [0, "uninit_stack"]],
+          ["cộng số chưa biết vào con trỏ stack", [["input", R(6)], ["mov", R(2), R(10)], ["add", R(2), R(6)], ...END], [2, "type"]],
+          ["cộng số hằng qua thanh ghi", [["mov", R(3), 4], ["mov", R(2), R(10)], ["add", R(2), R(3)], ...END], "ok"],
+          ["hai con trỏ cộng nhau", [["mov", R(2), R(10)], ["add", R(2), R(10)], ...END], [1, "type"]],
+          ["cất con trỏ vào stack", [["store", R(10), -8, R(10), 8], ...END], [0, "type"]],
+          ["ghi giá trị chưa gán", [["store", R(10), -8, R(4), 8], ...END], [0, "uninit"]],
+          ["đọc qua một con số", [["mov", R(2), 0], ["load", R(3), R(2), 0, 1], ...END], [1, "type"]],
+          ["so sánh con trỏ", [["jeq", R(10), 0, 0], ...END], [0, "type"]],
+          ["and lên con trỏ", [["mov", R(2), R(10)], ["and", R(2), 7], ...END], [1, "type"]],
+        ]);
+      } },
+      { name: "lookup: phải kiểm NULL", desc: "bản chép của con trỏ cũng được kiểm theo; r1..r5 bị xóa", run(e) {
+        expect(e, [
+          ["đọc ngay sau lookup", [...LOOKUP, ["load", R(0), R(0), 0, 8], ["exit"]], [2, "null"]],
+          ["kiểm rồi đọc", guard(["load", R(6), R(0), 0, 8]), "ok"],
+          ["jne: nhánh nhảy mới là con trỏ", [...LOOKUP, ["jne", R(0), 0, 2], ...END, ["load", R(0), R(0), 0, 4], ["exit"]], "ok"],
+          ["kiểm ngược: đọc trên nhánh NULL", [...LOOKUP, ["jne", R(0), 0, 1], ["load", R(3), R(0), 0, 4], ...END], [3, "type"]],
+          ["chép sang r7 trước khi kiểm", [...LOOKUP, ["mov", R(7), R(0)], ["jeq", R(0), 0, 1], ["load", R(6), R(7), 0, 8], ...END], "ok"],
+          ["kiểm lookup này, đọc lookup kia", [...LOOKUP, ["mov", R(7), R(0)], ...LOOKUP, ["jeq", R(0), 0, 1], ["load", R(6), R(7), 0, 8], ...END], [6, "null"]],
+          ["cộng trước khi kiểm", [...LOOKUP, ["add", R(0), 4], ...END], [2, "type"]],
+          ["lookup xong r1 mất", [...LOOKUP, ["mov", R(2), R(1)], ...END], [2, "uninit"]],
+          ["lookup xong r5 mất", [["mov", R(5), 1], ...LOOKUP, ["mov", R(2), R(5)], ...END], [3, "uninit"]],
+          ["r6 sống qua lookup", [["mov", R(6), 1], ...LOOKUP, ["mov", R(2), R(6)], ...END], "ok"],
+          ["thiếu khóa", [["lookup"], ...END], [0, "uninit"]],
+          ["khóa là con trỏ", [["mov", R(1), R(10)], ["lookup"], ...END], [1, "type"]],
+        ]);
+      } },
+      { name: "Khoảng giá trị: mặt nạ, so sánh, biên map", desc: "giá trị map dài 16 byte", run(e) {
+        const at = (mask, size) => [["input", R(6)], ["and", R(6), mask], ...guard(["add", R(0), R(6)], ["load", R(3), R(0), 0, size])];
+        const lim = (op, imm, size) => [["input", R(6)], ...LOOKUP, ["jeq", R(0), 0, 5], [op, R(6), imm, 2], ["mov", R(3), 0], ["ja", 1], ["add", R(0), R(6)], ["load", R(3), R(0), 0, size], ...END];
+        expect(e, [
+          ["& 15, đọc 1 byte", at(15, 1), "ok"],
+          ["& 15, đọc 2 byte", at(15, 2), [6, "oob"]],
+          ["& 8, đọc 8 byte", at(8, 8), "ok"],
+          ["& 9, đọc 8 byte", at(9, 8), [6, "oob"]],
+          ["không mặt nạ", [["input", R(6)], ...guard(["add", R(0), R(6)], ["load", R(3), R(0), 0, 1])], [5, "oob"]],
+          ["rsh 4 còn tối đa 15", [["input", R(6)], ["rsh", R(6), 4], ...guard(["add", R(0), R(6)], ["load", R(3), R(0), 0, 1])], "ok"],
+          ["x < 16 thì cộng", lim("jlt", 16, 1), "ok"],
+          ["x < 17 thì cộng", lim("jlt", 17, 1), [8, "oob"]],
+          ["x >= 16: cộng trên nhánh nhảy", lim("jge", 16, 1), [8, "oob"]],
+          ["nhánh đi tiếp của jge 16", [["input", R(6)], ...LOOKUP, ["jeq", R(0), 0, 3], ["jge", R(6), 16, 2], ["add", R(0), R(6)], ["load", R(3), R(0), 0, 1], ...END], "ok"],
+          ["jge 16 trước, rồi trừ 1", [["input", R(6)], ["jge", R(6), 1, 1], ["mov", R(6), 1], ["add", R(6), -1], ...guard(["jge", R(6), 16, 2], ["add", R(0), R(6)], ["load", R(3), R(0), 0, 1])], "ok"],
+          ["số âm làm tràn: không biết gì", [["input", R(6)], ["add", R(6), -1], ...guard(["add", R(0), R(6)], ["load", R(3), R(0), 0, 1])], [6, "oob"]],
+          ["số âm tràn rồi dịch phải", [["input", R(6)], ["add", R(6), -1], ["rsh", R(6), 8], ...guard(["add", R(0), R(6)], ["load", R(3), R(0), 0, 1])], [7, "oob"]],
+          ["rsh một hằng số: 40 >> 2 đúng bằng 10", [["mov", R(6), 40], ["rsh", R(6), 2], ["jeq", R(6), 10, 1], ["load", R(3), R(10), -8, 8], ...END], "ok"],
+          ["rsh dịch cả cận dưới", [["input", R(6)], ["jge", R(6), 8, 1], ["mov", R(6), 40], ["rsh", R(6), 2], ["jge", R(6), 8, 1], ["load", R(3), R(10), -8, 8], ...END], [5, "uninit_stack"]],
+          ["and không giữ cận dưới", [["input", R(6)], ["jge", R(6), 8, 1], ["mov", R(6), 8], ["and", R(6), 15], ["jge", R(6), 8, 1], ["load", R(3), R(10), -8, 8], ...END], [5, "uninit_stack"]],
+          ["and một hằng số", [["mov", R(6), 255], ["and", R(6), 12], ...guard(["add", R(0), R(6)], ["load", R(3), R(0), 0, 4])], "ok"],
+        ]);
+      } },
+      { name: "Hai nhánh không dùng chung trạng thái", desc: "lỗi chỉ nằm trên một đường vẫn phải thấy", run(e) {
+        expect(e, [
+          ["chỉ một nhánh ghi stack", [["input", R(6)], ["jeq", R(6), 0, 1], ["store", R(10), -8, 1, 8], ["load", R(0), R(10), -8, 8], ["exit"]], [3, "uninit_stack"]],
+          ["nhánh kia mới ghi", [["input", R(6)], ["jne", R(6), 0, 1], ["store", R(10), -8, 1, 8], ["load", R(0), R(10), -8, 8], ["exit"]], [3, "uninit_stack"]],
+          ["một nhánh gán r3", [["input", R(6)], ["jeq", R(6), 0, 1], ["mov", R(3), 1], ["mov", R(0), R(3)], ["exit"]], [3, "uninit"]],
+          ["một nhánh đổi r6 thành 99", [["input", R(6)], ["and", R(6), 7], ...guard(["jeq", R(6), 3, 1], ["ja", 1], ["mov", R(6), 99], ["add", R(0), R(6)], ["load", R(3), R(0), 0, 1])], [9, "oob"]],
+          ["nhánh không xảy ra thì không xét", [["mov", R(6), 4], ["jeq", R(6), 4, 1], ["load", R(3), R(10), -8, 8], ...END], "ok"],
+          ["cả hai nhánh đều ghi", [["input", R(6)], ["jeq", R(6), 0, 2], ["store", R(10), -8, 1, 8], ["ja", 1], ["store", R(10), -8, 2, 8], ["load", R(0), R(10), -8, 8], ["exit"]], "ok"],
+        ]);
+      } },
+      { name: "Vòng lặp: có chặn thì nhận, không dừng thì từ chối", desc: "giới hạn 1.000 lệnh tính trên mọi đường", run(e) {
+        const loop = n => [["mov", R(7), 0], ["add", R(7), 1], ["jlt", R(7), n, -2], ...END];
+        expect(e, [["100 vòng", loop(100), "ok"]]);
+        const v = e.need("verify");
+        for (const [ten, p] of [["100.000 vòng", loop(100000)], ["ja −1", [["ja", -1], ...END]], ["điều kiện không đổi", [["mov", R(0), 0], ["jeq", R(0), 0, -1], ["exit"]]]]) {
+          const r = v(p); ok(r && !r.ok && r.why === "limit", ten + ": phải từ chối vì limit, nhận " + JSON.stringify(r));
+        }
+        ok(v(loop(497)).ok === true, "vòng 497 lần (đúng 997 lệnh) phải qua: giới hạn là 1.000 lệnh, không được chặt hơn");
+        ok(v(loop(499)).ok === false, "vòng 499 lần (1.001 lệnh) phải bị từ chối");
+      } },
+      { name: "Ngẫu nhiên: đã nhận thì chạy thật không lỗi", desc: "5 hạt giống, mỗi chương trình chạy với mọi đầu vào", run(e) {
+        const v = e.need("verify");
+        const fault = p => { for (let x = 0; x < 256; x += 1) for (const nm of [false, true]) { const f = run(p, x, nm); if (f) return [f, x, nm]; } return null; };
+        const bad = p => { const r = v(p); return !!(r && r.ok && fault(p)); };
+        for (const seed of SEEDS) for (let i = 0; i < 120; i++) {
+          const p = gen(seed * 7919 + i);
+          if (bad(p)) { const s = shrink(p, bad); ok(false, "nhận một chương trình chạy thật bị lỗi (hạt giống " + seed + "): " + s); }
+        }
+      } },
+      { name: "Ngẫu nhiên: nhận/từ chối khớp mô hình", desc: "5 hạt giống; in chương trình ngắn nhất bị lệch", run(e) {
+        const v = e.need("verify");
+        const diff = p => { const r = v(p); return !r || r.ok !== refVerify(p); };
+        for (const seed of SEEDS) for (let i = 0; i < 300; i++) {
+          const p = gen(seed * 104729 + i);
+          if (diff(p)) { const s = shrink(p, diff); ok(false, "lệch mô hình (hạt giống " + seed + ", mô hình " + (refVerify(p) ? "nhận" : "từ chối") + " chương trình gốc): " + s); }
+        }
+      } },
+    ];

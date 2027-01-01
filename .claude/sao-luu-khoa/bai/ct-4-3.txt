@@ -1,0 +1,524 @@
+khoa: container
+id: 4.3
+phan: Bên trong Kubernetes
+file: etcd
+short: etcd
+lab: etcd.js
+title: etcd: trí nhớ duy nhất của cụm
+lede: Mọi `kubectl apply` báo `database space exceeded`, còn `kubectl get` vẫn trả lời và ba pod web vẫn `Running`. Bài này mở cái kho đứng sau API server để xem vì sao.
+===html
+@1 Vấn đề
+Sáng thứ Hai, không ai deploy được gì nữa. CI đỏ, sửa replicas cũng không xong:
+```text đo trên Kubernetes v1.37.4, kubelet giả lập (hạn mức etcd đặt 16 MiB để tái hiện)
+$ kubectl apply -f moi.yaml
+Error from server: error when creating "moi.yaml": etcdserver: [[mvcc: database space exceeded]]
+$ kubectl -n shop scale deploy web --replicas=5
+Error from server: etcdserver: mvcc: database space exceeded
+```
+Vậy mà hỏi thì mọi thứ vẫn ở đó:
+```text đo trên Kubernetes v1.37.4, kubelet giả lập
+$ kubectl -n shop get deploy web
+NAME   READY   UP-TO-DATE   AVAILABLE   AGE
+web    3/3     3            3           22s
+```
+Còn một chi tiết lạ hơn: xóa pod thì bị từ chối, xóa ConfigMap thì được.
+```text đo trên Kubernetes v1.37.4, kubelet giả lập
+$ kubectl -n shop delete pod/web-69c6f74b8b-bbmzt --wait=false
+Error from server: etcdserver: mvcc: database space exceeded
+$ kubectl -n shop delete cm cau-hinh
+configmap "cau-hinh" deleted from shop namespace
+```
+Chữ `etcdserver` trong lỗi chỉ đúng thủ phạm. **etcd** là kho khóa và giá trị mà API server dùng để nhớ mọi thứ. Kho này đã đầy đến hạn mức, và khi đầy nó chỉ còn cho đọc và xóa.
+
+Số đo lấy từ etcd 3.6.5 và một cụm thử có API server, scheduler, controller thật; kubelet giả lập nên không có container nào chạy thật. Hạn mức mặc định của etcd là 2 GiB. Tôi hạ xuống 16 MiB cho mau đầy.
+<div id="demo"></div>
+@2 Giải pháp ban đầu: biết nó giữ gì, sao lưu, và thoát khi đầy
+Chỉ API server nói chuyện với etcd, mọi thành phần khác đi qua nó (<a href="4-1-apply-toi-container.html">bài 4.1</a>, <a href="4-2-api-server.html">bài 4.2</a>).
+
+Object nào bạn `get` được thì nó nằm trong etcd: Deployment, pod, Secret, RBAC, lease. **Mất etcd là mất cụm.** Container đang chạy chưa tắt ngay, nhưng cụm không còn biết chúng phải tồn tại.
+| Thứ bị mất | Cách lấy lại |
+| API server, scheduler, controller-manager | bật lại, đọc từ etcd |
+| Một node | pod được dựng lại ở node khác |
+| etcd, có bản chụp | khôi phục, cụm lùi về lúc chụp |
+| etcd, không có bản chụp | apply lại mọi thứ từ Git, phần tạo tay mất hẳn |
+@@ Sao lưu
+```sh
+etcdctl --endpoints=127.0.0.1:2379 snapshot save /backup/etcd.db
+```
+```text đo trên etcd 3.6.5, WSL2
+Snapshot saved at /tmp/sao-luu.db
+Server version 3.6.0
+```
+Cụm thật cần thêm cờ TLS. Bản chụp chứa mọi Secret, nên mã hóa nó và cất ngoài cụm.
+
+Khôi phục thì dùng `etcdutl snapshot restore`; etcd 3.6 đã bỏ lệnh `restore` khỏi `etcdctl`. Các bước dưới đây theo tài liệu; <a href="5-9-cum-chay-that.html">bài 5.9</a> chạy thật trên một cụm có worker và đo chuyện gì xảy ra khi thiếu cờ `--bump-revision`:
+
+- Dừng mọi API server, khôi phục mọi thành viên từ **cùng một** bản chụp, rồi bật lại. Tài liệu Kubernetes khuyên khởi động lại cả scheduler, controller-manager và kubelet để chúng bỏ dữ liệu đang nhớ.
+- Cụm lùi về quá khứ. Deployment tạo sau lúc chụp biến mất khỏi cụm, pod của nó trên node thành không ai nhận.
+- Số phiên bản của kho cũng lùi, controller có thể tưởng dữ liệu cũ của mình mới hơn. Thêm `--bump-revision 1000000000 --mark-compacted` để số đó chỉ tăng và mọi luồng theo dõi phải đọc lại từ đầu.
+
+@@ Thoát khỏi NOSPACE
+Theo đúng thứ tự: **compact** (bỏ phiên bản cũ), **defrag** (trả chỗ trống cho đĩa), **alarm disarm** (tắt báo động). Đo trên cụm thử (một etcd):
+| Sau bước | Kích thước file | Phần đang dùng | `apply` |
+| đầy | 16,3 MB | 14,9 MB | bị từ chối |
+| compact | 18,3 MB | 1,3 MB | |
+| defrag | 1,3 MB | 1,3 MB | vẫn bị từ chối |
+| alarm disarm | | | `configmap/moi created` |
+Compact không làm file nhỏ đi. Defrag xong vẫn chưa ghi được, vì báo động không tự tắt. Lệnh đầy đủ ở cuối mục ⑤. Compact và disarm chạy một lần cho cả cụm, còn defrag phải chạy trên **từng** thành viên.
+
+Dọn xong phải tìm cái gì ăn chỗ: thường là Event, object lớn bị sửa liên tục, hoặc controller ghi vòng lặp.
+
+@3 Giải pháp nâng cao: ba hay năm máy, và đĩa đủ nhanh
+@@ Cần quá nửa
+etcd chỉ nhận một lần ghi khi **quá nửa** số thành viên đã lưu nó. Quá nửa đó gọi là quorum.
+| Số thành viên | Quorum | Được phép hỏng |
+| 1 | 1 | 0 |
+| 2 | 2 | 0 |
+| 3 | 2 | 1 |
+| 4 | 3 | 1 |
+| 5 | 3 | 2 |
+Máy thứ tư không chịu thêm được lỗi nào, nên người ta dùng số lẻ. Tài liệu Kubernetes khuyên năm thành viên cho môi trường thật; ba là tối thiểu. Càng nhiều máy ghi càng chậm.
+
+Cách các máy bầu ra một **leader** và chép nhật ký cho nhau là thuật toán Raft, đã có ở <a href="../../phan-tan/ch12-raft.html">bài Raft khóa hệ phân tán</a>.
+
+@@ Đo: tắt một, rồi tắt hai
+Tôi chạy ba thành viên trên ba cổng của một máy. Tắt một máy phụ: `put` vẫn `OK`. Tắt thêm máy nữa, máy còn lại không ghi được, cũng không đọc bản chắc chắn mới nhất được:
+```text đo trên etcd 3.6.5, ba thành viên, WSL2
+-- put (timeout mac dinh)
+Error: etcdserver: request timed out
+sau 5s
+-- get linearizable
+Error: context deadline exceeded
+-- get serializable
+/thu/k
+ban-2
+```
+`get` mặc định là **linearizable**: máy phải xác nhận với quorum rằng mình không lạc hậu. `--consistency=s` (serializable) trả luôn thứ máy đó đang có, có thể cũ.
+
+Khi bật lại hai máy, chưa ghi gì thêm mà lịch sử của khóa đã có `ban-3`:
+```text đo trên etcd 3.6.5, ba thành viên, WSL2 (watch từ revision 2, gộp mỗi sự kiện một dòng)
+PUT	/thu/k	ban-1
+PUT	/thu/k	ban-2
+PUT	/thu/k	[[ban-3]]
+```
+`ban-3` chính là lần `put` đã báo lỗi ở trên. Leader đã kịp ghi nó vào nhật ký của mình, và khi đủ quorum thì nó được chốt. Chạy lại lần hai thì `ban-3` không xuất hiện. **Lỗi timeout nghĩa là không biết**, không phải là chưa ghi. Muốn biết thì đọc lại.
+
+@@ Đĩa chậm làm cả cụm chập chờn
+Trước khi trả lời, mỗi thành viên phải `fsync` mục mới vào **WAL** (nhật ký ghi trước, xem <a href="../../thuc-chien/bai/3-4-fsync.html">bài 3.4 khóa Bên dưới lớp vỏ</a>). Leader gửi nhịp tim mỗi 100 ms. Máy phụ im lặng nghe quá 1000 ms thì đòi bầu lại. Đĩa kẹt vài trăm mili giây, tới cả giây, là ghi dồn lại, nhịp tim trễ, leader đổi liên tục, và `kubectl` lúc được lúc không.
+
+Tài liệu etcd đặt mốc: p99 của `wal_fsync_duration_seconds` dưới **10 ms**. Trên đĩa ảo WSL2 của tôi, 499 trong 507 lần fsync xong dưới 2 ms và 506 lần dưới 8 ms. 
+
+Khi leader chết thật, ghi ngừng một quãng ngắn. Tôi `kill -9` leader năm lần và gọi `put` liên tục tới khi được: 1312, 1301, 1297, 1312, 1934 ms (tính cả thời gian khởi động `etcdctl`).
+
+@4 Cơ chế chi tiết
+@@ Một lần ghi đi qua những gì
+API server nối tới thành viên nào cũng được. Máy phụ nhận yêu cầu ghi thì chuyển cho leader. Sau đó:
+
+1. Leader xếp thay đổi vào nhật ký Raft, ghi xuống WAL và gửi cho các máy phụ.
+2. Mỗi máy fsync vào WAL của mình rồi mới báo đã nhận.
+3. Đủ quorum thì mục được **commit**. Từ lúc này nó không mất nữa, miễn là quá nửa số đĩa còn nguyên.
+4. Từng máy **áp dụng** mục đã commit vào kho trong bbolt, theo đúng một thứ tự. Leader áp xong thì trả lời.
+
+Hai file trên đĩa giữ hai việc khác nhau. WAL là danh sách thay đổi, ghi nối đuôi, để không mất gì khi mất điện. bbolt là kết quả sau khi áp các thay đổi đó, để đọc nhanh. Máy phụ tắt một lúc rồi bật lại thì xin leader phần nhật ký còn thiếu. Thiếu quá xa thì leader gửi cả bản chụp của kho.
+
+Đọc linearizable cũng tốn một vòng hỏi quorum, để chắc rằng máy trả lời không cầm dữ liệu cũ. Vì vậy mạng giữa các thành viên chậm thì cả đọc lẫn ghi đều chậm.
+
+@@ Object nằm ở khóa nào
+API server đặt mọi object dưới tiền tố `/registry`. Đoạn dưới là phần thuộc namespace `shop`:
+```text đo trên Kubernetes v1.37.4: etcdctl get /registry --prefix --keys-only, lọc theo shop (lược bớt)
+/registry/configmaps/shop/cau-hinh
+/registry/deployments/shop/web
+/registry/pods/shop/web-69c6f74b8b-bbmzt
+/registry/replicasets/shop/web-69c6f74b8b
+/registry/secrets/shop/thu-bi-mat
+/registry/services/endpoints/shop/web
+/registry/services/specs/shop/web
+```
+Dạng chung là `/registry/<loại>/<namespace>/<tên>`, nhưng đừng đoán. Đo ra mấy ngoại lệ:
+| Object | Khóa thật |
+| Service | `/registry/services/specs/…` |
+| Node | `/registry/minions/node-1` (tên cũ) |
+| Custom resource | `/registry/<nhóm>/<tên số nhiều>/…` |
+| CRD, APIService | có tên nhóm: `/registry/apiextensions.k8s.io/…` |
+Giá trị của loại có sẵn là protobuf, mở đầu bằng bốn byte `k8s\0`. ConfigMap trong ví dụ chiếm 204 byte trong etcd so với 405 byte JSON; Deployment là 1945 so với 2953. Custom resource thì lưu thẳng JSON.
+```text đo trên Kubernetes v1.37.4, giá trị GIẢ tự đặt
+$ etcdctl get /registry/secrets/shop/thu-bi-mat --print-value-only | strings | grep -B1 -A0 'GIA-TRI'
+mat-khau
+[[GIA-TRI-GIA-123]]
+```
+Secret nằm rõ trong etcd nếu bạn không bật mã hóa khi lưu (bài 8.4). Ai đọc được etcd, hoặc cầm bản chụp, là đọc được mật khẩu.
+
+@@ Một số đếm cho cả kho
+etcd có một số **revision** dùng chung. Mỗi lần ghi thành công, số đó tăng một, dù ghi khóa nào. Một giao dịch ghi nhiều khóa cũng chỉ tăng một. Mỗi khóa nhớ revision lúc tạo (`create_revision`), lúc sửa cuối (`mod_revision`) và số lần sửa (`version`).
+
+`resourceVersion` bạn thấy trên object chính là `mod_revision`:
+```text đo trên Kubernetes v1.37.4, ConfigMap trước và sau một lần patch
+resourceVersion=335
+create_revision=335 mod_revision=335 version=1 lease=0
+resourceVersion=349
+create_revision=335 mod_revision=349 version=2 lease=0
+```
+Số nhảy từ 335 lên 349 vì 13 lần ghi khác chen vào giữa.
+
+@@ 409 Conflict sinh ra từ đâu
+API server không khóa object lúc bạn sửa. Nó ghi bằng một **giao dịch có điều kiện**: "nếu `mod_revision` của khóa vẫn là N thì ghi". Trong mã 1.37.4, đó là `OptimisticPut`. Bản cũ gửi lại thì bị từ chối:
+```text đo trên Kubernetes v1.37.4, kubectl replace bằng bản yaml cũ (lược đầu dòng)
+Operation cannot be fulfilled on configmaps "cau-hinh": the object has been modified; please apply your changes to the latest version and try again
+```
+Trên etcd riêng tôi làm tay điều tương tự: `txn` với điều kiện `mod("/thu/a") = "4"` lần đầu trả `SUCCESS`, lần hai trả `FAILURE` vì khóa đã sang revision 5.
+
+@@ MVCC: ghi đè không đè lên gì cả
+etcd giữ mọi phiên bản (**MVCC**, nhiều phiên bản song song). Trên đĩa, nó lưu vào bbolt, một cây B+ có khóa là **revision**. Trong RAM, một chỉ mục thứ hai (`treeIndex`) tra từ tên khóa ra danh sách revision. Vì vậy hỏi được quá khứ:
+```text đo trên Kubernetes v1.37.4, hai lần đọc cùng một khóa (chỉ in trường mau)
+-- get --rev=302
+mau
+xanh
+-- get --rev=0
+mau
+do-tuoi
+```
+`--rev=0` là bản hiện tại. Nhờ vậy client đứt kết nối xin được "mọi thay đổi từ revision N" (<a href="4-4-watch-informer.html">bài 4.4</a>). Xóa khóa cũng chỉ ghi thêm một **bia mộ**.
+
+Giá phải trả: kho lớn dần dù số object không đổi. **Compaction** tại revision R bỏ các phiên bản cũ hơn R, giữ lại bản mới nhất của mỗi khóa còn sống. API server tự gọi nó 5 phút một lần (`--etcd-compaction-interval`), mỗi lần nén tới mốc của vòng trước, nên còn chừng 5 đến 10 phút lịch sử. Đọc cũ hơn thì gặp:
+```text đo trên etcd 3.6.5, WSL2
+Error: etcdserver: mvcc: required revision has been compacted
+```
+@@ Compact, defrag và hạn mức
+Compaction chỉ đánh dấu trang trống **bên trong** file; lần ghi sau dùng lại. `defrag` chép phần còn sống sang file mới, nên file mới nhỏ đi. Trong lúc đó thành viên ấy không đọc ghi được.
+
+Hạn mức tính trên kích thước **file**. Khi file cộng lần ghi sắp tới vượt hạn mức, etcd bật báo động `NOSPACE` cho cả cụm: từ chối `put`, vẫn cho đọc và xóa. Vì thế `delete cm` qua được. Còn xóa pod trước hết là **sửa** pod (ghi `deletionTimestamp`), nên bị chặn.
+
+Tắt báo động mà chưa dọn thì sao? Trên etcd riêng, lúc file còn dưới hạn mức, `put` nhỏ lại được cho tới lần ghi làm tràn. Lúc file đã quá hạn mức, `put` kế tiếp bị từ chối và báo động bật lại ngay.
+
+@@ Chỗ dễ hỏng khi chạy thật
+**Đĩa dùng chung.** etcd nằm cùng đĩa với log container hay database thì fsync chậm theo người hàng xóm. Nhận ra: log etcd cảnh báo `apply request took too long`, `etcd_server_leader_changes_seen_total` tăng, p99 fsync vượt 10 ms. Cho etcd đĩa SSD riêng.
+
+**Defrag cả cụm cùng lúc.** `defrag --cluster` đi qua mọi thành viên. Chạy song song từ ba máy bằng cron giống nhau là cả ba cùng đứng. Làm từng máy, leader sau cùng, kiểm `endpoint health` giữa hai máy.
+
+**Object lớn.** etcd nhận request tối đa 1,5 MiB. Kubernetes còn chặn sớm hơn với ConfigMap:
+```text đo trên Kubernetes v1.37.4 (lược bớt)
+error: failed to create configmap: ConfigMap "to" is invalid: []: Too long: may not be more than 1048576 bytes
+kienhang.thu.local/k1400000 created
+Error from server: error when creating "kh.json": [[etcdserver: request is too large]]
+```
+Custom resource 1,4 MB qua được, 2 MB thì không. "Qua được" chưa phải an toàn: cứ mỗi lần sửa là thêm một bản 1,4 MB vào lịch sử cho tới đợt compaction.
+
+**Event.** Event cũng nằm trong etcd, gắn một **lease** (hạn sống) để tự biến mất:
+```text đo trên Kubernetes v1.37.4
+lease 6a6ca2c722bc9567 granted with TTL(3660s), remaining(3647s)
+```
+TTL mặc định là 1 giờ (`--event-ttl`); lease dài thêm 60 giây vì API server dùng chung một lease cho các Event ghi trong cùng 60 giây. Một pod hỏng vòng lặp sinh Event liên tục. Cụm lớn tách Event sang etcd khác bằng `--etcd-servers-overrides`.
+
+**Tin vào lỗi ghi.** Script nhận timeout rồi tạo lại bằng một tên mới thì có thể ra hai object, như `ban-3` ở mục ③. Dùng tên cố định, nhận `AlreadyExists` thì coi là đã có và đọc lại.
+
+**Báo trước khi đầy.** Theo dõi `etcd_mvcc_db_total_size_in_bytes` so với `etcd_server_quota_backend_bytes`, báo ở 80%. Phía API server, `apiserver_storage_size_bytes` cho cùng con số mà không cần vào máy etcd.
+
+@5 Lab: viết kho nhiều phiên bản
+Viết `taoKho(quota)`, một etcd thu nhỏ. Kích thước một bản ghi là độ dài khóa cộng độ dài giá trị; bia mộ chỉ tính khóa.
+|api Bạn viết | Việc phải làm |
+| `put(key, value)` | thêm phiên bản mới, trả `{ rev }` |
+| `get(key, rev)` | trả `{ value, createRev, modRev, version }` hoặc `null`; bỏ `rev` là đọc hiện tại |
+| `del(key)` | ghi bia mộ, trả `{ rev, deleted }` |
+| `txn(dk, thanh, bai)` | `dk` là `[{ key, modRev }]`; đúng hết thì làm `thanh`, sai thì `bai`; trả `{ ok, rev }` |
+| `watch(tuRev)` | mọi thay đổi từ `tuRev`: `{ type, key, value, rev }` |
+| `compact(rev)` | bỏ phiên bản cũ |
+| `defrag()`, `disarm()` | thu nhỏ file; tắt báo động |
+| `stats()` | `{ rev, inUse, size, alarm }` |
+Luật chơi:
+
+- Kho mới có `rev = 1`. Mỗi lần ghi có thay đổi tăng đúng 1, kể cả `txn` ghi nhiều khóa. `del` khóa không có thì không tăng.
+- Việc trong `txn` là `{ type: "put", key, value }` hoặc `{ type: "del", key }`. `modRev: 0` nghĩa là "khóa chưa tồn tại".
+- `version` bắt đầu từ 1, xóa rồi tạo lại thì đếm lại.
+- Đọc revision lớn hơn hiện tại: ném lỗi chứa `future`. `get` hoặc `watch` cũ hơn mốc compact: ném lỗi chứa `compacted`.
+- `compact(r)` giữ mọi bản từ `r` trở đi, và của mỗi khóa thêm bản mới nhất trước `r` nếu đó không phải bia mộ. `r` lớn hơn hiện tại: lỗi `future`; không lớn hơn mốc cũ: lỗi `compacted`.
+- `inUse` là tổng kích thước các bản còn giữ. `size` là file: lớn theo `inUse`, chỉ nhỏ đi khi `defrag`.
+- Trước khi ghi giá trị, nếu `size` cộng kích thước sắp ghi lớn hơn `quota` thì bật `alarm`. Đang báo động thì `put` và `txn` có `put` ném lỗi chứa `space exceeded`, không đổi gì. `del` và đọc vẫn chạy.
+<div id="ide"></div>
+?? Gợi ý 1: lưu gì :: Một mảng duy nhất các bản ghi theo thứ tự thời gian, mỗi bản có `key, value, rev`. Bia mộ là bản có `value: null`. Đọc ở revision `r` là tìm ngược bản cuối của khóa có `rev <= r`.
+?? Gợi ý 2: một revision cho cả txn :: Tính `rev + 1` một lần, mọi bản ghi của giao dịch dùng số đó. Chỉ gán `rev` khi có ít nhất một thay đổi.
+?? Gợi ý 3: compact :: Đi qua mảng một lượt, ghi nhớ bản cuối của từng khóa có `rev <= r`. Bản được giữ là bản có `rev >= r`, hoặc là bản cuối đó và không phải bia mộ.
+@@ Làm lại trên máy thật
+Cần `etcd` và `etcdctl` 3.6 trong `PATH`. Đừng chạy vào etcd của cụm đang dùng. Đã chạy nguyên khối trên Ubuntu 24.04 trong WSL2.
+```sh lai.sh
+D=$(mktemp -d)
+etcd --data-dir $D/data --quota-backend-bytes $((16*1024*1024)) \
+  --listen-client-urls http://127.0.0.1:23790 --advertise-client-urls http://127.0.0.1:23790 \
+  --listen-peer-urls http://127.0.0.1:23800 --initial-advertise-peer-urls http://127.0.0.1:23800 \
+  --initial-cluster default=http://127.0.0.1:23800 > $D/etcd.log 2>&1 &
+export ETCDCTL_ENDPOINTS=127.0.0.1:23790
+sleep 2
+
+# 1. ghi đè một khóa bằng giá trị 1 MB cho tới khi đầy
+head -c 1000000 /dev/zero | tr '\0' a > $D/mb
+for i in $(seq 40); do etcdctl put rac < $D/mb >/dev/null 2>&1 || break; done
+etcdctl alarm list
+etcdctl put thu 1                 # bị từ chối
+etcdctl get rac --keys-only       # đọc vẫn được
+
+# 2. dọn: bỏ phiên bản cũ, chống phân mảnh, rồi tắt báo động
+REV=$(etcdctl endpoint status -w json | grep -o '"revision":[0-9]*' | grep -o '[0-9]*')
+etcdctl compact $REV
+etcdctl defrag
+etcdctl alarm disarm
+etcdctl put thu 1                 # OK
+etcdctl endpoint status -w table
+
+# 3. sao lưu, rồi dọn sạch
+etcdctl snapshot save $D/sao-luu.db
+kill %1; wait; rm -rf "$D"
+```
+Muốn nhìn `resourceVersion` và kích thước kho trên cụm có sẵn (kind, minikube), chỉ cần `kubectl`:
+```sh
+kubectl create ns thu-etcd
+kubectl -n thu-etcd create configmap a --from-literal=x=1
+kubectl -n thu-etcd get configmap a -o jsonpath='{.metadata.resourceVersion}{"\n"}'
+kubectl -n thu-etcd patch configmap a -p '{"data":{"x":"2"}}'
+kubectl -n thu-etcd get configmap a -o jsonpath='{.metadata.resourceVersion}{"\n"}'
+kubectl get --raw /metrics | grep '^apiserver_storage_size_bytes'
+kubectl delete ns thu-etcd
+```
+Với <a href="https://github.com/kelseyhightower/kubernetes-the-hard-way">Kubernetes The Hard Way</a>, tài liệu `docs/07-bootstrapping-etcd.md` dựng một etcd đơn nói HTTP trong máy, và `docs/12-smoke-test.md` đọc một Secret trong etcd bằng `hexdump`. Tôi mới đọc, chưa dựng cụm đó.
+
+@6 Code
+Sao lưu định kỳ, kiểm bản chụp và giữ lại bảy ngày. Đoạn này chưa chạy trên máy này: cần `etcdutl` và chứng chỉ của cụm kubeadm.
+```sh sao-luu-etcd.sh
+set -eu
+export ETCDCTL_ENDPOINTS=https://127.0.0.1:2379
+export ETCDCTL_CACERT=/etc/kubernetes/pki/etcd/ca.crt
+export ETCDCTL_CERT=/etc/kubernetes/pki/etcd/healthcheck-client.crt
+export ETCDCTL_KEY=/etc/kubernetes/pki/etcd/healthcheck-client.key
+F=/backup/etcd-$(date +%F).db
+etcdctl snapshot save "$F"
+etcdutl snapshot status "$F" -w table     # đọc được thì bản chụp mới đáng tin
+find /backup -name 'etcd-*.db' -mtime +7 -delete
+```
+Ba luật cảnh báo Prometheus đáng có, ngưỡng theo phần trên (chưa chạy):
+```yaml etcd-canh-bao.yaml
+groups:
+- name: etcd
+  rules:
+  - alert: EtcdSapDay
+    expr: etcd_mvcc_db_total_size_in_bytes / etcd_server_quota_backend_bytes > 0.8
+    for: 10m
+  - alert: EtcdDiaCham
+    expr: histogram_quantile(0.99, rate(etcd_disk_wal_fsync_duration_seconds_bucket[5m])) > 0.01
+    for: 10m
+  - alert: EtcdDoiLeader
+    expr: increase(etcd_server_leader_changes_seen_total[1h]) > 3
+```
+!! **Nhớ ba điều.** etcd là nơi duy nhất giữ cụm, nên phải có bản chụp và phải thử khôi phục. Đầy thì compact, defrag, disarm, đúng thứ tự đó. Ghi báo timeout có thể đã ghi rồi.
+===sach
+Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf | 61 | Cloud Native DevOps with Kubernetes, tr. 61 | etcd đứng đâu trong control plane.
+Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf | 233 | Cloud Native DevOps with Kubernetes, tr. 233–234 | Có cần sao lưu Kubernetes không, và lời khuyên dùng dịch vụ quản lý etcd hộ.
+Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf | 74 | Kubernetes: Up and Running, tr. 74 | API server ghi vào etcd, scheduler đọc qua API server. Sách nói rất ít về bên trong etcd: phần sâu của bài dựa vào tài liệu etcd, tài liệu Kubernetes và mã nguồn.
+===anim
+const X3 = [20, 348, 675], C = [172, 500, 827];
+const may = [0, 1, 2].flatMap(i => [
+  ["m" + i, 1, C[i], 28, 156, 40, "etcd-" + (i + 1), "Một thành viên etcd. Cả ba giữ cùng một dữ liệu.", "rang"],
+  ["w" + i, 2, C[i] - 70, 32, 100, 40, "WAL", "Nhật ký ghi trước trên đĩa. Phải fsync xong mới được xác nhận.", "so"],
+  ["b" + i, 2, C[i] + 70, 36, 110, 48, "bbolt", "File dữ liệu: cây B+ khóa theo revision.", "tru"]]);
+const ver = [
+  ["v1", 3, 160, 34, 186, 40, "rev 2: xanh", "Phiên bản đầu của khóa.", "tep"],
+  ["v2", 3, 400, 34, 186, 40, "rev 3: do", "Phiên bản ghi đè.", "tep"],
+  ["v3", 3, 640, 34, 186, 40, "rev 4: vang", "Phiên bản mới nhất.", "tep"],
+  ["al", 3, 865, 34, 170, 40, "NOSPACE", "Báo động chung cho cả cụm etcd.", "khien"],
+];
+const AN_V = ["v1", "v2", "v3", "al"];
+CT.scene({
+  el: "#demo", cao: 580,
+  tang: [
+    { ten: "", con: ["người dùng và API server"], d: 62, o: [[20, 980]], nhan: [[830, 31]] },
+    { ten: "", con: ["máy 1", "máy 2", "máy 3"], d: 72, o: [[20, 325], [348, 652], [675, 980]], nhan: [46, 60] },
+    { ten: "", con: ["đĩa", "đĩa", "đĩa"], d: 84, o: [[20, 325], [348, 652], [675, 980]], nhan: [152, 76] },
+    { ten: "", con: ["các phiên bản của một khóa"], d: 80, o: [[20, 980]], nhan: [[520, 70]] },
+  ],
+  khoi: [
+    ["kc", 0, 180, 31, 130, 38, "kubectl", "Chỉ nói chuyện với API server.", "lenh"],
+    ["api", 0, 500, 31, 160, 40, "API server", "Thành phần duy nhất nói chuyện với etcd.", "luc"],
+    ...may, ...ver,
+  ],
+  pod: [],
+  duong: {
+    "kc>api": {}, "api>m0": {}, "api>m1": {}, "api>m2": {},
+    "m1>m0": {}, "m1>m2": {},
+    "m0>w0": {}, "m1>w1": {}, "m2>w2": {}, "m0>b0": {}, "m1>b1": {}, "m2>b2": {},
+    "b1>v1": {}, "b1>v2": {}, "b1>v3": {}, "b1>al": {},
+  },
+  modes: [
+    { ten: "Một lần ghi", phu: "quá nửa là xong", mau: "coban", hinh: "thu", tenTam: { "3.0": "các revision của kho" }, steps: [
+      { t: "Yêu cầu ghi tới leader", n: "kubectl gửi object cho API server. API server ghi vào etcd bằng một giao dịch. etcd-2 đang là leader, mọi lần ghi đi qua nó.",
+        mat: ["v2", "v3", "al"], tenK: { v1: "rev 41", m1: "etcd-2 leader" }, mauK: { m1: "xanh" }, d: [["kc>api", "apply"], ["api>m1", "txn: put"]], bang: { ten: "Lần ghi", h: [["revision hiện tại", "41"], ["đã fsync WAL", "0/3"]] } },
+      { t: "Leader ghi WAL và gửi đi", n: "Leader ghi mục mới vào WAL của mình, đồng thời gửi cho hai máy kia. Chưa ai được coi là đã lưu cho tới khi fsync xong.",
+        mat: ["v2", "v3", "al"], tenK: { v1: "rev 41", m1: "etcd-2 leader" }, mauK: { m1: "xanh", w1: "xanh" }, d: [["m1>w1", "fsync", { ss: 1 }], ["m1>m0", "chép", { ss: 1 }], ["m1>m2", "chép", { ss: 1 }]], bang: { ten: "Lần ghi", h: [["đã fsync WAL", ["0/3", "1/3"]], ["trả lời API server", "chưa"]] } },
+      { t: "Một máy phụ lưu xong: đủ quorum", n: "etcd-1 fsync xong và báo về. Hai trên ba đã có, mục được chốt (commit). Không cần đợi etcd-3, dù đĩa của nó đang chậm.",
+        mat: ["v2", "v3", "al"], tenK: { v1: "rev 41", m1: "etcd-2 leader" }, mauK: { m1: "xanh", w1: "xanh", w0: "xanh", m2: "do" }, d: [["m0>w0", "fsync"], ["m1>m0", "đã lưu", { ve: 1, mau: "xanh" }]], bang: { ten: "Lần ghi", h: [["đã fsync WAL", ["1/3", "2/3"], "duoc"], ["mục này", "đã chốt", "duoc"], ["etcd-3", "còn đang ghi"]] } },
+      { t: "Áp dụng rồi trả lời", n: "Leader áp mục đã chốt vào kho, tăng revision lên 42 và trả lời. API server lấy số đó làm resourceVersion của object.",
+        mat: ["v3", "al"], tenK: { v1: "rev 41", v2: "rev 42", m1: "etcd-2 leader" }, mauK: { v2: "xanh", m1: "xanh", b1: "xanh" }, d: [["m1>b1", "áp dụng"], ["api>m1", "OK, rev 42", { ve: 1, mau: "xanh" }], ["kc>api", "created", { ve: 1, mau: "xanh" }], ["b1>v2"]], bang: { ten: "Lần ghi", h: [["revision", ["41", "42"]], ["resourceVersion", "42", "duoc"]] } },
+      { t: "Máy chậm theo kịp sau", n: "etcd-1 và etcd-3 áp cùng mục đó vào kho của mình. etcd-3 trễ một chút nhưng nhận đúng thứ tự, nên cuối cùng ba kho giống nhau.",
+        mat: ["v3", "al"], tenK: { v1: "rev 41", v2: "rev 42", m1: "etcd-2 leader" }, mauK: { b0: "xanh", b1: "xanh", b2: "xanh" }, d: [["m2>w2"], ["m2>b2", "áp dụng"], ["m0>b0", "", { ss: 1 }]], bang: { ten: "Lần ghi", h: [["đã fsync WAL", ["2/3", "3/3"], "duoc"], ["kho giống nhau", "3/3", "duoc"]] } },
+    ] },
+    { ten: "Mất máy", phu: "một thì sống, hai thì đứng", mau: "coban", hinh: "thu", tenTam: { "3.0": "các bản của khóa k trên etcd-2" }, steps: [
+      { t: "Ba máy khỏe", n: "Ghi k = ban-1 và ban-2 đều được. Quorum của ba máy là hai.",
+        mat: ["v3", "al"], tenK: { v1: "ban-1", v2: "ban-2", m1: "etcd-2 leader" }, d: [["api>m1", "put ban-2"], ["m1>m0", "chép", { ss: 1 }], ["m1>m2", "chép", { ss: 1 }]], bang: { ten: "Cụm etcd", h: [["máy sống", "3/3"], ["ghi", "được", "duoc"]] } },
+      { t: "Tắt một máy: vẫn ghi", n: "etcd-3 chết. Leader và etcd-1 vẫn là quá nửa, nên mọi lần ghi vẫn được chốt. Người dùng không thấy gì khác.",
+        mat: ["v3", "al"], tenK: { v1: "ban-1", v2: "ban-2", m1: "etcd-2 leader", m2: "etcd-3 chết" }, mauK: { m2: "do" }, d: [["api>m1", "put"], ["m1>m2", "", { loi: 1 }], ["m1>m0", "chép"]], bang: { ten: "Cụm etcd", h: [["máy sống", ["3/3", "2/3"]], ["ghi", "được", "duoc"]] } },
+      { t: "Tắt hai máy: ghi đứng", n: "Chỉ còn etcd-2, một trên ba. Nó nhận yêu cầu ghi ban-3 nhưng không gom đủ quorum. Sau vài giây client nhận lỗi timeout.",
+        mat: ["al"], tenK: { v1: "ban-1", v2: "ban-2", v3: "ban-3 chưa chốt", m0: "etcd-1 chết", m1: "etcd-2", m2: "etcd-3 chết" }, mauK: { v3: "do", m0: "do", m2: "do" }, d: [["api>m1", "put ban-3"], ["m1>m0", "", { loi: 1, ss: 1 }], ["m1>m2", "", { loi: 1, ss: 1 }]], bang: { ten: "Cụm etcd", h: [["máy sống", ["2/3", "1/3"], "loi"], ["put", "request timed out", "loi"]] } },
+      { t: "Chỉ còn đọc được bản cũ", n: "Đọc linearizable cần quorum xác nhận nên cũng lỗi. Đọc serializable trả thứ máy này đang có: ban-2.",
+        mat: ["al"], tenK: { v1: "ban-1", v2: "ban-2", v3: "ban-3 chưa chốt", m0: "etcd-1 chết", m2: "etcd-3 chết" }, mauK: { v3: "do", v2: "xanh", m0: "do", m2: "do", b1: "xanh" }, d: [["api>m1", "get --consistency=s"], ["m1>b1", "đọc"], ["api>m1", "", { ve: 1, mau: "xanh" }]], bang: { ten: "Đọc", h: [["linearizable", "lỗi", "loi"], ["serializable", "ban-2", "duoc"]] } },
+      { t: "Bật lại: ban-3 xuất hiện", n: "Đủ quorum trở lại. Mục ban-3 còn nằm trong WAL của etcd-2 được chốt, dù client đã nhận lỗi. Chạy lại lần khác thì có thể không.",
+        mat: ["al"], tenK: { v1: "ban-1", v2: "ban-2", v3: "ban-3 đã chốt", m1: "etcd-2 leader" }, mauK: { v3: "xanh", b0: "xanh", b1: "xanh", b2: "xanh" }, d: [["m1>m0", "ban-3", { ss: 1 }], ["m1>m2", "ban-3", { ss: 1 }], ["m1>b1", "áp dụng"], ["b1>v3"]], bang: { ten: "Khóa k", h: [["client được báo", "lỗi", "loi"], ["kho giữ", ["ban-2", "ban-3"]]] } },
+      { t: "Leader chết: bầu lại", n: "Máy phụ không nghe nhịp tim quá một giây thì xin phiếu. etcd-1 thắng. Đo năm lần: ghi lại được sau 1,3 đến 1,9 giây.",
+        mat: ["al"], tenK: { v1: "ban-1", v2: "ban-2", v3: "ban-3 đã chốt", m0: "etcd-1 leader", m1: "etcd-2 chết" }, mauK: { m0: "xanh", m1: "do" }, d: [["api>m1", "", { loi: 1 }], ["api>m0", "ghi lại", { mau: "xanh" }], ["m0>w0", "fsync"]], bang: { ten: "Bầu leader", h: [["leader", ["etcd-2", "etcd-1"]], ["ngừng ghi", "1,3–1,9 s"]] } },
+    ] },
+    { ten: "Nhiều phiên bản", phu: "compact rồi defrag", mau: "coban", hinh: "thu", steps: [
+      { t: "Lần ghi đầu", n: "Khóa cau-hinh được tạo với giá trị xanh. bbolt lưu bản ghi theo revision, không theo tên khóa.",
+        mat: ["v2", "v3", "al"], nhan: { b1: "1 bản" }, d: [["api>m1", "put xanh"], ["m1>b1"], ["b1>v1", "thêm"]], bang: { ten: "Khóa cau-hinh", h: [["create_revision", "2"], ["mod_revision", "2"], ["version", "1"]] } },
+      { t: "Ghi đè: thêm bản, không xóa bản cũ", n: "Ghi do rồi vang. Mỗi lần thêm một phiên bản mới. Bản cũ nằm nguyên trên đĩa, nên kho lớn dần dù chỉ có một khóa.",
+        mat: ["al"], nhan: { b1: "3 bản" }, mauK: { v3: "xanh" }, d: [["api>m1", "put do, vang"], ["m1>b1"], ["b1>v2", "", { ss: 1 }], ["b1>v3", "", { ss: 1 }]], bang: { ten: "Khóa cau-hinh", h: [["mod_revision", ["2", "4"]], ["version", ["1", "3"]]] } },
+      { t: "Đọc quá khứ", n: "get --rev=2 vẫn trả xanh. Nhờ vậy một client đứt kết nối xin được mọi thay đổi từ revision nó đã thấy.",
+        mat: ["al"], nhan: { b1: "3 bản" }, mauK: { v1: "xanh" }, d: [["api>m1", "get --rev=2"], ["b1>v1", "đọc"]], bang: { ten: "Đọc", h: [["--rev=2", "xanh", "duoc"], ["hiện tại", "vang"]] } },
+      { t: "compact tại revision 4", n: "Các bản cũ hơn mốc bị bỏ, bản mới nhất được giữ. Chỗ của chúng thành trang trống bên trong file, file chưa nhỏ đi.",
+        mat: ["v1", "v2", "al"], nhan: { b1: "1 bản" }, d: [["api>m1", "compact 4"], ["m1>b1", "xóa bản cũ"]], bang: { ten: "Sau compact", h: [["phần đang dùng", "giảm", "duoc"], ["kích thước file", "giữ nguyên"], ["get --rev=2", "compacted", "loi"]] } },
+      { t: "defrag trả chỗ cho đĩa", n: "Thành viên chép phần còn sống sang file mới. Trong lúc đó nó không đọc ghi được, nên làm từng máy một.",
+        mat: ["v1", "v2", "al"], nhan: { b1: "file mới" }, mauK: { b1: "xanh", m1: "do" }, d: [["m1>b1", "chép lại"]], bang: { ten: "Đo trên cụm thử", h: [["file trước", "18,3 MB"], ["file sau", "1,3 MB", "duoc"]] } },
+    ] },
+    { ten: "Đầy hạn mức", phu: "NOSPACE và đường thoát", mau: "coban", hinh: "thu", tenTam: { "3.0": "báo động của cụm etcd" }, steps: [
+      { t: "Ghi đè tới khi đầy", n: "Một khóa 1 MB bị ghi đè liên tục, mỗi lần thêm một bản. Lần thứ 12 sẽ đẩy file quá 16 MiB, nên etcd từ chối và bật báo động.",
+        mat: ["v1", "v2", "v3"], nhan: { b0: "đầy", b1: "đầy", b2: "đầy" }, mauK: { b0: "do", b1: "do", b2: "do", al: "do" }, d: [["api>m1", "put 1 MB"], ["m1>b1"], ["b1>al", "bật"]], bang: { ten: "Cụm thử", h: [["file", "16,3 MB", "loi"], ["hạn mức", "16,8 MB (16 MiB)"], ["báo động", "NOSPACE", "loi"]] } },
+      { t: "apply bị chặn, get vẫn chạy", n: "Mọi lần ghi mới bị từ chối ngay. Đọc không tốn chỗ nên vẫn qua, và pod đang chạy không ai đụng tới.",
+        mat: ["v1", "v2", "v3"], nhan: { b0: "đầy", b1: "đầy", b2: "đầy" }, mauK: { al: "do" }, d: [["kc>api", "apply"], ["api>m1", "", { loi: 1 }], ["api>m1", "get: được", { ve: 1, mau: "xanh" }]], bang: { ten: "Khi có báo động", h: [["apply, scale", "từ chối", "loi"], ["delete pod", "từ chối", "loi"], ["get, delete cm", "được", "duoc"]] } },
+      { t: "compact: trống bên trong", n: "Phần đang dùng tụt còn 1,3 MB nhưng file vẫn to. Hạn mức tính trên file, và báo động vẫn bật.",
+        mat: ["v1", "v2", "v3"], nhan: { b0: "1,3/18 MB", b1: "1,3/18 MB", b2: "1,3/18 MB" }, mauK: { al: "do" }, d: [["api>m1", "compact"], ["m1>b1"]], bang: { ten: "Cụm thử", h: [["đang dùng", ["14,9 MB", "1,3 MB"], "duoc"], ["file", "18,3 MB", "loi"]] } },
+      { t: "defrag xong vẫn chưa ghi được", n: "defrag chạy trên từng máy, ở đây lần lượt cả ba. Báo động là cờ riêng, không tự tắt, nên apply vẫn lỗi.",
+        mat: ["v1", "v2", "v3"], nhan: { b0: "1,3 MB", b1: "1,3 MB", b2: "1,3 MB" }, mauK: { al: "do" }, d: [["m1>b1", "defrag"], ["m0>b0"], ["m2>b2"], ["api>m1", "apply: lỗi", { loi: 1 }]], bang: { ten: "Đo trên 1 etcd", h: [["file", ["18,3 MB", "1,3 MB"], "duoc"], ["apply", "vẫn từ chối", "loi"]] } },
+      { t: "alarm disarm: ghi lại được", n: "Tắt báo động sau khi đã dọn. apply chạy ngay. Việc còn lại là tìm xem cái gì đã ghi nhiều tới vậy.",
+        mat: ["v1", "v2", "v3"], tenK: { al: "đã tắt" }, nhan: { b0: "1,3 MB", b1: "1,3 MB", b2: "1,3 MB" }, mauK: { b1: "xanh", al: "xanh" }, d: [["kc>api", "apply"], ["api>m1", "put", { mau: "xanh" }], ["m1>b1"]], bang: { ten: "Cụm thử", h: [["báo động", ["NOSPACE", "tắt"], "duoc"], ["apply", "created", "duoc"]] } },
+    ] },
+  ],
+});
+===start
+// Kho mới: rev = 1. Kích thước một bản = key.length + value.length.
+function taoKho(quota = 1e9) {
+  const kho = new Map();
+  let rev = 1;
+  return {
+    put(key, value) { kho.set(key, { value, modRev: ++rev }); return { rev }; },     // đè mất bản cũ
+    get(key) { const v = kho.get(key); return v ? { value: v.value, createRev: v.modRev, modRev: v.modRev, version: 1 } : null; },
+    del(key) { const co = kho.delete(key); return { rev: ++rev, deleted: co ? 1 : 0 }; },
+    txn(dk, thanh, bai) {
+      for (const op of thanh) op.type === "put" ? this.put(op.key, op.value) : this.del(op.key);  // không xét điều kiện
+      return { ok: true, rev };
+    },
+    watch(tuRev) { return []; },
+    compact(r) {},
+    defrag() {},
+    disarm() {},
+    stats() { return { rev, inUse: 0, size: 0, alarm: false }; },
+  };
+}
+===sol
+// Kho mới: rev = 1. Kích thước một bản = key.length + value.length.
+function taoKho(quota = 1e9) {
+  let ds = [];                          // mọi phiên bản, theo thứ tự thời gian; value null là bia mộ
+  let rev = 1, daNen = 0, size = 0, alarm = false;
+  const co = (k, v) => k.length + (v === null ? 0 : v.length);
+  const dung = () => ds.reduce((s, b) => s + co(b.key, b.value), 0);
+  const tim = (key, r) => {             // bản sống của key tại revision r
+    for (let i = ds.length - 1; i >= 0; i--)
+      if (ds[i].key === key && ds[i].rev <= r) return ds[i].value === null ? null : ds[i];
+    return null;
+  };
+  const kiemRev = r => {
+    if (r > rev) throw new Error("required revision is a future revision");
+    if (r < daNen) throw new Error("required revision has been compacted");
+  };
+  function ghi(ops) {                   // mọi thay đổi trong một lần gọi chung một revision
+    const puts = ops.filter(o => o.type === "put");
+    if (puts.length) {
+      if (size + puts.reduce((s, o) => s + co(o.key, o.value), 0) > quota) alarm = true;
+      if (alarm) throw new Error("mvcc: database space exceeded");
+    }
+    const moi = rev + 1;
+    let xoa = 0, doi = false;
+    for (const o of ops) {
+      const cu = tim(o.key, moi);
+      if (o.type === "put") {
+        ds.push({ key: o.key, value: o.value, rev: moi, create: cu ? cu.create : moi, version: cu ? cu.version + 1 : 1 });
+        doi = true;
+      } else if (cu) {
+        ds.push({ key: o.key, value: null, rev: moi });
+        xoa++; doi = true;
+      }
+    }
+    if (doi) rev = moi;
+    size = Math.max(size, dung());
+    return { rev, deleted: xoa };
+  }
+  return {
+    put(key, value) { return { rev: ghi([{ type: "put", key, value }]).rev }; },
+    del(key) { return ghi([{ type: "del", key }]); },
+    get(key, r) {
+      if (r) kiemRev(r);
+      const b = tim(key, r || rev);
+      return b && { value: b.value, createRev: b.create, modRev: b.rev, version: b.version };
+    },
+    txn(dk, thanh, bai) {
+      const ok = dk.every(c => (tim(c.key, rev)?.rev || 0) === c.modRev);
+      ghi(ok ? thanh : bai);
+      return { ok, rev };
+    },
+    watch(tuRev) {
+      if (tuRev < daNen) throw new Error("required revision has been compacted");
+      return ds.filter(b => b.rev >= tuRev).map(b => ({ type: b.value === null ? "DELETE" : "PUT", key: b.key, value: b.value, rev: b.rev }));
+    },
+    compact(r) {
+      if (r > rev) throw new Error("required revision is a future revision");
+      if (r <= daNen) throw new Error("required revision has been compacted");
+      const cuoi = new Map();
+      for (const b of ds) if (b.rev <= r) cuoi.set(b.key, b);
+      ds = ds.filter(b => b.rev >= r || (cuoi.get(b.key) === b && b.value !== null));
+      daNen = r;
+    },
+    defrag() { size = dung(); },
+    disarm() { alarm = false; },
+    stats() { return { rev, inUse: dung(), size, alarm }; },
+  };
+}
+===worker
+const P = (key, value) => ({ type: "put", key, value }), D = key => ({ type: "del", key });
+function makeEnv(code) {
+  const f = load(code, ["taoKho"]); let meta = "";
+  const kho = q => f.taoKho(q);
+  const la = (co, can, ctx) => ok(JSON.stringify(co) === JSON.stringify(can), `${ctx}: cần ${JSON.stringify(can)}, nhận được ${JSON.stringify(co)}.`);
+  const loi = (fn, chu, ctx) => { let m = null; try { fn(); } catch (e) { m = String(e && e.message); } ok(m !== null && m.includes(chu), `${ctx}: cần ném lỗi chứa "${chu}", ${m === null ? "nhưng không có lỗi nào" : "nhận được: " + m}.`); };
+  const gt = (k, key, r) => { const v = k.get(key, r); return v ? v.value : null; };
+  return { kho, la, loi, gt, get meta() { return meta; }, set meta(v) { meta = v; } };
+}
+const metaOf = e => e.meta;
+const TESTS = [
+  { name: "Một số revision cho cả kho", desc: "Kho mới ở rev 1; mỗi lần ghi tăng 1, dù ghi khóa nào.", run(e) {
+    const k = e.kho(); e.la(k.stats().rev, 1, "Kho mới"); e.la(k.put("a", "1").rev, 2, 'put("a")'); e.la(k.put("b", "2").rev, 3, 'put("b")'); e.la(k.put("a", "3").rev, 4, 'put("a") lần hai'); e.la(e.gt(k, "a"), "3", "Đọc a"); e.la(e.gt(k, "c"), null, "Khóa không có"); } },
+  { name: "create, mod, version", desc: "Xóa rồi tạo lại thì version đếm lại từ 1.", run(e) {
+    const k = e.kho(); k.put("a", "1"); k.put("b", "x"); k.put("a", "2"); e.la(k.get("a"), { value: "2", createRev: 2, modRev: 4, version: 2 }, "Sau hai lần put a"); e.la(k.del("a"), { rev: 5, deleted: 1 }, 'del("a")'); e.la(k.get("a"), null, "Đọc khóa đã xóa"); k.put("a", "3"); e.la(k.get("a"), { value: "3", createRev: 6, modRev: 6, version: 1 }, "Tạo lại a"); } },
+  { name: "Đọc quá khứ", desc: "get(key, rev) trả bản đang sống ở revision đó.", run(e) {
+    const k = e.kho(); k.put("a", "xanh"); k.put("a", "do"); k.del("a"); e.la(e.gt(k, "a", 2), "xanh", "get ở rev 2"); e.la(e.gt(k, "a", 3), "do", "get ở rev 3"); e.la(e.gt(k, "a", 4), null, "get ở rev 4, sau khi xóa"); e.la(e.gt(k, "a", 1), null, "get ở rev 1, trước khi tạo"); e.loi(() => k.get("a", 9), "future", "get ở rev 9"); } },
+  { name: "Xóa khóa không có", desc: "Không thay đổi gì thì revision đứng yên.", run(e) {
+    const k = e.kho(); k.put("a", "1"); e.la(k.del("khong"), { rev: 2, deleted: 0 }, 'del("khong")'); k.del("a"); e.la(k.del("a"), { rev: 3, deleted: 0 }, "del lần hai"); e.la(k.put("b", "1").rev, 4, "put tiếp theo"); } },
+  { name: "Ghi có điều kiện (409)", desc: "Chỉ ghi khi modRev còn đúng; trượt thì kho không đổi.", run(e) {
+    const k = e.kho(); k.put("a", "cu"); const r = k.txn([{ key: "a", modRev: 2 }], [P("a", "A")], []); e.la([r.ok, r.rev], [true, 3], "Người thứ nhất"); const s = k.txn([{ key: "a", modRev: 2 }], [P("a", "B")], []); e.la([s.ok, s.rev], [false, 3], "Người thứ hai cầm bản cũ"); e.la(e.gt(k, "a"), "A", "Giá trị sau xung đột"); k.txn([{ key: "a", modRev: 2 }], [P("a", "B")], [P("loi", "1")]); e.la([e.gt(k, "a"), e.gt(k, "loi")], ["A", "1"], "Điều kiện sai thì làm nhánh bai"); e.meta = "người ghi sau với modRev cũ bị từ chối"; } },
+  { name: "Giao dịch chung một revision", desc: "modRev 0 là chưa tồn tại; mọi điều kiện phải cùng đúng.", run(e) {
+    const k = e.kho(); const r = k.txn([{ key: "a", modRev: 0 }], [P("a", "1"), P("b", "2")], []); e.la([r.ok, r.rev], [true, 2], "Tạo a và b"); e.la([k.get("a").modRev, k.get("b").modRev], [2, 2], "modRev của a và b"); e.la(k.txn([{ key: "a", modRev: 0 }], [P("a", "9")], []).ok, false, "a đã có"); e.la(k.txn([{ key: "a", modRev: 2 }, { key: "b", modRev: 7 }], [D("a")], []).ok, false, "Một trong hai điều kiện sai"); k.txn([{ key: "a", modRev: 2 }], [D("a"), P("c", "3")], []); e.la([k.stats().rev, e.gt(k, "a"), e.gt(k, "c")], [3, null, "3"], "Xóa a và tạo c trong một giao dịch"); } },
+  { name: "Watch từ revision", desc: "Trả mọi thay đổi từ tuRev, đúng thứ tự, có cả DELETE.", run(e) {
+    const k = e.kho(); k.put("a", "1"); k.put("b", "2"); k.del("a"); k.put("b", "3"); const l = k.watch(3).map(x => [x.type, x.key, x.rev]); e.la(l, [["PUT", "b", 3], ["DELETE", "a", 4], ["PUT", "b", 5]], "watch(3)"); e.la(k.watch(6).length, 0, "watch tương lai gần"); e.la(k.watch(2)[0].value, "1", "Giá trị của sự kiện đầu"); } },
+  { name: "Compact giữ bản mới nhất", desc: "Đọc cũ hơn mốc thì lỗi; khóa lâu không sửa vẫn còn.", run(e) {
+    const k = e.kho(); k.put("yen", "lau"); k.put("a", "1"); k.put("a", "2"); k.put("a", "3"); k.compact(4); e.loi(() => k.get("a", 3), "compacted", "get dưới mốc"); e.la(e.gt(k, "a", 4), "2", "get đúng tại mốc"); e.la(e.gt(k, "a"), "3", "Bản hiện tại"); e.la(k.get("yen"), { value: "lau", createRev: 2, modRev: 2, version: 1 }, "Khóa tạo từ rev 2, không sửa"); e.la(k.get("a").version, 3, "version sau compact"); e.loi(() => k.compact(4), "compacted", "compact lại cùng mốc"); e.loi(() => k.compact(99), "future", "compact tương lai"); } },
+  { name: "Compact dọn khóa đã xóa", desc: "Bia mộ cũ và các bản trước nó biến mất; watch quá cũ thì lỗi.", run(e) {
+    const k = e.kho(); k.put("rac", "x".repeat(100)); k.del("rac"); k.put("a", "1"); k.compact(4); ok(k.stats().inUse === 2, `Sau compact chỉ còn bản của a (2 byte), nhận được inUse = ${k.stats().inUse}.`); e.loi(() => k.watch(2), "compacted", "watch từ rev đã nén"); e.la(k.watch(4).map(x => x.key), ["a"], "watch từ đúng mốc"); } },
+  { name: "Compact không thu nhỏ file", desc: "inUse giảm khi compact, size chỉ giảm khi defrag.", run(e) {
+    const k = e.kho(); for (let i = 0; i < 10; i++) k.put("k", "x".repeat(99)); e.la([k.stats().inUse, k.stats().size], [1000, 1000], "Mười phiên bản 100 byte"); k.compact(11); e.la([k.stats().inUse, k.stats().size], [100, 1000], "Sau compact"); k.put("m", "y".repeat(199)); e.la([k.stats().inUse, k.stats().size], [300, 1000], "Ghi mới dùng lại chỗ trống"); k.defrag(); e.la([k.stats().inUse, k.stats().size], [300, 300], "Sau defrag"); } },
+  { name: "Đầy hạn mức", desc: "Bật báo động, từ chối ghi mà không đổi gì; đọc và xóa vẫn được.", run(e) {
+    const k = e.kho(350); for (let i = 0; i < 3; i++) k.put("k", "x".repeat(99)); e.loi(() => k.put("k", "y".repeat(99)), "space exceeded", "Lần ghi làm vượt 350 byte"); e.la([k.stats().alarm, k.stats().rev, k.stats().inUse], [true, 4, 300], "Sau khi bị từ chối"); e.loi(() => k.put("n", "1"), "space exceeded", "Đang báo động, ghi nhỏ cũng bị từ chối"); e.loi(() => k.txn([], [P("n", "1")], []), "space exceeded", "txn có put"); e.la(e.gt(k, "k"), "x".repeat(99), "Đọc khi báo động"); e.la(k.del("k").deleted, 1, "Xóa khi báo động"); e.meta = "báo động: chỉ còn đọc và xóa"; } },
+  { name: "Đường thoát", desc: "compact, defrag rồi vẫn phải disarm; disarm mà chưa dọn thì lại đầy.", run(e) {
+    const k = e.kho(350); for (let i = 0; i < 3; i++) k.put("k", "x".repeat(99)); e.loi(() => k.put("k", "y".repeat(99)), "space exceeded", "Đầy"); k.disarm(); e.loi(() => k.put("k", "y".repeat(99)), "space exceeded", "disarm khi chưa dọn rồi ghi lớn"); e.la(k.stats().alarm, true, "Báo động bật lại"); k.compact(4); k.disarm(); e.loi(() => k.put("k", "y".repeat(99)), "space exceeded", "compact rồi nhưng file chưa defrag, ghi lớn"); k.defrag(); e.loi(() => k.put("n", "1"), "space exceeded", "Đã dọn nhưng chưa disarm"); k.disarm(); e.la(k.put("n", "1").rev, 5, "Sau disarm"); } },
+];

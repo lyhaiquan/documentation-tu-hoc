@@ -1,0 +1,654 @@
+khoa: he-thong
+id: 2.4
+phan: Tiến trình và tín hiệu
+file: ong-dup2
+short: ống và dup2
+lab: ong.js
+title: Tự viết `ls | wc -l`: ống, `dup2`, và vì sao quên đóng một đầu là treo mãi
+lede: `ls` đã chạy xong và thoát. `wc` vẫn ngồi chờ, không in gì, không báo lỗi. Không còn ai định ghi vào ống nữa, nhưng kernel không biết điều đó: nó chỉ đếm xem còn ai *có thể* ghi.
+===html
+@1 Vấn đề
+Bạn muốn tự làm điều shell làm khi gõ `ls | wc -l`: tạo một ống, tạo hai tiến trình con, nối `stdout` của `ls` vào đầu ghi và `stdin` của `wc` vào đầu đọc.
+```c bug.c · biên dịch sạch, nhưng treo
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+  int fd[2];
+  if (pipe(fd) < 0) { perror("pipe"); return 1; }
+
+  pid_t a = fork();
+  if (a == 0) {                      // ls: stdout vào ống
+    dup2(fd[1], 1);
+    close(fd[0]); close(fd[1]);
+    execlp("ls", "ls", (char *)NULL);
+    perror("ls"); _exit(127);
+  }
+  pid_t b = fork();
+  if (b == 0) {                      // wc: stdin từ ống
+    dup2(fd[0], 0);
+    close(fd[0]); close(fd[1]);
+    execlp("wc", "wc", "-l", (char *)NULL);
+    perror("wc"); _exit(127);
+  }
+  waitpid(a, NULL, 0);
+  waitpid(b, NULL, 0);
+  return 0;
+}
+```
+Chạy trong một thư mục có ba file: không có dòng nào hiện ra, chương trình không kết thúc. Mở terminal khác mà xem. Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo.
+```text
+$ ps -o pid,ppid,stat,wchan:12,cmd --pid 592 --ppid 592
+  PID  PPID STAT WCHAN        CMD
+  592   590 S+   [[do_wait]]      ./bug
+  595   592 S+   [[pipe_read]]    wc -l
+$ ls -l /proc/592/fd        # cha, đã cắt bớt cột
+  0 -> /dev/null
+  1 -> /tmp/ht24/o
+  2 -> /tmp/ht24/e
+  [[3 -> pipe:[3854]]]
+  [[4 -> pipe:[3854]]]
+$ ls -l /proc/595/fd        # wc
+  0 -> pipe:[3854]
+  1 -> /tmp/ht24/o
+  2 -> /tmp/ht24/e
+```
+- `ls` không còn trong danh sách: nó đã thoát và cha đã `waitpid` xong.
+- `wc` ngủ trong `pipe_read`: nó đang đọc ống `3854` và chờ.
+- Cha ngủ trong `do_wait`, chờ `wc`. Nhưng cha vẫn mở fd 3 và 4, tức **cả hai đầu** của đúng cái ống đó.
+
+`strace -f` kể cùng câu chuyện (số đầu dòng là PID, lần chạy khác):
+```text
+39  write(1, "a\nb\nc\n", 6)        ← ls ghi 6 byte
+40  <... read resumed>"a\nb\nc\n", 16320) = 6
+40  read(0,  <unfinished ...>        ← wc đọc tiếp, chờ
+39  exit_group(0)                   ← ls thoát
+38  <... wait4 resumed>) = 39
+38  wait4(40, ...                   ← cha chờ wc
+```
+`wc` đã nhận đủ 6 byte. Nó chỉ chưa biết đó là tất cả.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: đóng đầu ống ở cha
+Thêm một dòng trước hai lệnh `waitpid`:
+```c
+  close(fd[0]); close(fd[1]);        // cha không đọc, không ghi
+  waitpid(a, NULL, 0);
+  waitpid(b, NULL, 0);
+```
+Chương trình in `3` và thoát. Phép thử ngược cũng đúng: để nguyên bản treo rồi `kill` riêng tiến trình cha, kernel đóng hộ fd của nó, `wc` lập tức in `3` và thoát.
+
+Bản sửa này vẫn còn ba cái bẫy.
+@@ Bẫy 1: chính người đọc giữ đầu ghi
+Bỏ `close(fd[1])` trong nhánh của `wc`, dù cha đã đóng đủ, vẫn treo. Lúc này `/proc/<wc>/fd` có `0 -> pipe:[348]` và `4 -> pipe:[348]`. Kernel không quan tâm người giữ đầu ghi chính là người đang đọc: còn fd ghi được thì còn có thể có dữ liệu.
+@@ Bẫy 2: số fd không phải lúc nào cũng là 3 và 4
+`pipe()` lấy hai số nhỏ nhất còn trống. Chạy bản sửa với `stdin` đã đóng (`./fix <&-`), ống nhận fd **0** và 3:
+```text
+$ ./fix <&-
+wc: 'standard input': Bad file descriptor
+0                          ← sai, mà mã thoát vẫn 0
+wc: -: Bad file descriptor
+```
+Trong nhánh `wc`, `dup2(fd[0], 0)` thành `dup2(0, 0)`: không làm gì. Dòng `close(fd[0])` ngay sau đó đóng mất `stdin`. Dịch vụ chạy nền hay bị đóng sẵn fd 0, 1, 2 sẽ gặp đúng ca này.
+@@ Bẫy 3: chờ ls xong rồi mới tạo wc
+Viết `waitpid(a)` ngay sau khi tạo `ls` trông gọn, và với `ls` thư mục nhỏ thì chạy đúng. Thay `ls` bằng `seq N` thì thấy ngưỡng:
+| N | `seq N` ghi ra | Kết quả |
+| 12.773 | 65.532 byte | xong |
+| 12.774 | 65.538 byte | treo |
+| 100.000 | 588.895 byte | treo |
+Ống trên máy này chứa 65.536 byte (`fcntl(fd, F_GETPIPE_SZ)`). Đầy thì `write` chặn. Người đọc chưa ra đời, còn cha thì đang chờ người ghi thoát. `ps` cho thấy `seq` ngủ ở `pipe_write`, cha ở `do_wait`. Con số 64 KiB là mặc định, không phải lời hứa: có hệ thống và cấu hình cho ống nhỏ hơn.
+
+@3 Giải pháp nâng cao: ống n đoạn
+Bốn quy tắc, đúng với mọi số đoạn và mọi số fd:
+1. Trong con, **đóng đầu đọc của ống mới trước**, rồi mới `dup2`.
+2. Chuyển fd vào ô 0 hoặc 1 bằng một hàm: nếu đã đúng ô thì thôi, nếu chưa thì `dup2` rồi `close` số cũ.
+3. Cha đóng đầu ống ngay khi đã `fork` người dùng nó. Cha giữ nhiều nhất một đầu đọc giữa hai vòng lặp.
+4. Tạo **đủ** con rồi mới chờ.
+
+Chương trình đầy đủ ở mục ⑥. Chạy trên máy đo:
+```text
+$ ./ong seq 100000 '|' grep 7 '|' wc -l
+40951
+$ ./ong yes '|' cat '|' head -n 1
+y
+```
+Nó cũng cho kết quả đúng với 2, 3, 4 đoạn khi `stdin`, `stdout` hoặc cả hai bị đóng sẵn.
+@@ Vì sao yes dừng được: SIGPIPE
+`yes` ghi mãi. Khi `head` thoát, không còn fd nào đọc ống. Lần `write` kế tiếp kernel gửi `SIGPIPE`, mặc định là chết.
+```text
+$ yes | head -1; echo "${PIPESTATUS[@]}"
+y
+141 0                      ← 141 = 128 + 13 (SIGPIPE)
+$ bash -c "trap '' PIPE; yes | head -1; echo \${PIPESTATUS[@]}"
+y
+yes: standard output: Broken pipe
+1 0
+```
+Lần sau `SIGPIPE` bị bỏ qua nên `write` trả lỗi `EPIPE`, `yes` tự báo lỗi và thoát mã 1. Server mạng thường bỏ qua `SIGPIPE` để xử lý `EPIPE` như một lỗi bình thường. Tiến trình con thừa hưởng việc bỏ qua này qua `exec`, nên một `yes | head` chạy từ server như vậy sẽ in lỗi thay vì chết êm.
+
+Đóng thiếu đầu **đọc** phá đúng cơ chế này: cha còn giữ một đầu đọc thì `yes` không nhận tín hiệu, nó đầy ống rồi ngủ mãi.
+@@ O_CLOEXEC: để exec tự đóng
+`pipe2(fd, O_CLOEXEC)` gắn cờ đóng-khi-exec cho cả hai fd (bài 1.6 khóa Bên dưới lớp vỏ). `dup2` sang một số **khác** thì bản mới không mang cờ, nên `stdin`, `stdout` sống qua `exec` còn mọi bản gốc tự đóng. Chương trình đa luồng nên dùng cách này: một luồng khác `fork` đúng lúc cũng không làm rò đầu ống sang chương trình lạ.
+
+Bẫy: `dup2(0, 0)` không làm gì, nên cờ **vẫn còn**, và `exec` đóng mất `stdin`. Thử thật với `stdin` đã đóng:
+```text
+pipe2 tra fd 0 va 3
+dup2(0, 0) = 0, FD_CLOEXEC cua fd 0 = 1
+fork+exec: fd 0 da bi exec dong
+```
+Khi hai số trùng nhau phải tự bỏ cờ: `fcntl(fd, F_SETFD, 0)`. Đó không phải là `close`, và cũng không được bỏ qua.
+@@ posix_spawn
+Với `posix_spawn`, các thao tác trên fd được khai trước bằng `posix_spawn_file_actions_adddup2` và `addclose` (chi phí so với `fork`: bài 2.1). Trên glibc của Ubuntu 24.04 đo được: `adddup2(0, 0)` **có** bỏ cờ `O_CLOEXEC`, khác `dup2` gọi tay. Đừng giả định thư viện C khác cũng vậy nếu chưa thử.
+
+@4 Cơ chế chi tiết
+@@ Một pipe() tạo ra những gì
+`pipe()` tạo một `pipe_inode_info` (vòng đệm cùng hai bộ đếm `readers`, `writers`) và **hai** `struct file` cùng trỏ vào nó: một mở chỉ đọc, một mở chỉ ghi. Bảng fd của tiến trình chỉ là mảng con trỏ tới `struct file`.
+
+`fork` và `dup2` không tạo `struct file` mới. Chúng thêm con trỏ và tăng số tham chiếu của file (`get_file`). Vì vậy `writers` **không** tăng theo số fd: nó bằng 1 từ đầu tới cuối, và chỉ xuống 0 khi con trỏ cuối cùng tới `struct file` đầu ghi biến mất, lúc đó kernel mới gọi `pipe_release`.
+| Sau bước (bản đúng) | fd trỏ tới đầu ghi | `writers` | fd trỏ tới đầu đọc | `readers` |
+| `pipe()` | 1 | 1 | 1 | 1 |
+| `fork` hai lần | 3 | 1 | 3 | 1 |
+| hai con `dup2` và đóng bản gốc | 2 | 1 | 2 | 1 |
+| cha đóng cả hai | 1 (`ls`) | 1 | 1 (`wc`) | 1 |
+| `ls` thoát | 0 | **0** | 1 | 1 |
+Số ở ô tròn trong animation là cột "fd trỏ tới".
+@@ Lúc nào read trả 0, lúc nào write bị SIGPIPE
+Rút gọn từ `fs/pipe.c` (bản 6.6):
+```c
+// pipe_read, khi vòng đệm rỗng
+if (!pipe->writers)
+  break;                    // trả 0: hết dữ liệu (EOF)
+// còn writer: ngủ chờ (hoặc trả EAGAIN nếu fd là O_NONBLOCK)
+
+// pipe_write
+if (!pipe->readers) {
+  send_sig(SIGPIPE, current, 0);
+  ret = -EPIPE;
+}
+```
+Dữ liệu còn trong đệm luôn được đọc trước, kể cả khi người ghi đã đi hết. EOF không phải một byte đặc biệt trong ống. Nó là câu trả lời cho câu hỏi "còn ai ghi được không", tính tại lúc đọc.
+
+Vòng đệm gồm mấy trang, `PIPE_BUF` và lúc `write` chặn: bài 7.1.
+@@ dup2 làm gì
+`dup2(cũ, mới)` làm ô `mới` trỏ tới cùng `struct file` với ô `cũ`. Nếu ô `mới` đang mở thứ khác thì thứ đó được đóng trong cùng lời gọi. Offset và cờ trạng thái dùng chung, riêng cờ `O_CLOEXEC` thuộc về từng fd và bản mới không có. Trường hợp `cũ == mới` được xử ngay đầu syscall trong `fs/file.c`: kiểm fd có mở không, trả lại số đó, không đụng gì tới cờ. `dup3` thì trả `EINVAL`.
+@@ Tìm người đang giữ đầu ống
+```text
+$ find /proc/[0-9]*/fd -lname 'pipe:\[215687\]'
+/proc/386/fd/3             ← cha
+/proc/386/fd/4             ← cha
+/proc/389/fd/0             ← wc
+```
+`ls -l` còn cho biết đầu nào: fd đầu đọc hiện quyền `lr-x`, đầu ghi hiện `l-wx`. Không có quyền với tiến trình của người dùng khác thì lệnh bỏ qua chúng.
+
+@5 Lab: viết hàm dựng ống n đoạn
+Bạn viết `runPipeline(sys, cmds)` trên một kernel thu nhỏ. `cmds` là mảng các argv, ví dụ `[["ls"], ["wc"]]`. Ống trong lab chỉ chứa **32 byte** (thu nhỏ, minh họa) để lỗi đầy ống lộ ra sớm.
+|api Có sẵn | Ý nghĩa |
+| `sys.pipe()` | Trả `[đọc, ghi]`, hai số fd nhỏ nhất còn trống. `sys.pipe({ cloexec: true })` như `pipe2` |
+| `sys.fork(fn)` | Chép bảng fd, chạy `fn` trong vai con, trả PID cho cha |
+| `sys.exec(argv)` | Thay con bằng chương trình. Thành công thì không bao giờ quay lại, thất bại trả -1 |
+| `sys.exit(code)` | Kết thúc tiến trình con |
+| `sys.dup2(cũ, mới)` | Như kernel, kể cả khi hai số trùng nhau |
+| `sys.close(fd)` | Đóng, trả -1 nếu fd không mở |
+| `sys.setCloexec(fd, bật)` | Đặt hoặc bỏ cờ đóng-khi-exec |
+| `sys.waitpid(pid)` | Chờ con, trả mã thoát (chết vì SIGPIPE là 141) |
+Yêu cầu: trả mã thoát của lệnh cuối; mỗi chương trình chỉ có 0, 1, 2 cộng những fd cha đã mở sẵn; bảng fd của cha sau khi trả về y như trước; chờ đủ mọi con; không giữ quá ba đầu ống cùng lúc.
+
+Khác máy thật hai chỗ. `fork` ở đây nhận một hàm vì JavaScript không "trả về hai lần" được, và con dùng chung biến JavaScript với cha. Các chương trình chỉ chạy khi cha gọi `waitpid`, nên nếu không ai tiến lên được, lab báo rõ ai đang chờ ở đâu và ai còn giữ đầu kia.
+
+Code ban đầu chạy đúng với một lệnh và treo từ hai lệnh.
+
+<div id="ide"></div>
+
+?? Gợi ý: thứ tự trong con :: Đóng đầu đọc của ống vừa tạo trước. Rồi đưa đầu đọc của ống trước vào ô 0. Cuối cùng đưa đầu ghi vào ô 1. Nhớ rằng đầu đọc của ống trước có thể mang số 0.
+?? Gợi ý: cha cần nhớ gì giữa hai vòng lặp :: Đúng một số: đầu đọc của ống vừa rồi. Dùng `null` cho "chưa có", vì 0 là một fd hợp lệ.
+
+@@ Làm lại trên Linux thật (tùy chọn, 15 phút)
+Cần Linux có `gcc` và `strace`. Trên Windows dùng WSL2.
+<div class="lab">
+1. Lưu `bug.c` ở mục ①, `gcc -O1 -Wall bug.c -o bug && ./bug`. Ở terminal khác: `ps -o pid,stat,wchan:12,cmd -C wc`, rồi `ls -l /proc/<pid>/fd` cho `wc` và cha.
+2. `kill` PID của cha và xem `wc` in ra gì.
+3. `strace -f -e trace=read,write,wait4,dup2,close ./bug`, Ctrl+C để thoát.
+4. Lưu `ong.c` ở mục ⑥, chạy `./ong seq 100000 '|' grep 7 '|' wc -l`, rồi thử thêm `<&-`.
+5. Xóa dòng `close(fd[1]);` phía cha trong `ong.c`, biên dịch lại, chạy `./ong ls '|' wc -l` và tìm người giữ đầu ghi bằng lệnh `find` ở mục ④.
+</div>
+
+@6 Code
+```c ong.c · ống n đoạn
+// ong.c: ống n đoạn, ví dụ  ./ong seq 100000 '|' grep 7 '|' wc -l
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void chuyen(int fd, int dich) {          // chuyển fd về đúng ô dich
+  if (fd == dich) return;                       // đã đúng chỗ: KHÔNG được close
+  if (dup2(fd, dich) < 0) { perror("dup2"); _exit(126); }
+  close(fd);
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  char **lenh = argv + 1;
+  int truoc = -1;                               // đầu đọc của ống trước, -1: chưa có
+  pid_t cuoi = -1;
+
+  while (lenh) {
+    char **sau = NULL;                          // lệnh đứng sau dấu |
+    for (char **p = lenh; *p; p++)
+      if (strcmp(*p, "|") == 0) { *p = NULL; sau = p + 1; break; }
+
+    int fd[2] = { -1, -1 };
+    if (sau && pipe(fd) < 0) { perror("pipe"); return 1; }
+
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); return 1; }
+    if (pid == 0) {
+      if (sau) close(fd[0]);                    // 1. đầu đọc của ống mới: con này không dùng
+      if (truoc >= 0) chuyen(truoc, 0);         // 2. stdin
+      if (sau) chuyen(fd[1], 1);                // 3. stdout
+      execvp(lenh[0], lenh);
+      perror(lenh[0]);
+      _exit(127);
+    }
+    if (truoc >= 0) close(truoc);               // cha bỏ ngay, không giữ lại
+    if (sau) close(fd[1]);
+    truoc = sau ? fd[0] : -1;
+    cuoi = pid;
+    lenh = sau;
+  }
+
+  int status, ma = 0;                           // tạo đủ con rồi mới chờ
+  pid_t pid;
+  while ((pid = wait(&status)) > 0)
+    if (pid == cuoi)
+      ma = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+  return ma;
+}
+```
+!! Khi một ống lệnh trên máy chủ đứng im: xem `wchan` hoặc `STAT`, rồi tìm mọi tiến trình đang giữ cái `pipe:[số]` đó. Thủ phạm thường là một tiến trình không liên quan được thừa hưởng đầu ghi, ví dụ một daemon do script khởi động rồi để chạy nền.
+===sach
+The Linux Programming Interface (Kerrisk).pdf|937|TLPI · Creating and Using Pipes|Vì sao mỗi bên phải đóng đầu mình không dùng ngay sau fork.
+The Linux Programming Interface (Kerrisk).pdf|939|TLPI · đóng đầu ống không dùng|Người đọc tự giữ đầu ghi thì không bao giờ thấy EOF; vì sao có SIGPIPE.
+The Linux Programming Interface (Kerrisk).pdf|944|TLPI · Using Pipes to Connect Filters|Ca stdin, stdout đã đóng và câu lệnh if phòng thủ quanh dup2.
+CSAPP_2016.pdf|932|CSAPP · I/O Redirection|dup2 nhìn qua bảng fd, bảng file đang mở và số tham chiếu.
+xv6 book rev7 2012 x86 (Cox, Kaashoek, Morris) - free.pdf|10|xv6 · Pipes|Chạy wc ở đầu đọc của ống, và cách shell của xv6 dựng a, b nối nhau.
+===anim
+/* mỗi bước: l, c, r = 5 ô fd của ls, cha, wc ("t" tty, "w" đầu ghi, "r" đầu đọc, "-" trống; null = chưa có tiến trình);
+   s = nhãn trạng thái [ls, cha, wc]; o = số ô ống có dữ liệu */
+const T3 = "ttt--", CHA = "tttrw", LS = "twt--", WC = "rtt--", HET = "-----";
+const P = (chu, tone) => [chu, tone || "socola"];
+const CHUA = P("chưa có", "mo"), XONG = P("đã thoát", "mo");
+HT.scene({
+  el: "#demo", vb: [960, 620], aria: "Bảng fd của ls, cha và wc, ống 16 ô và số fd đang trỏ tới mỗi đầu ống",
+  legend: [["bo", "đầu ghi"], ["coban", "đầu đọc"], ["loi", "thủ phạm hoặc treo"], ["ok", "xong đúng"]],
+  term: true,
+  modes: [
+    { name: "Làm đúng", sub: "đóng đủ", steps: [
+      { c: CHA, s: [CHUA, P("pipe()", "bo"), CHUA], v: "Một ống: fd 3 để đọc, fd 4 để ghi",
+        n: "Kernel tạo một vòng đệm và hai struct file: một chỉ đọc, một chỉ ghi. Bảng fd của cha trỏ vào chúng bằng hai số nhỏ nhất còn trống.",
+        term: [T("pipe(fd) = 0   → fd[0]=3, fd[1]=4", "p")] },
+      { l: CHA, c: CHA, r: CHA, s: [P("fork"), P("fork ×2", "bo"), P("fork")], v: "Mỗi đầu giờ có 3 fd trỏ tới",
+        n: "fork chép bảng fd, không chép ống và không tạo struct file mới. Chỉ số tham chiếu của hai file tăng, nên writers trong kernel vẫn là 1.",
+        term: [T("fork() → ls · fork() → wc", "p")] },
+      { l: LS, c: CHA, r: CHA, s: [P("dup2(4,1)", "bo"), P("chạy"), P("chạy")], v: "ls: đầu ghi vào ô 1, đóng 3 và 4",
+        n: "ls đóng đầu đọc nó không dùng, dup2 đưa đầu ghi vào stdout rồi đóng số cũ. Sau exec, chương trình ls chỉ thấy 0, 1, 2.",
+        term: [T("close(3); dup2(4,1); close(4); execlp(\"ls\")", "p")] },
+      { l: LS, c: CHA, r: WC, s: [P("chạy"), P("chạy"), P("dup2(3,0)", "coban")], v: "wc: đầu đọc vào ô 0, đóng 3 và 4",
+        n: "wc làm việc ngược lại. Nếu nó giữ lại fd 4 thì chính nó là một người có thể ghi vào ống nó đang đọc.",
+        term: [T("dup2(3,0); close(3); close(4); execlp(\"wc\")", "p")] },
+      { l: LS, c: T3, r: WC, s: [P("chạy"), P("close 3, 4", "ok"), P("read(0)", "coban")], v: "Mỗi đầu còn đúng một chủ",
+        n: "Cha không đọc cũng không ghi, nên đóng cả hai. Giờ đầu ghi chỉ còn ở ls, đầu đọc chỉ còn ở wc.",
+        term: [T("cha: close(3); close(4)", "ok")] },
+      { l: LS, c: T3, r: WC, o: 1, data: 1, s: [P("write(1)", "bo"), P("waitpid"), P("read(0)", "coban")], v: "6 byte đi qua ống",
+        n: "ls ghi vào stdout như mọi khi, nó không biết đó là ống. Dữ liệu nằm trong kernel cho tới khi wc đọc.",
+        term: [T("write(1, \"a\\nb\\nc\\n\", 6) = 6", "p")] },
+      { l: HET, c: T3, r: WC, o: 1, data: 1, s: [XONG, P("waitpid"), P("read(0)", "coban")], v: "ls thoát: không còn ai ghi được",
+        n: "Thoát là đóng mọi fd. Con trỏ cuối cùng tới đầu ghi biến mất, kernel gọi pipe_release, writers xuống 0 và đánh thức người đang đọc. wc lấy nốt 6 byte còn trong ống.",
+        term: [T("ls: exit_group(0)", "p")] },
+      { l: HET, c: T3, r: HET, s: [XONG, P("xong", "ok"), P("in 3", "ok")], good: 1, v: "read trả 0 = EOF: wc in 3",
+        n: "Ống rỗng và writers bằng 0 nên read trả 0. wc hiểu đó là hết dữ liệu, in kết quả rồi thoát, cha gặt xong.",
+        term: [T("read(0, ...) = 0 → wc in 3", "ok")] },
+    ] },
+    { name: "Cha quên đóng", sub: "treo", steps: [
+      { l: LS, c: CHA, r: WC, s: [P("chạy"), P("quên close", "cam"), P("read(0)", "coban")], v: "Đầu ghi có 2 fd: của ls và của cha",
+        n: "Hai con đã làm đúng. Cha thì đi thẳng tới waitpid mà vẫn giữ fd 3 và 4.",
+        term: [T("(cha không close gì)", "warn")] },
+      { l: HET, c: CHA, r: WC, o: 1, data: 1, s: [XONG, P("waitpid(wc)"), P("read(0)", "coban")], v: "ls ghi xong và thoát: còn 1",
+        n: "Số fd trỏ tới đầu ghi giảm nhưng không về 0, vì còn fd 4 của cha. writers vẫn là 1.",
+        term: [T("ls: write 6 byte, exit_group(0)", "p")] },
+      { l: HET, c: CHA, r: WC, s: [XONG, P("waitpid(wc)"), P("read(0) chờ", "loi")], bad: 1, v: "wc đọc hết 6 byte rồi chờ tiếp",
+        n: "Ống rỗng nhưng writers chưa về 0, nên read phải ngủ. Kernel không đoán ý định của cha, nó chỉ biết cha vẫn có thể ghi.",
+        term: [T("$ ps: wc  S  pipe_read", "err")] },
+      { l: HET, c: CHA, r: WC, sai: "c4", s: [XONG, P("treo", "loi"), P("treo", "loi")], bad: 1, v: "wc chờ cha đóng, cha chờ wc thoát",
+        n: "Đây là vòng chờ khép kín. Không có timeout và không có lỗi nào, nên nó đứng như thế mãi.",
+        term: [T("$ ls -l /proc/592/fd: 4 -> pipe:[3854]", "err")] },
+      { l: HET, c: null, r: HET, s: [XONG, P("bị kill", "mo"), P("in 3", "ok")], good: 1, v: "kill cha: fd được đóng hộ, wc in 3",
+        n: "Đã thử thật: chỉ kill tiến trình cha thì kernel đóng các fd của nó, writers về 0 và wc kết thúc ngay. Sửa đúng là cha tự close trước khi chờ.",
+        term: [T("$ kill 592   → 3", "ok")] },
+    ] },
+    { name: "wc tự giữ", sub: "treo", steps: [
+      { l: LS, c: T3, r: "rtt-w", s: [P("chạy"), P("đã đóng", "ok"), P("quên close", "cam")], v: "Cha đã đóng đủ, wc còn giữ fd 4",
+        n: "Lần này cha làm đúng. wc chỉ đóng fd 3 sau dup2 mà quên fd 4, đầu ghi được thừa hưởng từ fork.",
+        term: [T("wc: dup2(3,0); close(3); execlp", "warn")] },
+      { l: HET, c: T3, r: "rtt-w", o: 1, data: 1, s: [XONG, P("waitpid(wc)"), P("read(0)", "coban")], v: "ls thoát, đầu ghi vẫn còn 1 chủ",
+        n: "Chủ còn lại của đầu ghi là chính wc. Chương trình wc không biết mình có fd 4, vì không dòng nào của nó mở fd đó.",
+        term: [T("ls: exit_group(0)", "p")] },
+      { l: HET, c: T3, r: "rtt-w", sai: "r4", s: [XONG, P("waitpid(wc)"), P("treo", "loi")], bad: 1, v: "wc chờ chính mình",
+        n: "read ngủ vì còn người có thể ghi. Người đó đang ngủ trong read nên sẽ không bao giờ ghi, cũng không bao giờ close.",
+        term: [T("$ ls -l /proc/<wc>/fd: 0 và 4 cùng pipe:[348]", "err")] },
+      { l: HET, c: T3, r: "rtt-w", s: [XONG, P("vẫn chờ", "loi"), P("treo", "loi")], bad: 1, ket: 1, v: "Đóng ở cha không cứu được",
+        n: "Vì vậy mỗi nhánh con phải đóng mọi đầu ống không dùng, trước khi exec. Đóng ở cha chỉ lo được phần của cha.",
+        term: [T("chỉ kill chính wc mới gỡ được", "err")] },
+    ] },
+    { name: "Chờ quá sớm", sub: "đầy ống", steps: [
+      { l: LS, c: "tttr-", s: [P("seq chạy", "bo"), P("waitpid(seq)", "cam"), CHUA], ten: "seq 100000", v: "Cha chờ người ghi trước khi tạo người đọc",
+        n: "Cha tạo seq, đóng đầu ghi rồi gọi waitpid ngay, định bụng xong mới tạo wc. Đầu đọc nằm ở fd 3 của cha, chờ để giao cho wc.",
+        term: [T("fork seq; close(4); waitpid(seq)", "warn")] },
+      { l: LS, c: "tttr-", o: 8, data: 1, s: [P("write(1)", "bo"), P("waitpid(seq)"), CHUA], ten: "seq 100000", v: "Ống đầy dần, không ai lấy ra",
+        n: "Ống chỉ là bộ đệm có hạn trong kernel. Không có người đọc đang chạy thì dữ liệu chỉ có vào.",
+        term: [T("F_GETPIPE_SZ = 65536", "p")] },
+      { l: LS, c: "tttr-", o: 16, s: [P("write chờ", "loi"), P("waitpid(seq)"), CHUA], ten: "seq 100000", sai: "l1", bad: 1, v: "Đầy 64 KiB: write chặn lại",
+        n: "seq cần thêm chỗ, mà chỗ chỉ có khi ai đó đọc. Kernel cho nó ngủ. Với 12.773 số thì vừa đủ lọt, thêm một số là treo.",
+        term: [T("$ ps: seq 100000  S  pipe_write", "err")] },
+      { l: LS, c: "tttr-", o: 16, s: [P("treo", "loi"), P("treo", "loi"), CHUA], ten: "seq 100000", sai: "c3", bad: 1, v: "Người có thể đọc lại đang chờ người ghi",
+        n: "readers vẫn là 1 vì cha còn fd 3, nên seq không nhận SIGPIPE. Cha thì không đọc, nó đang chờ seq thoát.",
+        term: [T("$ ps: cha  S  do_wait", "err")] },
+      { l: HET, c: null, o: 16, s: [P("SIGPIPE", "cam"), P("bị kill", "mo"), CHUA], ten: "seq 100000", v: "Đầu đọc còn 0: seq bị SIGPIPE",
+        n: "Nếu kill cha, fd 3 được đóng, readers về 0. seq đang ngủ trong write được đánh thức và nhận SIGPIPE, giống yes khi head thoát.",
+        term: [T("readers = 0 → SIGPIPE, mã 128+13 = 141", "warn")] },
+    ] },
+  ],
+  draw(g, S) {
+    const X = { l: 10, c: 328, r: 646 }, DU = ["l", "c", "r"];
+    const ten = { l: S.ten || "ls", c: "cha (shell)", r: "wc -l" };
+    let nw = 0, nr = 0;
+    DU.forEach((p, j) => {
+      const x = X[p], fd = S[p];
+      g.text("h" + p, x + 147, 30, ten[p], { size: 21, weight: 800 });
+      g.pill("t" + p, x + 147, 72, S.s[j][0], { tone: S.s[j][1] });
+      for (let k = 0; k < 5; k++) {
+        const v = fd ? fd[k] : "-", sai = S.sai === p + k, tone = sai ? "loi" : v === "w" ? "bo" : v === "r" ? "coban" : "mo";
+        g.text("n" + p + k, x + k * 60 + 28, 112, String(k), { size: 16, tone: "socola" });
+        g.slab("s" + p + k, x + k * 60, 140, 55, 52, { text: v === "t" ? "tty" : v === "w" ? "ghi" : v === "r" ? "đọc" : "", tone, ghost: v === "-" && !sai, ts: 16, dd: 4 });
+        if (v === "w") nw++; if (v === "r") nr++;
+        if (v === "w" || v === "r") g.wire("w" + p + k, "s" + p + k + ":b", (v === "w" ? "gW" : "gR") + ":t", { tone: sai ? "loi" : v === "w" ? "bo" : "coban" });
+        if (sai) g.shock("s" + p + k, { at: [.35, .8] });
+      }
+    });
+    const dem = (key, x, n, ten2, loai, dem2) => {
+      g.block(key, x, 468, { r: 54, h: 54, text: String(n), ts: 30, tone: n ? loai : "mo" });
+      g.text(key + "a", x, 526, ten2, { weight: 700 });
+      g.text(key + "b", x, 553, dem2 + " = " + (n ? 1 : 0), { size: 16, tone: n ? "socola" : "cam" });
+    };
+    dem("gW", 110, nw, "fd giữ đầu ghi", "bo", "writers");
+    dem("gR", 850, nr, "fd giữ đầu đọc", "coban", "readers");
+    const o = S.o || 0;
+    g.cells("mang", 224, 420, 16, 1, { size: 32, tones: Array.from({ length: 16 }, (_, i) => (i < o ? (o === 16 ? "cam" : "bo") : "socola")) });
+    g.text("mt", 480, 486, "ống: 16 ô × 4 KB", { weight: 700 });
+    g.wire("vao", "gW:r", "mang:l", { tone: nw ? "bo" : "mo" });
+    g.wire("ra", "mang:r", "gR:l", { tone: nr ? "coban" : "mo" });
+    if (S.ket) g.shock("gW", { at: [.3, .8] });
+    if (S.o === 16 && !S.c) g.shock("gR", { at: [.3, .8] });
+    if (S.data && S.l && S.l !== "-----") { g.pulse("wl1", { text: S.ten ? "1 2 3" : "abc", tone: "bo", at: [.05, .5] }); g.pulse("vao", { tone: "bo", at: [.5, .75] }); }
+    if (S.data && S.l === "-----") { g.pulse("ra", { tone: "coban", at: [.15, .4] }); g.pulse("wr0", { text: "abc", tone: "coban", rev: 1, at: [.4, .9] }); }
+  },
+});
+===start
+// Bản "chạy thử thấy được": nối ống đúng ý, nhưng treo và rò fd. Hãy sửa.
+// Trả về mã thoát của lệnh cuối, như shell.
+function runPipeline(sys, cmds) {
+  const pids = [];
+  let prev = null;                       // đầu đọc của ống trước
+  for (let i = 0; i < cmds.length; i++) {
+    const next = i < cmds.length - 1 ? sys.pipe() : null;   // [đọc, ghi]
+    pids.push(sys.fork(() => {
+      if (prev !== null) sys.dup2(prev, 0);
+      if (next) sys.dup2(next[1], 1);
+      sys.exec(cmds[i]);
+    }));
+    if (next) prev = next[0];
+  }
+  let status = 0;
+  for (const pid of pids) status = sys.waitpid(pid);
+  return status;
+}
+===sol
+// Lời giải mẫu
+function move(sys, fd, to) {
+  if (fd === to) return;                 // đã đúng ô: KHÔNG được close
+  sys.dup2(fd, to);
+  sys.close(fd);
+}
+
+function runPipeline(sys, cmds) {
+  const pids = [];
+  let prev = null;
+  for (let i = 0; i < cmds.length; i++) {
+    const next = i < cmds.length - 1 ? sys.pipe() : null;
+    pids.push(sys.fork(() => {
+      if (next) sys.close(next[0]);      // 1. bỏ đầu đọc mới TRƯỚC khi dup2
+      if (prev !== null) move(sys, prev, 0);   // 2. stdin
+      if (next) move(sys, next[1], 1);         // 3. stdout
+      sys.exec(cmds[i]);
+      sys.exit(127);                     // chỉ tới đây khi exec thất bại
+    }));
+    if (prev !== null) sys.close(prev);  // cha bỏ ngay
+    if (next) sys.close(next[1]);
+    prev = next ? next[0] : null;
+  }
+  let status = 0;                        // tạo đủ con rồi mới chờ
+  for (const pid of pids) status = sys.waitpid(pid);
+  return status;
+}
+===worker
+    const CAP = 32;                       // ống thu nhỏ: 32 byte thay cho 64 KiB
+    let last = "";
+    const BO = { exec: 1 }, THOAT = { exit: 1 };
+
+    function makeSys(opt) {
+      let cur, nextPid = 100, nOng = 0, ops = 0;
+      const procs = [], execs = [], errs = [];
+      const sys = {}, st = { out: "", saved: null, pipes: 0 };
+      const file = (ten, mode, o) => Object.assign({ ten, mode, ref: 0 }, o);
+      const tty0 = file("bàn phím", "r", { data: "b\na\n" }), tty1 = file("màn hình", "w"), tty2 = file("lỗi", "w");
+      const newProc = (ten, ppid) => { const p = { pid: nextPid++, ppid, ten, fds: new Map(), song: true, reaped: false }; procs.push(p); return p; };
+      const put = (p, fd, f, cx) => { p.fds.set(fd, { f, cx: !!cx }); f.ref++; };
+      const drop = (p, fd) => { const e = p.fds.get(fd); if (!e) return false; p.fds.delete(fd); if (--e.f.ref === 0 && e.f.ong) { if (e.f.mode === "r") e.f.ong.readers--; else e.f.ong.writers--; } return true; };
+      const free = p => { let n = 0; while (p.fds.has(n)) n++; if (n >= (opt.limit || 64)) throw { fail: "Hết fd (ulimit -n = " + opt.limit + "): " + p.ten + " đang giữ fd " + [...p.fds.keys()].join(", ") + ". Đóng đầu ống ngay khi không cần nữa." }; return n; };
+      const end = (p, code) => { [...p.fds.keys()].forEach(fd => drop(p, fd)); p.song = false; p.status = code; };
+      const root = newProc("cha", 1);
+      if (!opt.no0) put(root, 0, tty0);
+      if (!opt.no1) put(root, 1, tty1);
+      put(root, 2, tty2);
+      for (let i = 0; i < (opt.extra || 0); i++) put(root, free(root), file("file đang mở #" + (i + 1), "w"));
+      const dau = new Map(root.fds);
+      cur = root;
+
+      /* ---------- các chương trình chạy sau exec ---------- */
+      const err = (p, s) => errs.push(p.argv[0] + ": " + s);
+      function* read(p) {
+        for (;;) {
+          const e = p.fds.get(0);
+          if (!e || e.f.mode !== "r") { err(p, "stdin: Bad file descriptor"); return null; }
+          const f = e.f;
+          if (!f.ong) { const d = f.data; f.data = ""; return d; }
+          const o = f.ong;
+          if (o.buf.length) { const d = o.buf; o.buf = ""; return d; }
+          if (o.writers === 0) return "";
+          yield { goi: "read(0)", ong: o, ready: () => o.buf.length > 0 || o.writers === 0 };
+        }
+      }
+      function* write(p, s) {
+        const e = p.fds.get(1);
+        if (!e || e.f.mode !== "w") { err(p, "write error: Bad file descriptor"); return false; }
+        const o = e.f.ong;
+        if (++ops > 4000) throw { fail: p.argv.join(" ") + " ghi mãi không dừng: stdout của nó không nối vào ống nào có người đọc bỏ đi được." };
+        if (!o) { if (e.f === tty1) st.out += s; return true; }
+        while (s.length) {
+          if (o.readers === 0) throw { sig: 141 };
+          const n = Math.min(s.length, CAP - o.buf.length);
+          if (n) { o.buf += s.slice(0, n); s = s.slice(n); continue; }
+          yield { goi: "write(1)", ong: o, ready: () => o.readers === 0 || o.buf.length < CAP };
+        }
+        yield { ready: () => true };
+        return true;
+      }
+      function* lines(p, onLine) {
+        let du = "";
+        for (;;) {
+          const d = yield* read(p);
+          if (d === null) return false;
+          if (d === "") { if (du) yield* onLine(du); return true; }
+          const a = (du + d).split("\n"); du = a.pop();
+          for (const l of a) if ((yield* onLine(l)) === "du") return true;
+        }
+      }
+      const PROG = {
+        true: function* () { return 0; },
+        false: function* () { return 1; },
+        ls: function* (p) { return (yield* write(p, "a\nb\nc\n")) ? 0 : 1; },
+        seq: function* (p) { for (let i = 1; i <= +p.argv[1]; i++) if (!(yield* write(p, i + "\n"))) return 1; return 0; },
+        yes: function* (p) { for (;;) if (!(yield* write(p, "y\n"))) return 1; },
+        cat: function* (p) { for (;;) { const d = yield* read(p); if (d === null) return 1; if (!d) return 0; if (!(yield* write(p, d))) return 1; } },
+        grep: function* (p) { const ok_ = yield* lines(p, function* (l) { if (l.includes(p.argv[1])) yield* write(p, l + "\n"); }); return ok_ ? 0 : 1; },
+        head: function* (p) { let n = +p.argv[2]; const ok_ = yield* lines(p, function* (l) { yield* write(p, l + "\n"); if (--n === 0) return "du"; }); return ok_ ? 0 : 1; },
+        wc: function* (p) { let n = 0; const ok_ = yield* lines(p, function* () { n++; }); yield* write(p, n + "\n"); return ok_ ? 0 : 1; },
+        luu: function* (p) { let all = ""; for (;;) { const d = yield* read(p); if (d === null) return 1; if (!d) break; all += d; } st.saved = all; return 0; },
+      };
+
+      /* ---------- bộ lập lịch: chỉ chạy khi cha chờ ---------- */
+      const giu = (o, mode) => procs.filter(q => q.song).flatMap(q => [...q.fds].filter(([, e]) => e.f.ong === o && e.f.mode === mode).map(([fd]) => q.ten + " (fd " + fd + ")"));
+      const treo = dich => {
+        const d = ["TREO: cha chờ " + dich.ten + " ở waitpid(" + dich.pid + "), không tiến trình nào chạy tiếp được."];
+        for (const q of procs) if (q.song && q.w && q.w.ong) {
+          const doc = q.w.goi === "read(0)";
+          d.push(q.ten + " chờ ở " + q.w.goi + " trên ống #" + q.w.ong.id + (doc ? " (rỗng); đầu ghi còn do " + giu(q.w.ong, "w").join(", ") + " giữ." : " (đầy); đầu đọc còn do " + giu(q.w.ong, "r").join(", ") + " giữ mà không đọc."));
+        }
+        return d.join(" ");
+      };
+      const step = q => {
+        try { const r = q.gen.next(); if (r.done) end(q, r.value); else q.w = r.value; }
+        catch (x) { if (x.sig) end(q, x.sig); else throw x; }
+      };
+      const chay = dich => {
+        while (dich ? dich.song : true) {
+          let dong = false;
+          for (const q of procs) if (q.song && q.gen && (!q.w || q.w.ready())) { step(q); dong = true; }
+          if (!dong) { if (dich) throw { fail: treo(dich) }; return; }
+        }
+      };
+
+      sys.pipe = o => {
+        const ong = { id: ++nOng, buf: "", readers: 1, writers: 1 }, r = file("đầu đọc ống #" + ong.id, "r", { ong }), w = file("đầu ghi ống #" + ong.id, "w", { ong });
+        const a = free(cur); put(cur, a, r, o && o.cloexec); const b = free(cur); put(cur, b, w, o && o.cloexec); st.pipes++;
+        return [a, b];
+      };
+      sys.close = fd => (drop(cur, fd) ? 0 : -1);
+      sys.dup2 = (a, b) => {
+        const e = cur.fds.get(a);
+        ok(Number.isInteger(b) && b >= 0, "dup2(): số fd đích không hợp lệ: " + b);
+        if (!e) return -1;
+        if (a === b) return b;                              // như kernel: không làm gì, giữ nguyên cờ
+        const f = e.f; f.ref++; drop(cur, b); cur.fds.set(b, { f, cx: false });
+        return b;
+      };
+      sys.setCloexec = (fd, v) => { const e = cur.fds.get(fd); if (!e) return -1; e.cx = !!v; return 0; };
+      sys.fork = fn => {
+        ok(typeof fn === "function", "fork() nhận một hàm: phần code tiến trình con chạy");
+        ok(procs.length < 40, "fork quá nhiều tiến trình");
+        const cha = cur, con = newProc("con " + nextPid, cha.pid);
+        for (const [fd, e] of cha.fds) put(con, fd, e.f, e.cx);
+        cur = con;
+        try { fn(); ok(false, "Con chạy hết hàm mà không exec() thành công cũng không exit(): trên máy thật nó sẽ chạy tiếp vào code của cha."); }
+        catch (x) { if (x === BO) {} else if (x === THOAT) {} else throw x; }
+        finally { cur = cha; }
+        return con.pid;
+      };
+      sys.exec = argv => {
+        ok(cur !== root, "exec() trong tiến trình cha sẽ thay luôn shell. Chỉ gọi trong hàm truyền cho fork().");
+        ok(Array.isArray(argv) && argv.length, "exec() cần mảng argv");
+        if (!PROG[argv[0]]) { errs.push(argv[0] + ": No such file or directory"); return -1; }
+        for (const [fd, e] of [...cur.fds]) if (e.cx) drop(cur, fd);
+        cur.argv = argv; cur.ten = argv.join(" ") + " [" + cur.pid + "]";
+        execs.push({ argv, fds: new Map(cur.fds), pid: cur.pid });
+        cur.gen = PROG[argv[0]](cur);
+        throw BO;
+      };
+      sys.exit = code => { ok(cur !== root, "exit() trong tiến trình cha sẽ tắt luôn shell"); end(cur, code | 0); throw THOAT; };
+      sys.waitpid = pid => {
+        const q = procs.find(x => x.pid === pid && x.ppid === cur.pid);
+        ok(q && !q.reaped, "waitpid(" + pid + "): không có con nào như vậy để chờ");
+        chay(q); q.reaped = true;
+        return q.status;
+      };
+      return { sys, st, root, procs, execs, errs, dau, chay };
+    }
+
+    /* chạy code người học trên một ống lệnh rồi kiểm mọi thứ */
+    function chayOng(fn, cmds, opt = {}) {
+      const m = makeSys(opt), n = cmds.length;
+      const ten = cmds.map(c => c.join(" ")).join(" | ");
+      last = ten;
+      const status = fn(m.sys, cmds);
+      const songCon = m.procs.slice(1).filter(q => !q.reaped);
+      ok(!songCon.length, ten + ": còn " + songCon.length + " con chưa được waitpid (thành zombie)");
+      ok(m.execs.length === cmds.filter(c => c[0] !== "khong-co").length, ten + ": phải exec đúng mỗi lệnh một lần, thấy " + m.execs.length);
+      const dung = m.execs.map(x => ({ x, i: cmds.indexOf(x.argv) }));
+      ok(dung.every(d => d.i >= 0), "exec() phải nhận đúng mảng argv lấy từ cmds");
+      const by = []; dung.forEach(d => (by[d.i] = d.x));
+      const ta = f => (f ? f.ten : "đóng");
+      by.forEach((x, i) => {
+        const who = ten + " · " + cmds[i].join(" ");
+        const get = fd => x.fds.get(fd) && x.fds.get(fd).f, goc = fd => m.dau.get(fd) && m.dau.get(fd).f;
+        if (i === 0) ok(get(0) === goc(0), who + ": stdin phải giữ như của cha (" + ta(goc(0)) + "), đang là " + ta(get(0)));
+        else ok(get(0) && get(0).ong && get(0).mode === "r", who + ": stdin phải là đầu đọc của ống, đang là " + ta(get(0)));
+        if (i === n - 1) ok(get(1) === goc(1), who + ": stdout phải giữ như của cha (" + ta(goc(1)) + "), đang là " + ta(get(1)));
+        else ok(get(1) && get(1).ong && get(1).mode === "w", who + ": stdout phải là đầu ghi của ống, đang là " + ta(get(1)));
+        ok(get(2) === goc(2), who + ": stderr bị đổi thành " + ta(get(2)));
+        if (i > 0 && by[i - 1]) { const a = by[i - 1].fds.get(1); ok(a && a.f.ong === get(0).ong, who + ": stdin không nối với stdout của lệnh đứng trước"); }
+        for (const [fd, e] of x.fds) if (fd > 2) ok(goc(fd) === e.f, who + ": rò fd " + fd + " (" + e.f.ten + ") vào chương trình");
+        for (const [fd, e] of m.dau) if (fd > 2) ok(x.fds.get(fd) && x.fds.get(fd).f === e.f, who + ": mất fd " + fd + " (" + e.f.ten + ") mà cha đã mở sẵn");
+      });
+      for (const fd of new Set([...m.dau.keys(), ...m.root.fds.keys()])) {
+        const a = m.dau.get(fd), b = m.root.fds.get(fd);
+        ok(a && b && a.f === b.f, ten + ": bảng fd của cha phải y như trước khi gọi; fd " + fd + " trước là " + ta(a && a.f) + ", sau là " + ta(b && b.f));
+      }
+      return { status, out: m.st.out, saved: m.st.saved, errs: m.errs, pipes: m.st.pipes };
+    }
+    const eq = (a, b, what) => ok(a === b, what + ": phải là " + JSON.stringify(b) + ", nhận " + JSON.stringify(a));
+    const C = s => s.split("|").map(x => x.trim().split(" "));
+
+    function makeEnv(code) {
+      const fns = load(code, ["runPipeline"]);
+      return { run: (cmds, opt) => chayOng(fns.runPipeline, C(cmds), opt) };
+    }
+    const dem = (e, cmds, want, opt) => { const r = e.run(cmds, opt); eq(r.out, want, cmds + " in ra"); ok(!r.errs.length, cmds + ": chương trình báo lỗi: " + r.errs.join("; ")); eq(r.status, 0, cmds + " trả mã thoát"); return r; };
+    const luu = (e, cmds, want, opt) => { const r = e.run(cmds, opt); ok(!r.errs.length, cmds + ": chương trình báo lỗi: " + r.errs.join("; ")); eq(r.saved, want, cmds + ": lệnh cuối nhận được"); };
+
+    const TESTS = [
+      { name: "ls | wc", desc: "Hai lệnh, một ống: in 3, không treo, không rò fd vào ls hay wc, bảng fd của cha như cũ.",
+        run(e) { const r = dem(e, "ls | wc", "3\n"); eq(r.pipes, 1, "số ống đã tạo"); } },
+      { name: "Một lệnh thì không cần ống", desc: "n = 1: không tạo ống, không đổi stdin hay stdout.",
+        run(e) { const r = dem(e, "ls", "a\nb\nc\n"); eq(r.pipes, 0, "số ống đã tạo"); dem(e, "cat", "b\na\n"); } },
+      { name: "Ba và năm đoạn", desc: "Mỗi ống nối đúng hai lệnh kề nhau, không lệnh nào giữ fd của ống khác.",
+        run(e) { dem(e, "ls | grep b | wc", "1\n"); const r = dem(e, "seq 30 | cat | grep 2 | cat | wc", "12\n"); eq(r.pipes, 4, "số ống đã tạo"); } },
+      { name: "Nhiều hơn sức chứa của ống", desc: "Dữ liệu lớn hơn 32 byte: các lệnh phải chạy cùng lúc.",
+        run(e) { dem(e, "seq 200 | wc", "200\n"); dem(e, "seq 100 | grep 7 | wc", "19\n"); } },
+      { name: "Người đọc bỏ đi sớm", desc: "yes không bao giờ tự dừng: head thoát thì yes phải nhận SIGPIPE, kể cả khi có cat ở giữa.",
+        run(e) { dem(e, "yes | head -n 2", "y\ny\n"); dem(e, "yes | cat | head -n 1", "y\n"); } },
+      { name: "Mã thoát và lệnh không có", desc: "Trả mã thoát của lệnh cuối. exec thất bại thì con phải exit(127).",
+        run(e) { eq(e.run("true | false").status, 1, "true | false"); eq(e.run("false | true").status, 0, "false | true"); eq(e.run("ls | khong-co").status, 127, "ls | khong-co"); const r = e.run("khong-co | wc"); eq(r.out, "0\n", "khong-co | wc in ra"); eq(r.status, 0, "khong-co | wc trả mã thoát"); } },
+      { name: "Cha đang mở sẵn file khác", desc: "Cha đã có fd 3 và 4: ống nhận số khác, hai file kia phải còn nguyên ở cha và được con thừa hưởng.",
+        run(e) { dem(e, "ls | cat | wc", "3\n", { extra: 2 }); } },
+      { name: "stdin đã đóng, hai lệnh", desc: "pipe() trả fd 0 làm đầu đọc. dup2(0, 0) không làm gì, đóng nhầm là mất stdin.",
+        run(e) { dem(e, "ls | wc", "3\n", { no0: true }); } },
+      { name: "stdin đã đóng, ba và bốn lệnh", desc: "Ống thứ ba lại nhận fd 0: thứ tự close và dup2 trong con phải chịu được.",
+        run(e) { dem(e, "ls | cat | wc", "3\n", { no0: true }); dem(e, "ls | cat | cat | wc", "3\n", { no0: true }); dem(e, "seq 50 | cat | cat | cat | wc", "50\n", { no0: true }); } },
+      { name: "stdout đã đóng", desc: "Ống nhận fd 1. Lệnh cuối (luu) ghi lại những gì nó đọc được.",
+        run(e) { for (const o of [{ no1: true }, { no0: true, no1: true }]) { luu(e, "ls | luu", "a\nb\nc\n", o); luu(e, "ls | cat | luu", "a\nb\nc\n", o); luu(e, "ls | cat | cat | luu", "a\nb\nc\n", o); } } },
+      { name: "Ống dài, giới hạn 6 fd", desc: "Tám lệnh với ulimit -n = 6: cha chỉ được giữ tối đa ba đầu ống cùng lúc.",
+        run(e) { dem(e, "seq 40 | cat | cat | cat | cat | cat | cat | wc", "40\n", { limit: 6 }); } },
+    ];
+    function metaOf() { return last ? "lệnh cuối cùng đã thử: " + last : ""; }

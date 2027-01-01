@@ -1,0 +1,136 @@
+id: 11.6
+phan: Độ tin cậy khi chạy thật
+file: graceful-shutdown
+short: Graceful shutdown
+lab: shutdown.js
+title: Graceful shutdown: tắt pod mà không làm rơi request
+lede: Lần deploy nào dashboard cũng nhú lên một nhúm `502` và `connection reset`, rồi tự hết. Code mới không lỗi. Thứ làm rơi request là vài giây lúc pod cũ **đang tắt**, khi load balancer vẫn còn gửi việc cho nó.
+===html
+@1 Vấn đề
+Dịch vụ `shop-api` chạy 3 pod sau một load balancer (LB), nhận **200 request/giây**: 95% mất 100 ms, 5% mất 1,5 giây. Deploy thay từng pod: pod mới sẵn sàng, rồi pod cũ bị tắt. App không xử lý tín hiệu tắt, tức nhận lệnh là chết.
+Sự cố này dựng lại được trên một máy bằng `tatpod.js` (mục ⑥): tiến trình cha đóng vai LB, mỗi pod là một tiến trình con, và LB chỉ gỡ pod cũ **2 giây** sau khi lệnh tắt được gửi. Số đo trên máy người viết:
+```text
+$ node tatpod.js ngay
+cach=ngay  gui 6000  ok 5669  [[loi 331]]  (khong_noi_duoc 299 · dut_ket_noi 32 · khac 0)
+```
+- `gui 6000`: 30 giây × 200 request/giây, trong đó ba pod cũ lần lượt bị thay.
+- `khong_noi_duoc 299`: LB mở kết nối mới tới một tiến trình đã chết. Lúc đang thay có 4 pod trong danh sách, mỗi pod nhận khoảng 50 request/giây, 2 giây mù × 3 pod ≈ **300**. LB thật trả `502` cho những request này.
+- `dut_ket_noi 32`: request đang làm dở, hoặc vừa gửi lên một kết nối cũ, thì tiến trình biến mất.
+Cùng tải đó, sau khi pod biết tắt đúng cách (mục ③):
+```text
+$ node tatpod.js cho
+cach=cho   gui 6000  ok 6000  [[loi 0]]     (khong_noi_duoc 0 · dut_ket_noi 0 · khac 0)
+```
+!! Đây là mô phỏng, không phải cụm Kubernetes. Độ trễ 2 giây là số tự đặt để thấy rõ, cụm thật tùy kích thước và loại LB. LB trong script **không retry**. Proxy thật có thể retry và che bớt lỗi, nhưng không an toàn cho request có tác dụng phụ. Lệnh tắt đi qua IPC thay cho `SIGTERM` vì máy đo chạy Windows.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu: bắt SIGTERM rồi đóng cổng
+Khi Kubernetes muốn tắt một pod, tiến trình chính nhận `SIGTERM`: lời đề nghị tự dọn rồi thoát. Hết **thời gian ân hạn** (`terminationGracePeriodSeconds`, mặc định 30 giây) mà còn sống thì nhận `SIGKILL`, không bắt được, không dọn được.
+Phản xạ tự nhiên: bắt `SIGTERM`, đóng listener ngay, chờ việc đang làm xong rồi thoát. Server HTTP nào cũng có sẵn hàm làm đúng việc đó.
+```text
+$ node tatpod.js dong
+cach=dong  gui 6000  ok 5887  [[loi 113]]   (khong_noi_duoc 113 · dut_ket_noi 0 · khac 0)
+```
+Đỡ hơn hẳn, việc đang làm không còn bị cắt. Nhưng vẫn hơn trăm request không nối được. Chạy lại vài lần sẽ thấy con số lệch nhau một ít, có lần thêm vài `dut_ket_noi`: LB gửi đúng lúc pod đóng một kết nối rảnh.
+Lý do: **SIGTERM tới pod trước khi mọi người ngừng gửi request cho nó.**
+
+@3 Giải pháp nâng cao: chờ rồi mới đóng, theo đúng thứ tự
+@@ a. Hai việc chạy song song
+Xóa một pod khởi động hai dây chuyền cùng lúc, không cái nào đợi cái nào:
+| Trên node chạy pod | Phía mạng |
+| Chạy `preStop` nếu có | Đánh dấu pod hết sẵn sàng trong EndpointSlice |
+| Gửi `SIGTERM` | `kube-proxy` trên **mọi** node cập nhật luật iptables / IPVS |
+| Đếm ân hạn, hết thì `SIGKILL` | Ingress, cloud LB, service mesh cập nhật danh sách của riêng nó |
+Dây chuyền bên phải đi qua nhiều thành phần nên mất từ dưới một giây tới hàng chục giây (cloud LB thường chậm nhất). Request tới muộn có **hai nguồn**:
+- **Kết nối mới**, mở từ một danh sách chưa cập nhật.
+- **Kết nối keep-alive đã mở sẵn** (bài 4.3). Sửa luật iptables không đụng tới kết nối đang có, nên client cứ gửi tiếp trên đó.
+Vì vậy nhận `SIGTERM` xong phải **tiếp tục phục vụ** thêm vài giây.
+@@ b. Thứ tự đúng
+1. **Báo not ready** và **ngừng kéo tin mới** từ hàng đợi. Cổng vẫn mở.
+2. **Chờ lan truyền**, ở đây 5 giây. Request tới trong lúc này được phục vụ bình thường, câu trả lời kèm `Connection: close` để phía kia bỏ kết nối đó.
+3. **Đóng listener**, đóng các kết nối keep-alive còn rảnh. HTTP/2 thì gửi `GOAWAY`: đừng mở thêm stream trên kết nối này.
+4. **Chờ việc đang chạy, có hạn**, ở đây tối đa 20 giây. Xong sớm thì đi sớm.
+5. Quá hạn thì **hủy** phần còn lại, cho nó một nhịp ngắn để rollback.
+6. **Đóng tài nguyên** ngược thứ tự đã mở, pool database **sau cùng** vì việc nào cũng có thể đang cần nó.
+@@ c. Ngân sách phải nằm trong ân hạn
+|api Pha | Tối đa |
+| Chờ lan truyền | 5 s |
+| Chờ việc đang chạy | 20 s |
+| Chờ việc bị hủy dừng lại | 1 s |
+| Đóng consumer, đóng database | 2 × 1 s |
+| **Tổng** | **28 s** trong ân hạn 30 s |
+2 giây dư là để không đụng `SIGKILL`. Ba con số 5, 20, 30 là giả định của bài: chờ lan truyền lấy theo LB chậm nhất của bạn (đo bằng cách xem pod còn nhận request bao lâu sau `SIGTERM`), còn hạn xử nốt lấy theo request dài nhất bạn muốn cứu.
+@@ d. Chờ ở app hay ở preStop
+Nhiều nơi không sửa code mà thêm hook `preStop` ngủ 5 giây. `preStop` chạy **trước** `SIGTERM`, nên trong lúc đó app chưa biết mình sắp tắt và vẫn phục vụ.
+| | Chờ trong app | `preStop` ngủ |
+| Sửa code | Có | Không |
+| `Connection: close` trong lúc chờ | Gửi được | Không, app chưa biết |
+| Ân hạn | Tính vào | Cũng tính vào |
+Chọn **một**. Bật cả hai thì hai lần chờ cộng lại: 5 + 28 = 33 giây, vượt 30. `preStop` kiểu `exec: sleep` cần image có lệnh `sleep`; image distroless không có (bài 1.7). Các bản Kubernetes mới có kiểu `preStop.sleep` dựng sẵn.
+
+@4 Cơ chế chi tiết
+@@ Tín hiệu có tới được app không
+Tất cả ở trên vô nghĩa nếu app không nhận được `SIGTERM`. Kubernetes gửi nó cho PID 1 của container. Nếu PID 1 là shell (`CMD` dạng chuỗi nối nhiều lệnh, hay script khởi động quên `exec`) thì shell thường không chuyển tín hiệu cho app. PID 1 mà không tự cài handler thì `SIGTERM` còn bị bỏ qua luôn. Dùng `CMD` dạng mảng, `exec` ở dòng cuối script, hoặc một init như `tini`. Chi tiết ở bài 1.6.
+Dấu hiệu nhận ra: pod nào tắt cũng mất **đúng** 30 giây, mã thoát 137.
+@@ Readiness không phải thứ gỡ pod khi xóa
+Pod đang bị xóa được Kubernetes đánh dấu hết sẵn sàng dù probe trả gì. Trả `503` ở `/readyz` có ích cho LB **tự gọi** health check vào pod. Đừng cho liveness hỏng theo, kubelet sẽ tưởng app chết (bài 11.7).
+@@ Keep-alive và HTTP/2
+Đóng một kết nối rảnh đúng lúc phía kia đang gửi request trên nó thì request đó nhận reset. Vì thế báo trước bằng `Connection: close` trong lúc chờ, rồi mới đóng những cái còn lại. Với HTTP/2 và gRPC, `GOAWAY` kèm ID stream cuối cùng server đã nhận, nên client biết stream nào gửi lại được. `GracefulStop()` của gRPC chờ không giới hạn: tự đặt đồng hồ rồi gọi `Stop()`.
+@@ WebSocket, SSE, stream dài
+Những kết nối này không tự xong. `Shutdown` của Go không đóng cũng không chờ kết nối đã chuyển sang WebSocket. Stream SSE thì ngược lại: handler chưa thoát, `Shutdown` chờ tới hết hạn.
+- Tự giữ danh sách kết nối đang mở.
+- Sang pha 3 thì gửi close frame mã `1001` (WebSocket), hoặc kết thúc stream (SSE); client nối lại và được đưa sang pod khác.
+- Đóng rải ra trong vài giây, và client chờ ngẫu nhiên trước khi nối lại. Đóng một loạt là tự tạo connection storm (bài 11.8).
+- Client phải nối tiếp được từ chỗ đã nhận (bài 5.6).
+@@ Consumer và job nền
+Consumer không đi qua LB nên không phải chờ gì: ngừng kéo tin **ngay** khi nhận `SIGTERM`. Tin đang làm thì làm xong rồi mới commit offset / ack. Tin chưa làm xong thì đừng commit, hoặc trả lại hàng đợi, để nó được giao lại. Giao lại nghĩa là có thể làm hai lần, nên consumer phải idempotent (bài 9.1). Job định kỳ: không khởi động lượt mới.
+@@ Quá hạn thì sao
+Sẽ có lúc việc không kịp xong: ân hạn hết, node chết, OOM killer (bài 3.7). Client thấy đứt kết nối và **không biết** server đã làm tới đâu. Graceful shutdown chỉ làm chuyện đó hiếm đi.
+- Việc ghi: gộp trong transaction, và nhận idempotency key để client gửi lại an toàn (bài 5.5).
+- Việc dài hơn ân hạn (xuất báo cáo 5 phút): đừng kéo ân hạn lên cho vừa, mỗi lần deploy sẽ chậm theo. Đưa nó vào hàng đợi, làm theo từng đoạn có lưu tiến độ.
+- `context` bị hủy chỉ có tác dụng nếu code truyền nó xuống lời gọi database và HTTP (bài 5.8).
+!! Thay bao nhiêu pod một lúc, giữ bao nhiêu pod sẵn sàng là chuyện của rolling update (Phần 12). Tắt êm chỉ lo cho từng pod.
+
+@5 Lab: viết bộ điều phối tắt
+`createShutdown(env, opt)` trả về `{ handle, shutdown }`. Mọi request và tin từ hàng đợi đều chạy qua `handle`.
+|api Thứ được đưa vào | Ý nghĩa |
+| `env.now()` | Giờ hiện tại (ms) |
+| `env.sleep(ms)` | Đồng hồ ảo. Chỉ dùng nó, không dùng `setTimeout` |
+| `env.setReady(false)` | Báo not ready |
+| `env.stopFetching()` | Ngừng kéo tin mới |
+| `env.stopAccepting()` | Đóng listener |
+| `env.closeIdle()` | Đóng kết nối rảnh |
+| `env.resources` | `[{ name, close() }]` theo thứ tự **đã mở**. `close` có thể ném lỗi hoặc treo |
+| `opt.waitMs` | Chờ lan truyền |
+| `opt.drainMs` | Chờ việc đang chạy, tối đa |
+| `opt.abortMs` | Chờ việc bị hủy dừng lại, tối đa |
+| `opt.closeMs` | Chờ đóng **mỗi** tài nguyên, tối đa |
+| `opt.totalMs` | Trần cho cả quá trình |
+**`handle(fn)`** gọi `fn(signal)` và trả về `{ value, close }`. `close` là `true` nếu lúc việc **xong** đã bắt đầu tắt (tầng HTTP sẽ gắn `Connection: close`). Lỗi của `fn` giữ nguyên. Sau khi listener đã đóng thì reject với `code: "CLOSED"` và không gọi `fn`.
+**`shutdown()`** trả về Promise `{ aborted, stuck, failed }`:
+1. Báo not ready và ngừng kéo tin.
+2. Chờ đủ `waitMs`, kể cả khi đang không có việc nào.
+3. Đóng listener, đóng kết nối rảnh.
+4. Chờ tới khi hết việc, tối đa `drainMs`. Nhưng phải dừng đủ sớm để trong `totalMs` còn chỗ cho `abortMs` và `closeMs` của **từng** tài nguyên.
+5. Còn việc: hủy `signal`, chờ chúng dừng, tối đa `abortMs`. `aborted` là số việc bị hủy, `stuck` là số vẫn chưa dừng.
+6. Đóng tài nguyên **ngược** thứ tự mở, từng cái một. Cái nào lỗi hoặc quá `closeMs` thì ghi tên vào `failed` và đi tiếp.
+**Gọi `shutdown()` lần hai** (người vận hành gửi `SIGTERM` nữa) nghĩa là thôi chờ lan truyền và thôi chờ xử nốt. Vẫn hủy, vẫn cho `abortMs`, vẫn đóng tài nguyên đúng một lần. Cả hai lời gọi nhận cùng kết quả.
+
+<div id="ide"></div>
+
+?? Gợi ý: làm sao biết “hết việc” :: Giữ một biến đếm trong `handle`, giảm trong `finally`. Khi về 0 thì gọi các `resolve` đang đợi. Hàm `whenIdle()` trả Promise xong ngay nếu đếm đang là 0.
+?? Gợi ý: chờ “cái nào tới trước” :: `Promise.race([whenIdle(), env.sleep(ms), lanHai])`, với `lanHai` là một Promise mà lời gọi `shutdown()` thứ hai resolve.
+
+@@ Làm lại với hệ thống thật (tùy chọn, 15 phút)
+<div class="lab">
+Cần Node và Go, không cài thêm gì.
+1. Lưu `tatpod.js` ở mục ⑥, chạy lần lượt `node tatpod.js ngay`, `dong`, `cho`. Mỗi lần khoảng nửa phút trở lên.
+2. Đổi `CHO` thành 1000 (ngắn hơn độ trễ 2 giây của LB). Dự đoán lỗi nào quay lại rồi mới chạy.
+3. Lưu `shutdown.go`, chạy `go run shutdown.go`. Mở terminal khác: `curl -i "localhost:8080/cham?ms=8000"`, rồi bấm Ctrl+C ở terminal đầu. Đọc log từng pha. Trên Windows PowerShell gõ `curl.exe`.
+4. Trong 5 giây chờ, chạy `curl -i localhost:8080/readyz`: thấy `503` và `Connection: close`.
+5. Làm lại với `ms=50000`: xem pha hủy. Lần nữa, bấm Ctrl+C hai lần.
+</div>
+
+@6 Code
+@@ Server Go

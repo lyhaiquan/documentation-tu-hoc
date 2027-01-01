@@ -1,0 +1,1 @@
+W=/d/documentation-tu-hoc/.claude/worktrees/status-check-6b82d6/truc-quan; cd $W/thuc-chien && python -X utf8 tao-bai.py /d/Temp/claude/s/808512082245/scratchpad/bai/ht-3-6.txt && node $W/he-thong/qa/kiem-trang.mjs 3-6-dao-nguoc-uu-tien.html D:/Temp/claude/s/808512082245/scratchpad/anh | sed -n '/giay618/,/giay1024/p;/toi1024/,$p'

@@ -1,0 +1,1136 @@
+khoa: he-thong
+id: 7.6
+phan: IPC và mạng trong kernel
+file: sendfile-splice
+short: sendfile và splice
+lab: splice.js
+title: `sendfile` và `splice`: gửi file mà không chép qua user space
+lede: Server file tĩnh đốt CPU chỉ để chuyển những byte mà nó không hề đọc. Bỏ được hai lần chép đó bằng một syscall, nhưng cái giá là socket giữ chính trang của file: sửa file lúc đang gửi thì bên kia thấy.
+===html
+@1 Vấn đề
+Một server file tĩnh đẩy bản tải về 200 MB. CPU cao mà code không làm gì ngoài `read` rồi `write`. File đã nằm sẵn trong page cache, đĩa không liên quan. Chương trình `gui.c` (mục ⑥) gửi file đó 5 lần qua TCP loopback và đo CPU của từng bên bằng `getrusage`:
+```text
+$ ./gui rw64k f200 -n 5 -g 2 -r 4
+rw64k    gửi user 0.000 sys [[0.371]] | nhận user 0.000 sys 0.133 | 2.83 GB/s
+$ strace -f -c -e trace=read,write ./gui rw64k f200        (một lượt, đã lược)
+% time     seconds  usecs/call     calls  syscall
+ 70.36    0.128836          40      3202  write
+ 29.64    0.054271          16      3203  read
+$ ./gui sendfile f200 -n 5 -g 2 -r 4
+sendfile gửi user 0.000 sys [[0.033]] | nhận user 0.000 sys 0.136 | 7.71 GB/s
+```
+Đọc ba kết quả:
+- 1 GB qua `read` + `write` tốn bên gửi 371 ms CPU, toàn bộ là `sys`. Chương trình không xử lý byte nào, nhưng mỗi byte vẫn được CPU chép **hai lần**: từ page cache ra đệm của bạn, rồi từ đệm đó vào đệm socket.
+- Mỗi 64 KB là hai syscall (mỗi lượt 200 MB: khoảng 3.200 `read`, 3.200 `write`).
+- Cùng việc đó bằng `sendfile`: 33 ms, ít hơn khoảng 11 lần. CPU bên **nhận** không đổi: nó vẫn phải chép dữ liệu ra user space.
+
+Máy đo cho cả bài: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo; `-g 2 -r 4` là ghim bên gửi vào CPU 2, bên nhận vào CPU 4. Loopback không có card mạng, nên số tuyệt đối không đại diện cho máy thật.
+
+<div id="demo"></div>
+
+@2 Giải pháp ban đầu
+@@ Đệm to hơn
+Số syscall giảm thì phí vào ra kernel giảm. Nhưng hai lần chép còn nguyên:
+
+| khối đọc | syscall cho 200 MB | CPU bên gửi, 1 GB | tốc độ |
+| 4 KB | khoảng 102.400 | 536 ms | 1,96 GB/s |
+| 64 KB | khoảng 6.400 | 371 ms | 2,83 GB/s |
+| 1 MB | khoảng 400 | 243 ms | 4,31 GB/s |
+
+(Trung vị 3 lượt, TCP loopback, có ghim CPU. Không ghim thì số dao động hơn nhưng cùng thứ bậc.)
+
+@@ `mmap` + `write`: bớt một lần chép
+Map file rồi đưa con trỏ cho `write`: kernel chép thẳng từ page cache vào socket. Đo được 285 ms và 3,63 GB/s: hơn khối 64 KB, nhưng **không hơn** khối 1 MB (243 ms), vì đổi một lần chép lấy việc dựng và gỡ bảng trang.
+
+Cái giá lớn hơn là khi ai đó cắt file trong lúc bạn đang giữ map. `cat.c` map 64 KB, `ftruncate` còn 6.000 byte, rồi ghi vào một Unix socket:
+```text
+$ ./cat
+write(sock, m, 65536)        = [[-1 Bad address]]
+write(sock, m + 8192, 4096)  = -1 Bad address
+tiến trình tự đọc m[8192]    : [[Bus error]]
+```
+Khi `write` là người chạm trang đã mất, kernel đang chép nên trả `EFAULT`. Khi **code của bạn** chạm (tính checksum, chẳng hạn), tiến trình nhận `SIGBUS` và mặc định là chết.
+
+@3 Giải pháp nâng cao
+@@ `sendfile`: một syscall, không chép
+```c
+off_t o = 0;
+while (o < size) {
+  ssize_t k = sendfile(sock, file, &o, size - o);  /* kernel tự dời o */
+  if (k < 0) { if (errno == EINTR) continue; break; }  /* EAGAIN: chờ epoll */
+  if (k == 0) break;                               /* file đã ngắn lại */
+}
+```
+`sendfile` **được phép trả thiếu** (socket đầy, tín hiệu, và mỗi lần tối đa khoảng 2 GiB), nên luôn lặp. Với socket `O_NONBLOCK` không ai đọc, đo trên Unix socket: lần gọi 1 MiB đầu trả 262.144, hai lần sau trả `EAGAIN`, `offset` đứng ở 262.144.
+
+| 1 GB | syscall / 200 MB | TCP gửi / nhận | GB/s | Unix gửi / nhận | GB/s |
+| rw 64 KB | 6.400 | 371 / 133 ms | 2,83 | 283 / 118 ms | 3,62 |
+| rw 1 MB | 400 | 243 / 95 ms | 4,31 | 225 / 100 ms | 4,46 |
+| mmap + write | 1 | 285 / 103 ms | 3,63 | 270 / 117 ms | 3,73 |
+| sendfile | **1** | **33** / 136 ms | **7,71** | **89** / 169 ms | **3,89** |
+| splice qua ống | 6.400 | 39 / 139 ms | 7,54 | 89 / 163 ms | 4,11 |
+
+Sách nói sendfile nhanh hơn. Trên **TCP loopback** đúng vậy. Trên **Unix socket** của máy này thì CPU bên gửi vẫn giảm nhiều, nhưng tổng thời gian lại **chậm hơn** `read`/`write` khối 1 MB một chút: phần tiết kiệm bị bù ở chỗ khác (suy ra: dữ liệu đi theo từng trang rời, bên nhận tốn hơn; bài không tách được). Đo trên đường của bạn trước khi tin.
+
+Bên nhận trên loopback chiếm phần lớn thời gian còn lại. Cho bên nhận vứt dữ liệu không chép (`recv(…, MSG_TRUNC)`, cờ `-t`), CPU của nó với sendfile giảm từ 136 còn khoảng 35 ms và tốc độ lên 9,6–10,9 GB/s, trong khi `rw64k` vẫn 2,5–2,7 GB/s. Cũng lượt đó CPU bên gửi của sendfile lại lên khoảng 100 ms: trên loopback một phần việc TCP của hai phía chạy lẫn vào nhau (suy ra), nên đừng đọc riêng một cột.
+
+@@ `splice` và `tee`: nguồn và đích tùy ý
+`sendfile` cần nguồn là file đọc qua page cache. `splice` đòi **một đầu là ống**, đổi lại ghép được nhiều thứ hơn. Proxy chuyển byte giữa hai socket làm qua một ống:
+```c
+ssize_t n = splice(vao, NULL, ong[1], NULL, 65536, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+ssize_t w = splice(ong[0], NULL, ra, NULL, ongDangCo, SPLICE_F_MORE);
+```
+- `w` có thể nhỏ hơn số đang nằm trong ống. Phần còn lại **ở lại trong ống**, không ở đâu khác: đóng ống lúc này là mất dữ liệu.
+- `SPLICE_F_MORE` báo "còn nữa" (như `MSG_MORE`). `SPLICE_F_MOVE` hiện không có tác dụng: `fs/splice.c` của 6.6 không đọc cờ này. `SPLICE_F_NONBLOCK` chỉ nói về phần ống.
+- `tee(a, b)` cho ống `b` thấy cùng dữ liệu của ống `a` mà không tiêu thụ: ví dụ vừa chuyển tiếp vừa ghi log.
+
+@@ Họ hàng
+- `vmsplice`: đưa trang **của bạn** vào ống; chỉ an toàn nếu bạn không sửa chúng cho tới khi bên kia đọc xong.
+- `send(…, MSG_ZEROCOPY)`: dành cho dữ liệu nằm trong đệm user. Kernel ghim trang, báo đã xong qua error queue, chỉ đáng từ khoảng 10 KB (`msg_zerocopy.rst`). Trên loopback nó luôn bị chép: đo 2.000 lần `send` 64 KB, cả 2.000 thông báo mang cờ `SO_EE_CODE_ZEROCOPY_COPIED`.
+- `copy_file_range`: file sang file trong kernel; hệ thống file có reflink (XFS, Btrfs) chỉ cần cho hai file chung block. ext4 thì vẫn chép.
+- `io_uring` có `IORING_OP_SPLICE` và `IORING_OP_TEE` để làm các việc này không đồng bộ.
+
+Nginx có chỉ thị `sendfile`. Kafka phục vụ consumer bằng `sendfile`, và tài liệu thiết kế của nó nói bật SSL thì không dùng được.
+
+@@ Khi nào không dùng
+- Phải **biến đổi** dữ liệu: nén, chèn, mã hóa trong user space. TLS thư viện thuộc loại này. kTLS cho kernel mã hóa nên vẫn gọi `sendfile` được, nhưng bản phần mềm phải ghi bản mã ra chỗ mới; bỏ nốt lần đó cần card hỗ trợ và `TLS_TX_ZEROCOPY_RO` (`tls.rst`; bài không đo).
+- File bị **sửa tại chỗ** trong lúc phục vụ (mục ④).
+- File nhỏ: chi phí gói tin và syscall khác đã át phần chép (suy ra).
+- Nguồn không hỗ trợ: xem bảng cuối mục ④.
+
+@4 Cơ chế chi tiết
+Theo mã **kernel 6.6**.
+
+@@ Ống ẩn và slot trỏ trang
+`sendfile` vào socket không có đường riêng, nó là `splice` với một ống bạn không thấy:
+1. `do_sendfile` → `splice_direct_to_actor`. Lần đầu, tiến trình được cấp một ống giấu trong `current->splice_pipe`, 16 slot (bài 7.1), và giữ lại cho các lần sau.
+2. `filemap_splice_read` (ext4 gọi nó) tìm trang trong page cache, đọc đĩa nếu thiếu. `splice_folio_into_pipe` đặt vào slot bộ ba (trang, offset, len) và gọi `folio_get`: **tăng số tham chiếu, không chép**.
+3. `splice_to_socket` gom tối đa 16 slot thành một `msghdr` mang cờ `MSG_SPLICE_PAGES`. Cờ này thay cho phương thức `sendpage` cũ, bị bỏ ở 6.5.
+4. `tcp_sendmsg_locked` thấy đường đi hỗ trợ scatter-gather thì gọi `skb_splice_from_iter`: trang thành một **frag** của `sk_buff` (bài 7.4), tăng tham chiếu lần nữa.
+5. Ống trả tham chiếu của nó. Trang giờ được giữ bởi page cache và hàng gửi của socket. TCP giữ tới khi bên kia ACK, để còn truyền lại.
+6. Card có DMA scatter-gather đọc header từ một chỗ và thân gói thẳng từ page cache, và tự tính checksum TCP. (Đọc mã; máy đo không có card thật.)
+
+Socket đầy thì sao? `splice_direct_to_actor` nhận về ít hơn số đã đưa vào ống: nó **bỏ hết slot còn lại** và đặt vị trí file đúng sau byte cuối đã gửi. Không mất gì vì file đọc lại được. Đó là lý do nguồn của `sendfile` phải seek được, còn proxy socket → ống → socket phải giữ byte kẹt trong ống: socket không tua lại được.
+
+Splice cũng từng là chỗ sinh lỗ hổng Dirty Pipe: một slot dùng lại còn cờ "cho gộp", và `write` vào ống ghi thẳng vào page cache (bài 7.1).
+
+@@ Card không làm được thì vẫn chép
+"Zero-copy" là lời hứa có điều kiện. Dựng hai network namespace nối bằng veth, tắt từng khả năng của card bằng `ethtool -K`, gửi 600 MB, và lặp thêm thí nghiệm sửa file ở dưới:
+
+| veth bên gửi | CPU gửi, rw64k / sendfile | GB/s | bản thấy được |
+| mặc định | 214–227 / **18** ms | 2,8 / **8,1** | **mới** |
+| tắt TSO, GSO | 338–517 / 155–387 ms | 1,2 / 1,5 | **mới** |
+| tắt scatter-gather | 491–572 / 398–485 ms | 1,1 / 1,2 | **cũ** |
+
+"Bản thấy được" là cái bên nhận đọc ra khi file bị sửa sau lúc gửi.
+- Tắt TSO/GSO: vẫn không chép (bản mới lộ ra), nhưng phải xử lý từng gói cỡ MTU, phần đó át luôn lợi ích. Số dao động mạnh.
+- Tắt SG: bên nhận thấy bản cũ, tức trang **đã bị chép**. Theo mã, TCP vẫn gắn trang vào `skb` (đường TCP luôn coi GSO phần mềm là sẵn có), rồi `validate_xmit_skb` chép lại ngay trước driver vì thiết bị không nhận được mảnh rời. Tắt checksum offload (`tx off`) cũng cho bản cũ.
+
+@@ Sửa file khi trang đang bay
+`bay.c` gửi 20.000 byte chữ `C`, bên nhận **chưa đọc**, rồi file bị sửa:
+```text
+$ ./bay write ghi            →  [0, 20000) = 'C'
+$ ./bay sendfile ghi         (pwrite 4096 byte 'M' tại offset 4096)
+  [0, 4096) = 'C'
+  [[[4096, 8192) = 'M']]
+  [8192, 20000) = 'C'
+$ ./bay sendfile cat0        (ftruncate còn 6000)
+  [0, 6000) = 'C'
+  [[[6000, 8192) = byte 0]]
+  [8192, 20000) = 'C'
+$ ./bay sendfile rename      (ghi file mới rồi rename đè)
+  [0, 20000) = 'C'
+```
+`sendfile` đã trả 20.000, chương trình tưởng đã gửi xong, mà nội dung trên dây vẫn chưa chốt. Sửa tại chỗ thì bên nhận thấy bản lai. Cắt file thì trang bị cắt dở được điền 0 tại chỗ, còn các trang bị bỏ trọn rời page cache nhưng `skb` vẫn giữ, nên còn nội dung cũ. **Cập nhật file đang được phục vụ bằng cách ghi file mới rồi `rename`**: inode cũ và trang của nó sống tới khi không còn ai giữ (bài 6.3).
+
+@@ Header và file trong cùng một gói
+Header đi bằng `send`, thân đi bằng `sendfile`. Đếm bằng `tcpdump` trên veth, `TCP_NODELAY` bật, header 100 byte, file 1.000 byte:
+
+| cách | gói có dữ liệu |
+| `send` rồi `sendfile` | 2 gói: 100 và 1000 byte |
+| `TCP_CORK` bật, gửi, rồi tắt | 1 gói 1100 byte |
+| `send(…, MSG_MORE)` rồi `sendfile` | 1 gói 1100 byte |
+
+@@ Ai bị từ chối
+`rb.c` thử trên máy đo:
+
+| lời gọi | kết quả | vì sao |
+| `sendfile(sock, /proc/meminfo)` | 1475 byte | được, nhưng qua `copy_splice_read`: có chép |
+| `sendfile(sock, /proc/self/maps)` | `EINVAL` | file này không có `splice_read` |
+| `sendfile(sock, sock)`, `(sock, pipe)` | `EINVAL` | nguồn không seek được |
+| `splice(sock, sock)` | `EINVAL` | không đầu nào là ống |
+| `sendfile` vào file mở `O_APPEND` | `EINVAL` | kernel cấm |
+
+Từ 2.6.33 đích của `sendfile` không bắt buộc là socket (sách TLPI in trước đó).
+
+@5 Lab: viết splice cho một kernel nhỏ
+Trang dài 8 byte, mỗi trang có `ref`. Ống là vòng slot được **dùng lại**. Bộ kiểm đếm tham chiếu sau mỗi bước (`ref` = page cache + slot đang dùng + mảnh `skb`), đếm byte bị chép, so page cache với file gốc, và bên nhận chỉ đọc trang **lúc nó gọi recv**.
+
+|api Hàm | Đối số và việc
+| `spliceRead` | `(k, file, pos, pipe, len)`: đặt tham chiếu trang vào ống; trả số byte, 0 ở cuối file |
+| `spliceWrite` | `(k, pipe, sock, len)`: chuyển sang socket; trả số byte, `k.EAGAIN` nếu đầy |
+| `tee` | `(k, src, dst, len)`: nhân tham chiếu, không tiêu thụ |
+| `sendfile` | `(k, file, sock, pos, count)`: trả `[kết quả, vị trí mới]` |
+| `proxyStep` | `(k, src, pipe, dst)`: một vòng proxy; `true` khi xong hẳn |
+
+<div id="ide"></div>
+
+?? Gợi ý: slot :: Mỗi slot có bốn trường `page, off, len, merge`. Slot được dùng lại, nên gán đủ cả bốn. `merge = true` nghĩa là `write` sau đó được nối vào trang này.
+?? Gợi ý: khi nào put :: Skb tự giữ tham chiếu của nó trong `sockPush`. Ống chỉ `put` khi slot đã gửi hết (`len` về 0).
+?? Gợi ý: sendfile trả thiếu :: Vị trí mới = vị trí cũ + số đã gửi. Trước khi trả về phải bỏ mọi slot còn lại của ống ẩn (và `put` chúng).
+?? Gợi ý: proxy :: Nguồn trả `0` là đã đóng, `EAGAIN` chỉ là chưa có. Xong khi nguồn đã đóng **và** ống cạn. Có dữ liệu trong ống thì ghi, dù lần này không đọc được gì.
+
+@@ Làm lại trên Linux thật (tùy chọn, 15 phút)
+<div class="lab">
+1. `gcc -O1 -Wall gui.c -o gui` (tương tự `bay`, `cat`, `rb`, `zc`, `dau`); `head -c 200M /dev/urandom > f200; cat f200 > /dev/null`
+2. `for c in rw4k rw64k rw1m mmap sendfile splice; do ./gui $c f200 -n 5; done`, rồi thêm `-u`. Đoán trước dòng nào thắng.
+3. `./bay sendfile ghi`, `./cat`, `./rb`, `./zc`
+4. Veth: `unshare -Urnm bash`, chạy `ns.sh`, rồi `ethtool -K v0 sg off` và `./bay sendfile ghi 10.0.0.2 /run/netns/nhan`.
+5. Xong thì `rm f200 thu.dat cat.dat app.log nho.dat`.
+</div>
+
+@6 Code
+```bash ns.sh · hai namespace nối bằng veth (chạy trong unshare -Urnm)
+mount -t tmpfs tmpfs /run            # chỉ trong mount namespace này
+ip netns add nhan; ip link set lo up
+ip link add v0 type veth peer name v1
+ip link set v1 netns nhan
+ip addr add 10.0.0.1/24 dev v0; ip link set v0 up
+ip -n nhan addr add 10.0.0.2/24 dev v1; ip -n nhan link set v1 up
+```
+```c gui.c · sáu cách gửi, đo CPU hai bên
+/* gui.c: gửi một file qua socket bằng nhiều cách, đo CPU của bên gửi và bên nhận.
+   ./gui CÁCH FILE [-u] [-n số lượt] [-t] [-g CPU] [-r CPU]
+   CÁCH: rw4k rw64k rw1m mmap sendfile splice      -u: Unix socket (mặc định TCP loopback)
+   -t: bên nhận TCP vứt dữ liệu bằng MSG_TRUNC      -g/-r: ghim bên gửi/bên nhận vào một CPU
+   -h IP -N /run/netns/TÊN: ổ nghe ở IP đó, trong network namespace TÊN (đi qua veth) */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/sendfile.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHET(x) do { if ((x) < 0) { perror(#x); exit(1); } } while (0)
+static char dem[1 << 20];
+
+static double giay(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec / 1e9;
+}
+static double tv(struct timeval t) { return t.tv_sec + t.tv_usec / 1e6; }
+static void ghim(int cpu) {
+  if (cpu < 0) return;
+  cpu_set_t s;
+  CPU_ZERO(&s);
+  CPU_SET(cpu, &s);
+  CHET(sched_setaffinity(0, sizeof s, &s));
+}
+static void ghi_het(int s, const char *p, size_t n) {   /* write có thể ghi thiếu */
+  while (n) {
+    ssize_t k = write(s, p, n);
+    CHET(k);
+    p += k, n -= k;
+  }
+}
+
+static int o_nghe(const char *ns) {          /* socket TCP, tạo ở namespace khác nếu có -N */
+  if (!ns) return socket(AF_INET, SOCK_STREAM, 0);
+  int cu = open("/proc/self/ns/net", O_RDONLY), moi = open(ns, O_RDONLY);
+  CHET(cu);
+  CHET(moi);
+  CHET(setns(moi, CLONE_NEWNET));
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHET(setns(cu, CLONE_NEWNET));
+  close(cu), close(moi);
+  return fd;
+}
+
+static void gui_file(const char *cach, int f, int s, off_t cỡ, int ong[2]) {
+  if (!strncmp(cach, "rw", 2)) {
+    size_t khoi = !strcmp(cach, "rw4k") ? 4096 : !strcmp(cach, "rw64k") ? 65536 : 1 << 20;
+    ssize_t k;
+    CHET(lseek(f, 0, SEEK_SET));
+    while ((k = read(f, dem, khoi)) > 0) ghi_het(s, dem, k);
+    CHET(k);
+  } else if (!strcmp(cach, "mmap")) {
+    char *m = mmap(NULL, cỡ, PROT_READ, MAP_SHARED, f, 0);
+    if (m == MAP_FAILED) { perror("mmap"); exit(1); }
+    ghi_het(s, m, cỡ);
+    munmap(m, cỡ);
+  } else if (!strcmp(cach, "sendfile")) {
+    off_t o = 0;
+    while (o < cỡ) {
+      ssize_t k = sendfile(s, f, &o, cỡ - o);        /* kernel tự dời o */
+      CHET(k);
+      if (k == 0) break;                              /* file ngắn lại */
+    }
+  } else if (!strcmp(cach, "splice")) {
+    loff_t o = 0;
+    while (o < cỡ) {
+      ssize_t k = splice(f, &o, ong[1], NULL, cỡ - o, SPLICE_F_MORE);
+      CHET(k);
+      if (k == 0) break;
+      while (k) {
+        ssize_t r = splice(ong[0], NULL, s, NULL, k, o < cỡ ? SPLICE_F_MORE : 0);
+        CHET(r);
+        k -= r;
+      }
+    }
+  } else { fprintf(stderr, "không biết cách %s\n", cach); exit(1); }
+}
+
+int main(int argc, char **argv) {
+  int un = 0, vut = 0, luot = 1, cg = -1, cn = -1, c;
+  const char *ip = "127.0.0.1", *ns = NULL;
+  while ((c = getopt(argc, argv, "utn:g:r:h:N:")) != -1) {
+    if (c == 'u') un = 1; else if (c == 't') vut = 1;
+    else if (c == 'n') luot = atoi(optarg);
+    else if (c == 'h') ip = optarg; else if (c == 'N') ns = optarg;
+    else if (c == 'g') cg = atoi(optarg); else if (c == 'r') cn = atoi(optarg);
+  }
+  if (argc - optind < 2) return 1;
+  const char *cach = argv[optind];
+  int f = open(argv[optind + 1], O_RDONLY);
+  CHET(f);
+  struct stat st;
+  CHET(fstat(f, &st));
+
+  int s, r;
+  if (un) {
+    int sv[2];
+    CHET(socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+    s = sv[0], r = sv[1];
+  } else {
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    inet_pton(AF_INET, ip, &a.sin_addr);
+    socklen_t l = sizeof a;
+    int ng = o_nghe(ns);
+    CHET(bind(ng, (void *)&a, sizeof a));
+    CHET(listen(ng, 1));
+    CHET(getsockname(ng, (void *)&a, &l));
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    CHET(connect(s, (void *)&a, sizeof a));
+    r = accept(ng, NULL, NULL);
+    CHET(r);
+    close(ng);
+  }
+  int kenh[2];
+  CHET(pipe(kenh));
+  pid_t con = fork();
+  CHET(con);
+  if (!con) {                                          /* bên nhận */
+    close(s);
+    ghim(cn);
+    long long tong = 0;
+    ssize_t k;
+    while ((k = recv(r, dem, sizeof dem, vut ? MSG_TRUNC : 0)) > 0) tong += k;
+    struct rusage u;
+    getrusage(RUSAGE_SELF, &u);
+    double kq[3] = { tv(u.ru_utime), tv(u.ru_stime), (double)tong };
+    ghi_het(kenh[1], (char *)kq, sizeof kq);
+    _exit(0);
+  }
+  close(r);
+  ghim(cg);
+  int ong[2];
+  CHET(pipe(ong));
+  struct rusage u0, u1;
+  getrusage(RUSAGE_SELF, &u0);
+  double t0 = giay();
+  for (int i = 0; i < luot; i++) gui_file(cach, f, s, st.st_size, ong);
+  getrusage(RUSAGE_SELF, &u1);
+  shutdown(s, SHUT_WR);
+  double kq[3];
+  CHET(read(kenh[0], kq, sizeof kq));
+  double t = giay() - t0;
+  waitpid(con, NULL, 0);
+  if (kq[2] != (double)st.st_size * luot) { fprintf(stderr, "thiếu byte: %.0f\n", kq[2]); return 1; }
+  printf("%-8s gửi user %.3f sys %.3f | nhận user %.3f sys %.3f | %.2f GB/s\n", cach,
+         tv(u1.ru_utime) - tv(u0.ru_utime), tv(u1.ru_stime) - tv(u0.ru_stime),
+         kq[0], kq[1], kq[2] / t / 1e9);
+  return 0;
+}
+```
+```c bay.c · sửa file khi trang đang bay
+/* bay.c: sửa file trong lúc các trang của nó còn nằm trong hàng đợi của socket.
+   ./bay CÁCH SỬA [IP /run/netns/TÊN]   CÁCH: write sendfile   SỬA: ghi rename cat0
+   Có IP và namespace thì dữ liệu đi qua veth thay vì lo. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sendfile.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define N 20000                       /* 4 trang 4096 + 3616 byte */
+#define CHET(x) do { if ((x) < 0) { perror(#x); exit(1); } } while (0)
+
+static void tom_tat(const char *b, int n) {   /* in các đoạn byte giống nhau */
+  int dau = 0;
+  for (int i = 1; i <= n; i++)
+    if (i == n || b[i] != b[dau]) {
+      if (b[dau]) printf("  [%d, %d) = '%c'\n", dau, i, b[dau]);
+      else printf("  [%d, %d) = byte 0\n", dau, i);
+      dau = i;
+    }
+}
+
+int main(int argc, char **argv) {
+  if (argc < 3) return 1;
+  static char b[N];
+  memset(b, 'C', N);                                    /* nội dung CŨ */
+  int f = open("thu.dat", O_RDWR | O_CREAT | O_TRUNC, 0644);
+  CHET(f);
+  CHET(write(f, b, N));
+
+  struct sockaddr_in a = { .sin_family = AF_INET };
+  inet_pton(AF_INET, argc > 3 ? argv[3] : "127.0.0.1", &a.sin_addr);
+  socklen_t l = sizeof a;
+  int cu = open("/proc/self/ns/net", O_RDONLY);
+  if (argc > 4) CHET(setns(open(argv[4], O_RDONLY), CLONE_NEWNET));
+  int ng = socket(AF_INET, SOCK_STREAM, 0);              /* ổ nghe ở namespace nhận */
+  CHET(bind(ng, (void *)&a, sizeof a));
+  CHET(listen(ng, 1));
+  CHET(getsockname(ng, (void *)&a, &l));
+  if (argc > 4) CHET(setns(cu, CLONE_NEWNET));
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  CHET(connect(s, (void *)&a, sizeof a));
+  int r = accept(ng, NULL, NULL);
+  CHET(r);
+
+  if (!strcmp(argv[1], "sendfile")) {
+    off_t o = 0;
+    printf("sendfile trả %zd\n", sendfile(s, f, &o, N));
+  } else {
+    CHET(lseek(f, 0, SEEK_SET));
+    CHET(read(f, b, N));
+    printf("read + write trả %zd\n", write(s, b, N));
+  }
+  usleep(100000);                                       /* bên nhận CHƯA đọc */
+
+  memset(b, 'M', N);                                    /* nội dung MỚI */
+  if (!strcmp(argv[2], "ghi")) {
+    CHET(pwrite(f, b, 4096, 4096));                     /* ghi đè trang 1 tại chỗ */
+  } else if (!strcmp(argv[2], "rename")) {
+    int g = open("moi.tmp", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHET(write(g, b, N));
+    CHET(rename("moi.tmp", "thu.dat"));                 /* inode mới thế tên cũ */
+  } else {
+    CHET(ftruncate(f, 6000));                           /* cắt giữa trang 1 */
+  }
+  shutdown(s, SHUT_WR);
+  static char nhan[N];
+  int n = 0, k;
+  while ((k = recv(r, nhan + n, N - n, 0)) > 0) n += k;
+  printf("bên nhận đọc được %d byte:\n", n);
+  tom_tat(nhan, n);
+  return 0;
+}
+```
+```c cat.c · mmap và ftruncate
+/* cat.c: file bị cắt trong khi đang mmap. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+  int f = open("cat.dat", O_RDWR | O_CREAT | O_TRUNC, 0644), sv[2];
+  if (ftruncate(f, 65536) || socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 1;
+  char *m = mmap(NULL, 65536, PROT_READ, MAP_SHARED, f, 0);
+  if (m == MAP_FAILED) return 1;
+  if (ftruncate(f, 6000)) return 1;                    /* kẻ khác cắt file */
+
+  ssize_t k = write(sv[0], m, 65536);
+  printf("write(sock, m, 65536)        = %zd %s\n", k, k < 0 ? strerror(errno) : "");
+  k = write(sv[0], m + 8192, 4096);
+  printf("write(sock, m + 8192, 4096)  = %zd %s\n", k, k < 0 ? strerror(errno) : "");
+  fflush(stdout);
+  pid_t p = fork();
+  if (!p) { volatile char c = m[8192]; (void)c; _exit(0); }   /* tự chạm trang đã mất */
+  int st;
+  waitpid(p, &st, 0);
+  printf("tiến trình tự đọc m[8192]    : %s\n", WIFSIGNALED(st) ? strsignal(WTERMSIG(st)) : "bình thường");
+  return 0;
+}
+```
+```c rb.c · chỗ bị từ chối, trả thiếu
+/* rb.c: những chỗ sendfile/splice từ chối, và trả thiếu khi socket không chờ. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sendfile.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static void thu(const char *ten, int ra, int vao) {
+  ssize_t k = sendfile(ra, vao, NULL, 4096);
+  printf("sendfile(socket, %-18s) = %5zd  %s\n", ten, k, k < 0 ? strerror(errno) : "");
+}
+int main(void) {
+  int sv[2], sv2[2], p[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) || socketpair(AF_UNIX, SOCK_STREAM, 0, sv2) || pipe(p)) return 1;
+  if (write(p[1], "abc", 3) != 3 || write(sv2[1], "abc", 3) != 3) return 1;
+  const char *ds[] = { "/proc/meminfo", "/proc/self/maps", "/proc/version", "/proc/self/status" };
+  for (int i = 0; i < 4; i++) {
+    int f = open(ds[i], O_RDONLY);
+    thu(ds[i], sv[0], f);
+    static char b[65536];
+    while (recv(sv[1], b, sizeof b, MSG_DONTWAIT) > 0) {}
+    close(f);
+  }
+  thu("socket", sv[0], sv2[0]);
+  thu("pipe", sv[0], p[0]);
+  ssize_t k = splice(sv2[0], NULL, sv[0], NULL, 3, 0);
+  printf("splice(socket -> socket)            = %5zd  %s\n", k, k < 0 ? strerror(errno) : "");
+  int f = open("thu.dat", O_RDONLY), g = open("app.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+  k = sendfile(g, f, NULL, 10);
+  printf("sendfile(file O_APPEND, file)       = %5zd  %s\n", k, k < 0 ? strerror(errno) : "");
+
+  /* socket O_NONBLOCK, không ai đọc */
+  int to = open("f200", O_RDONLY);
+  fcntl(sv[0], F_SETFL, O_NONBLOCK);
+  off_t o = 0;
+  for (int i = 0; i < 3; i++) {
+    k = sendfile(sv[0], to, &o, 1 << 20);
+    printf("sendfile 1 MiB, O_NONBLOCK          = %6zd  offset=%ld %s\n", k, (long)o, k < 0 ? strerror(errno) : "");
+  }
+  return 0;
+}
+```
+```c zc.c · MSG_ZEROCOPY
+/* zc.c: MSG_ZEROCOPY qua loopback; đọc thông báo hoàn tất ở error queue. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <linux/errqueue.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static long xong, bi_chep, bao;
+static void doc_bao(int s) {
+  for (;;) {
+    char ctl[256];
+    struct msghdr m = { .msg_control = ctl, .msg_controllen = sizeof ctl };
+    if (recvmsg(s, &m, MSG_ERRQUEUE) < 0) return;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+      struct sock_extended_err *e = (void *)CMSG_DATA(c);
+      if (e->ee_origin != SO_EE_ORIGIN_ZEROCOPY) continue;
+      long n = e->ee_data - e->ee_info + 1;           /* một thông báo gói cả dải lần send */
+      bao++, xong += n;
+      if (e->ee_code & SO_EE_CODE_ZEROCOPY_COPIED) bi_chep += n;
+    }
+  }
+}
+int main(void) {
+  struct sockaddr_in a = { .sin_family = AF_INET };
+  inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+  socklen_t l = sizeof a;
+  int ng = socket(AF_INET, SOCK_STREAM, 0), s = socket(AF_INET, SOCK_STREAM, 0), mot = 1;
+  if (bind(ng, (void *)&a, sizeof a) || listen(ng, 1) || getsockname(ng, (void *)&a, &l) ||
+      connect(s, (void *)&a, sizeof a)) return 1;
+  int r = accept(ng, NULL, NULL);
+  if (!fork()) {
+    close(s);
+    static char b[1 << 20];
+    while (recv(r, b, sizeof b, 0) > 0) {}
+    _exit(0);
+  }
+  if (setsockopt(s, SOL_SOCKET, SO_ZEROCOPY, &mot, sizeof mot)) { perror("SO_ZEROCOPY"); return 1; }
+  static char b[65536];
+  long gui = 0, hetCho = 0;
+  while (gui < 2000) {
+    ssize_t k = send(s, b, sizeof b, MSG_ZEROCOPY);
+    if (k < 0 && errno == ENOBUFS) { hetCho++; doc_bao(s); continue; }
+    if (k < 0) { perror("send"); return 1; }
+    gui++;
+    doc_bao(s);
+  }
+  for (int i = 0; i < 100 && xong < gui; i++) { usleep(10000); doc_bao(s); }
+  printf("send %ld lần x 64 KiB, ENOBUFS %ld lần\n", gui, hetCho);
+  printf("báo xong %ld lần send trong %ld thông báo; bị chép (COPIED): %ld\n", xong, bao, bi_chep);
+  shutdown(s, SHUT_WR);
+  wait(NULL);
+  return 0;
+}
+```
+```c dau.c · header + file: đếm gói
+/* dau.c: gửi header 100 byte rồi file 1000 byte. ./dau CÁCH IP /run/netns/TÊN
+   CÁCH: tach (write + sendfile)  cork (TCP_CORK)  more (MSG_MORE). TCP_NODELAY luôn bật. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/tcp.h>
+#include <sched.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/sendfile.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+  if (argc < 4) return 1;
+  static char b[4096];
+  int f = open("nho.dat", O_RDWR | O_CREAT | O_TRUNC, 0644), mot = 1, khong = 0;
+  if (write(f, b, 1000) != 1000) return 1;
+  struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(8000) };
+  inet_pton(AF_INET, argv[2], &a.sin_addr);
+  int cu = open("/proc/self/ns/net", O_RDONLY);
+  if (setns(open(argv[3], O_RDONLY), CLONE_NEWNET)) return 1;
+  int ng = socket(AF_INET, SOCK_STREAM, 0);
+  setsockopt(ng, SOL_SOCKET, SO_REUSEADDR, &mot, sizeof mot);
+  if (bind(ng, (void *)&a, sizeof a) || listen(ng, 1) || setns(cu, CLONE_NEWNET)) return 1;
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  if (connect(s, (void *)&a, sizeof a)) return 1;
+  int r = accept(ng, NULL, NULL);
+  setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &mot, sizeof mot);
+
+  int cork = !strcmp(argv[1], "cork"), more = !strcmp(argv[1], "more");
+  off_t o = 0;
+  if (cork) setsockopt(s, IPPROTO_TCP, TCP_CORK, &mot, sizeof mot);
+  send(s, b, 100, more ? MSG_MORE : 0);               /* header */
+  sendfile(s, f, &o, 1000);                           /* thân */
+  if (cork) setsockopt(s, IPPROTO_TCP, TCP_CORK, &khong, sizeof khong);
+
+  for (int n = 0; n < 1100;) n += read(r, b, sizeof b);
+  return 0;
+}
+```
+@@ Khép Phần 7
+Sáu bài đi cùng một đường. Ống, bộ nhớ chia sẻ, Unix socket, gói tin, `epoll` và `splice` đều trả lời một câu hỏi: byte nằm ở đâu, ai giữ tham chiếu, ai phải chờ. Nhanh hơn thường nghĩa là chép ít hơn và chia chung nhiều hơn, rồi phải tự lo phần mà bản chép từng lo hộ. Phần 8 đi vào chính kernel: viết module, nạp nó vào máy đang chạy (bài 8.1), và xem khi nó sai thì đọc gì.
+!! `sendfile` không gửi "nội dung file lúc gọi", nó gửi **các trang của file** vào một lúc nào đó sau đấy. Lặp cho đủ byte, thay file bằng `rename` chứ đừng sửa tại chỗ, và đo trên đúng đường mạng của bạn.
+===sach
+The Linux Programming Interface (Kerrisk).pdf|1305|TLPI · sendfile()|Hình so sánh đường đi có và không có sendfile. Sách nói đích phải là socket, đã lỗi thời.
+The Linux Programming Interface (Kerrisk).pdf|1306|TLPI · splice, vmsplice, tee, TCP_CORK|Vì sao header và file đi thành hai gói, và TCP_CORK.
+The Linux Programming Interface (Kerrisk).pdf|1307|TLPI · MSG_MORE so với TCP_CORK|Khác nhau giữa cork theo socket và theo từng lời gọi.
+Systems Performance 2nd Ed (Brendan Gregg).pdf|155|Systems Performance · splice trong lịch sử kernel|splice có từ 2.6.17; sendfile dựng trên nó.
+===anim
+/* Sân khấu: ba trang page cache thành khối (tầng trên), slot ống và skb chỉ vào trang (hai tầng giữa), bên nhận (đáy). */
+const COT = [290, 460, 630];
+const TMI = (s, c) => [s, c || "p"];
+const TRG = (ch, ref, k) => ({ ch, ref, ...k });
+const BA3 = (ch, ref) => [TRG(ch[0], ref), TRG(ch[1], ref), TRG(ch[2], ref)];
+HT.scene({
+  el: "#demo", vb: [960, 600], aria: "So đường đi của byte: read và write chép hai lần; sendfile chỉ đặt tham chiếu trang; proxy qua ống và tee; sửa file khi trang còn trong hàng gửi",
+  legend: [["kem", "trang page cache"], ["coban", "slot ống"], ["bo", "skb, hàng gửi"], ["cam", "bản chép"], ["loi", "sai hoặc bị đổi"]],
+  term: true,
+  modes: [
+    { name: "read + write", sub: "CPU chép hai lần", steps: [
+      { k: 1, p: BA3("CCC", 1), dia: 1, cpu: 0, v: "Đĩa → page cache: DMA, CPU không chép", n: "File nằm trên đĩa được thiết bị chép thẳng vào page cache. Lần sau đã có sẵn thì bước này cũng không cần.", term: [TMI("cat f200 > /dev/null   # đã nằm trong page cache")] },
+      { k: 1, p: BA3("CCC", 1), u: 1, cpu: 1, v: "read(): CPU chép trang ra đệm của bạn", n: "read trả về một bản riêng trong user space. Đây là lần chép thứ nhất, và chương trình sẽ không nhìn vào nó.", term: [TMI("read(file, buf, 65536) = 65536")] },
+      { k: 1, p: BA3("CCC", 1), u: 1, s: 1, cpu: 2, v: "write(): CPU chép đệm vào socket", n: "Kernel không được giữ con trỏ tới đệm của bạn, vì write trả về là bạn được sửa nó. Nên nó chép thêm lần nữa vào sk_buff.", term: [TMI("write(sock, buf, 65536) = 65536")] },
+      { k: 1, p: BA3("CCC", 1), s: 1, card: 1, cpu: 2, v: "Card đọc skb bằng DMA", n: "Từ hàng gửi trở đi CPU không phải chép nữa. Hai lần chép ở trên là phần thừa.", term: [TMI("gói rời card (loopback thì tới thẳng bên nhận)")] },
+      { k: 1, p: BA3("CCC", 1), u: 1, s: 1, cpu: 2, nhieu: 1, bad: 1, v: "1 GB gửi đi là 2 GB CPU phải chép", n: "Đo ở khối 64 KB: bên gửi tốn 371 ms CPU cho 1 GB, toàn là sys. Đệm to hơn chỉ bớt syscall, không bớt lần chép nào.", term: [TMI("rw64k  gửi sys 0.371 | 2.83 GB/s", "warn")] },
+    ] },
+    { name: "sendfile", sub: "chỉ đặt tham chiếu", steps: [
+      { k: 2, p: BA3("CCC", 1), sl: [0, 0, 0], cpu: 0, v: "Ống ẩn 16 slot, chưa có gì", n: "sendfile vào socket mượn một ống giấu trong task_struct. Một slot chỉ là (trang, offset, len).", term: [TMI("sendfile(sock, file, &off, 12288)")] },
+      { k: 2, p: BA3("CCC", 2), sl: [1, 1, 1], cpu: 0, v: "Slot trỏ vào trang: ref 1 → 2", n: "filemap_splice_read tìm trang trong page cache rồi tăng số tham chiếu. Không byte nào đổi chỗ.", term: [TMI("filemap_splice_read → folio_get")] },
+      { k: 2, p: BA3("CCC", 3), sl: [1, 1, 1], sk: [1, 1, 1], cpu: 0, v: "skb nhận trang làm frag: ref 3", n: "splice_to_socket gửi các slot với MSG_SPLICE_PAGES. TCP gắn chính trang đó vào sk_buff và tự giữ tham chiếu.", term: [TMI("tcp_sendmsg_locked → skb_splice_from_iter")] },
+      { k: 2, p: BA3("CCC", 2), sl: [0, 0, 0], sk: [1, 1, 1], day: 1, cpu: 0, v: "Ống nhả ref, skb còn giữ", n: "Slot rỗng lại cho vòng sau. Trang giờ được giữ bởi page cache và bởi hàng gửi.", term: [TMI("sendfile trả 12288", "ok")] },
+      { k: 2, p: BA3("CCC", 2), sk: [1, 1, 1], day: 1, card: 1, cpu: 0, good: 1, v: "Card đọc thẳng từ page cache", n: "Card có scatter-gather ghép header với các mảnh trang và tự tính checksum. Đoạn này là đọc mã: máy đo không có card thật.", term: [TMI("sendfile  gửi sys 0.033 | 7.71 GB/s", "ok")] },
+      { k: 2, p: BA3("CCC", 1), cpu: 0, v: "ACK về: skb được giải phóng, ref 1", n: "TCP phải giữ trang tới khi đối phương xác nhận, vì còn có thể truyền lại. Sau ACK chỉ còn page cache giữ.", term: [TMI("ACK → put_page")] },
+      { k: 2, p: [TRG("C", 2), TRG("C", 2), TRG("C", 1)], sk: [1, 1, 0], day: 1, sl: [0, 0, 2], cpu: 0, bad: 1, v: "Socket đầy: bỏ slot thừa, lùi vị trí", n: "Chỉ hai trang được nhận. Slot còn lại bị bỏ, vị trí file dừng sau byte đã gửi. Lần gọi sau đọc lại trang đó, không mất gì.", term: [TMI("sendfile = 8192, offset = 8192", "warn"), TMI("gọi tiếp: EAGAIN", "err")] },
+    ] },
+    { name: "Proxy + tee", sub: "socket → ống → socket", steps: [
+      { k: 3, o: [1, 1, 1], lg: [0, 0, 0], v: "splice vào: dữ liệu nằm trong ống", n: "Proxy không cần thấy nội dung, nên chuyển từ socket vào ống. Byte đã ra khỏi socket nguồn, giờ chỉ còn ở trong ống.", term: [TMI("splice(vao, ong[1], 65536) = 12288")] },
+      { k: 3, o: [1, 1, 1], lg: [1, 1, 1], v: "tee: ống log trỏ cùng các trang", n: "tee nhân tham chiếu, không tiêu thụ. Slot sao ra không được mang cờ cho gộp, nếu không write sau đó sửa vào trang đang dùng chung.", term: [TMI("tee(ong, log, 12288) = 12288")] },
+      { k: 3, o: [0, 2, 1], lg: [1, 1, 1], ra: 1, v: "Đích chậm: chỉ nhận một phần", n: "splice ra trả ít hơn số trong ống. Slot dở ghi lại offset và len mới, giữ tham chiếu.", term: [TMI("splice(ong[0], ra, 12288) = 6144", "warn")] },
+      { k: 3, o: [0, 0, 0], lg: [1, 1, 1], ra: 1, mat: 1, bad: 1, v: "Sai: đóng ống lúc EAGAIN là mất byte", n: "6144 byte còn lại đã rời socket nguồn. Không tua lại socket được như file, nên bỏ ống là mất hẳn.", term: [TMI("close(ong) → bên đích thiếu 6144 byte", "err")] },
+      { k: 3, o: [0, 0, 0], lg: [1, 1, 1], ra: 2, good: 1, v: "Đúng: chờ EPOLLOUT rồi splice tiếp", n: "Giữ nguyên ống, đăng ký chờ đích ghi được. Chỉ coi là xong khi nguồn đã đóng và ống đã cạn.", term: [TMI("splice(ong[0], ra, 6144) = 6144", "ok")] },
+      { k: 3, o: [0, 0, 0], lg: [0, 0, 0], ra: 2, ghi: 1, v: "Ống log cạn: trang hết người giữ", n: "Người giữ cuối cùng nhả ra thì trang được trả. Từ đầu tới cuối CPU không chép dữ liệu trong kernel.", term: [TMI("splice(log[0], file_log, 12288) = 12288", "ok")] },
+    ] },
+    { name: "Sửa file đang gửi", sub: "trang còn bay", steps: [
+      { k: 4, p: BA3("CCC", 2), sk: [1, 1, 1], nh: "???", v: "sendfile đã trả, bên nhận chưa đọc", n: "Chương trình gửi tưởng đã xong. Thực ra hàng gửi và hàng nhận mới chỉ trỏ vào trang của file.", term: [TMI("sendfile trả 20000")] },
+      { k: 4, p: [TRG("C", 2), TRG("M", 2, { sua: 1 }), TRG("C", 2)], sk: [1, 1, 1], nh: "???", bad: 1, v: "pwrite sửa ngay trên trang đó", n: "Ghi qua page cache chép byte mới vào chính trang đang được skb trỏ tới.", term: [TMI("pwrite(file, \"MMMM…\", 4096, 4096)", "warn")] },
+      { k: 4, p: [TRG("C", 1), TRG("M", 1, { sua: 1 }), TRG("C", 1)], nh: "CMC", bad: 1, v: "Bên nhận thấy bản lai C · M · C", n: "Không phải bản lúc gọi sendfile, cũng không phải bản mới hoàn chỉnh. Đo thật trên loopback và veth.", term: [TMI("[4096, 8192) = 'M'", "err")] },
+      { k: 4, p: [TRG("C", 2), TRG("0", 2, { sua: 1 }), TRG("C", 1, { roi: 1 })], sk: [1, 1, 1], nh: "???", bad: 1, v: "ftruncate: nửa trang thành 0, trang sau rời cache", n: "Trang bị cắt dở được điền 0 tại chỗ. Trang bị bỏ trọn không còn thuộc file nhưng skb vẫn giữ, nên nội dung cũ còn nguyên.", term: [TMI("ftruncate(file, 6000)", "warn"), TMI("nhận: C | byte 0 ở [6000, 8192) | C", "err")] },
+      { k: 4, p: BA3("CCC", 1), sk: [1, 1, 1], moi: 1, nh: "CCC", good: 1, v: "rename: inode mới, trang cũ không ai đụng", n: "File mới có trang riêng. Hàng gửi vẫn giữ trang của inode cũ cho tới khi ACK.", term: [TMI("ghi moi.tmp; rename(moi.tmp, thu.dat)", "ok")] },
+      { k: 4, p: [TRG("C", 1), TRG("M", 1, { sua: 1 }), TRG("C", 1)], sk: [2, 2, 2], nh: "CCC", cpu: 1, v: "Card không có SG: kernel đã chép", n: "Ngay trước driver, kernel gom mảnh vào đệm riêng. Bên nhận thấy bản cũ, và CPU lại phải chép.", term: [TMI("ethtool -K v0 sg off", "warn"), TMI("nhận: toàn 'C'")] },
+    ] },
+  ],
+  draw(g, S) {
+    const nhan = (key, x, y, t) => g.text(key, x, y, t, { size: 19, weight: 700 });
+    if (S.k === 3) {
+      g.plate("pa", 92, 192, 72, { tone: "mo" }); g.block("A", 92, 180, { r: 56, h: 54, text: "vào", ts: 22, tone: "bo" });
+      g.plate("pb", 868, 192, 72, { tone: "mo" }); g.block("B", 868, 180, { r: 56, h: 54, text: "ra", ts: 22, tone: S.mat ? "loi" : "bo" });
+      nhan("o", 460, 80, "ống của proxy"); nhan("l", 460, 318, "ống log (tee)");
+      for (let i = 0; i < 3; i++) {
+        const x = COT[i];
+        g.plate("so" + i, x, 192, 66, { tone: "mo" });
+        g.plate("sl" + i, x, 424, 66, { tone: "mo" });
+        if (S.o[i]) g.block("d" + i, x, 180, { r: 56, h: S.o[i] === 2 ? 26 : 52, text: S.o[i] === 2 ? "2K" : "4K", ts: 20, tone: "coban", from: "A", lift: 70 });
+        if (S.lg[i]) g.block("t" + i, x, 412, { r: 56, h: 52, text: "4K", ts: 20, tone: "coban", from: "d" + i, lift: 6 });
+        g.text("rf" + i, x + 85, 298, "ref " + ((S.o[i] ? 1 : 0) + (S.lg[i] ? 1 : 0)), { size: 19, tone: "mo", weight: 700 });
+      }
+      if (S.ra) g.slab("gui", 790, 240, 156, 56, { text: "đã gửi", sub: S.ra === 2 ? "12288" : "6144", tone: S.mat ? "loi" : "bo" });
+      if (S.ghi) g.slab("fl", 790, 390, 156, 56, { text: "file log", sub: "12288", tone: "ok" });
+      if (S.mat) { g.text("mm", 868, 340, "mất 6144", { size: 22, weight: 800, tone: "loi" }); g.shock("B", { at: [.3, .8] }); }
+      if (!S.ra) g.wire("wa", "A:r", [222, 172], { tone: "bo" });
+      if (S.ra) g.wire("wb", [700, 172], "B:l", { tone: "bo", flow: S.mat ? 0 : 1 });
+      if (S.good) g.pulse("wb", { text: "6K", at: [.1, .7] });
+      g.text("kl", 460, 510, S.mat ? "byte trong ống không còn bản nào khác" : "kernel chỉ chuyển tham chiếu trang", { size: 19, tone: S.mat ? "loi" : "mo" });
+      return;
+    }
+    g.text("lpc", 100, 120, "page cache", { size: 19, weight: 700 });
+    for (let i = 0; i < 3; i++) {
+      const x = COT[i], p = S.p[i];
+      g.plate("pl" + i, x, 162, 66, { tone: "mo" });
+      g.block("P" + i, x, 148, { r: 56, h: 50, text: p.ch === "0" ? "C | 0" : p.ch.repeat(3), ts: 21, tone: p.sua ? "loi" : p.roi ? "cam" : "kem", lift: 0 });
+      g.text("rf" + i, x + (p.roi ? 95 : 52), 220, p.roi ? "ref 1 · rời cache" : "ref " + p.ref, { size: 19, tone: p.roi ? "loi" : "mo", weight: 700 });
+    }
+    const hang = (y, ten) => g.text("h" + y, 100, y + 30, ten, { size: 19, weight: 700 });
+    if (S.k === 1) {
+      if (S.dia) { g.disk("dia", 860, 168, { r: 52, h: 58, name: "đĩa", tone: "socola" }); g.wire("wd", "dia:l", "P2:r", { tone: "coban" }); g.pulse("wd", { tone: "coban", at: [.1, .7] }); }
+      if (S.u) { hang(270, "đệm của bạn"); COT.forEach((x, i) => g.slab("u" + i, x - 70, 270, 140, 54, { text: "bản chép", tone: "cam" })); }
+      if (S.u && !S.s) COT.forEach((x, i) => g.wire("cu" + i, "P" + i + ":b", "u" + i + ":t", { tone: "bo" }));
+      if (S.s) { hang(390, "hàng gửi"); COT.forEach((x, i) => g.slab("s" + i, x - 70, 390, 140, 54, { text: "skb (chép)", tone: "bo" })); }
+      if (S.s && S.u && !S.nhieu) COT.forEach((x, i) => g.wire("cs" + i, "u" + i + ":b", "s" + i + ":t", { tone: "bo" }));
+    } else {
+      if (S.sl) { hang(270, "slot ống ẩn"); S.sl.forEach((v, i) => (v || !S.sk) && g.slab("u" + i, COT[i] - 70, 270, 140, 54, { text: v === 2 ? "bỏ" : v ? "→ trang " + i : "trống", tone: v === 2 ? "loi" : v ? "coban" : "mo" })); }
+      if (S.sk) { hang(390, "hàng gửi"); S.sk.forEach((v, i) => g.slab("s" + i, COT[i] - 70, 390, 140, 54, { text: v === 2 ? "bản chép" : v ? "frag → " + i : "hết chỗ", tone: v === 2 ? "cam" : v ? "bo" : "mo" })); }
+      if (S.sl && !S.sk) S.sl.forEach((v, i) => v && g.wire("a" + i, "u" + i + ":t", [COT[i], 232], { tone: "coban" }));
+      if (S.sk && S.day) S.sk.forEach((v, i) => v && g.pulse("w" + i, { at: [.1, .6] }));
+      if (S.sk && (!S.sl || S.sl.every(v => v !== 1))) S.sk.forEach((v, i) => v === 1 && g.wire("w" + i, "s" + i + ":t", [COT[i], 234], { tone: "bo" }));
+      if (S.sk && S.sl) S.sk.forEach((v, i) => S.sl[i] === 1 && g.wire("k" + i, "u" + i + ":b", "s" + i + ":t", { tone: "coban" }));
+    }
+    if (S.card) {
+      g.plate("pc", 858, 432, 78, { tone: "mo" }); g.block("card", 858, 418, { r: 62, h: 58, text: "card", ts: 22, tone: "coban" });
+      g.wire("dma", "s2:r", "card:l", { tone: "coban" }); g.pulse("dma", { text: "DMA", tone: "coban", at: [.2, .8] });
+    }
+    if (S.cpu !== undefined) g.slab("cpu", 752, 24, 192, 58, { text: "CPU chép", sub: S.nhieu ? "2 GB cho 1 GB" : S.cpu + " lần", tone: S.cpu ? "cam" : "ok" });
+    if (S.moi) { g.slab("moi", 752, 112, 192, 58, { text: "inode mới", sub: "trang MMM", tone: "coban" }); g.text("ten", 848, 200, "tên trỏ sang", { size: 19, tone: "mo" }); }
+    if (S.nh) {
+      hang(478, "bên nhận đọc");
+      [0, 1, 2].forEach(i => g.slab("n" + i, COT[i] - 70, 480, 140, 54, { text: S.nh === "???" ? "chưa đọc" : S.nh[i].repeat(3), tone: S.nh === "???" ? "mo" : S.nh[i] === "M" ? "loi" : "ok" }));
+    }
+    if (S.bad && S.k === 2) g.shock("u2", { at: [.4, .9] });
+    if (S.bad && S.k === 4) g.shock("P1", { at: [.3, .8] });
+  },
+});
+===start
+// Có sẵn: k.PS (8 byte một trang), k.EAGAIN, k.get(page), k.put(page),
+//   file.size, file.pages[i] = trang page cache { data, ref }
+//   pipe = { ring, size, head, tail }: slot thứ i là pipe.ring[i % pipe.size] = { page, off, len, merge }
+//   k.sockPush(sock, page, off, len) → số byte socket nhận (0..len); skb tự giữ tham chiếu của nó
+//   k.spliceFromSock(sock, pipe, len) → số byte, 0 = đầu kia đã đóng, k.EAGAIN = chưa có gì
+//   k.internalPipe() → ống ẩn, đang rỗng; k.allocPage() → trang mới (ref = 1)
+// Bản ngây thơ: chép mọi thứ, không xử lý ghi thiếu. Viết lại cho đúng.
+
+function spliceRead(k, file, pos, pipe, len) {
+  let done = 0;
+  while (done < len && pos + done < file.size) {
+    const page = k.allocPage();                      // chép sang trang mới
+    const src = file.pages[Math.floor((pos + done) / k.PS)];
+    page.data.set(src.data);
+    const n = Math.min(k.PS, len - done);
+    const s = pipe.ring[pipe.head % pipe.size];
+    s.page = page; s.off = 0; s.len = n;
+    pipe.head++;
+    done += n;
+  }
+  return done;
+}
+
+function spliceWrite(k, pipe, sock, len) {
+  let done = 0;
+  while (done < len && pipe.head !== pipe.tail) {
+    const s = pipe.ring[pipe.tail % pipe.size];
+    done += k.sockPush(sock, s.page, s.off, s.len);
+    k.put(s.page);
+    pipe.tail++;
+  }
+  return done;
+}
+
+function tee(k, src, dst, len) {
+  return 0;
+}
+
+function sendfile(k, file, sock, pos, count) {       // trả [số byte hoặc k.EAGAIN, vị trí mới]
+  const pipe = k.internalPipe();
+  const n = spliceRead(k, file, pos, pipe, count);
+  spliceWrite(k, pipe, sock, n);
+  return [n, pos + n];
+}
+
+function proxyStep(k, src, pipe, dst) {              // một vòng epoll; trả true khi đã xong hẳn
+  const n = k.spliceFromSock(src, pipe, 1e9);
+  spliceWrite(k, pipe, dst, 1e9);
+  return n <= 0;
+}
+===sol
+function spliceRead(k, file, pos, pipe, len) {
+  let done = 0;
+  while (done < len && pos < file.size && pipe.head - pipe.tail < pipe.size) {
+    const off = pos % k.PS;
+    const n = Math.min(k.PS - off, len - done, file.size - pos);
+    const page = file.pages[Math.floor(pos / k.PS)];
+    k.get(page);                                     // ống giữ thêm một tham chiếu, không chép
+    const s = pipe.ring[pipe.head % pipe.size];
+    s.page = page; s.off = off; s.len = n;
+    s.merge = false;                                 // slot dùng lại: gán đủ MỌI trường
+    pipe.head++;
+    pos += n; done += n;
+  }
+  return done;
+}
+
+function spliceWrite(k, pipe, sock, len) {
+  let done = 0;
+  while (done < len && pipe.head !== pipe.tail) {
+    const s = pipe.ring[pipe.tail % pipe.size];
+    const want = Math.min(s.len, len - done);
+    const n = k.sockPush(sock, s.page, s.off, want);
+    s.off += n; s.len -= n; done += n;
+    if (s.len === 0) {                               // hết slot mới trả tham chiếu của ống
+      k.put(s.page);
+      s.page = null;
+      pipe.tail++;
+    }
+    if (n < want) break;                             // socket đầy
+  }
+  if (done === 0 && len > 0 && pipe.head !== pipe.tail) return k.EAGAIN;
+  return done;
+}
+
+function tee(k, src, dst, len) {
+  let done = 0;
+  for (let i = src.tail; i < src.head && done < len && dst.head - dst.tail < dst.size; i++) {
+    const a = src.ring[i % src.size];
+    const b = dst.ring[dst.head % dst.size];
+    k.get(a.page);
+    b.page = a.page; b.off = a.off;
+    b.len = Math.min(a.len, len - done);
+    b.merge = false;                                 // trang đang dùng chung: cấm nối thêm
+    dst.head++;
+    done += b.len;
+  }
+  return done;
+}
+
+function sendfile(k, file, sock, pos, count) {
+  const pipe = k.internalPipe();
+  let total = 0, full = false;
+  while (total < count && !full) {
+    const n = spliceRead(k, file, pos, pipe, count - total);
+    if (n === 0) break;                              // hết file (hoặc file vừa bị cắt)
+    const w = spliceWrite(k, pipe, sock, n);
+    if (w > 0) { pos += w; total += w; }             // vị trí chỉ tiến theo số ĐÃ GỬI
+    if (w < n) full = true;
+  }
+  while (pipe.head !== pipe.tail) {                  // bỏ phần còn trong ống ẩn
+    const s = pipe.ring[pipe.tail % pipe.size];
+    k.put(s.page);
+    s.page = null;
+    pipe.tail++;
+  }
+  return [total === 0 && full ? k.EAGAIN : total, pos];
+}
+
+function proxyStep(k, src, pipe, dst) {
+  const n = k.spliceFromSock(src, pipe, 1e9);        // đầy ống hay chưa có gì: EAGAIN
+  if (pipe.head !== pipe.tail) spliceWrite(k, pipe, dst, 1e9);
+  return n === 0 && pipe.head === pipe.tail;         // nguồn đóng VÀ ống đã cạn
+}
+===worker
+    const stat = { phep: 0 };
+    let last = null;
+    const PS = 8, EAGAIN = -11;
+    function makeEnv(code) {
+      const names = ["spliceRead", "spliceWrite", "tee", "sendfile", "proxyStep"];
+      const fns = new Function('"use strict";\n' + code + "\n;return {" + names.map(n => n + ": typeof " + n + ' === "function" ? ' + n + " : null").join(",") + "};")();
+      names.forEach(n => ok(fns[n], "thiếu hàm " + n));
+      return { fns };
+    }
+
+    /* ---------- kernel mô phỏng: trang đếm tham chiếu, page cache, ống, socket ---------- */
+    function kernel() {
+      let id = 0, buoc = 0;
+      const trang = [], ong = [], socks = [], files = [];
+      const dem = () => ok(++buoc < 20000, "vòng lặp không dừng (quá 20.000 thao tác)");
+      const moi = () => { const p = { id: ++id, data: new Uint8Array(PS), ref: 1 }; trang.push(p); return p; };
+      const la = p => ok(p && trang.includes(p), "không phải một trang: " + p);
+      const k = {
+        PS, EAGAIN, chep: 0,
+        allocPage() { dem(); k.chep += PS; return moi(); },
+        get(p) { dem(); la(p); ok(p.ref > 0, "get() trên trang " + p.id + " đã được giải phóng"); p.ref++; },
+        put(p) { dem(); la(p); ok(p.ref > 0, "put() thừa trên trang " + p.id + " (đã về 0)"); if (--p.ref === 0) p.data.fill(0xee); },
+        sockPush(so, p, off, len) {
+          dem(); la(p); ok(p.ref > 0, "gửi trang " + p.id + " đã được giải phóng");
+          ok(Number.isInteger(off) && Number.isInteger(len) && len > 0 && off >= 0 && off + len <= PS, "sockPush: off=" + off + " len=" + len + " ra ngoài trang");
+          const n = Math.min(len, so.space);
+          if (n) { p.ref++; so.q.push({ page: p, off, len: n }); so.space -= n; }
+          return n;
+        },
+        internalPipe() { const p = k.pipe(4); p.an = true; const cu = k.an; ok(!cu || cu.head === cu.tail, "lần gọi sendfile trước để sót dữ liệu trong ống ẩn"); k.an = p; return p; },
+        pipe(n) { const p = { size: n, head: 0, tail: 0, ring: Array.from({ length: n }, () => ({ page: null, off: 0, len: 0, merge: false })) }; ong.push(p); return p; },
+        file(bytes) {
+          const pages = [];
+          for (let i = 0; i < bytes.length; i += PS) { const p = moi(); p.data.set(bytes.slice(i, i + PS)); pages.push(p); }
+          let size = bytes.length;
+          const f = { pages, goc: bytes.slice(), get size() { dem(); return size; },
+            truncate(n) { size = n; f.goc.length = n; const giu = Math.ceil(n / PS); while (pages.length > giu) k.put(pages.pop()); if (n % PS) pages[giu - 1].data.fill(0, n % PS); } };
+          files.push(f);
+          return f;
+        },
+        sock(space, vao, dong) { const so = { q: [], space, got: [], vao: (vao || []).slice(), dong: !!dong }; socks.push(so); return so; },
+        recv(so, n) {                                   /* bên nhận đọc: LÚC NÀY mới nhìn vào trang */
+          while (n > 0 && so.q.length) {
+            const f = so.q[0], m = Math.min(n, f.len);
+            for (let i = 0; i < m; i++) so.got.push(f.page.data[f.off + i]);
+            f.off += m; f.len -= m; n -= m; so.space += m;
+            if (!f.len) { so.q.shift(); k.put(f.page); }
+          }
+        },
+        write(p, bytes) {                               /* write() thường vào ống: chép, có gộp nếu slot cho phép */
+          let i = 0;
+          if (p.head !== p.tail) {
+            const s = p.ring[(p.head - 1) % p.size];
+            if (s.merge && s.off + s.len < PS) { const m = Math.min(bytes.length, PS - s.off - s.len); s.page.data.set(bytes.slice(0, m), s.off + s.len); s.len += m; i = m; }
+          }
+          while (i < bytes.length && p.head - p.tail < p.size) {
+            const s = p.ring[p.head % p.size], m = Math.min(PS, bytes.length - i);
+            s.page = moi(); s.page.data.set(bytes.slice(i, i + m)); s.off = 0; s.len = m; s.merge = true; p.head++; i += m;
+          }
+          return i;
+        },
+        spliceFromSock(so, p, len) {
+          dem();
+          if (!so.vao.length) return so.dong ? 0 : EAGAIN;
+          let done = 0;
+          while (done < len && so.vao.length && p.head - p.tail < p.size) {
+            const s = p.ring[p.head % p.size], m = Math.min(PS, so.vao.length, len - done);
+            s.page = moi(); s.page.data.set(so.vao.splice(0, m)); s.off = 0; s.len = m; s.merge = false; p.head++; done += m;
+          }
+          return done || EAGAIN;
+        },
+        /* bất biến: ref của mỗi trang = page cache + số slot đang giữ nó + số mảnh skb */
+        kiem(noi) {
+          const can = new Map(trang.map(p => [p, 0]));
+          for (const f of files) for (const p of f.pages) can.set(p, can.get(p) + 1);
+          for (const o of ong) {
+            ok(o.head >= o.tail && o.head - o.tail <= o.size, noi + ": head/tail sai (head " + o.head + ", tail " + o.tail + ")");
+            for (let i = o.tail; i < o.head; i++) { const s = o.ring[i % o.size]; ok(can.has(s.page), noi + ": slot đang dùng mà không trỏ tới trang"); ok(s.len > 0 && s.off >= 0 && s.off + s.len <= PS, noi + ": slot off=" + s.off + " len=" + s.len); can.set(s.page, can.get(s.page) + 1); }
+          }
+          for (const so of socks) for (const f of so.q) can.set(f.page, can.get(f.page) + 1);
+          for (const p of trang) ok(p.ref === can.get(p), noi + ": trang " + p.id + " có ref " + p.ref + ", nhưng đang có " + can.get(p) + " nơi giữ nó");
+          for (const f of files) f.pages.forEach((p, i) => { for (let j = 0; j < PS && i * PS + j < f.goc.length; j++) ok(p.data[j] === f.goc[i * PS + j], noi + ": nội dung page cache của file bị đổi (trang " + i + ", byte " + j + ")"); });
+        },
+      };
+      return k;
+    }
+
+    const day = (n, tu) => Array.from({ length: n }, (_, i) => (i + (tu || 1)) % 251);
+    const bang = (a, b, noi) => ok(a.length === b.length && a.every((v, i) => v === b[i]), noi + ": nhận " + a.length + " byte [" + a.slice(0, 12) + (a.length > 12 ? ",…" : "") + "], đúng phải là " + b.length + " byte [" + b.slice(0, 12) + (b.length > 12 ? ",…" : "") + "]");
+    const slot = (p, i) => p.ring[(p.tail + i) % p.size];
+    const xaSock = (k, so) => { k.recv(so, 1e9); return so.got; };
+
+    /* ---------- kiểm ngẫu nhiên: so với mô hình byte, rồi rút gọn dãy lỗi ---------- */
+    function sinh(seed) {
+      let x = seed * 7919 + 13;
+      const r = n => (x = (x * 48271) % 2147483647) % n;
+      return Array.from({ length: 50 }, () => {
+        const c = r(9);
+        return c === 0 ? ["sendfile", 1 + r(60)] : c === 1 ? ["recvA", 1 + r(30)] : c === 2 ? ["splice", 1 + r(30)]
+          : c === 3 ? ["write", 1 + r(20)] : c === 4 ? ["tee", 1 + r(30)] : c === 5 ? ["writeQ", 1 + r(30)]
+          : c === 6 ? ["append", 1 + r(6)] : c === 7 ? ["recvB", 1 + r(40)] : ["space", 1 + r(40)];
+      });
+    }
+    function chayDay(fns, ops) {
+      const k = kernel(), f = k.file(day(75)), A = k.sock(20), B = k.sock(20), P = k.pipe(4), Q = k.pipe(3);
+      let posF = 0, posS = 0, chu = 0;
+      const mA = [], mB = [], mP = [], mQ = [];          // mô hình: byte phải nằm trong A, B, P, Q
+      const trong = p => { let s = 0; for (let i = 0; i < p.head - p.tail; i++) s += slot(p, i).len; return s; };
+      for (const [op, a] of ops) {
+        const noi = op + "(" + a + ")";
+        if (op === "sendfile") {
+          const space = A.space, muon = Math.min(a, 75 - posF, space);
+          const [ret, pos] = fns.sendfile(k, f, A, posF, a);
+          const phai = muon ? muon : posF >= 75 ? 0 : EAGAIN;
+          ok(ret === phai && pos === posF + muon, noi + " tại vị trí " + posF + ", socket còn " + space + ": trả [" + ret + ", " + pos + "], đúng là [" + phai + ", " + (posF + muon) + "]");
+          mA.push(...f.goc.slice(posF, pos)); posF = pos;
+        } else if (op === "splice") {
+          const trongSlot = P.size - (P.head - P.tail);
+          const muon = posS < 75 && trongSlot ? Math.min(a, 75 - posS, trongSlot * PS - posS % PS) : 0;
+          const n = fns.spliceRead(k, f, posS, P, a);
+          ok(n === muon, noi + " tại vị trí " + posS + ", trống " + trongSlot + " slot: trả " + n + ", đúng là " + muon);
+          mP.push(...f.goc.slice(posS, posS + n)); posS += n;
+        } else if (op === "write" || op === "writeQ") {
+          const p = op === "write" ? P : Q, m = op === "write" ? mP : mQ, space = B.space;
+          const co = trong(p), muon = Math.min(a, co, space);
+          const n = fns.spliceWrite(k, p, B, a);
+          ok(n === (muon || (co ? EAGAIN : 0)), noi + ", ống có " + co + " byte, socket còn " + space + ": trả " + n + ", đúng là " + (muon || (co ? EAGAIN : 0)));
+          mB.push(...m.splice(0, muon));
+        } else if (op === "tee") {
+          let muon = 0;
+          for (let i = 0; i < Math.min(P.head - P.tail, Q.size - (Q.head - Q.tail)); i++) muon += slot(P, i).len;
+          muon = Math.min(a, muon);
+          const n = fns.tee(k, P, Q, a);
+          ok(n === muon, noi + ": trả " + n + ", đúng là " + muon);
+          mQ.push(...mP.slice(0, muon));
+        } else if (op === "append") {
+          const b = Array.from({ length: a }, () => 200 + (chu++ % 50));
+          const n = k.write(P, b); mP.push(...b.slice(0, n));
+        } else if (op === "recvA") k.recv(A, a);
+        else if (op === "recvB") k.recv(B, a);
+        else B.space += a;
+        k.kiem(noi);
+      }
+      bang(xaSock(k, A), mA, "socket A (sendfile)");
+      bang(xaSock(k, B), mB, "socket B (splice)");
+      ok(k.chep === 0, "có " + k.chep + " byte bị chép sang trang mới");
+      k.kiem("cuối dãy");
+    }
+    function ngauNhien(fns, seed) {
+      let ops = sinh(seed);
+      const loi = o => { try { chayDay(fns, o); return null; } catch (e) { return e.fail || e.message || String(e); } };
+      let m = loi(ops);
+      if (!m) { stat.phep += ops.length; return; }
+      for (let lai = true; lai;) {
+        lai = false;
+        for (let i = ops.length - 1; i >= 0; i--) {
+          const thu = ops.slice(0, i).concat(ops.slice(i + 1)), mm = loi(thu);
+          if (mm) { ops = thu; m = mm; lai = true; }
+        }
+      }
+      ok(false, "hạt giống " + seed + ", dãy ngắn nhất: " + ops.map(o => o[0] + "(" + o[1] + ")").join(" → ") + ". " + m);
+    }
+
+    const TESTS = [
+      { name: "spliceRead: đặt trang page cache vào ống, không chép", desc: "Mỗi slot trỏ đúng trang của file, ref tăng 1, byte CPU chép = 0.",
+        run(e) { const k = kernel(), f = k.file(day(32)), p = k.pipe(4);
+          const n = e.fns.spliceRead(k, f, 0, p, 24);
+          ok(n === 24, "trả " + n + ", cần 24"); ok(p.head - p.tail === 3, "phải chiếm 3 slot, đang " + (p.head - p.tail));
+          for (let i = 0; i < 3; i++) ok(slot(p, i).page === f.pages[i] && slot(p, i).len === 8, "slot " + i + " phải trỏ đúng trang page cache " + i + " (không phải bản chép)");
+          ok(k.chep === 0, "đã chép " + k.chep + " byte"); k.kiem("sau spliceRead"); } },
+      { name: "spliceRead: lệch trang và trang cuối ngắn", desc: "File 29 byte, đọc từ byte 5: off và len của từng slot phải đúng, dừng ở cuối file.",
+        run(e) { const k = kernel(), f = k.file(day(29)), p = k.pipe(8);
+          const n = e.fns.spliceRead(k, f, 5, p, 100);
+          ok(n === 24, "từ byte 5 tới hết file 29 byte là 24, trả " + n);
+          const th = [[5, 3], [0, 8], [0, 8], [0, 5]];
+          ok(p.head - p.tail === 4, "cần 4 slot, đang " + (p.head - p.tail));
+          th.forEach(([o, l], i) => ok(slot(p, i).off === o && slot(p, i).len === l, "slot " + i + ": off=" + slot(p, i).off + " len=" + slot(p, i).len + ", đúng là off=" + o + " len=" + l));
+          ok(e.fns.spliceRead(k, f, 29, p, 10) === 0, "ở cuối file phải trả 0");
+          ok(e.fns.spliceRead(k, f, 2, p, 3) === 3 && slot(p, 4).off === 2 && slot(p, 4).len === 3, "đọc 3 byte từ byte 2: một slot off=2 len=3");
+          k.kiem("sau các lần đọc"); } },
+      { name: "spliceRead: ống còn ít slot", desc: "Chỉ còn 1 slot thì chỉ đặt được một trang (kể cả phần lệch); ống đầy thì trả 0.",
+        run(e) { const k = kernel(), f = k.file(day(40)), p = k.pipe(2);
+          ok(e.fns.spliceRead(k, f, 0, p, 8) === 8, "lần đầu 8");
+          const n = e.fns.spliceRead(k, f, 11, p, 30);
+          ok(n === 5, "còn 1 slot, bắt đầu ở byte 11: chỉ 5 byte, trả " + n);
+          ok(e.fns.spliceRead(k, f, 16, p, 8) === 0, "ống đầy phải trả 0");
+          ok(p.head - p.tail === 2, "không được vượt số slot"); ok(slot(p, 0).page === f.pages[0] && slot(p, 0).len === 8, "slot cũ bị ghi đè"); k.kiem("ống đầy"); } },
+      { name: "Slot dùng lại: write sau splice không được ghi vào trang page cache", desc: "Ống đã từng nhận write (cờ gộp còn đó). Splice vào slot cũ rồi write tiếp: file không được đổi.",
+        run(e) { const k = kernel(), f = k.file(day(16)), p = k.pipe(2), so = k.sock(1000);
+          k.write(p, [1, 2, 3]); k.write(p, day(8)); e.fns.spliceWrite(k, p, so, 1000); k.recv(so, 1000);
+          ok(p.head === p.tail, "spliceWrite phải rút cạn ống");
+          e.fns.spliceRead(k, f, 0, p, 3);
+          k.write(p, [99, 98]);
+          k.kiem("sau write"); so.got.length = 0; e.fns.spliceWrite(k, p, so, 1000);
+          bang(xaSock(k, so), [1, 2, 3, 99, 98], "dữ liệu ra khỏi ống"); k.kiem("cuối"); } },
+      { name: "spliceWrite: dời tham chiếu sang skb", desc: "Gửi hết: byte đúng, ống cạn, ref về đúng khi bên nhận đọc xong.",
+        run(e) { const k = kernel(), f = k.file(day(30)), p = k.pipe(4), so = k.sock(1000);
+          e.fns.spliceRead(k, f, 0, p, 30);
+          const n = e.fns.spliceWrite(k, p, so, 30);
+          ok(n === 30, "trả " + n + ", cần 30"); ok(p.head === p.tail, "ống phải rỗng"); k.kiem("sau gửi, chưa nhận");
+          bang(xaSock(k, so), day(30), "bên nhận"); k.kiem("sau nhận"); ok(k.chep === 0, "đã chép " + k.chep + " byte");
+          ok(e.fns.spliceWrite(k, p, so, 10) === 0, "ống rỗng phải trả 0"); } },
+      { name: "spliceWrite: ghi thiếu giữa một slot", desc: "Socket chỉ còn 11 byte: slot đang dở phải ở lại, giữ tham chiếu, off và len cập nhật.",
+        run(e) { const k = kernel(), f = k.file(day(24)), p = k.pipe(4), so = k.sock(11);
+          e.fns.spliceRead(k, f, 0, p, 24);
+          const n = e.fns.spliceWrite(k, p, so, 24);
+          ok(n === 11, "trả " + n + ", cần 11"); ok(p.head - p.tail === 2, "còn 2 slot, đang " + (p.head - p.tail));
+          ok(slot(p, 0).off === 3 && slot(p, 0).len === 5, "slot dở: off=3 len=5, đang off=" + slot(p, 0).off + " len=" + slot(p, 0).len);
+          k.kiem("ghi thiếu");
+          ok(e.fns.spliceWrite(k, p, so, 24) === EAGAIN, "socket đầy, ống còn dữ liệu: phải trả EAGAIN"); k.kiem("EAGAIN");
+          k.recv(so, 7); ok(e.fns.spliceWrite(k, p, so, 6) === 6, "len = 6 nhỏ hơn chỗ trống 7: chỉ gửi 6"); k.kiem("gửi 6");
+          k.recv(so, 100); ok(e.fns.spliceWrite(k, p, so, 100) === 7, "còn 7 byte"); bang(xaSock(k, so), day(24), "bên nhận"); k.kiem("cuối"); } },
+      { name: "tee: nhân tham chiếu, không tiêu thụ", desc: "Hai ống cùng trỏ một trang; đọc cạn ống này không ảnh hưởng ống kia; bị giới hạn bởi len và slot trống.",
+        run(e) { const k = kernel(), f = k.file(day(30)), p = k.pipe(4), q = k.pipe(4), a = k.sock(100), b = k.sock(100);
+          e.fns.spliceRead(k, f, 2, p, 20);
+          ok(e.fns.tee(k, p, q, 9) === 9, "tee 9 byte"); k.kiem("sau tee");
+          ok(p.head - p.tail === 3 && slot(p, 0).len === 6 && slot(p, 1).len === 8, "nguồn không được đổi");
+          ok(slot(q, 1).page === slot(p, 1).page && slot(q, 1).len === 3, "slot thứ hai của đích: cùng trang, len 3");
+          e.fns.spliceWrite(k, p, a, 100); k.kiem("cạn nguồn"); e.fns.spliceWrite(k, q, b, 100);
+          bang(xaSock(k, a), day(20, 3), "nhánh gốc"); bang(xaSock(k, b), day(9, 3), "nhánh tee"); k.kiem("cuối"); ok(k.chep === 0, "tee không được chép");
+          const r = k.pipe(2); e.fns.spliceRead(k, f, 0, p, 30); ok(e.fns.tee(k, p, r, 100) === 16, "đích chỉ có 2 slot: 16 byte"); k.kiem("đích đầy"); } },
+      { name: "tee: bản sao của slot không được gộp", desc: "Nguồn là dữ liệu write (slot cho gộp). Sau tee, write thêm vào đích không được làm đổi trang dùng chung.",
+        run(e) { const k = kernel(), p = k.pipe(4), q = k.pipe(4), a = k.sock(100), b = k.sock(100);
+          k.write(p, [1, 2, 3]); e.fns.tee(k, p, q, 100);
+          k.write(q, [4, 5]); k.write(p, [6]);
+          e.fns.spliceWrite(k, p, a, 100); e.fns.spliceWrite(k, q, b, 100);
+          bang(xaSock(k, a), [1, 2, 3, 6], "nhánh gốc"); bang(xaSock(k, b), [1, 2, 3, 4, 5], "nhánh tee"); k.kiem("cuối");
+          const f = k.file(day(16)), r = k.pipe(2), c = k.sock(100);
+          k.write(r, day(16)); e.fns.spliceWrite(k, r, c, 100); k.recv(c, 100);   /* đích đã từng nhận write: slot còn cờ gộp */
+          e.fns.spliceRead(k, f, 0, p, 3); e.fns.tee(k, p, r, 100); k.write(r, [7, 7]); k.kiem("write vào đích đã dùng lại"); } },
+      { name: "sendfile: trả thiếu rồi lặp tiếp", desc: "Socket nhỏ: mỗi lần trả đúng số đã gửi và vị trí mới, ống ẩn cạn, ghép lại đúng file.",
+        run(e) { const k = kernel(), f = k.file(day(77)), so = k.sock(13);
+          let pos = 0, lan = 0;
+          while (pos < 77) {
+            const [ret, moi] = e.fns.sendfile(k, f, so, pos, 77 - pos);
+            const can = Math.min(13, 77 - pos);
+            ok(ret === can && moi === pos + can, "lần " + (lan + 1) + ": trả [" + ret + ", " + moi + "], đúng là [" + can + ", " + (pos + can) + "]");
+            ok(k.an.head === k.an.tail, "ống ẩn còn dữ liệu sau khi sendfile trả về"); k.kiem("lần " + (lan + 1));
+            const [r2, m2] = e.fns.sendfile(k, f, so, moi, 77 - moi);
+            ok(moi >= 77 ? r2 === 0 : r2 === EAGAIN && m2 === moi, "socket đầy: phải trả [EAGAIN, " + moi + "], đang [" + r2 + ", " + m2 + "]");
+            pos = moi; k.recv(so, 100); ok(++lan < 30, "không tiến");
+          }
+          bang(xaSock(k, so), day(77), "bên nhận"); k.kiem("cuối");
+          const s2 = k.sock(100), [r, m] = e.fns.sendfile(k, f, s2, 10, 7); ok(r === 7 && m === 17, "count = 7 từ byte 10: trả [7, 17], đang [" + r + ", " + m + "]"); bang(xaSock(k, s2), day(7, 11), "count nhỏ");
+          const s3 = k.sock(1000), [r3, m3] = e.fns.sendfile(k, f, s3, 0, 77);
+          ok(r3 === 77 && m3 === 77, "socket còn nhiều chỗ, file dài hơn ống ẩn: một lần gọi phải gửi đủ 77, đang [" + r3 + ", " + m3 + "]"); bang(xaSock(k, s3), day(77), "gửi một lần"); } },
+      { name: "sendfile: file bị cắt giữa chừng", desc: "Cắt file giữa hai lần gọi: phải trả phần còn lại rồi trả 0, không lặp mãi.",
+        run(e) { const k = kernel(), f = k.file(day(80)), so = k.sock(20);
+          const [a, p1] = e.fns.sendfile(k, f, so, 0, 80); ok(a === 20, "lần đầu 20, trả " + a); k.recv(so, 100);
+          f.truncate(27);
+          const [b, p2] = e.fns.sendfile(k, f, so, p1, 60); ok(b === 7 && p2 === 27, "còn 7 byte: trả [7, 27], đang [" + b + ", " + p2 + "]"); k.recv(so, 100);
+          const [c, p3] = e.fns.sendfile(k, f, so, p2, 53); ok(c === 0 && p3 === 27, "hết file: trả [0, 27], đang [" + c + ", " + p3 + "]");
+          f.truncate(5); const [d] = e.fns.sendfile(k, f, so, p3, 10); ok(d === 0, "vị trí đã vượt quá cuối file: trả 0, đang " + d);
+          bang(so.got, day(27), "bên nhận"); k.kiem("cuối"); } },
+      { name: "Proxy: bên nhận chậm, không mất byte", desc: "socket → ống → socket, đích hết chỗ giữa slot. Dữ liệu kẹt phải nằm lại trong ống; chỉ xong khi nguồn đóng và ống cạn.",
+        run(e) { const k = kernel(), src = k.sock(0, day(100), true), p = k.pipe(3), dst = k.sock(5);
+          let xong = false, vong = 0;
+          while (!xong) {
+            xong = e.fns.proxyStep(k, src, p, dst); k.kiem("vòng " + vong);
+            if (xong) ok(p.head === p.tail && !src.vao.length, "báo xong khi còn " + src.vao.length + " byte chưa đọc và " + (p.head - p.tail) + " slot chưa gửi");
+            k.recv(dst, 5); ok(++vong < 100, "không bao giờ xong: đã nhận " + dst.got.length + "/100 byte");
+          }
+          bang(xaSock(k, dst), day(100), "bên nhận"); k.kiem("cuối"); ok(k.chep === 0, "proxy không được chép"); } },
+      { name: "Proxy: nguồn im tạm thời khác với đã đóng", desc: "EAGAIN từ nguồn không phải kết thúc; đích đầy lúc nguồn vừa đóng cũng chưa phải kết thúc.",
+        run(e) { const k = kernel(), src = k.sock(0, [], false), p = k.pipe(4), dst = k.sock(0);
+          ok(e.fns.proxyStep(k, src, p, dst) === false, "nguồn chưa có gì (EAGAIN): chưa xong");
+          src.vao.push(...day(12)); ok(e.fns.proxyStep(k, src, p, dst) === false, "đích không còn chỗ: chưa xong"); k.kiem("đích đầy");
+          src.dong = true; ok(e.fns.proxyStep(k, src, p, dst) === false, "nguồn đóng nhưng ống còn 12 byte: chưa xong"); k.kiem("nguồn đóng");
+          dst.space = 100; const x = e.fns.proxyStep(k, src, p, dst), y = x || e.fns.proxyStep(k, src, p, dst);
+          ok(y, "đích đã có chỗ, gửi hết rồi phải báo xong"); bang(xaSock(k, dst), day(12), "bên nhận"); k.kiem("cuối"); } },
+      { name: "Kiểm ngẫu nhiên, 8 hạt giống", desc: "Trộn sendfile, spliceRead, spliceWrite, tee, write, recv. So từng byte và từng tham chiếu; lỗi thì in dãy ngắn nhất.",
+        run(e) { for (let s = 1; s <= 8; s++) ngauNhien(e.fns, s); last = stat; } },
+    ];
+    function metaOf() { return last ? last.phep + " thao tác ngẫu nhiên" : ""; }

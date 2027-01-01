@@ -1,0 +1,1 @@
+cd /d/Temp/claude/s/808512082245/scratchpad && node kiem/ht-3-4.mjs && cd /d/documentation-tu-hoc/.claude/worktrees/status-check-6b82d6/truc-quan/thuc-chien && python -X utf8 tao-bai.py /d/Temp/claude/s/808512082245/scratchpad/bai/ht-3-4.txt && cd .. && node he-thong/qa/kiem-trang.mjs 3-4-ngu-danh-thuc.html /d/Temp/claude/s/808512082245/scratchpad/anh
