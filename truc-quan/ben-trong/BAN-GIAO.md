@@ -4,8 +4,8 @@
 
 ## Đang ở đâu
 
-- Dàn ý 42 bài đã duyệt: `DAN-KHOA.md` (chuỗi bài toán và nguồn của từng bài). Đã có 3.1 Kafka, 7.1 Stripe. 4.1 DNS đã viết xong, đang chờ duyệt.
-- **Làm tiếp Phần 4** từ 4.2, sau khi 4.1 được duyệt. Phần 1–3 để sau.
+- Dàn ý 42 bài đã duyệt: `DAN-KHOA.md` (chuỗi bài toán và nguồn của từng bài). Đã có 3.1 Kafka, 4.1 DNS, 4.2 Cloudflare, 7.1 Stripe.
+- Người dùng đã duyệt cách làm của 4.1 và bảo **viết tiếp từ Phần 4 trở đi**, không cần dừng chờ duyệt từng bài. Đang ở 4.3. Phần 1–3 để sau.
 - Nhánh `claude/status-check-6b82d6`. Commit sau mỗi bài. Chỉ push khi được bảo.
 
 ## Người dùng muốn gì
@@ -41,10 +41,13 @@ Tạo `nguon/<phần>-<số>-<tên>/` rồi viết bốn file:
 Code đo để cùng thư mục. Rồi chạy trong `truc-quan/ben-trong/`:
 
 ```sh
+python -X utf8 nguon/ghep-cuoi.py 4-2-cloudflare bien.mjs   # chèn code và số đo vào cuoi.html (@@CODE@@, @@ten@@)
 python -X utf8 tao-bai.py 4-1-dns
 python -X utf8 lap-khoa.py
 node qa/kiem-hanh-trinh.mjs bai/4-1-dns.html <thư_mục_ảnh> 0,3,6 1440,860,toi
 ```
+
+Xem ảnh: `bash qa/chup.sh <thư_mục_ảnh> <bài>` chụp cả bốn cấu hình rồi ghép tấm; `node qa/phan-cuoi.mjs <thư_mục_ảnh> <bài>` bấm thử mọi khối.
 
 Phải ra `ĐẠT`, rồi vẫn phải xem ảnh (ghép nhiều ảnh vào một tấm cho đỡ tốn). Kiểm khoảng 1 phút. Quy tắc giao diện: mục "Khóa Mổ xẻ hệ thống lớn" ở cuối `../QA-RULES.md`.
 
@@ -53,6 +56,7 @@ Phải ra `ĐẠT`, rồi vẫn phải xem ảnh (ghép nhiều ảnh vào một
 - Nhịp đánh số từ 0. Bài toán p chiếm nhịp 3p−2, 3p−1, 3p.
 - Khối cách nhau khoảng 250 ngang, 250–270 dọc. Tên nằm dưới khối (y+90), nên dây đi xuống bắt đầu từ y+114, dây đi lên từ y−64.
 - Khung nhìn mỗi nhịp rộng không quá 1.014 thì chữ trên điện thoại mới đủ 12 px. Cần rộng hơn thì thêm khung riêng vào `HEP`.
+- Vị trí khối được nội suy giữa hai mốc liền nhau. Khối đứng yên tới nhịp 11 rồi mới dời ở nhịp 12 thì ghi cả `[11,x,y]` và `[12,x2,y2]`, nếu không nó trôi dần từ đầu bài.
 - Chấm phải chạy trên dây đang hiện ở nhịp đó.
 - Hình có sẵn: nguoi maychu cum cong lb khien tokenizer thanhtoan bonoi version proxy db shard khothe bangkhoa redis hangdoi worker dongho ml nganhang the chuyen xo so bang. Thiếu thì thêm qua `BAI.hinh`.
 

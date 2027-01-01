@@ -297,3 +297,4 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Dây không được cắt chữ hay xuyên qua khối khác, chấm chạy phải đi đúng trên dây đang hiện (`KIEM_THEM` kiểm việc này).
 - Khối bị khung nhìn cắt thì làm mờ và giấu tên, không để chữ cụt ở mép.
 - Link ra tài liệu, sách, trang ngoài phải mở ở tab mới (`target="_blank" rel="noopener"`). `tao-bai.py` tự thêm. Lỗi gốc: bấm nguồn là mất trang đang học.
+- Đầu dây nào cũng phải chạm một khối đang hiện, hoặc nhập vào dây khác. `KIEM_THEM` báo "dây hở đầu". Lỗi gốc: khối trôi dần giữa hai mốc vị trí xa nhau nên dây trỏ vào chỗ trống.
