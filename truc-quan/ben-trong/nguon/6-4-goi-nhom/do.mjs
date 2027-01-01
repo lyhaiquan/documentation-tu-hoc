@@ -1,0 +1,45 @@
+import dgram from 'node:dgram'; import crypto from 'node:crypto';
+import { MayChuyen, BoDem, vaMat, Nat, chonLop, soKhoaThay, soKhoaTungNguoi } from './thoai.mjs';
+let hat = 4; const rnd = () => { let t = hat = (hat + 0x6D2B79F5) | 0; t = Math.imul(t ^ t >>> 15, t | 1); t ^= t + Math.imul(t ^ t >>> 7, t | 61); return ((t ^ t >>> 14) >>> 0) / 4294967296 };
+const so = (x, k = 0) => x.toLocaleString('vi-VN', { minimumFractionDigits: k, maximumFractionDigits: k }), pt = (a, b, k = 1) => so(100 * a / b, k) + '%', mu = tb => -Math.log(1 - rnd()) * tb, ms = () => Number(process.hrtime.bigint()) / 1e6;
+const pv = (a, q) => [...a].sort((x, y) => x - y)[Math.min(a.length - 1, Math.floor(a.length * q))];
+
+const phep = {
+  async luoi() {
+    console.log(`Gọi video, mỗi luồng 1,5 Mbit/giây:`); for (const n of [2, 4, 10, 25]) console.log(`  ${n} người: nối thẳng ${so(n * (n - 1) / 2)} đường, mỗi máy gửi lên ${so((n - 1) * 1.5, 1)} Mbit; qua máy chuyển: ${n} đường, gửi lên 1,5 Mbit`);
+    const s = dgram.createSocket({ type: 'udp4', recvBufferSize: 4e6, sendBufferSize: 4e6 }), N = 10, nhan = []; let dem = 0; await new Promise(r => s.bind(0, '127.0.0.1', r)); const m = new MayChuyen(), cong = s.address().port; let cpu = 0;
+    for (let i = 0; i < N; i++) { const c = dgram.createSocket({ type: 'udp4', recvBufferSize: 4e6 }); await new Promise(r => c.bind(0, '127.0.0.1', r)); c.on('message', () => dem++); nhan.push(c); const p = c.address().port; m.vao('a', i, (tu, ra, than) => { than.writeUInt32LE(ra, 4); s.send(Buffer.from(than), p, '127.0.0.1') }) }
+    s.on('message', b => m.goi('a', b.readUInt32LE(0), b.readUInt32LE(4), b)); const than = Buffer.alloc(160); let seq = 0; const t0 = ms(), c0 = process.cpuUsage(); while (ms() - t0 < 3000) { for (let k = 0; k < 20; k++) { than.writeUInt32LE(0, 0); than.writeUInt32LE(++seq, 4); nhan[0].send(Buffer.from(than), cong, '127.0.0.1') } await new Promise(r => setImmediate(r)); while (dem < (seq - 400) * (N - 1)) await new Promise(r => setImmediate(r)) } await new Promise(r => setTimeout(r, 200)); const g = (ms() - t0) / 1000, c = process.cpuUsage(c0);
+    console.log(`Máy chuyển viết bằng Node, UDP thật trên 127.0.0.1, phòng ${N} người, gói 160 byte, một nhân chạy cả hai đầu:`); console.log(`  nhận ${so(seq / g)} gói mỗi giây, phát ra ${so(dem / g)}, mất ${pt(seq * (N - 1) - dem, seq * (N - 1))}`); console.log(`  một người đang nói là 50 gói mỗi giây: đủ cho ${so(seq / g / 50)} phòng như vậy`); s.close(); nhan.forEach(x => x.close());
+  },
+  kenh() {
+    const N = 200000, DI = 40, RTT = 80; console.log(`Gói tiếng mỗi 20 ms, đường đi ${DI} ms, mất ngẫu nhiên. Gói tới trễ quá 150 ms thì coi như hỏng:`); for (const mat of [.01, .03]) { let tcp = [], ket = 0, hong = 0, hu = 0; for (let i = 0; i < N; i++) { const t = i * 20; let tre = DI; while (rnd() < mat) tre += tre === DI ? RTT + 60 : 2 * RTT; const toi = Math.max(t + tre, ket); ket = toi; const d = toi - t; tcp.push(d); if (d > 150) hong++; if (rnd() < mat) hu++ } console.log(`  mất ${so(mat * 100)}%: TCP có ${pt(hong, N)} gói tới quá trễ, P99 ${so(pv(tcp, .99))} ms. UDP chỉ thiếu đúng ${pt(hu, N)} gói, gói tới thì vẫn ${DI} ms`) }
+  },
+  matgoi() {
+    const N = 300000; console.log(`Mất gói, chia ra xem người nghe nhận được gì:`); for (const [ten, f] of [['rải rác 5%', () => { return () => rnd() < .05 }], ['rải rác 15%', () => () => rnd() < .15], ['mất từng chùm, tổng 5%', () => { let x = false; return () => x = x ? rnd() < .7 : rnd() < .0158 }]]) { const m = f(), v = vaMat(Array.from({ length: N }, () => !m())), d = k => pt(v.filter(x => x === k).length, N, 2); console.log(`  ${ten}: lành ${d('ro')}, cứu bằng bản dự phòng ${d('du phong')}, đoán tiếp ${d('doan')}, im hẳn ${d('im')}`) }
+    console.log(`Gửi lại một gói: nhanh nhất là một lượt đi về. Cách nhau 80 ms thì gói tới sau ít nhất ${40 + 80} ms, và phải biết là nó mất đã`);
+  },
+  giat() {
+    const N = 60000, tre = []; for (let i = 0; i < N; i++) { const xau = i % 15000 > 12000; tre.push(40 + mu(xau ? 25 : 4) + (rnd() < .002 ? 120 : 0)) } const do_ = (ten, cho, dong) => { const b = new BoDem(); let hu = 0, tong = 0; tre.forEach((t, i) => { const c = dong ? b.cho : cho; if (t - 40 > c) hu++; tong += c; if (dong) b.den(t) }); console.log(`  ${ten}: ${pt(hu, N, 2)} gói tới muộn, chờ thêm trung bình ${so(tong / N)} ms`) };
+    console.log(`Gói tới lúc sớm lúc muộn, một phần năm thời gian mạng xấu hẳn:`); do_('phát ngay khi tới', 0); do_('chờ cố định 20 ms', 20); do_('chờ cố định 150 ms', 150); do_('tự co giãn', 0, true);
+  },
+  nat() {
+    const thu = (da, db) => { const A = new Nat(da), B = new Nat(db); const ta = A.ra('a', 'stun', 0), tb = B.ra('b', 'stun', 0); let ok = false; for (let i = 0; i < 3 && !ok; i++) { const ca = A.ra('a', 'B:' + tb, i), cb = B.ra('b', 'A:' + ta, i); ok = B.vao(tb, 'A:' + ca, i) || A.vao(ta, 'B:' + cb, i) } return ok }; console.log(`Hai người cùng ở sau bộ định tuyến, hỏi STUN rồi cùng gọi nhau một lúc:`); for (const [a, b, t] of [[0, 0, 'cả hai loại dễ'], [1, 0, 'một bên loại khó']]) console.log(`  ${t}: ${thu(a, b) ? 'nối thẳng được' : 'không nối được, phải qua máy trung gian'}`); console.log(`  cả hai loại khó: ${thu(1, 1) ? 'nối thẳng được' : 'không nối được, phải qua máy trung gian'}`);
+    const n = new Nat(true), c = n.ra('a', 'maychu', 0); console.log(`Máy chủ có địa chỉ công khai, loại khó nhất: máy chủ trả lời lọt vào ${n.vao(c, 'maychu', 50) ? 'được' : 'không được'}`); console.log(`  im 40 giây rồi máy chủ mới gửi: ${n.vao(c, 'maychu', 40000) ? 'được' : 'không được, lỗ đã đóng'}`); n.ra('a', 'maychu', 35000); console.log(`  cứ vài giây gửi một gói ping giữ lỗ: ${n.vao(c, 'maychu', 40000) ? 'được' : 'không được'}`);
+  },
+  im() {
+    for (const [n, noi] of [[10, 1], [100, 2], [1000, 3]]) console.log(`  phòng ${so(n)} người, ${noi} người đang nói: ai cũng gửi thì ${so(50 * n * (n - 1))} gói mỗi giây, im thì không gửi còn ${so(50 * noi * (n - 1))}`); console.log(`Từ số Discord công bố năm 2018: 120 triệu gói và 220 Gbit mỗi giây cho 2,6 triệu người`); console.log(`  mỗi người nhận ${so(120 / 2.6)} gói mỗi giây, ${so(220e9 / 120e6 / 8)} byte mỗi gói, ${so(220e9 / 2.6e6 / 1000)} kbps`); console.log(`  một người nói liên tục là 50 gói mỗi giây: tính ra mỗi người trung bình chỉ nghe chưa tới một giọng`);
+    const ra = []; const m = new MayChuyen(); m.vao('p', 1, () => { }); m.vao('p', 2, (tu, s) => ra.push(s)); for (const s of [1, 2, 3, 900, 901]) m.goi('p', 1, s, 0); console.log(`Số thứ tự bên nhận, khi người nói im từ gói 3 tới gói 900: ${ra.join(', ')}`);
+  },
+  lop() {
+    const LOP = [150, 500, 1500], N = 20000; const mang = () => Math.exp(Math.log(200) + rnd() * Math.log(25)); let a = 0, b = 0, hu = 0; for (let i = 0; i < N; i++) { const p = Array.from({ length: 10 }, mang); a += chonLop(LOP, Math.min(...p)); for (const x of p) { b += chonLop(LOP, x); if (1500 > x) hu++ } } console.log(`Phòng 10 người, mạng mỗi người từ 0,2 tới 5 Mbit/giây, ba lớp ${LOP.join(', ')} kbps:`); console.log(`  gửi một bản 1.500 kbps cho tất cả: ${pt(hu, N * 10)} số người bị nghẽn`); console.log(`  một bản, hạ theo người yếu nhất: mỗi người nhận trung bình ${so(a / N)} kbps`); console.log(`  ba lớp, chọn cho từng người: ${so(b / N / 10)} kbps, người gửi đẩy lên ${so((150 + 500 + 1500) / 1500 * 100 - 100)}% nhiều hơn`);
+  },
+  chet() {
+    const MAY = 850, N = 2.6e6; console.log(`Một máy trong ${MAY} máy chết, trung bình ${so(N / MAY)} người đang gọi trên đó:`); const t = []; for (let i = 0; i < 20000; i++) { const thay = 1000 + rnd() * 2000; t.push(thay + 200 + mu(150) + 300 + mu(200)) } console.log(`  máy khách thấy đứt, xin phòng dời sang máy khác: P50 ${so(pv(t, .5) / 1000, 1)} giây, P99 ${so(pv(t, .99) / 1000, 1)} giây`); console.log(`  nếu ai cũng nối lại cùng lúc: ${so(N / MAY)} lần bắt tay trong khoảng 1 giây, chia cho ${MAY - 1} máy còn lại là ${so(N / MAY / (MAY - 1), 1)} mỗi máy`);
+  },
+  khoa() {
+    for (const n of [5, 50, 1000]) console.log(`  phòng ${so(n)} người, một người rời đi: gửi khóa mới cho từng người ${so(soKhoaTungNguoi(n))} lần mã hóa, theo cây ${so(soKhoaThay(n))}`); const k = crypto.randomBytes(16), am = Buffer.alloc(160, 7), hinh = Buffer.alloc(6000, 7), chay = b => { const t = ms(); for (let i = 0; i < 100000; i++) { const c = crypto.createCipheriv('aes-128-gcm', k, crypto.randomBytes(12)); c.update(b); c.final(); c.getAuthTag() } return (ms() - t) / 100 }; console.log(`Mã hóa thật bằng AES-128-GCM: khung tiếng 160 byte ${so(chay(am), 1)} micro giây, khung hình 6.000 byte ${so(chay(hinh), 1)} micro giây`);
+    const e = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }), f = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }), t = ms(); for (let i = 0; i < 2000; i++) crypto.diffieHellman({ privateKey: e.privateKey, publicKey: f.publicKey }); const g = (ms() - t) / 2000; console.log(`  một lần trao khóa P-256: ${so(g, 2)} ms. Phòng 1.000 người, gửi khóa cho từng người: ${so(g * 999)} ms; theo cây: ${so(g * soKhoaThay(1000), 1)} ms`);
+  }
+};
+const ten = process.argv[2]; if (phep[ten]) await phep[ten](); else console.log('node do.mjs ' + Object.keys(phep).join('|'));
