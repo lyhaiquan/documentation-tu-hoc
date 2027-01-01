@@ -43,7 +43,8 @@ export class Bien {
   }
   layGoc(req, etag) {
     return new Promise((ok, hong) => {
-      const headers = { ...req.headers, ...(etag && { "if-none-match": etag }) };
+      const { connection, "keep-alive": _, ...h } = req.headers;                 // hai header này chỉ nói về kết nối với khách
+      const headers = { ...h, ...(etag && { "if-none-match": etag }) };
       req.pipe(http.request({ ...this.goc, agent: this.noi, method: req.method, path: req.url, headers }, r => {
         const m = { ma: r.statusCode, h: r.headers, khuc: [], nghe: new Set(), het: 0, song: songBaoLau(req.url.split("?")[0], r.headers) };
         m.xong = new Promise(x => r.on("data", d => { m.khuc.push(d); m.nghe.forEach(s => s.write(d)); })
