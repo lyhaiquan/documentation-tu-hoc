@@ -5,15 +5,15 @@ const ng=d=>{let x=0,y=0;const p=[];for(const[,c,a,b]of d.matchAll(/([MLHV])(-?\
 /* p1, p2: một máy ở giữa */
 const J0="M832 620H454",J1="M880 556V370H704",J2="M880 734V870H704",J3="M900 556V370H1076",J4="M900 734V870H1076";
 /* máy bạn tự hỏi ba tầng */
-const A1="M436 572L1112 158",A2="M450 600L1106 408",A3="M454 624L1106 648";
+const A1="M436 572L1096 170",A2="M450 600L1106 408",A3="M454 624L1106 648";
 /* resolver hỏi thẳng, rồi hỏi qua cổng ngẫu nhiên */
-const U="M454 620H574",U2="M454 890H640V738",B1="M686 574L1112 162",B2="M698 598L1106 406",B3="M704 622L1106 647",B4="M640 734V800H1450V774";
-const P="M704 620H828",C1="M930 568L1118 184",C2="M944 590L1110 416",C3="M954 622L1106 647",C4="M948 652H1012V800H1450V774";
+const U="M454 620H574",U2="M454 890H640V738",B1="M686 574L1096 178",B2="M698 598L1106 406",B3="M704 622L1106 647",B4="M640 734V800H1450V774";
+const P="M704 620H828",C1="M930 568L1104 200",C2="M944 590L1110 416",C3="M954 622L1106 647",C4="M948 652H1012V800H1450V774";
 const K="M640 556V488",W="M1234 650H1384",G1="M1170 244V324",G2="M1170 504V584",X1="M954 130H1106",X2="M1386 130H1234",Y="M1234 130H1386";
 const M1="M830 890H640V738",M2="M890 824V738",M3="M952 890H1030V650",Q="M640 734V824",I="M456 890H576",S="M1170 844V768",N1="M452 370H515V606",N2="M390 488V554";
 const H1="M194 620H326",H2="M454 620H574",V="M130 554V488";
 return{
-CHON:"re",TOAN:[5,-20,1580,1080],
+CHON:"re",TOAN:[5,-56,1580,1116],
 /* id: [ký hiệu, tên, nhịp vào, nhịp ra, [[nhịp,x,y]…], lời giải thích, sinh từ bài toán, loại nguồn] */
 N:{
  may:["maytinh","Máy bạn",0,99,[[0,390,620],[26,390,620],[27,130,620]],"Chỉ chạy một <b>stub resolver</b> rất nhỏ: gửi một câu, chờ một câu. Hệ điều hành và trình duyệt thường nhớ thêm câu trả lời một lúc.","mọi bài toán","RFC 1034, RFC 9499"],
@@ -35,7 +35,8 @@ N:{
  r1:["resolver","Resolver",16,18,[[0,890,130]]],r2:["resolver","Resolver",16,17,[[0,1450,130]]],
  any:["bando","Anycast",18,99,[[0,1450,130]],"Khoảng 2.060 máy ở nhiều nước cùng nhận 13 địa chỉ. Mạng đưa gói tin tới một máy gần theo đường mạng.","6","root-servers.org công bố, RFC 3258"],
  tld:["nhanh","Máy giữ vn",6,99,[[0,1170,390]],"Chỉ nhớ ai giữ từng tên ngay dưới vn. Trả về bản ghi NS kèm glue, không trả về địa chỉ trang web.","2","RFC 1034, lời chỉ đường đo thật"],
- auth:["tepvung","Máy chính",6,99,[[0,1170,650]],"Giữ bản gốc của vùng vnnic.vn và là nơi duy nhất để sửa. Mỗi lần sửa phải tăng SERIAL trong bản ghi SOA.","2, 5","RFC 1034, vai trò chính và phụ là hình minh họa"],
+ auth1:["tepvung","Máy vnnic.vn",6,14,[[0,1170,650]]],
+ auth:["tepvung","Máy chính",15,99,[[0,1170,650]],"Giữ bản gốc của vùng vnnic.vn và là nơi duy nhất để sửa. Mỗi lần sửa phải tăng SERIAL trong bản ghi SOA.","2, 5","RFC 1034, vai trò chính và phụ là hình minh họa"],
  sec:["tepvung","Máy phụ",15,99,[[0,1450,650]],"Hỏi SERIAL, thấy mới thì chép qua TCP: AXFR chép cả vùng, IXFR chỉ chép phần đổi. Trả lời người hỏi ngang hàng với máy chính.","5","RFC 1034, 1995, 1996"],
  ky:["chiakhoa","Khóa vùng",24,99,[[0,1170,910]],"Ký sẵn mọi bản ghi trong vùng. KSK ký bộ khóa, ZSK ký dữ liệu. Mã băm của KSK nằm ở vùng cha, gọi là DS.","8","RFC 4034"]},
 /* [đường, nhịp vào, nhịp ra, loại] */
@@ -56,8 +57,8 @@ CHAY:{0:[["M390 554V488","y",0]],1:[[J0,"g",0],[J1,"g",.2],[J2,"g",.4],[J3,"g",.
 22:[[P,"y",0],[C3,"y",.4]],23:[[P,"y",0],[C3,"y",.4,.6],[M3,"t",.9],[ng(P),"t",1.7]],24:[[P,"y",0],[C3,"y",.4],[M3,"t",.6],[S,"g",.2],[ng(C3),"g",1.2],[ng(P),"g",1.6],[Q,"g",2.1],[I,"g",1.9]],
 25:[[U,"y",0],[ng(U),"g",.8]],26:[[U,"y",0],[ng(N1),"t",.3],[ng(U),"g",1.3],[ng(N1),"t",1.6]],27:[[H1,"c",0],[H2,"c",.5],[N2,"x",.4,.9],[ng(H2),"c",1.3],[ng(H1),"c",1.8],[V,"y",2.4]],
 28:[[H1,"c",0],[H2,"c",.4],[K,"y",.9],[P,"y",1.4],[C1,"y",1.8],[ng(C1),"g",2.8],[C2,"y",3.8],[ng(C2),"g",4.4],[C3,"y",5],[ng(C3),"g",5.5],[ng(P),"g",6],[Q,"g",6.5],[I,"g",6.4],[ng(H2),"c",7.1],[ng(H1),"c",7.5],[V,"y",8],[W,"g",1],[Y,"g",2]]},
-VUNG:[["M1066 4H1564Q1580 4 1580 20V1012Q1580 1028 1564 1028H1066Q1050 1028 1050 1012V20Q1050 4 1066 4Z","Cây tên miền",1076,50,6,"coban"]],
-KH:{1:[290,270,950,720],6:[306,-10,1000,780],9:[306,-10,1000,1010],13:[560,270,1000,560],16:[560,-10,1000,770],19:[560,270,760,740],22:[290,270,1000,740],25:[290,260,760,490],27:[20,260,760,490]},
+VUNG:[["M1066 -26H1564Q1580 -26 1580 -10V1012Q1580 1028 1564 1028H1066Q1050 1028 1050 1012V-10Q1050 -26 1066 -26Z","Cây tên miền",1066,16,6,"coban"]],
+KH:{1:[290,270,950,720],6:[289,-40,1000,810],9:[289,-40,1000,1036],13:[539,-40,1012,880],19:[539,270,787,740],22:[289,320,1000,740],25:[290,112,760,700],27:[20,112,760,700]},
 KYHIEU:[["maytinh","Máy người dùng"],["maychu","Máy chủ"],["danhba","Danh bạ gộp một chỗ"],["resolver","Resolver"],["redis","Cache"],["goc","Máy gốc"],["nhanh","Máy giữ đuôi tên miền"],["tepvung","Máy giữ một vùng"],["bando","Anycast, nhiều nơi"],["xucxac","Số ngẫu nhiên"],["kiemky","Kiểm chữ ký"],["chungthu","Khóa gốc để tin"],["chiakhoa","Khóa ký của vùng"],["ham","Đường hầm mã hóa"],["macna","Kẻ giả mạo"],["mat","Kẻ nghe lén"]],
 hinh:({el,C,D,R,luc})=>({
  maytinh:g=>{R(g,-44,-44,88,62,8);R(g,-34,-34,68,42,3,"k n2");D(g,"M-58 30H58L50 44H-50Z");D(g,"M-22 -18H8M-22 -6H20","n")},

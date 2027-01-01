@@ -4,8 +4,8 @@
 
 ## Đang ở đâu
 
-- Dàn ý 42 bài đã duyệt: `DAN-KHOA.md` (chuỗi bài toán và nguồn của từng bài). Đã có 3.1 Kafka, 7.1 Stripe.
-- **Làm tiếp từ Phần 4**, bắt đầu 4.1 DNS. Phần 1–3 để sau.
+- Dàn ý 42 bài đã duyệt: `DAN-KHOA.md` (chuỗi bài toán và nguồn của từng bài). Đã có 3.1 Kafka, 7.1 Stripe. 4.1 DNS đã viết xong, đang chờ duyệt.
+- **Làm tiếp Phần 4** từ 4.2, sau khi 4.1 được duyệt. Phần 1–3 để sau.
 - Nhánh `claude/status-check-6b82d6`. Commit sau mỗi bài. Chỉ push khi được bảo.
 
 ## Người dùng muốn gì
