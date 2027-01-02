@@ -44,7 +44,7 @@ const sceneSync = () => {
 const sceneSyncFail = () => {
   const mk = V3("seq", {lanes:[["Máy soạn", "đồng hồ chậm"], ["Máy chủ file", ""], ["Máy dịch", "đồng hồ đúng"]], T:10, X0:126, gap:76});
   const jump = V3("chart", {x:[0, 1.4], y:[0, 7], xl:"giờ thật (giây) →", yl:"↑ đồng hồ A chỉ", xt:[[0, "0 s"], [0.5, "0,5 s"], [1, "1 s"]], yt:[[2, ":02"], [5, ":05"]]});
-  const slew = V3("chart", {x:[0, 6], y:[0, 4], xl:"giờ thật (phút) →", yl:"↑ A nhanh hơn giờ thật (giây)", xt:[[0, "0"], [5, "5"]], yt:[[0, "0"], [3, "3"]]});
+  const slew = V3("chart", {x:[0, 6], y:[0, 4], xl:"giờ thật (giây) →", yl:"↑ A nhanh hơn giờ thật (giây)", xt:[[0, "0"], [5, "30"]], yt:[[0, "0"], [3, "3"]]});
   const mono = V3("chart", {x:[0, 3.4], y:[-3, 4], xl:"giờ thật (giây) →", yl:"↑ số đọc trừ lúc bắt đầu (giây)", xt:[[1, "1"], [2, "2"], [3, "3"]], yt:[[0, "0"], [3, "3"]]});
   const mon = V3("chart", {x:[0, 3], y:[0, 1000], xl:"", yl:"↑ độ lệch so với giờ chuẩn (ms)", xt:[[1, "Máy A"], [2, "Máy B"]], yt:[[0, "0"], [500, "500"], [1000, "1000"]]});
   return mix3({
@@ -68,7 +68,7 @@ const sceneSyncFail = () => {
         {pt:{s:[0, 3, "nhanh 3 giây", "amber", -18]}, cap:`Thay vì đặt lùi, máy <b>chạy chậm lại</b> một chút cho tới khi khớp.`},
         {ln:{l:[[[0, 3], [1, 2.4], [2, 1.8], [3, 1.2], [4, 0.6], [5, 0]], "green", "", false, true]}, pt:{m:[2.5, 1.5, "mỗi tích +9 ms", "green", -20]},
          cap:`Tanenbaum: ngắt đồng hồ bình thường cộng 10 ms, khi cần chậm lại thì chỉ cộng <b>9 ms</b>. Giờ vẫn đi tới, không bao giờ lùi.`},
-        {pt:{e:[5, 0, "đã khớp", "green", -18]}, cap:`Sau vài phút độ lệch về 0. Cái giá: trong lúc chỉnh, đồng hồ đi chậm hơn giờ thật một chút.`}]},
+        {pt:{e:[5, 0, "đã khớp", "green", -18]}, cap:`Chậm đi một phần mười như vậy thì khoảng 30 giây là hết lệch 3 giây; hệ thật chỉnh nhẹ tay hơn nhiều nên lâu hơn nhiều. Cái giá: trong lúc chỉnh, đồng hồ đi chậm hơn giờ thật một chút.`}]},
       {fix:true, t:"Cách 2 · đồng hồ đơn điệu", view: mono, beats:[
         {ln:{m:[[[0, 0], [1, 1]], "green"]}, pt:{s:[0, 0, "bắt đầu: 500", "green", -18]},
          cap:`Để đo <b>khoảng thời gian</b>, dùng đồng hồ đơn điệu (monotonic, ví dụ clock_gettime(CLOCK_MONOTONIC)).`},
@@ -459,7 +459,7 @@ const STEPS = [
  { short:"Đồng hồ vật lý", tag:"3.1 Khái niệm", cls:"", title:"Đồng hồ trôi, NTP và Berkeley",
    scene: sceneSync,
    body:`<p>Mỗi máy có một bộ dao động thạch anh đếm tích. Không có hai bộ nào chạy cùng tốc độ:</p>
-     <ul><li><b>Tốc độ trôi</b> (drift) cỡ 10⁻⁵, tức gần 1 giây mỗi 11,6 ngày. <b>Độ lệch</b> (skew) là hiệu giữa hai đồng hồ lúc đọc.</li>
+     <ul><li><b>Tốc độ trôi</b> (drift) cỡ 10⁻⁵, tức gần 1 giây mỗi 1,2 ngày. <b>Độ lệch</b> (skew) là hiệu giữa hai đồng hồ lúc đọc.</li>
        <li><b>UTC</b> là giờ chuẩn; máy thu GPS hay đồng hồ nguyên tử cho giờ gần UTC nhất.</li>
        <li><b>NTP / Cristian</b>: hỏi máy chủ giờ, ghi bốn mốc T1–T4, ước lượng độ lệch θ = ((T2−T1) + (T3−T4))/2 và độ trễ δ.</li>
        <li><b>Berkeley</b>: không ai có giờ chuẩn, tiến trình điều phối lấy trung bình rồi bảo mỗi máy chỉnh bao nhiêu.</li></ul>`

@@ -1010,7 +1010,7 @@ const STEPS = [
      <p>Nếu B xảy ra sau thì B ghi đè A. Nếu đồng thời thì có xung đột cần giải.</p>
      <p><b>Với một replica</b>: máy chủ giữ số phiên bản cho mỗi khoá. Khách phải đọc trước khi ghi và gửi kèm số phiên bản đã đọc. Máy chủ ghi đè mọi giá trị tới phiên bản đó, giữ các giá trị có phiên bản cao hơn: chúng là <b>anh em</b> (siblings) đồng thời. Khách lần sau đọc, gộp anh em, rồi ghi lại.</p>
      <p><b>Với nhiều replica</b>: mỗi replica có số phiên bản riêng; tập các số là <b>vector phiên bản</b>. So từng thành phần cho biết trước, sau hay đồng thời. Riak dùng biến thể vector phiên bản dạng chấm.</p>`
-     + note("insight", `<b>Vector phiên bản khác đồng hồ vector</b> một chút: Kleppmann lưu ý hai thứ giống nhau nhưng không hoàn toàn trùng. Đồng hồ vector của Chương 4 đếm sự kiện của tiến trình; vector phiên bản đếm phiên bản của dữ liệu trên replica.`),
+     + note("insight", `<b>Vector phiên bản khác đồng hồ vector</b> một chút: Kleppmann lưu ý hai thứ giống nhau nhưng không hoàn toàn trùng. Đồng hồ vector của Chương 3 đếm sự kiện của tiến trình; vector phiên bản đếm phiên bản của dữ liệu trên replica.`),
    src:[V6(206,"Ch.5 Detecting Concurrent Writes, Hình 5-12",269),V6(209,"Ch.5 The happens-before relationship and concurrency",270),V6(209,"Ch.5 Capturing the happens-before relationship, Hình 5-13",272),V6(212,"Ch.5 Merging concurrently written values",273),V6(213,"Ch.5 Version vectors",274),["DBI",252,"Ch.11 Vector Clocks"]] },
 
  { short:"Lỗi: mất ghi khi gộp", tag:"6.8 Lỗi và cách sửa", cls:"fail", title:"Lần ghi đã OK lặng lẽ biến mất",
@@ -1085,7 +1085,7 @@ const STEPS = [
  { short:"Tự kiểm tra", tag:"Ôn tập", cls:"", title:"Tự kiểm tra Chương 6",
    html: quizHTML,
    body:`<p>Mười hai câu chốt lại chương, mỗi câu gắn với một lỗi đã gặp. Chọn đáp án để xem giải thích và chỗ đọc trong sách.</p>`
-     + lab(`Dựng PostgreSQL một primary và một replica bằng Docker (streaming replication). Xem <code>pg_stat_replication</code> để thấy độ trễ theo byte; tạm dừng replica bằng <code>docker pause</code>, ghi tiếp ở primary và thấy độ trễ tăng; bật <code>synchronous_standby_names</code> rồi lặp lại để thấy ghi treo. Sau đó dựng Cassandra 3 nút, ghi với <code>CONSISTENCY ONE</code> khi tắt hai nút, rồi đọc với <code>QUORUM</code> sau khi bật lại để thấy sửa khi đọc.`)
+     + lab(`Dựng PostgreSQL một primary và một replica bằng Docker (streaming replication). Xem <code>pg_stat_replication</code> để thấy độ trễ theo byte; tạm dừng replica bằng <code>docker pause</code>, ghi tiếp ở primary và thấy độ trễ tăng; bật <code>synchronous_standby_names</code> rồi lặp lại để thấy ghi treo. Sau đó dựng Cassandra 3 nút, chép ba bản. Tắt ghi hộ (<code>nodetool disablehandoff</code>), không thì hai nút kia được bù trước khi bạn kịp đọc. Ghi với <code>CONSISTENCY ONE</code> khi tắt hai nút, bật lại, rồi <code>TRACING ON</code> và đọc với <code>CONSISTENCY ALL</code> để thấy sửa khi đọc.`)
      + note("tip", `<b>Chương sau.</b> Chương 7 đặt các đảm bảo của chương này lên một thang: tuyến tính hoá, nhất quán tuần tự, nhân quả, và các mô hình lấy khách làm tâm. "Đọc ra giá trị cũ" sẽ có định nghĩa chính xác.`),
    src:[V6(173,"Ch.5 Replication",224),V6(214,"Ch.5 Summary",275),["DS",292,"§7 Consistency and Replication"],["DBI",236,"Ch.11 Replication and Consistency"],["DSGO",129,"Ch.7 replicating logs"]] },
 ];

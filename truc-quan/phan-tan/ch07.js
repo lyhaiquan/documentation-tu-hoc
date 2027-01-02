@@ -147,7 +147,7 @@ const sceneLinFail = () => {
         {pk:[["K", "L", "", "accent", 0]], tg:[["L", "mình còn là leader?", "amber", 1]],
          cap:`Leader có thể đã bị thay mà không biết. Trước khi trả lời đọc, nó hỏi đa số xác nhận mình vẫn là leader.`},
         {pk:[["L", "F1", "", "accent", 0], ["L", "F2", "", "accent", 0]], n:{L:{tone:"green", sub:"đã xác nhận"}},
-         cap:`etcd gọi là đọc quorum, ZooKeeper bắt gọi <code>sync()</code> trước khi đọc. Mặc định cả hai cho đọc ở bất kỳ replica nào nên có thể ra cũ. Cái giá: thêm một vòng mạng mỗi lần đọc.`}]},
+         cap:`etcd gọi là đọc quorum, ZooKeeper bắt gọi <code>sync()</code> trước khi đọc. ZooKeeper mặc định đọc ngay ở replica đang nối nên có thể ra cũ; etcd v3 mặc định đọc tuyến tính hoá, chỉ cũ khi chọn đọc serializable. Cái giá: thêm một vòng mạng mỗi lần đọc.`}]},
       {fix:true, t:"Cách 2 · đọc xong thì ghi lại", view: abd, beats:[
         {msg:[[0, 0.3, 1, 1.3, "đọc", "accent"], [1, 2.4, 0, 3.4, "2, 4", "accent"]],
          cap:`Với quorum kiểu Dynamo: đọc đa số, nhận 2 và 4, chọn 4 vì phiên bản mới hơn.`},
@@ -484,7 +484,7 @@ const sceneSess = () => {
         {ln:{a:[[[0, 0], [2, 2], [4, 4], [6, 6], [10, 6]], "accent", "", false, true], b:[[[0, 0], [3, 1], [5, 3], [7, 5], [10, 6]], "amber", "", false, true]}, vl:{s:[6, "ngừng ghi", "dark"]},
          cap:`Ghi lan ra các bản không đồng bộ (mỗi đường là một bản), mỗi bản nhận ở một tốc độ. Vogels: nếu ngừng ghi thì <b>cuối cùng</b> mọi lần đọc trả giá trị mới nhất.`},
         {ln:{c:[[[0, 0], [4, 1], [6, 2], [8, 4.5], [10, 6]], "violet", "", false, true]},
-         cap:`Bản chậm nhất (đường tím) cũng tới đích. DNS và cache web sống tốt với mô hình này vì chỉ một chủ được ghi. Nhưng "cuối cùng" không có hạn chót nào.`}]},
+         cap:`Bản chậm nhất (đường vàng) cũng tới đích. DNS và cache web sống tốt với mô hình này vì chỉ một chủ được ghi. Nhưng "cuối cùng" không có hạn chót nào.`}]},
     ]});
 };
 

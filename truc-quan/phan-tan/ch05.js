@@ -126,7 +126,7 @@ const sceneElect = () => {
         {pk:[["p5", "p3", "", "green", 0], ["p5", "p1", "", "green", 1], ["p5", "p2", "", "green", 1], ["p5", "p4", "", "green", 1]], n:{p5:{tone:"green", sub:"leader"}},
          cap:`5 còn sống, trả lời để P3 khỏi hỏi người sau, rồi báo mọi người. Không phải chạy một vòng bầu đầy đủ.`}]},
       {t:"So số tin", view: cmp, beats:[
-        {bar:{a:[1, 29, "amber", "29 ≈ n²"], b:[2, 10, "accent", "10 = 2n"], c:[3, 6, "green", "6 ≈ n"]},
+        {bar:{a:[1, 29, "amber", "29 ≈ n²"], b:[2, 10, "accent", "10 = 2(n−1)"], c:[3, 6, "green", "6 ≈ n"]},
          cap:`n = 6, leader 6 chết, nút nhỏ nhất khởi xướng (số đếm tay theo mô tả thuật toán). Bully tệ nhất cỡ n², vòng đi hai vòng, kế vị ít nhất nếu người kế vị còn sống.`}]},
     ]});
 };
@@ -253,7 +253,7 @@ const sceneLease = () => {
     acts:[
       {t:"Cấp, dùng, gia hạn", view: sq, beats:[
         {msg:[[0, 0.4, 1, 1.8, "xin", "accent"], [1, 2.4, 0, 3.8, "10 s", "green", "", 1]], tg:[[0, 3.8, "token 33", "accent", 2, 34]],
-         cap:`Dịch vụ khoá cấp lease 10 giây lease kèm một <b>fencing token</b>: số tăng mỗi lần cấp. Chubby gọi là sequencer, Kafka gọi là epoch, Paxos và Raft có số ballot, số term cùng mục đích.`},
+         cap:`Dịch vụ khoá cấp lease 10 giây, kèm một <b>fencing token</b>: số tăng mỗi lần cấp. Chubby gọi là sequencer, Kafka gọi là epoch, Paxos và Raft có số ballot, số term cùng mục đích.`},
         {msg:[[0, 4.4, 2, 5.8, "ghi, 33", "accent"]], ev:[[2, 5.8, "thấy 33", "accent", 0, false]],
          cap:`Mỗi lần ghi, khách gửi kèm token. Kho nhớ token lớn nhất đã thấy.`},
         {msg:[[0, 6.8, 1, 8, "gia hạn", "accent"], [1, 8.4, 0, 9.6, "10 s", "green", "", 1]], span:[[0, 3.8, 6.6, "giữ", "green"]],

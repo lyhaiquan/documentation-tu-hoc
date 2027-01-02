@@ -39,7 +39,7 @@ const sceneScale = () => {
         {pk:[["U", "CDN", "", "accent", 0]], e:{"U-CDN":{tone:"accent", text:"ảnh, JS"}},
          cap:`Tệp tĩnh (ảnh, JS, CSS) đi từ máy CDN gần người dùng nhất. CDN chưa có thì lấy từ máy gốc rồi giữ tới khi hết TTL.`},
         {pk:[["U", "W", "", "accent", 0], ["W", "C", "", "amber", 1], ["W", "B", "", "violet", 2]], e:{"W-C":{tone:"amber", text:"trượt"}, "W-B":{tone:"violet", text:"đọc"}},
-         cap:`Read-through cache: máy web hỏi cache trước; trượt thì đọc CSDL rồi ghi vào cache cho lần sau.`},
+         cap:`Cache-aside (sách của Xu gọi là read-through): máy web hỏi cache trước; trượt thì đọc CSDL rồi ghi vào cache cho lần sau.`},
         {n:{C:{tone:"green"}}, tg:[["W", "không giữ phiên", "green", 1]],
          cap:`Phiên đăng nhập để ở kho chung, không nằm trên máy web. Máy web nào cũng phục vụ được mọi người, nên tự thêm bớt máy theo tải.`}]},
     ]});
@@ -483,7 +483,7 @@ const X1 = (p, label) => ["SDI1", p, label];
 const STEPS = [
  { short:"Từ 0 tới triệu", tag:"17.1 Kiến trúc", cls:"", title:"Từ một máy tới hàng triệu người dùng",
    scene: sceneScale,
-   body:`<p>Alex Xu dựng một hệ từ một máy chủ chạy tất cả, rồi lần lượt thêm: tách <b>CSDL</b> khỏi máy web; <b>bộ cân bằng tải</b> trước nhiều máy web; <b>nhân bản CSDL</b> chủ, phụ (ghi vào chủ, đọc ở phụ); <b>cache</b> kiểu read-through; <b>CDN</b> cho tệp tĩnh; tầng web <b>không trạng thái</b>; <b>nhiều trung tâm dữ liệu</b> với geoDNS; <b>hàng đợi tin</b> để tách các thành phần; nhật ký, số đo, tự động hoá; cuối cùng <b>chia shard</b> CSDL.</p>
+   body:`<p>Alex Xu dựng một hệ từ một máy chủ chạy tất cả, rồi lần lượt thêm: tách <b>CSDL</b> khỏi máy web; <b>bộ cân bằng tải</b> trước nhiều máy web; <b>nhân bản CSDL</b> chủ, phụ (ghi vào chủ, đọc ở phụ); <b>cache</b> kiểu cache-aside (Xu gọi là read-through); <b>CDN</b> cho tệp tĩnh; tầng web <b>không trạng thái</b>; <b>nhiều trung tâm dữ liệu</b> với geoDNS; <b>hàng đợi tin</b> để tách các thành phần; nhật ký, số đo, tự động hoá; cuối cùng <b>chia shard</b> CSDL.</p>
      <p>Bản tóm tắt của chương: giữ tầng web không trạng thái; dư thừa ở mọi tầng; cache nhiều nhất có thể; hỗ trợ nhiều trung tâm dữ liệu; tệp tĩnh lên CDN; chia shard tầng dữ liệu; tách tầng thành các dịch vụ riêng; theo dõi hệ và tự động hoá.</p>
      <p>Mỗi bước là một chương đã học: nhân bản ở Chương 6, phân vùng và băm nhất quán ở Chương 9, hàng đợi ở 2.7 và Chương 14, nhiều leader ở nhiều trung tâm dữ liệu ở 6.5. Chương này nhìn chúng như các khối lắp ghép.</p>`
      + note("tip", `<b>Cache cần quyết bốn điều:</b> khi nào dùng (đọc nhiều, sửa ít), thời gian hết hạn (ngắn quá thì nạp lại liên tục, dài quá thì cũ), giữ khớp với CSDL (không cùng một giao dịch), và chính sách đuổi (LRU, LFU, FIFO).`),

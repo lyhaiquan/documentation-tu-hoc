@@ -19,7 +19,7 @@ const sceneKey = () => {
          cap:`Trong mỗi phân vùng khoá được giữ theo thứ tự, nên <b>quét một khoảng</b> (mọi khoá từ H tới K) chỉ chạm một hoặc vài phân vùng.`}]},
       {t:"Chia theo băm của khoá", view: hs, beats:[
         {vband:{a:[0, 3.3, "accent", "P1"], b:[3.3, 6.7, "violet", "P2"], c:[6.7, 10, "green", "P3"]},
-         cap:`Băm khoá trước, rồi chia <b>khoảng băm</b> cho các phân vùng. Cassandra và MongoDB dùng MD5. Hàm băm phải ổn định: <code>hashCode()</code> của Java cho kết quả khác nhau giữa các tiến trình nên không dùng được.`},
+         cap:`Băm khoá trước, rồi chia <b>khoảng băm</b> cho các phân vùng. MongoDB dùng MD5, Cassandra dùng Murmur3 (bản cũ dùng MD5). Hàm băm phải ổn định: <code>hashCode()</code> của Java cho kết quả khác nhau giữa các tiến trình nên không dùng được.`},
         {pt:{x:[1.2, 4, "Ana", "accent"], y:[5.4, 6.5, "Anh", "violet"], z:[8.6, 3, "Ani", "green"]},
          cap:`Ba khoá liền nhau theo chữ cái rơi vào ba phân vùng khác nhau. Dữ liệu chia đều hơn, kể cả khi khoá bị lệch.`},
         {bar:{p:[1.6, 6, "accent", "", 60], q:[5, 6, "violet", "", 60], r:[8.4, 6, "green", "", 60]},
@@ -92,7 +92,7 @@ const sceneCH = () => {
         {c:{"3,0":["18"], "2,0":["25"], "1,0":["7"], "0,0":["9"], "3,1":["2"], "2,1":["1"], "1,1":["3"], "0,1":["1"]},
          cap:`Xu: bốn máy, khoá ở máy <code>băm(khoá) % 4</code>. Các giá trị băm ở đây là minh hoạ.`},
         {c:{"3,2":["0", "red"], "2,2":["1", "green"], "1,2":["1", "red"], "0,2":["0", "red"]}, cp:1,
-         cap:`Máy 1 hỏng, còn ba máy, tính lại <code>% 3</code>: ba trên bốn khoá đổi máy, kể cả những khoá vốn không nằm ở máy hỏng. Với một bộ đệm, đó là một <b>cơn bão trượt cache</b>.`}]},
+         cap:`Máy 3 hỏng, còn ba máy, tính lại <code>% 3</code>: ba trên bốn khoá đổi máy, kể cả những khoá vốn không nằm ở máy hỏng. Với một bộ đệm, đó là một <b>cơn bão trượt cache</b>.`}]},
       {t:"Vòng băm: đi theo chiều kim đồng hồ", view: r4, beats:[
         {n:{s0:{tone:"accent"}, s1:{tone:"accent"}, s2:{tone:"accent"}, s3:{tone:"accent"}},
          cap:`Không gian băm (SHA-1: 0 tới 2<sup>160</sup> − 1) nối hai đầu thành một <b>vòng</b>. Máy được băm theo tên hoặc địa chỉ IP lên vòng.`},
@@ -536,7 +536,7 @@ const sceneSK = () => {
         {c:{"0,0":["G1"], "0,1":["G1"], "0,2":["G2"], "0,3":["G2"]},
          cap:`Cấu hình 1: hai nhóm, mỗi nhóm hai shard.`},
         {c:{"1,0":["G1"], "1,1":["G3", "violet"], "1,2":["G2"], "1,3":["G3", "violet"]}, cp:1,
-         cap:`G3 xin vào. Bộ điều khiển tạo cấu hình 2, chia lại cho đều mà dời <b>ít shard nhất</b>: s1 từ G1 và s3 từ G2 sang G3.`}]},
+         cap:`G3 xin vào. Bộ điều khiển tạo cấu hình 2, chia lại cho đều: s1 từ G1 và s3 từ G2 sang G3. (Muốn dời ít nhất thì một shard là đủ; ở đây dời hai để thấy G3 nhận từ hai nhóm.)`}]},
       {t:"Dời s1 từ G1 sang G3", view: mvq, beats:[
         {msg:[[0, 1.8, 1, 2.8, "có gì mới?", "accent"], [1, 3.2, 0, 4, "cấu hình 2", "violet"]], ev:[[0, 4.2, "thôi giữ s1", "amber", 0]],
          cap:`Các nhóm hỏi bộ điều khiển định kỳ. G1 thấy cấu hình 2 thì ngừng nhận yêu cầu cho s1.`},
@@ -633,7 +633,7 @@ const STEPS = [
    scene: sceneKey,
    body:`<p>Sao chép (Chương 6 đến 8) giữ cùng một dữ liệu trên nhiều máy. Khi dữ liệu hay lượng ghi quá lớn cho một máy, ta phải <b>phân vùng</b> (partition, shard): mỗi bản ghi thuộc đúng một phân vùng, mỗi phân vùng là một cơ sở dữ liệu nhỏ, và mỗi phân vùng vẫn được sao chép như trước. Mục tiêu là chia đều cả dữ liệu lẫn tải. Một phân vùng gánh nhiều hơn hẳn gọi là <b>lệch</b> (skew); tệ nhất là <b>điểm nóng</b>.</p>
      <p><b>Theo khoảng khoá.</b> Mỗi phân vùng giữ một dải khoá liền, như các tập của một bộ bách khoa toàn thư. Ranh giới được chọn theo dữ liệu chứ không cách đều. Trong phân vùng khoá được giữ theo thứ tự, nên quét khoảng rất rẻ. Bigtable, HBase, RethinkDB, MongoDB trước 2.4 dùng cách này.</p>
-     <p><b>Theo băm của khoá.</b> Băm khoá rồi chia dải giá trị băm. Hàm băm phải ổn định giữa các tiến trình (Cassandra, MongoDB dùng MD5; <code>hashCode()</code> của Java thì không được). Khoá liền nhau bị rải ra nên tải đều, nhưng quét khoảng phải hỏi mọi phân vùng. Cassandra thoả hiệp bằng khoá ghép: phần đầu băm để chọn phân vùng, các cột sau giữ thứ tự trong phân vùng, nên vẫn quét được trong một người dùng.</p>
+     <p><b>Theo băm của khoá.</b> Băm khoá rồi chia dải giá trị băm. Hàm băm phải ổn định giữa các tiến trình (MongoDB dùng MD5, Cassandra dùng Murmur3; <code>hashCode()</code> của Java thì không được). Khoá liền nhau bị rải ra nên tải đều, nhưng quét khoảng phải hỏi mọi phân vùng. Cassandra thoả hiệp bằng khoá ghép: phần đầu băm để chọn phân vùng, các cột sau giữ thứ tự trong phân vùng, nên vẫn quét được trong một người dùng.</p>
      <p>Petrov nêu thêm: chọn khoá định tuyến theo mật độ dữ liệu. Mã bưu chính chẳng hạn, vùng đông dân sẽ có nhiều dữ liệu hơn nên nên chẻ nhỏ hơn.</p>`,
    src:[D6(223,"Ch.6 Partitioning of Key-Value Data",287),D6(224,"Ch.6 Partitioning by Key Range",288),D6(225,"Ch.6 Partitioning by Hash of Key",290),D6(226,"Ch.6 khoá ghép của Cassandra",294),["DBI",291,"Ch.13 Database Partitioning"],["DBI",292,"Ch.13 mã bưu chính, băm giảm điểm nóng"]] },
 

@@ -821,7 +821,7 @@ const STEPS = [
      cause:`Raft coi lệnh gửi lại là lệnh mới. Và leader cũ ở phía thiểu số không biết mình bị thay; đọc không đụng nhật ký nên không cần đa số, lỗi đi qua lặng lẽ.`,
      fixes:[["Bảng số thứ tự theo khách", `máy trạng thái giữ số lớn nhất đã chạy và câu trả lời cho mỗi khách; bảng nằm trong máy trạng thái nên được sao chép và chụp ảnh.`, `phải dọn bảng cho khách đã đi.`],
             ["Hỏi đa số trước khi trả lời đọc", `nhịp tim tới đa số trước mỗi lần đọc (hoặc mỗi lô đọc).`, `một vòng mạng mỗi lần đọc.`],
-            ["Hợp đồng thuê", `đọc tại chỗ khi chắc chưa ai thay mình trong thời hạn thuê; hashicorp/raft có LeaderLeaseTimeout.`, `bài báo: an toàn lúc đó dựa vào thời gian.`]] }),
+            ["Hợp đồng thuê", `đọc tại chỗ khi chắc chưa ai thay mình trong thời hạn thuê; LeaderLeaseTimeout của hashicorp/raft không phải thứ này: nó chỉ khiến leader mất đa số tự rời ghế; muốn kiểm trước khi đọc thì gọi VerifyLeader.`, `bài báo: an toàn lúc đó dựa vào thời gian.`]] }),
    src:[["DSGO",153,"Ch.8 LeaderLeaseTimeout"],D9(391,"Ch.9 Limitations of consensus",485)] },
 
  { short:"Ảnh chụp", tag:"12.7 Cơ chế", cls:"", title:"Chụp trạng thái, cắt nhật ký",

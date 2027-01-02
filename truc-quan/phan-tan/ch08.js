@@ -23,7 +23,7 @@ const sceneRR = () => {
         {bar:{a:[1, 9, "accent", "đọc đủ ×3", 70]},
          cap:`Đọc đầy đủ ở cả ba bản thì giá trị đi qua mạng ba lần.`},
         {bar:{b:[3, 3.6, "green", "1 đủ, 2 băm", 70]},
-         cap:`Một lần đọc đủ và hai băm nhỏ. Petrov: băm thường dùng hàm không mật mã (như MD5) cho nhanh; va chạm hiếm, và cơ chế chống entropy khác sẽ bắt lại.`},
+         cap:`Một lần đọc đủ và hai băm nhỏ. Petrov: băm này không cần chống giả mạo nên chọn hàm nhanh (sách nêu MD5); va chạm hiếm, và cơ chế chống entropy khác sẽ bắt lại.`},
         {bar:{b:[3, 6.6, "amber", "khi băm lệch", 70]},
          cap:`Khi băm lệch thì phải đọc đủ thêm, chi phí tăng lại. Cách này rẻ vì giả định các bản <b>thường</b> đã khớp nhau.`}]},
       {t:"Sửa xong mới trả, hay trả trước", view: bk, beats:[
@@ -342,7 +342,7 @@ const sceneKV = () => {
         {pk:[["Q", "L", "", "accent", 0], ["Q", "M", "", "accent", 0]], tg:[["L", "1 nối log", "accent", 1]],
          cap:`Xu, theo kiến trúc Cassandra: lệnh ghi trước hết được nối vào <b>commit log</b> trên đĩa, rồi đặt vào bảng trong bộ nhớ (memtable).`},
         {pk:[["M", "S", "", "amber", 0]], tg:[["S", "xả khi đầy", "amber", 1]],
-         cap:`Memtable đầy thì được xả xuống đĩa thành một <b>SSTable</b>, danh sách cặp khoá giá trị đã sắp xếp (Chương 3 của DDIA gọi là cây LSM).`},
+         cap:`Memtable đầy thì được xả xuống đĩa thành một <b>SSTable</b>, danh sách cặp khoá giá trị đã sắp xếp (memtable, các SSTable và việc gộp chúng hợp thành cây LSM, Chương 3 của DDIA).`},
         {n:{Q:{t:"đọc", tone:"violet"}}, pk:[["M", "B", "", "violet", 0], ["B", "S", "", "violet", 0]], tg:[["B", "SST nào có thể có?", "violet", 1]],
          cap:`Đọc: có trong memtable thì trả ngay. Không có thì hỏi <b>bộ lọc Bloom</b> xem SSTable nào <b>có thể</b> chứa khoá, chỉ đọc những bảng đó.`}]},
     ]});
@@ -395,7 +395,7 @@ const sceneKVFail = () => {
         {c:{"2,1":["DC1"], "1,1":["DC2"], "0,1":["DC3"]}, cp:1,
          cap:`Xu: đặt các bản ở các trung tâm dữ liệu khác nhau, nối bằng mạng tốc độ cao.`},
         {c:{"2,0":["chết", "red"], "2,1":["DC1", "red"], "1,0":["còn", "green"], "0,0":["còn", "green"]}, cp:1,
-         cap:`DC1 sập, khách vẫn đọc ghi qua DC2 và DC3. Cái giá: chép qua trung tâm xa thì chậm, nên quorum thường chỉ chờ các bản trong cùng trung tâm và chép sang nơi khác không đồng bộ.`}]},
+         cap:`DC1 sập, khách vẫn đọc ghi qua DC2 và DC3. Cái giá: chép qua trung tâm xa thì chậm, nên nhiều hệ đặt vài bản ở mỗi trung tâm, chỉ chờ quorum trong trung tâm của mình và chép sang nơi khác không đồng bộ.`}]},
     ]});
 };
 
@@ -484,9 +484,9 @@ const STEPS = [
    scene: sceneBVV,
    body:`<p>Cây Merkle chỉ nói dải khoá nào lệch. Muốn biết chính xác bản kia thiếu <b>những lần ghi nào</b>, Petrov mô tả <b>vector phiên bản bitmap</b> (bitmap version vector):</p>
      <ul><li>Mỗi lần ghi được gắn một <b>chấm</b> (dot): mã nút điều phối và số thứ tự của nút đó.</li>
-       <li>Mỗi nút giữ một <b>ngữ cảnh nhân quả theo chấm</b> (DCC): với từng nút khác, số lần ghi <b>liền</b> đã nhận, cộng một bitmap cho những lần nhận rời.</li>
+       <li>Mỗi nút giữ một <b>đồng hồ logic</b>: với từng nút khác, số lần ghi <b>liền</b> đã nhận, cộng một bitmap cho những lần nhận rời. Dữ liệu của từng chấm nằm riêng trong <b>bộ chứa nhân quả có chấm</b> (DCC) theo từng khoá.</li>
        <li>Ví dụ (3, 01101₂): có liền tới 3, sau đó có 5 và 6, thiếu 4 và 7.</li></ul>
-     <p>Hai nút trao đổi DCC là biết ngay nhau thiếu chấm nào và chỉ gửi những bản ghi đó. Khi mọi nút đã có liền tới một số, phần log trước số đó có thể <b>cắt</b>.</p>
+     <p>Hai nút trao đổi đồng hồ logic là biết ngay nhau thiếu chấm nào và chỉ gửi những bản ghi đó. Khi mọi nút đã có liền tới một số, phần log trước số đó có thể <b>cắt</b>.</p>
      <p>Kleppmann dùng cùng ý tưởng để <b>phát hiện ghi đồng thời</b>: mỗi khoá giữ một vector phiên bản, mỗi ô cho một bản sao; hai giá trị không có cái nào "biết" cái kia là đồng thời và phải giữ cả hai.</p>`
      + thin(`Bài báo về vector bitmap (Gonçalves và cộng sự) không có trên kệ; chỉ DBI mô tả, trong khoảng hai trang.`),
    src:[["DBI",269,"Ch.12 Bitmap Version Vectors, chấm"],["DBI",270,"Ch.12 DCC, Hình 12-3, cắt log"],D5(213,"Ch.5 Version vectors",274)] },
@@ -542,7 +542,7 @@ const STEPS = [
      cause:`Quorum lỏng nhận ghi ở các nút ngoài tập chủ, nên tập đọc và tập ghi không còn chắc giao nhau. Kleppmann: quorum lỏng thực ra không phải quorum, chỉ là bảo đảm dữ liệu nằm ở W nút nào đó. Với nút ảo, N điểm kế tiếp trên vòng có thể thuộc ít hơn N máy thật; và máy trong cùng trung tâm thường chết cùng lúc.`,
      fixes:[["Quorum chặt khi cần đúng", `chỉ tính các bản chủ vào W và R; Riak bật quorum lỏng mặc định, Cassandra và Voldemort tắt mặc định.`, `khi đứt mạng một phía không ghi được.`],
             ["Merkle sau khi mạng lành", `gợi ý về chủ, chống entropy bắt phần sót.`, `vẫn có khoảng thời gian đọc ra giá trị cũ.`],
-            ["Rải qua nhiều nơi", `chọn máy thật khác nhau, mỗi bản một trung tâm. Kleppmann: Cassandra cho đặt số bản ở mỗi trung tâm, khách chỉ chờ quorum trong trung tâm của mình.`, `chép xa thì chậm, thường làm không đồng bộ.`]],
+            ["Rải qua nhiều nơi", `chọn máy thật khác nhau, ở nhiều trung tâm. Kleppmann: Cassandra cho đặt số bản ở mỗi trung tâm; có vài bản mỗi nơi thì khách chỉ chờ quorum trong trung tâm của mình.`, `chép xa thì chậm, thường làm không đồng bộ.`]],
      after: note("tip", `Xu viết W + R > N "đảm bảo nhất quán mạnh". Kleppmann (bản Việt tr.265) liệt kê các trường hợp biên làm điều đó sai, trong đó có quorum lỏng; nên coi N, W, R là núm chỉnh xác suất, không phải bảo đảm.`) }),
    src:[["DBI",268,"Ch.12 ví dụ {A, D, E} và {B, C}"],["DBI",256,"Ch.11 Tunable Consistency"],D5(203,"Ch.5 Limitations of Quorum Consistency",265),D5(205,"Ch.5 Sloppy Quorums and Hinted Handoff",268),D5(206,"Ch.5 Multi-datacenter operation",268),["SDI1",94,"Ch.6 nút ảo, trung tâm dữ liệu"],["SDI1",103,"Ch.6 Handling data center outage"]] },
 
