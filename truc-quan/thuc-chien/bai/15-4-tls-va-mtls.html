@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>15.4 TLS và mTLS · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="15.4">
+<main>
+<div class="crumb">Phần 15 · Bảo mật thực chiến · Bài 4</div>
+<h1>TLS và mTLS: chứng chỉ, chuỗi tin cậy, cert hết hạn làm sập dịch vụ</h1>
+<p class="lede">00:00, chứng chỉ nội bộ của shop hết hạn. Không ai deploy gì. Lỗi không bật lên 100% ngay mà bò từ 3% lên 100% trong nửa giờ, vì chỉ kết nối mới mới kiểm chứng chỉ.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Shop có các dịch vụ <code>order</code>, <code>payment</code>, <code>report</code> gọi nhau qua TLS, chứng chỉ do CA nội bộ cấp. Một năm trước, ai đó chạy script cấp cert cho tất cả trong cùng một buổi, hạn một năm. Tất cả cùng hết hạn lúc 00:00 ngày 24/12, giờ Việt Nam. Log của <code>order</code> vài phút sau (dòng log là minh họa, câu lỗi <code>x509</code> đúng dạng Go in ra):</p>
+<pre>00:01:12 ERROR charge: Post "https://payment.shop.example/charge": tls: failed to verify certificate:
+         x509: certificate has expired or is not yet valid:
+         current time 2026-12-24T00:01:12+07:00 is after <b>2026-12-23T17:00:00Z</b>
+00:01:12 INFO  charge: 200 (trên kết nối đã mở từ trước)</pre>
+<p>Dòng đầu nói rõ: cert hết hạn lúc <code>17:00:00Z</code>, tức 00:00 giờ Việt Nam (<code>Z</code> là UTC). Dòng thứ hai cho thấy cùng lúc đó vẫn có request thành công. Hỏi thẳng máy chủ để xác nhận:</p>
+<pre>$ openssl s_client -connect payment.shop.example:<span class="s">443</span> -servername payment.shop.example &lt;/dev/null <span class="s">2</span>&gt;/dev/null \
+    | openssl x509 -noout -subject -enddate -checkend <span class="s">0</span>
+subject=CN=payment
+notAfter=Dec <span class="s">23</span> <span class="s">17</span>:<span class="s">00</span>:<span class="s">00</span> <span class="s">2026</span> GMT
+Certificate will expire</pre>
+<p><code>notAfter</code> là mốc cuối còn hiệu lực. <code>-checkend 0</code> hỏi “0 giây nữa đã hết hạn chưa”; câu <code>Certificate will expire</code> ở đây nghĩa là rồi (mã thoát 1).</p>
+<p>Vì sao tỉ lệ lỗi tăng dần? Chứng chỉ chỉ được kiểm lúc <b>bắt tay</b>. Kết nối đã bắt tay xong thì dùng tiếp, không ai nhìn lại ngày. <code>order</code> giữ 30 kết nối tới <code>payment</code>, mỗi kết nối sống tối đa 30 phút, tuổi rải đều, và tải đủ lớn để cần cả 30. Mỗi phút một kết nối hết tuổi, mở lại, và thất bại:</p>
+<table>
+<tr><th>Giờ</th><th>Kết nối không mở lại được</th><th>Tỉ lệ request lỗi</th></tr>
+<tr><td>00:01</td><td>1 / 30</td><td>3%</td></tr>
+<tr><td>00:05</td><td>5 / 30</td><td>17%</td></tr>
+<tr><td>00:15</td><td>15 / 30</td><td>50%</td></tr>
+<tr><td>00:30</td><td>30 / 30</td><td>100%</td></tr>
+</table>
+<p>Bảng này là mô hình với đúng các giả định vừa nêu, không phải số đo. Tải thấp hơn thì các kết nối còn lại gánh được và lỗi ẩn lâu hơn. Kết nối HTTP/2 hay gRPC sống cả ngày thì có khi đến lần deploy sau mới lộ. Cả hai đều làm người trực khó nối sự cố với mốc 00:00.</p>
+<div class="callout">Bài này nói về <b>danh tính</b>: làm sao biết đầu bên kia đúng là <code>payment</code>. Bắt tay TLS tốn mấy vòng mạng đã có ở bài 4.5.</div>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: tắt kiểm chứng chỉ, hoặc theo dõi ngày hết hạn</h2>
+<h3>Cách chữa sai: tắt kiểm</h3>
+<p>Lúc 0 giờ, cách làm lỗi biến mất nhanh nhất là tắt kiểm ở phía gọi:</p>
+<pre>tls.Config{InsecureSkipVerify: <span class="kw">true</span>}        <span class="c">// Go: ĐỪNG làm</span>
+<span class="c">// Node: rejectUnauthorized: false · curl: -k</span></pre>
+<p>TLS vẫn mã hóa, nhưng client không còn biết mình mã hóa <b>với ai</b>. Thử trên máy bằng Node, gọi một server tự ký mang tên <code>payment.shop.example</code>:</p>
+<pre>mặc định                   → LỖI DEPTH_ZERO_SELF_SIGNED_CERT
+rejectUnauthorized: false  → <b>200 toi-la-ke-mao-danh</b></pre>
+<p>Ai chen được vào đường đi (DNS bị sửa, một pod bị chiếm, cấu hình proxy sai) đều đóng vai <code>payment</code> được, đọc và sửa dữ liệu. Cờ này cũng hay sống sót nhiều tháng sau đêm sự cố. Nếu lỗi là “không tin CA nội bộ” thì cách đúng là nạp root nội bộ vào kho tin của client (<code>RootCAs</code>, <code>ca</code>, truststore), không phải tắt kiểm.</p>
+<h3>Bước đúng đầu tiên: biết trước ngày hết hạn</h3>
+<p>Sửa đêm đó: cấp leaf mới, cho server nạp lại. Để không lặp lại, theo dõi số ngày còn lại và cảnh báo. Ba điều để cảnh báo có ích:</p>
+<ul>
+<li>Đo cert <b>đang được phục vụ</b> (nối vào cổng rồi đọc), không đo file trên đĩa. File đã thay mà tiến trình chưa nạp lại là chuyện thường.</li>
+<li>Đo cả intermediate, root, và cert <b>client</b> dùng cho mTLS. Chúng cũng hết hạn.</li>
+<li>Với cert cấp tay hạn một năm, mốc 30, 14 và 7 ngày là quy ước phổ biến. Chọn theo việc đội bạn cần bao lâu để thay một cert.</li>
+</ul>
+<p>Cảnh báo vẫn cần một người đọc nó và làm tay đúng. Khi số cert lên hàng trăm, đó là điểm gãy tiếp theo.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: máy tự thay cert</h2>
+<h3>a. Gia hạn ở 2/3 tuổi thọ</h3>
+<p>Một tiến trình (agent, sidecar, hay chính dịch vụ) xin cert mới khi cert cũ đã đi được 2/3 đời. Còn lại 1/3 đời để thử lại nếu hệ cấp cert hỏng. Với 600 cert (600 pod, mỗi pod một cert), giả sử thời điểm cấp rải đều:</p>
+<table>
+<tr><th>Tuổi thọ T</th><th>Gia hạn mỗi (2T/3)</th><th>Số lần ký mỗi ngày</th><th>Hệ cấp được phép chết (T/3)</th></tr>
+<tr><td>90 ngày</td><td>60 ngày</td><td>10</td><td>30 ngày</td></tr>
+<tr><td>24 giờ</td><td>16 giờ</td><td>900</td><td>8 giờ</td></tr>
+<tr><td>1 giờ</td><td>40 phút</td><td>21.600 (15 mỗi phút)</td><td>20 phút</td></tr>
+</table>
+<p>Số lần mỗi ngày = 600 × (24 giờ ÷ chu kỳ gia hạn). Cột cuối là trường hợp xấu nhất: cert đúng lúc tới hạn gia hạn thì hệ cấp chết, nó còn T/3. Quá T/3 thì cert hết hạn bắt đầu xuất hiện: với T = 24 giờ, hệ cấp chết 12 giờ làm (12 − 8) ÷ 16 = 25% số cert hết hạn, tức 150 cert. Tuổi thọ càng ngắn, hệ cấp cert càng phải được coi là hạ tầng tối quan trọng.</p>
+<p>Cảnh báo cho hệ tự động đổi theo: không phải “còn 14 ngày” mà là “đáng lẽ đã gia hạn mà chưa”. Ví dụ báo khi còn dưới T/4: với T = 24 giờ là còn 6 giờ, tức gia hạn đã trễ 2 giờ.</p>
+<h3>b. Nạp lại không cần khởi động lại</h3>
+<p>File mới trên đĩa chưa đổi được gì nếu tiến trình chỉ đọc cert lúc khởi động. Go có <code>GetCertificate</code> (server) và <code>GetClientCertificate</code> (client), được gọi ở mỗi bắt tay; Node có <code>server.setSecureContext()</code>. Kết quả chạy thử với một cert hạn vài giây, kết nối keep-alive mở trước khi nó hết hạn:</p>
+<pre>t=0  pool: 200 ok (kết nối mới)
+t=6  pool: <b>200 ok (dùng lại kết nối)</b>                 ← cert đã hết hạn, kết nối cũ vẫn chạy
+t=6  mới : LỖI CERT_HAS_EXPIRED: certificate has expired
+--- setSecureContext(cert mới), không khởi động lại
+sau  pool: 200 ok (dùng lại kết nối)                 ← không rớt kết nối nào
+sau  mới : 200 ok (kết nối mới)</pre>
+<p>Đây cũng là “sau khi sửa” của sự cố đầu bài: bắt tay mới chạy lại ngay khi server cầm cert mới.</p>
+<p>Mặt trái của kết nối sống lâu: danh tính chỉ kiểm lúc bắt tay. Đặt tuổi tối đa cho kết nối để cert mới, CA mới và lệnh chặn có tác dụng trong thời gian biết trước.</p>
+<h3>c. mTLS: hai bên cùng trình cert</h3>
+<p>TLS thường chỉ cho client biết server là ai. Với <b>mTLS</b>, server cũng đòi cert của client và kiểm chuỗi y như vậy. <code>payment</code> biết người gọi là <code>order</code> mà không cần API key nằm trong biến môi trường. Tên dịch vụ thường đặt trong SAN dạng URI theo chuẩn SPIFFE:</p>
+<pre>URI:spiffe://shop.example/ns/prod/sa/order
+         └ miền tin cậy ┘└ namespace, service account ┘</pre>
+<div class="callout">mTLS mới trả lời “bạn là ai” (xác thực). “Bạn được làm gì” (phân quyền) là việc riêng. <code>report</code> cũng có cert hợp lệ từ cùng CA; nếu <code>payment</code> chỉ kiểm chuỗi thì <code>report</code> cũng gọi được <code>/charge</code>. Phải so URI với danh sách được phép.</div>
+<p>Cái giá: giờ <b>hai</b> phía đều có cert để hết hạn, và mọi dịch vụ phụ thuộc vào hệ cấp cert. Nhiều đội giao việc này cho service mesh hoặc SPIRE, cert-manager; chúng tự cấp và xoay, nhưng bạn vẫn phải theo dõi chúng.</p>
+<h3>d. Đổi CA theo ba bước</h3>
+<p>Root và intermediate cũng hết hạn, hoặc khóa CA bị lộ. Không thể thay mọi máy cùng một khắc, nên làm ba bước, mỗi bước xong 100% mới sang bước sau:</p>
+<ol>
+<li><b>Tin cả hai.</b> Mọi kho tin chứa root cũ và root mới. Chưa đổi cert nào.</li>
+<li><b>Cấp lại cert</b> từ CA mới, từng dịch vụ một.</li>
+<li><b>Bỏ root cũ</b> khỏi kho tin, khi không còn cert nào của CA cũ đang được dùng.</li>
+</ol>
+<p>Làm bước 2 trước bước 1 thì bên chưa tin CA mới từ chối ngay. Với mTLS, “kho tin” gồm cả <code>RootCAs</code> phía gọi lẫn <code>ClientCAs</code> phía nhận. Kiểm bằng openssl (<code>bundle.crt</code> là hai root nối lại, <code>payment2.crt</code> do root mới ký thẳng):</p>
+<pre>-CAfile root.crt   payment2.crt                      → error 20: unable to get local issuer certificate
+-CAfile bundle.crt payment2.crt                      → OK
+-CAfile bundle.crt -untrusted inter.crt payment.crt  → OK</pre>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Chứng chỉ gắn khóa công khai với tên</h3>
+<p>Cert X.509 là một tờ khai có chữ ký: <b>tên</b> (SAN), <b>khóa công khai</b>, <b>ai cấp</b> (Issuer), <b>hiệu lực</b> từ <code>notBefore</code> tới <code>notAfter</code>, và các ràng buộc. Bên cấp băm tờ khai rồi ký bằng khóa riêng của mình.</p>
+<p>Cert là thứ công khai, ai cũng chép được. Cái chứng minh danh tính là trong lúc bắt tay, đầu bên kia ký lên nội dung bắt tay bằng <b>khóa riêng</b> ứng với khóa công khai trong cert. Có cert mà không có khóa riêng thì không làm được. Vì vậy lộ khóa riêng là lộ danh tính (bài 15.7).</p>
+<h3>Leaf, intermediate, root</h3>
+<ul>
+<li><b>Leaf:</b> cert của dịch vụ. <code>CA:FALSE</code>.</li>
+<li><b>Intermediate:</b> CA ở giữa, ký leaf hằng ngày.</li>
+<li><b>Root:</b> tự ký, nằm sẵn trong kho tin của client. Khóa của nó được cất kỹ, ít khi dùng.</li>
+</ul>
+<p>Client tin root vì nó đã có sẵn, không vì nó tự ký. Một root lạ do server gửi kèm không có giá trị gì.</p>
+<h3>Client kiểm những gì</h3>
+<p>Server gửi leaf và các intermediate. Client dựng đường từ leaf tới một root mình tin, rồi kiểm từng mắt:</p>
+<table>
+<tr><th>Kiểm</th><th>Sai thì openssl báo</th></tr>
+<tr><td>Tìm được bên cấp tới tận root tin cậy</td><td>error 20: unable to get local issuer certificate</td></tr>
+<tr><td>Chữ ký đúng khóa của bên cấp</td><td>certificate signature failure</td></tr>
+<tr><td>Mọi cert còn trong hạn</td><td>error 10: certificate has expired</td></tr>
+<tr><td>Bên cấp phải là CA</td><td>error 79: invalid CA certificate</td></tr>
+<tr><td>Tên đang gọi nằm trong SAN của leaf</td><td>error 62: hostname mismatch</td></tr>
+</table>
+<p>Còn vài ràng buộc khác (keyUsage, độ dài đường, giới hạn tên). Dòng “bên cấp phải là CA” quan trọng: thiếu nó thì chủ một leaf bất kỳ ký được cert cho tên bất kỳ. Tên so với SAN, không phải CN; client hiện đại bỏ qua CN. <code>*.shop.example</code> khớp đúng <b>một</b> nhãn: khớp <code>api.shop.example</code>, không khớp <code>shop.example</code> hay <code>a.b.shop.example</code>.</p>
+<h3>Bẫy: trình duyệt chạy, dịch vụ báo lỗi</h3>
+<p>Server cấu hình thiếu intermediate. Nhiều trình duyệt vẫn mở được: chúng nhớ intermediate đã gặp ở trang khác, hoặc tự tải theo địa chỉ ghi trong leaf (AIA). Thư viện trong dịch vụ thường không làm thế. Cùng một server chỉ gửi leaf, đầu ra thật:</p>
+<pre>Go     x509: certificate signed by unknown authority
+Java   SunCertPathBuilderException: unable to find valid certification path to requested target
+Node   UNABLE_TO_VERIFY_LEAF_SIGNATURE: unable to verify the first certificate
+openssl s_client   verify error:num=20 / num=21</pre>
+<p>Sửa ở <b>server</b>: cấu hình file chuỗi (leaf rồi tới intermediate), không phải chỉ file leaf. Kiểm bằng <code>openssl s_client</code>, mục <code>Certificate chain</code> phải có từ hai cert trở lên. curl thì tùy thư viện TLS nó được build cùng, nên “curl được” chưa chứng minh gì.</p>
+<h3>Thu hồi</h3>
+<p>Khóa bị lộ trước ngày hết hạn thì CA thu hồi cert. <b>CRL</b> là danh sách số serial bị thu hồi, có chữ ký, client phải tải về. <b>OCSP</b> là hỏi từng cert một; server có thể “kẹp” sẵn câu trả lời vào bắt tay (stapling). Vấn đề thực tế: nhiều client không kiểm, và nhiều client kiểm kiểu mềm, không hỏi được thì cho qua, mà kẻ tấn công chặn đường thì chặn luôn được câu hỏi. Với dịch vụ nội bộ, lời đáp thường dùng là <b>cert ngắn hạn</b>: khóa lộ chỉ dùng được tới khi cert hết hạn, miễn là ngừng cấp mới cho kẻ lộ. Đổi lại là hệ cấp cert phải luôn sống, như bảng ở mục ③.</p>
+
+<h2><span class="no">⑤</span>Lab: kiểm chuỗi, lịch gia hạn, đổi CA</h2>
+<p>Viết ba hàm. Cert ở đây là object giả:</p>
+<pre>{ ten: <span class="s">"payment"</span>, cap: <span class="s">"Shop Intermediate CA"</span>, khoa: <span class="s">"K-payment"</span>, ca: <span class="kw">false</span>,
+  tu: <span class="s">100</span>, den: <span class="s">200</span>, san: [<span class="s">"payment.shop.example"</span>], chuKy: <span class="s">"…"</span> }</pre>
+<p><code>ten</code> là chủ thể, <code>cap</code> là tên bên cấp, <code>khoa</code> là khóa công khai. Có sẵn <code>kyDung(cert, khoaBenCap)</code> trả <code>true</code> nếu chữ ký đúng. Nó là <b>đồ chơi</b> cho lab, không phải mật mã.</p>
+<p><b>1. <code>kiemChuoi(leaf, guiKem, khoTin, ten, bayGio)</code></b>. <code>guiKem</code> là các cert server gửi kèm, <code>khoTin</code> là các root client tin. Trả <code>{ ok: true, chuoi: [tên từng cert, từ leaf tới root] }</code> hoặc <code>{ ok: false, loi, tai }</code>. <code>tai</code> là <code>ten</code> của cert gây lỗi. Với mỗi cert trên đường, theo thứ tự:</p>
+<ul>
+<li>Ngoài hạn: <code>HET_HAN</code> hoặc <code>CHUA_HIEU_LUC</code> (còn hiệu lực khi <code>tu ≤ bayGio ≤ den</code>). Áp cho cả root.</li>
+<li>Không có ứng viên nào trong <code>khoTin</code> hay <code>guiKem</code> mang đúng tên bên cấp (và chưa nằm trên đường): <code>KHONG_TIM_THAY</code>, tại cert đang xét.</li>
+<li>Không ứng viên nào khớp chữ ký: <code>SAI_CHU_KY</code>, tại cert đang xét.</li>
+<li>Ứng viên khớp chữ ký nhưng <code>ca</code> là false: <code>KHONG_PHAI_CA</code>, tại ứng viên.</li>
+<li>Ứng viên nằm trong <code>khoTin</code> là tới đích (vẫn kiểm hạn của nó). Không thì đi tiếp từ nó.</li>
+</ul>
+<p>Có thể có nhiều cert cùng tên (lúc đổi CA). Chỉ cần <b>một</b> đường hợp lệ. Khi mọi đường đều hỏng, trả lỗi của ứng viên đúng chữ ký đầu tiên (xét <code>khoTin</code> trước). Dựng được đường rồi mới kiểm tên: không SAN nào khớp <code>ten</code> thì <code>SAI_TEN</code>, tại leaf.</p>
+<p><b>2. <code>lichGiaHan(cert, bayGio)</code></b> trả <code>{ giaHanLuc, trangThai }</code>. <code>giaHanLuc</code> ở 2/3 tuổi thọ. <code>trangThai</code>: <code>het_han</code> (quá <code>den</code>), <code>canh_bao</code> (còn dưới 1/4 tuổi thọ), <code>gia_han</code> (đã tới <code>giaHanLuc</code>), còn lại <code>chua_den_han</code>.</p>
+<p><b>3. <code>buocDoiCA(dichVu, cu, moi)</code></b>. <code>dichVu = [{ ten, tin: ["cu"], capBoi: "cu" }]</code>. Trả <code>{ buoc, canSua: [ten] }</code>, chọn bước <b>sớm nhất</b> còn việc:</p>
+<ul>
+<li><code>tin_ca_hai</code>: có dịch vụ chưa tin <code>moi</code>, hoặc chưa tin <code>cu</code> trong khi vẫn còn cert do <code>cu</code> cấp.</li>
+<li><code>cap_lai</code>: còn dịch vụ có <code>capBoi</code> là <code>cu</code>.</li>
+<li><code>bo_ca_cu</code>: còn dịch vụ có <code>cu</code> trong <code>tin</code>.</li>
+<li><code>xong</code>: <code>canSua</code> rỗng.</li>
+</ul>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: cấu trúc của kiemChuoi</summary>
+<p>Viết hàm đệ quy <code>di(c, duong)</code>: kiểm hạn của <code>c</code>, lọc ứng viên, thử từng ứng viên. Ứng viên nào ra kết quả ok thì trả ngay; nếu không thì nhớ lỗi đầu tiên và thử cái kế. Vòng lặp hết mà chưa có lỗi nào được nhớ nghĩa là không ai khớp chữ ký.</p></details>
+<details class="hint"><summary>Gợi ý: server gửi kèm một root tự ký</summary>
+<p>Cert đó không nằm trong <code>khoTin</code> nên chưa phải đích. Đi tiếp từ nó, ứng viên duy nhất cùng tên là chính nó, đã nằm trên đường, nên ra <code>KHONG_TIM_THAY</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<p>Cần bash, OpenSSL 3.4 trở lên (dùng &lt;code>-not_before&lt;/code>, &lt;code>-not_after&lt;/code> để tạo cert đã hết hạn; bản cũ hơn thì bỏ dòng cuối của script và bước 3). Chạy trong một thư mục trống. Trên Git Bash, script đã đặt &lt;code>MSYS_NO_PATHCONV=1&lt;/code>.</p>
+<ol>
+<li>Lưu &lt;code>tao-ca.sh&lt;/code> ở mục ⑥, chạy &lt;code>bash tao-ca.sh&lt;/code>.</li>
+<li>&lt;code>openssl verify -CAfile root.crt -untrusted inter.crt -verify_hostname payment.shop.example payment.crt&lt;/code> → &lt;code>OK&lt;/code>. Bỏ &lt;code>-untrusted inter.crt&lt;/code> → error 20.</li>
+<li>Thay &lt;code>payment.crt&lt;/code> bằng &lt;code>cu.crt&lt;/code> → error 10.</li>
+<li>Mở server mTLS, đợi một giây:<br>&lt;code>openssl s_server -accept 127.0.0.1:8443 -cert payment.crt -cert_chain inter.crt -key payment.key -CAfile root.crt -Verify 2 -verify_return_error -www &gt; server.log 2&gt;&amp;1 &amp; sleep 1&lt;/code></li>
+<li>Gọi không có cert: &lt;code>echo | openssl s_client -connect 127.0.0.1:8443 -CAfile root.crt -quiet&lt;/code> → &lt;code>alert certificate required&lt;/code>.</li>
+<li>Gọi có cert: &lt;code>printf 'GET / HTTP/1.0\r\n\r\n' | openssl s_client -connect 127.0.0.1:8443 -CAfile root.crt -cert order.crt -cert_chain inter.crt -key order.key -ign_eof&lt;/code> → &lt;code>HTTP/1.0 200 ok&lt;/code>.</li>
+<li>Dọn: &lt;code>kill %1&lt;/code>, rồi xóa thư mục. Đừng commit các file &lt;code>.key&lt;/code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">tao-ca.sh · root, intermediate, hai leaf và một cert đã hết hạn</div>
+<pre>set -e
+export MSYS_NO_PATHCONV=<span class="s">1</span>   <span class="c"># Git Bash: đừng đổi "/CN=..." thành đường dẫn</span>
+khoa() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-<span class="s">256</span> -out <span class="s">"$1.key"</span> <span class="s">2</span>&gt;/dev/null; }
+
+khoa root
+openssl req -x509 -new -key root.key -out root.crt -days <span class="s">3650</span> -subj <span class="s">"/CN=Shop Root CA"</span> \
+  -addext <span class="s">"basicConstraints=critical,CA:TRUE"</span> -addext <span class="s">"keyUsage=critical,keyCertSign,cRLSign"</span>
+
+cap() {   <span class="c"># TÊN  BÊN_CẤP  CN  FILE_EXT  [tùy chọn hạn]</span>
+  ten=$<span class="s">1</span>; ben=$<span class="s">2</span>; cn=$<span class="s">3</span>; ext=$<span class="s">4</span>; shift <span class="s">4</span>
+  khoa $ten
+  openssl req -new -key $ten.key -subj <span class="s">"$cn"</span> -out $ten.csr
+  openssl x509 -req -in $ten.csr -CA $ben.crt -CAkey $ben.key -CAcreateserial \
+    -extfile $ext -out $ten.crt <span class="s">"$@"</span> <span class="s">2</span>&gt;/dev/null
+}
+
+printf <span class="s">'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n'</span> &gt; ca.ext
+ext_la() {   <span class="c"># TÊN  DNS  URI  MỤC_ĐÍCH</span>
+  printf <span class="s">'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=%s\nsubjectAltName=DNS:%s,DNS:localhost,URI:%s\n'</span> <span class="s">"$4"</span> <span class="s">"$2"</span> <span class="s">"$3"</span> &gt; $<span class="s">1.</span>ext
+}
+cap inter root <span class="s">"/CN=Shop Intermediate CA"</span> ca.ext -days <span class="s">1825</span>
+
+ext_la payment payment.shop.example spiffe://shop.example/ns/prod/sa/payment serverAuth
+cap payment inter <span class="s">"/CN=payment"</span> payment.ext -days <span class="s">90</span>
+ext_la order order.shop.example spiffe://shop.example/ns/prod/sa/order clientAuth
+cap order inter <span class="s">"/CN=order"</span> order.ext -days <span class="s">90</span>
+
+cat payment.crt inter.crt &gt; payment-chain.crt    <span class="c"># server phải gửi file này</span>
+cat order.crt inter.crt &gt; order-chain.crt
+cap cu inter <span class="s">"/CN=payment"</span> payment.ext -not_before 20250101000000Z -not_after 20260101000000Z</pre>
+<div class="file">main.go · mTLS có nạp lại cert, chạy cùng thư mục với các file trên: go run main.go</div>
+<pre><span class="kw">package</span> main
+
+<span class="kw">import</span> (
+	<span class="s">"crypto/tls"</span>
+	<span class="s">"crypto/x509"</span>
+	<span class="s">"fmt"</span>
+	<span class="s">"io"</span>
+	<span class="s">"log"</span>
+	<span class="s">"net"</span>
+	<span class="s">"net/http"</span>
+	<span class="s">"os"</span>
+	<span class="s">"sync/atomic"</span>
+	<span class="s">"time"</span>
+)
+
+<span class="kw">type</span> kho <span class="kw">struct</span>{ cur atomic.Pointer[tls.Certificate] }
+
+<span class="c">// nap đọc cặp file; file hỏng hoặc lệch cặp thì giữ cert cũ</span>
+<span class="kw">func</span> (k *kho) <span class="f">nap</span>(crt, key <span class="kw">string</span>) <span class="kw">error</span> {
+	c, <span class="kw">err</span> := tls.<span class="f">LoadX509KeyPair</span>(crt, key)
+	<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+		<span class="kw">return</span> <span class="kw">err</span>
+	}
+	k.cur.<span class="f">Store</span>(&amp;c)
+	<span class="kw">return</span> <span class="kw">nil</span>
+}
+
+<span class="kw">func</span> (k *kho) <span class="f">theoDoi</span>(crt, key <span class="kw">string</span>) {
+	<span class="kw">for</span> <span class="kw">range</span> time.<span class="f">Tick</span>(time.Minute) {
+		<span class="kw">if</span> <span class="kw">err</span> := k.<span class="f">nap</span>(crt, key); <span class="kw">err</span> != <span class="kw">nil</span> {
+			log.<span class="f">Print</span>(<span class="s">"nạp cert lỗi, giữ cert cũ: "</span>, <span class="kw">err</span>)
+		}
+	}
+}
+
+<span class="kw">func</span> <span class="f">moKho</span>(ten <span class="kw">string</span>) *kho {
+	k := &amp;kho{}
+	<span class="kw">if</span> <span class="kw">err</span> := k.<span class="f">nap</span>(ten+<span class="s">"-chain.crt"</span>, ten+<span class="s">".key"</span>); <span class="kw">err</span> != <span class="kw">nil</span> {
+		log.<span class="f">Fatal</span>(<span class="kw">err</span>)
+	}
+	<span class="kw">go</span> k.<span class="f">theoDoi</span>(ten+<span class="s">"-chain.crt"</span>, ten+<span class="s">".key"</span>)
+	<span class="kw">return</span> k
+}
+
+<span class="kw">const</span> duocThuTien = <span class="s">"spiffe://shop.example/ns/prod/sa/order"</span>
+
+<span class="kw">func</span> <span class="f">main</span>() {
+	pem, <span class="kw">err</span> := os.<span class="f">ReadFile</span>(<span class="s">"root.crt"</span>) <span class="c">// khi đổi CA: file này chứa cả root cũ lẫn mới</span>
+	<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+		log.<span class="f">Fatal</span>(<span class="kw">err</span>)
+	}
+	roots := x509.<span class="f">NewCertPool</span>()
+	roots.<span class="f">AppendCertsFromPEM</span>(pem)
+	payment, order := <span class="f">moKho</span>(<span class="s">"payment"</span>), <span class="f">moKho</span>(<span class="s">"order"</span>)
+
+	mux := http.<span class="f">NewServeMux</span>()
+	mux.<span class="f">HandleFunc</span>(<span class="s">"/charge"</span>, <span class="kw">func</span>(w http.ResponseWriter, r *http.Request) {
+		uris := r.TLS.PeerCertificates[<span class="s">0</span>].URIs <span class="c">// đã được kiểm chuỗi ở bắt tay</span>
+		<span class="kw">if</span> <span class="f">len</span>(uris) != <span class="s">1</span> || uris[<span class="s">0</span>].<span class="f">String</span>() != duocThuTien {
+			http.<span class="f">Error</span>(w, <span class="s">"biết bạn là ai, nhưng không được gọi"</span>, http.StatusForbidden)
+			<span class="kw">return</span>
+		}
+		fmt.<span class="f">Fprint</span>(w, <span class="s">"đã thu tiền cho "</span>, uris[<span class="s">0</span>])
+	})
+
+	srv := &amp;http.Server{Handler: mux, TLSConfig: &amp;tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ClientAuth: tls.RequireAndVerifyClientCert, <span class="c">// mTLS</span>
+		ClientCAs:  roots,
+		GetCertificate: <span class="kw">func</span>(*tls.ClientHelloInfo) (*tls.Certificate, <span class="kw">error</span>) {
+			<span class="kw">return</span> payment.cur.<span class="f">Load</span>(), <span class="kw">nil</span> <span class="c">// đọc lại ở mỗi bắt tay</span>
+		},
+	}}
+	ln, <span class="kw">err</span> := net.<span class="f">Listen</span>(<span class="s">"tcp"</span>, <span class="s">"127.0.0.1:18446"</span>)
+	<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+		log.<span class="f">Fatal</span>(<span class="kw">err</span>)
+	}
+	<span class="kw">go</span> srv.<span class="f">ServeTLS</span>(ln, <span class="s">""</span>, <span class="s">""</span>)
+
+	client := &amp;http.Client{Timeout: <span class="s">3</span> * time.Second, Transport: &amp;http.Transport{TLSClientConfig: &amp;tls.Config{
+		RootCAs:    roots,
+		ServerName: <span class="s">"payment.shop.example"</span>,
+		GetClientCertificate: <span class="kw">func</span>(*tls.CertificateRequestInfo) (*tls.Certificate, <span class="kw">error</span>) {
+			<span class="kw">return</span> order.cur.<span class="f">Load</span>(), <span class="kw">nil</span>
+		},
+	}}}
+	res, <span class="kw">err</span> := client.<span class="f">Get</span>(<span class="s">"https://127.0.0.1:18446/charge"</span>)
+	<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+		log.<span class="f">Fatal</span>(<span class="kw">err</span>)
+	}
+	<span class="kw">defer</span> res.Body.<span class="f">Close</span>()
+	body, _ := io.<span class="f">ReadAll</span>(res.Body)
+	fmt.<span class="f">Println</span>(res.Status, <span class="kw">string</span>(body))
+}</pre>
+<p>Chạy ra <code>200 OK đã thu tiền cho spiffe://shop.example/ns/prod/sa/order</code>. Đoạn này nạp lại được cert, còn kho root thì đọc một lần lúc khởi động. Muốn đổi CA không khởi động lại: phía server dùng <code>GetConfigForClient</code> để trả cấu hình với kho mới nhất; phía client thì dựng <code>Transport</code> mới.</p>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="75" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · Chain of Trust and Certificate Authorities</a><span class="why">Chuỗi tin cậy, và ai quyết định root nào được tin.</span></li>
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="79" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · Certificate Revocation</a><span class="why">CRL, OCSP và chỗ yếu của từng cách.</span></li>
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="206" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security · X.509 Certificates</a><span class="why">Các trường trong cert, CA và CSR, giữa các container.</span></li>
+<li><a class="book" data-file="Network Programming with Go (Adam Woodbeck).pdf" data-page="277">Network Programming with Go · Mutual TLS Authentication</a><span class="why">Tự tạo cert và viết server, client mTLS bằng Go.</span></li>
+<li><a class="book" data-file="Network Security 3rd Ed (Kaufman, Perlman, Speciner, Perlner).pdf" data-page="281" data-vi="Network Security 3rd Ed (Kaufman, Perlman, Speciner, Perlner).vi.mono.pdf">Network Security · Chương 10: Trusted Intermediaries</a><span class="why">Vì sao cần bên thứ ba được tin, và các mô hình PKI.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const CHECKS = ["chữ ký", "thời hạn", "bên cấp là CA", "tên trong SAN"];
+const CA_DV = ["order", "payment", "report"];
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Client dựng chuỗi chứng chỉ, cert hết hạn làm lỗi lan dần, mTLS và cách xoay cert",
+  legend: [["hl", "đang xét"], ["ok", "đạt / chạy được"], ["warn", "cảnh báo"], ["fail", "bị từ chối"]],
+  term: true,
+  modes: [
+    { name: "Dựng chuỗi", sub: "leaf → root", steps: [
+      { c: ["hl", "ghost", "ghost"], k: [], v: "client muốn gọi payment.shop.example",
+        n: "Server gửi cert của nó trong lúc bắt tay. Cert chỉ là một tờ khai: tên này đi với khóa công khai này. Client chưa có lý do gì để tin tờ khai đó.",
+        term: [T("server gửi: leaf + intermediate", "p")] },
+      { c: ["hl", "hl", "ghost"], k: ["ok"], v: "leaf do Shop Intermediate CA ký",
+        n: "Leaf ghi bên cấp là Shop Intermediate CA. Client lấy khóa công khai của intermediate để kiểm chữ ký trên leaf. Chữ ký đúng nghĩa là tờ khai do đúng bên đó phát hành và chưa bị sửa.",
+        term: [T("depth=0 CN=payment", "p")] },
+      { c: ["ok", "hl", "hl"], k: ["ok"], v: "intermediate do Shop Root CA ký",
+        n: "Intermediate cũng chỉ là một cert do server gửi, chưa đáng tin. Client đi tiếp lên bên cấp của nó, là root đã nằm sẵn trong kho tin. Tới đây đường đi kết thúc.",
+        term: [T("depth=1 CN=Shop Intermediate CA", "p"), T("depth=2 CN=Shop Root CA", "p")] },
+      { c: ["ok", "ok", "ok"], k: ["ok", "ok", "ok"], v: "mọi mắt còn hạn, bên cấp đều là CA",
+        n: "Mọi cert trên đường phải còn hạn, kể cả intermediate và root. Cert nào ký cert khác phải có CA:TRUE, nếu không chủ một leaf bất kỳ tự cấp được cert cho tên bất kỳ.",
+        term: [T("basicConstraints: CA:TRUE (inter, root)", "p")] },
+      { c: ["ok", "ok", "ok"], k: ["ok", "ok", "ok", "ok"], v: "đúng là payment.shop.example", good: 1,
+        n: "Cuối cùng tên đang gọi phải nằm trong SAN của leaf. Thiếu bước này thì cert hợp lệ của bất kỳ dịch vụ nào cũng đóng vai payment được. Sau đó server còn phải ký bằng khóa riêng để chứng minh cert là của nó.",
+        term: [T("payment.crt: OK", "ok")] },
+      { c: ["bad", "ok", "ok"], k: ["ok", "bad", "ok", "ok"], v: "hôm sau notAfter: cùng chuỗi, bị từ chối",
+        n: "Qua mốc notAfter, chữ ký và tên vẫn đúng nhưng client từ chối. Không có chế độ cảnh báo mềm: một giây trước còn chạy, một giây sau bắt tay thất bại.",
+        term: [T("error 10: certificate has expired", "err")] },
+    ] },
+    { name: "Thiếu intermediate", sub: "server cấu hình sai", steps: [
+      { sent: 0, br: "", sv: "", v: "server được cấu hình bằng file chỉ có leaf",
+        n: "Lỗi cấu hình rất hay gặp: trỏ server vào payment.crt thay vì file chuỗi. Server vẫn khởi động bình thường, không log gì.",
+        term: [T("cert: payment.crt  (thiếu inter)", "warn")] },
+      { sent: 0, br: "ok", sv: "", v: "trình duyệt vẫn mở được", good: 1,
+        n: "Trình duyệt thường tự bù: nó đã nhớ intermediate từ lần trước, hoặc tải theo địa chỉ ghi trong leaf. Người cấu hình mở thử, thấy ổ khóa, và tin là xong.",
+        term: [T("trình duyệt: ổ khóa bình thường", "ok")] },
+      { sent: 0, br: "ok", sv: "bad", v: "dịch vụ không tự đi tìm mắt còn thiếu",
+        n: "Thư viện TLS trong dịch vụ chỉ dùng cái server gửi và cái có trong kho tin. Từ leaf nó không nối được tới root nào, nên từ chối.",
+        term: [T("x509: certificate signed by unknown authority", "err")] },
+      { sent: 1, br: "ok", sv: "ok", v: "gửi leaf + intermediate: mọi client đều dựng được", good: 1,
+        n: "Sửa ở phía server, không phải ở client. Server gửi leaf rồi tới intermediate. Root không cần gửi vì client phải có sẵn nó.",
+        term: [T("cert: payment-chain.crt", "ok")] },
+    ] },
+    { name: "Nửa đêm", sub: "lỗi lan dần", steps: [
+      { t: "23:59", dead: 0, v: "30 kết nối, mở vào những phút khác nhau",
+        n: "order giữ 30 kết nối tới payment, mỗi cái sống tối đa 30 phút, tuổi rải đều. Giả sử tải đủ lớn để cần cả 30.",
+        term: [T("23:59 lỗi 0%", "ok")] },
+      { t: "00:01", dead: 1, v: "lỗi 3%: trông như nhiễu mạng",
+        n: "Cert đã hết hạn từ 00:00 nhưng 29 kết nối cũ không hề biết. Chỉ kết nối vừa hết tuổi phải bắt tay lại, và nó thất bại. Cảnh báo ngưỡng 5% còn im.",
+        term: [T("00:01 x509: certificate has expired", "err")] },
+      { t: "00:05", dead: 5, v: "lỗi 17%",
+        n: "Mỗi phút thêm một kết nối chết. Retry có lúc trúng kết nối còn sống nên càng khó đoán đây là lỗi chứng chỉ.",
+        term: [T("00:05 lỗi 5/30", "err")] },
+      { t: "00:15", dead: 15, v: "lỗi 50%",
+        n: "Một nửa request thất bại. Khởi động lại order lúc này làm mọi thứ tệ hơn: nó bỏ luôn 15 kết nối đang chạy và không mở lại được cái nào.",
+        term: [T("restart order → lỗi 100% ngay", "warn")] },
+      { t: "00:30", dead: 30, v: "lỗi 100%",
+        n: "Kết nối cũ cuối cùng hết tuổi. Đường cong này đi theo tuổi kết nối, không theo một lần deploy hay một đợt tải nào.",
+        term: [T("00:30 lỗi 30/30", "err")] },
+      { t: "00:40", dead: 0, fix: 1, v: "payment nạp cert mới: bắt tay chạy lại", good: 1,
+        n: "Cấp leaf mới và cho payment nạp lại. Không phải khởi động lại client: lần mở kết nối tiếp theo thấy cert mới và thành công.",
+        term: [T("00:40 reload cert, lỗi 0%", "ok")] },
+    ] },
+    { name: "mTLS", sub: "hai bên trình cert", steps: [
+      { m: 1, who: "", v: "order kiểm payment như TLS thường",
+        n: "Phần đầu giống TLS thường: payment gửi chuỗi cert và một chữ ký bằng khóa riêng. order dựng chuỗi và kiểm tên.",
+        term: [T("order: Verify return code: 0 (ok)", "ok")] },
+      { m: 2, who: "", v: "payment đòi cert của người gọi",
+        n: "Server cấu hình mTLS gửi thêm yêu cầu chứng chỉ. Không có cert thì kết nối bị cắt trước khi request HTTP nào được xử lý.",
+        term: [T("không cert → alert certificate required", "err")] },
+      { m: 3, who: "", v: "order gửi chuỗi cert và chữ ký của mình",
+        n: "order chứng minh nó cầm khóa riêng ứng với cert. Chép cert của order mà không có khóa thì không ký được, nên không giả danh được.",
+        term: [T("verify depth=0 CN=order", "p")] },
+      { m: 3, who: "order", v: "xác thực: đây là .../sa/order", good: 1,
+        n: "payment đọc URI trong SAN để biết dịch vụ nào đang gọi. Tên này do CA bảo đảm, không phải do người gọi tự khai trong header.",
+        term: [T("URI:spiffe://shop.example/ns/prod/sa/order", "ok")] },
+      { m: 3, who: "report", v: "report: cert hợp lệ nhưng không được thu tiền",
+        n: "report cũng qua được bắt tay vì cùng CA. Chặn nó là việc của phân quyền: so URI với danh sách được phép, rồi trả 403.",
+        term: [T("report → POST /charge → 403", "warn")] },
+    ] },
+    { name: "Tự gia hạn", sub: "cert 24 giờ", steps: [
+      { h: 0, nw: 0, down: 0, st: "", v: "cert mới cấp, hạn 24 giờ",
+        n: "Cert ngắn hạn buộc việc thay cert phải tự động. Đổi lại, quy trình chạy mỗi ngày nên hỏng là biết ngay, không đợi một năm.",
+        term: [T("notAfter = +24h", "p")] },
+      { h: 16, nw: 1, down: 0, st: "ok", v: "16 giờ (2/3 đời): xin cert mới", good: 1,
+        n: "Cert cũ còn 8 giờ. Cert mới về, tiến trình nạp nó cho các bắt tay sau. Kết nối đang mở không bị đụng tới.",
+        term: [T("16h: cấp cert mới, reload", "ok")] },
+      { h: 17, nw: 0, down: 1, st: "warn", v: "hệ cấp cert chết: vẫn còn thời gian",
+        n: "Giờ xét lần gia hạn thất bại. Agent thử lại với khoảng nghỉ tăng dần. Cert cũ vẫn hợp lệ nên chưa có request nào lỗi.",
+        term: [T("16h: issuer unavailable, thử lại", "warn")] },
+      { h: 18, nw: 0, down: 1, st: "warn", v: "còn dưới 1/4 đời: báo người trực",
+        n: "Còn 6 giờ. Đáng lẽ đã gia hạn từ 2 giờ trước, nên đây là dấu hiệu hỏng thật. Người trực còn 6 giờ để sửa hệ cấp cert.",
+        term: [T("18h: ALERT cert còn 6h, chưa gia hạn", "err")] },
+      { h: 24, nw: 0, down: 1, st: "bad", v: "hệ cấp chết quá 8 giờ: cert hết hạn",
+        n: "600 cert được cấp lệch nhau nên không hết hạn cùng lúc. Nếu hệ cấp chết 12 giờ thì khoảng 150 cert kịp hết hạn. Quá 24 giờ thì tất cả.",
+        term: [T("600 cert, chết 12h → 150 hết hạn", "err")] },
+    ] },
+    { name: "Đổi CA", sub: "ba bước", steps: [
+      { s: ["tin cũ · cert cũ", "tin cũ · cert cũ", "tin cũ · cert cũ"], k: ["", "", ""], call: "ok", v: "trước khi đổi: mọi thứ theo CA cũ",
+        n: "Root cũ sắp hết hạn hoặc cần thay. Mỗi dịch vụ có hai thứ: kho tin (tin ai) và cert của mình (ai cấp). Phải đổi cả hai mà không đứt cuộc gọi nào.",
+        term: [T("order → payment: ok", "ok")] },
+      { s: ["tin cũ · cert cũ", "tin cũ · cert mới", "tin cũ · cert cũ"], k: ["", "bad", ""], call: "bad", v: "sai thứ tự: cấp cert mới trước",
+        n: "Nếu payment đổi cert ngay, order chưa tin CA mới sẽ từ chối. Đây là sự cố tự gây ra, giống hệt lúc hết hạn.",
+        term: [T("x509: signed by unknown authority", "err")] },
+      { s: ["tin cũ+mới · cert cũ", "tin cũ+mới · cert cũ", "tin cũ+mới · cert cũ"], k: ["hl", "hl", "hl"], call: "ok", v: "bước 1: mọi kho tin có cả hai root", good: 1,
+        n: "Chỉ thêm root mới vào kho tin, chưa đổi cert nào, nên không có gì để hỏng. Phải xong ở mọi dịch vụ rồi mới đi tiếp.",
+        term: [T("bundle.crt = root.crt + root2.crt", "p")] },
+      { s: ["tin cũ+mới · cert cũ", "tin cũ+mới · cert mới", "tin cũ+mới · cert cũ"], k: ["", "hl", ""], call: "ok", v: "bước 2: cấp lại từng dịch vụ", good: 1,
+        n: "Lúc này cert cũ và cert mới cùng tồn tại, và ai cũng tin cả hai. Có thể làm chậm, dừng giữa chừng hay quay lại.",
+        term: [T("payment: cert từ CA 2", "ok")] },
+      { s: ["tin cũ+mới · cert mới", "tin cũ+mới · cert mới", "tin cũ+mới · cert mới"], k: ["hl", "hl", "hl"], call: "ok", v: "bước 2 xong: không còn cert CA cũ", good: 1,
+        n: "Đừng tin vào danh sách đã triển khai. Đo cert đang được phục vụ ở từng nơi, kể cả cert client và job chạy mỗi tuần.",
+        term: [T("còn lại cert CA cũ: 0", "ok")] },
+      { s: ["tin mới · cert mới", "tin mới · cert mới", "tin mới · cert mới"], k: ["ok", "ok", "ok"], call: "ok", v: "bước 3: bỏ root cũ", good: 1,
+        n: "Giờ mới gỡ root cũ. Nếu đổi CA vì khóa bị lộ thì tới đúng bước này kẻ cầm khóa cũ mới hết đóng giả được.",
+        term: [T("kho tin: chỉ root2.crt", "ok")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    const verdict = (y = 425) => g.text(450, y, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : m === 0 || m === 3 ? "acc" : "warn" });
+    if (m === 0) {
+      g.box(150, 14, 600, 60, { title: "client (order)", sub: "kho tin: Shop Root CA", center: true });
+      [["leaf", "payment.shop.example"], ["Shop Intermediate CA", "ký leaf"], ["Shop Root CA", "có sẵn trong kho"]].forEach(([t, s], k) =>
+        g.box(10 + k * 305, 120, 270, 70, { title: t, sub: s, center: true, state: S.c[k], key: "c" + k }));
+      g.arrow([282, 155], [313, 155], "", { key: "a1" }); g.arrow([587, 155], [618, 155], "", { key: "a2" });
+      g.text(450, 228, "mũi tên: “được ký bởi”", { anchor: "middle", size: 14, color: "mu" });
+      CHECKS.forEach((t, k) => g.box(10 + k * 222, 280, 214, 60, { title: t, sub: S.k[k] === "ok" ? "đạt" : S.k[k] === "bad" ? "sai" : "chưa kiểm", center: true, state: S.k[k] || "ghost", key: "k" + k }));
+      verdict();
+    } else if (m === 1) {
+      g.text(450, 36, "server payment gửi trong bắt tay:", { anchor: "middle", size: 16, weight: 700 });
+      g.box(200, 60, 240, 60, { title: "leaf", sub: "payment", center: true, state: "hl" });
+      g.box(460, 60, 240, 60, { title: "intermediate", sub: S.sent ? "có gửi" : "không gửi", center: true, state: S.sent ? "ok" : "ghost" });
+      g.arrow([320, 124], [230, 236], "", { key: "d1" }); g.arrow([580, 124], [670, 236], "", { key: "d2" });
+      g.box(30, 240, 400, 70, { title: "trình duyệt", sub: S.br ? "dựng được chuỗi" : "chưa thử", center: true, state: S.br });
+      g.box(470, 240, 400, 70, { title: "Java, Go, Node", sub: S.sv === "bad" ? "không tìm được bên cấp" : S.sv ? "dựng được chuỗi" : "chưa thử", center: true, state: S.sv });
+      verdict(380);
+    } else if (m === 2) {
+      g.text(450, 36, S.t + " · " + S.dead + "/30 kết nối hỏng", { anchor: "middle", size: 20, weight: 700, color: S.dead ? "bad" : "ok", key: "h" + S.t });
+      g.text(450, 76, "kết nối order → payment (trái sang phải: già tới trẻ)", { anchor: "middle", size: 14, color: "mu" });
+      for (let k = 0; k < 30; k++) {
+        const dead = k < S.dead;
+        g.box(10 + (k % 10) * 89, 100 + Math.floor(k / 10) * 72, 80, 56, { title: S.fix ? "mới" : dead ? "lỗi" : "cũ", center: true, state: dead ? "bad" : "ok", key: "n" + k });
+      }
+      verdict(370);
+    } else if (m === 3) {
+      g.box(10, 16, 250, 60, { title: S.who === "report" ? "report" : "order", sub: "bên gọi", center: true });
+      g.box(640, 16, 250, 60, { title: "payment", sub: "bên nhận", center: true });
+      g.line([135, 80], [135, 320], { dash: "4 4" }); g.line([765, 80], [765, 320], { dash: "4 4" });
+      g.arrow([765, 130], [135, 130], "cert payment + chữ ký", { key: "m1", still: S.m !== 1 });
+      if (S.m >= 2) g.arrow([765, 200], [135, 200], "đòi cert của bạn", { key: "m2", still: S.m !== 2 });
+      if (S.m >= 3) g.arrow([135, 270], [765, 270], "cert + chữ ký", { key: "m3", ok: true });
+      g.box(100, 334, 700, 56, { title: S.who === "order" ? "order được gọi /charge" : S.who === "report" ? "403: biết là report, không cho" : "phân quyền: chưa xét", center: true, state: S.who === "order" ? "ok" : S.who === "report" ? "warn" : "ghost", key: "az" });
+      verdict(428);
+    } else if (m === 4) {
+      const X = h => 50 + h * 100 / 3;
+      if (S.nw) g.box(X(16), 30, 890 - X(16), 46, { title: "cert mới →", center: true, state: "ok", key: "nw" });
+      g.box(X(0), 100, X(24) - X(0), 46, { title: "cert đang dùng, 24 giờ", center: true, state: S.st, key: "cur" });
+      g.line([50, 196], [850, 196], { width: 3 });
+      [0, 16, 18, 24].forEach(h => { g.line([X(h), 186], [X(h), 206], { width: 2 }); g.text(X(h), 232, h + "h", { anchor: "middle", size: 14 }); });
+      g.dot(X(S.h), 196, { r: 10, color: S.st === "bad" ? "bad" : "acc", key: "now" + S.h });
+      g.text(X(16), 264, "gia hạn", { anchor: "middle", size: 14, weight: 700, color: "ok" });
+      g.text(X(18), 298, "báo động", { anchor: "middle", size: 14, weight: 700, color: "warn" });
+      g.box(30, 320, 400, 60, { title: "hệ cấp cert (CA)", sub: S.down ? "đang chết" : "đang chạy", center: true, state: S.down ? "bad" : "ok" });
+      g.box(470, 320, 400, 60, { title: "600 cert", sub: "900 lần ký mỗi ngày", center: true });
+      verdict(428);
+    } else {
+      CA_DV.forEach((t, k) => g.box(10 + k * 300, 60, 280, 80, { title: t, sub: S.s[k], center: true, state: S.k[k], key: "v" + k }));
+      g.text(450, 190, "payment kiểm cert người gọi, người gọi kiểm cert payment", { anchor: "middle", size: 14, color: "mu" });
+      g.box(10, 230, 430, 60, { title: "order → payment", sub: S.call === "ok" ? "bắt tay được" : "bị từ chối", center: true, state: S.call });
+      g.box(460, 230, 430, 60, { title: "report → payment", sub: S.call === "ok" ? "bắt tay được" : "bị từ chối", center: true, state: S.call });
+      g.text(450, 350, S.v, { anchor: "middle", size: 16, weight: 700, color: S.call === "bad" ? "bad" : "ok" });
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Bản “chạy được trên máy tôi”. Sửa cho đúng.
+function kiemChuoi(leaf, guiKem, khoTin, ten, bayGio) {
+  const tren = [...khoTin, ...guiKem].find(c => c.ten === leaf.cap);
+  if (!tren) return { ok: false, loi: "KHONG_TIM_THAY", tai: leaf.ten };
+  if (bayGio > leaf.den) return { ok: false, loi: "HET_HAN", tai: leaf.ten };
+  return { ok: true, chuoi: [leaf.ten, tren.ten] };
+}
+
+function lichGiaHan(cert, bayGio) {
+  return { giaHanLuc: cert.den, trangThai: bayGio > cert.den ? "het_han" : "chua_den_han" };
+}
+
+function buocDoiCA(dichVu, cu, moi) {
+  return { buoc: "cap_lai", canSua: dichVu.filter(d => d.capBoi === cu).map(d => d.ten) };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function khopTen(mau, ten) {
+  mau = mau.toLowerCase(); ten = ten.toLowerCase();
+  if (!mau.startsWith("*.")) return mau === ten;
+  const cham = ten.indexOf(".");
+  return cham > 0 && ten.slice(cham + 1) === mau.slice(2);     // đúng một nhãn
+}
+
+function kiemChuoi(leaf, guiKem, khoTin, ten, bayGio) {
+  const loi = (ma, c) => ({ ok: false, loi: ma, tai: c.ten });
+  const han = c => bayGio < c.tu ? loi("CHUA_HIEU_LUC", c) : bayGio > c.den ? loi("HET_HAN", c) : null;
+
+  function di(c, duong) {
+    const sai = han(c);
+    if (sai) return sai;
+    const ungVien = [...khoTin, ...guiKem].filter(x => x.ten === c.cap && !duong.includes(x));
+    if (!ungVien.length) return loi("KHONG_TIM_THAY", c);
+    let dauTien = null;
+    for (const x of ungVien) {
+      if (!kyDung(c, x.khoa)) continue;                 // trùng tên chưa phải đúng bên cấp
+      let kq;
+      if (!x.ca) kq = loi("KHONG_PHAI_CA", x);
+      else if (khoTin.includes(x)) kq = han(x) || { ok: true, chuoi: [...duong, x].map(y => y.ten) };
+      else kq = di(x, [...duong, x]);
+      if (kq.ok) return kq;
+      dauTien = dauTien || kq;                          // thử đường khác, nhớ lỗi đầu
+    }
+    return dauTien || loi("SAI_CHU_KY", c);
+  }
+
+  const kq = di(leaf, [leaf]);
+  if (kq.ok && !leaf.san.some(m => khopTen(m, ten))) return loi("SAI_TEN", leaf);
+  return kq;
+}
+
+function lichGiaHan(cert, bayGio) {
+  const doi = cert.den - cert.tu;
+  const giaHanLuc = cert.tu + doi * 2 / 3;
+  const trangThai = bayGio > cert.den ? "het_han"
+    : cert.den - bayGio < doi / 4 ? "canh_bao"
+    : bayGio >= giaHanLuc ? "gia_han" : "chua_den_han";
+  return { giaHanLuc, trangThai };
+}
+
+function buocDoiCA(dichVu, cu, moi) {
+  const conCertCu = dichVu.some(d => d.capBoi === cu);
+  const cacBuoc = [
+    ["tin_ca_hai", d => !d.tin.includes(moi) || (conCertCu && !d.tin.includes(cu))],
+    ["cap_lai", d => d.capBoi === cu],
+    ["bo_ca_cu", d => d.tin.includes(cu)],
+  ];
+  for (const [buoc, con] of cacBuoc) {
+    const canSua = dichVu.filter(con).map(d => d.ten);
+    if (canSua.length) return { buoc, canSua };
+  }
+  return { buoc: "xong", canSua: [] };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-15-4", file: "chungchi.js", ntests: 13, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const bam = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return (h >>> 0).toString(16); };
+    const noiDung = c => JSON.stringify([c.ten, c.cap, c.khoa, c.ca, c.tu, c.den, c.san]);
+    const kyDung = (c, khoa) => c.chuKy === bam(noiDung(c) + "|" + khoa);      // đồ chơi, không phải mật mã
+    function tao(ten, ben, o = {}) {
+      const c = { ten, cap: ben ? ben.ten : ten, khoa: o.khoa || "K-" + ten, ca: o.ca ?? false, tu: o.tu ?? 0, den: o.den ?? 1000, san: o.san || [] };
+      c.chuKy = bam(noiDung(c) + "|" + (ben ? ben.khoa : c.khoa));
+      return c;
+    }
+    const R = (o = {}) => tao("Shop Root CA", null, { ca: true, ...o });
+    const I = (root, o = {}) => tao("Shop Intermediate CA", root, { ca: true, ...o });
+    const L = (inter, o = {}) => tao("payment", inter, { san: ["payment.shop.example"], tu: 100, den: 200, ...o });
+    const HOST = "payment.shop.example";
+    function makeEnv(code) {
+      const f = load(code, ["kiemChuoi", "lichGiaHan", "buocDoiCA"], { kyDung });
+      const nhan = r => { ok(r && typeof r === "object", "hàm phải trả về một object"); last = r; return r; };
+      return {
+        kiem: (leaf, gui, tin, ten = HOST, t = 150) => nhan(f.kiemChuoi(leaf, [...gui], [...tin], ten, t)),
+        lich: (c, t) => nhan(f.lichGiaHan({ ...c }, t)),
+        doi: ds => nhan(f.buocDoiCA(ds.map(d => ({ ...d, tin: [...d.tin] })), "cu", "moi")),
+      };
+    }
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+    const dat = (r, chuoi, nhan) => { ok(r.ok === true, nhan + ": phải hợp lệ, nhận " + JSON.stringify(r)); ok(JSON.stringify(r.chuoi) === JSON.stringify(chuoi.map(c => c.ten)), nhan + ": chuoi phải là " + JSON.stringify(chuoi.map(c => c.ten)) + ", nhận " + JSON.stringify(r.chuoi)); };
+    const hong = (r, loi, c, nhan) => { ok(r.ok === false, nhan + ": phải bị từ chối (" + loi + ")"); ok(r.loi === loi, nhan + ": loi phải là " + loi + ", nhận " + r.loi); ok(r.tai === c.ten, nhan + ": tai phải là " + c.ten + ", nhận " + r.tai); };
+    const D = (ten, tin, capBoi) => ({ ten, tin, capBoi });
+    const buoc = (r, b, ds, nhan) => { ok(r.buoc === b, nhan + ": buoc phải là " + b + ", nhận " + r.buoc); ok(Array.isArray(r.canSua) && JSON.stringify([...r.canSua].sort()) === JSON.stringify([...ds].sort()), nhan + ": canSua phải là " + JSON.stringify(ds) + ", nhận " + JSON.stringify(r.canSua)); };
+    const TESTS = [
+      { name: "Chuỗi đủ ba mắt", desc: "leaf → intermediate → root, thứ tự trong guiKem không quan trọng, có cert thừa cũng không sao.",
+        run(e) { const r = R(), i = I(r), l = L(i), thua = tao("CA khác", null, { ca: true }); dat(e.kiem(l, [i], [r]), [l, i, r], "chuỗi thường"); dat(e.kiem(l, [thua, r, i], [thua, r]), [l, i, r], "đảo thứ tự"); const l2 = L(r); dat(e.kiem(l2, [], [r]), [l2, r], "root ký thẳng leaf"); } },
+      { name: "Thiếu mắt, root lạ", desc: "Thiếu intermediate, kho tin rỗng, hoặc server tự gửi kèm root mà client không tin → KHONG_TIM_THAY tại cert không nối lên được.",
+        run(e) { const r = R(), i = I(r), l = L(i); hong(e.kiem(l, [], [r]), "KHONG_TIM_THAY", l, "thiếu intermediate"); hong(e.kiem(l, [i], []), "KHONG_TIM_THAY", i, "kho tin rỗng"); hong(e.kiem(l, [i, r], []), "KHONG_TIM_THAY", r, "root lạ gửi kèm"); } },
+      { name: "Thời hạn của leaf", desc: "Đúng tại tu và den vẫn hợp lệ; trước tu là CHUA_HIEU_LUC, sau den là HET_HAN.",
+        run(e) { const r = R(), i = I(r), l = L(i); for (const t of [100, 200]) dat(e.kiem(l, [i], [r], HOST, t), [l, i, r], "t = " + t); hong(e.kiem(l, [i], [r], HOST, 99), "CHUA_HIEU_LUC", l, "t = 99"); hong(e.kiem(l, [i], [r], HOST, 201), "HET_HAN", l, "t = 201"); } },
+      { name: "Thời hạn của CA", desc: "Leaf còn hạn nhưng intermediate hoặc root đã hết thì vẫn hỏng.",
+        run(e) { const r = R(), i = I(r, { den: 120 }), l = L(i); hong(e.kiem(l, [i], [r]), "HET_HAN", i, "intermediate hết hạn"); const r2 = R({ den: 140 }), i2 = I(r2), l2 = L(i2); hong(e.kiem(l2, [i2], [r2]), "HET_HAN", r2, "root hết hạn"); const i3 = I(r, { tu: 180 }), l3 = L(i3); hong(e.kiem(l3, [i3], [r]), "CHUA_HIEU_LUC", i3, "intermediate chưa hiệu lực"); } },
+      { name: "Chữ ký", desc: "Sửa một trường sau khi ký, hoặc CA khác trùng tên, đều phải ra SAI_CHU_KY.",
+        run(e) { const r = R(), i = I(r), l = L(i); hong(e.kiem({ ...l, san: ["bank.example"] }, [i], [r], "bank.example"), "SAI_CHU_KY", l, "SAN bị sửa"); const gia = I(r, { khoa: "K-la" }); hong(e.kiem(l, [gia], [r]), "SAI_CHU_KY", l, "intermediate trùng tên, khác khóa"); const rGia = R({ khoa: "K-la" }); hong(e.kiem(l, [i], [rGia]), "SAI_CHU_KY", i, "root trùng tên, khác khóa"); } },
+      { name: "Leaf không được cấp cert", desc: "Một leaf hợp lệ ký ra cert khác → KHONG_PHAI_CA tại leaf đó.",
+        run(e) { const r = R(), i = I(r), l = L(i), gia = tao("bank", l, { san: ["bank.example"] }); hong(e.kiem(gia, [l, i], [r], "bank.example"), "KHONG_PHAI_CA", l, "leaf ký leaf"); } },
+      { name: "Tên trong SAN", desc: "So với SAN (không phân biệt hoa thường), không so với ten. SAN rỗng là không khớp gì.",
+        run(e) { const r = R(), i = I(r); const l = L(i, { san: ["a.example", HOST] }); dat(e.kiem(l, [i], [r], "PAYMENT.Shop.Example"), [l, i, r], "tên thứ hai, viết hoa"); hong(e.kiem(l, [i], [r], "order.shop.example"), "SAI_TEN", l, "tên khác"); hong(e.kiem(l, [i], [r], "payment"), "SAI_TEN", l, "trùng ten nhưng không có trong SAN"); const l0 = L(i, { san: [] }); hong(e.kiem(l0, [i], [r], "payment"), "SAI_TEN", l0, "SAN rỗng"); } },
+      { name: "Wildcard một nhãn", desc: "*.shop.example khớp api.shop.example; không khớp shop.example, a.b.shop.example, api.shop.example.evil.example.",
+        run(e) { const r = R(), i = I(r), l = L(i, { san: ["*.shop.example"] }); dat(e.kiem(l, [i], [r], "api.shop.example"), [l, i, r], "một nhãn"); for (const t of ["shop.example", "a.b.shop.example", ".shop.example", "api.shop.example.evil.example", "apishop.example"]) hong(e.kiem(l, [i], [r], t), "SAI_TEN", l, t); } },
+      { name: "Nhiều lỗi cùng lúc", desc: "Đường được kiểm trước tên: hết hạn hay thiếu mắt được báo thay cho SAI_TEN.",
+        run(e) { const r = R(), i = I(r), l = L(i); hong(e.kiem(l, [i], [r], "x.example", 500), "HET_HAN", l, "hết hạn + sai tên"); hong(e.kiem(l, [], [r], "x.example"), "KHONG_TIM_THAY", l, "thiếu mắt + sai tên"); hong(e.kiem(l, [], [r], HOST, 500), "HET_HAN", l, "hết hạn + thiếu mắt"); } },
+      { name: "Hai cert cùng tên", desc: "Lúc đổi CA có hai root, hoặc hai intermediate (một cái hết hạn). Chỉ cần một đường đúng.",
+        run(e) { const r = R(), r2 = R({ khoa: "K-moi" }), i2 = I(r2), l = L(i2); dat(e.kiem(l, [i2], [r, r2]), [l, i2, r2], "hai root"); const het = I(r, { den: 120 }), moi = I(r), l1 = L(moi); dat(e.kiem(l1, [het, moi], [r]), [l1, moi, r], "cái hết hạn đứng trước"); dat(e.kiem(l1, [moi, het], [r]), [l1, moi, r], "cái hết hạn đứng sau"); hong(e.kiem(l1, [het], [r]), "HET_HAN", het, "chỉ còn cái hết hạn"); } },
+      { name: "Lịch gia hạn", desc: "Cert từ 0 tới 24: gia hạn ở 16, cảnh báo khi còn dưới 6, hết hạn sau 24. Cert không bắt đầu từ 0 cũng phải đúng.",
+        run(e) { const c = { tu: 0, den: 24 }; for (const [t, w] of [[0, "chua_den_han"], [15.9, "chua_den_han"], [16, "gia_han"], [18, "gia_han"], [18.1, "canh_bao"], [24, "canh_bao"], [24.1, "het_han"]]) { const r = e.lich(c, t); ok(Math.abs(r.giaHanLuc - 16) < 1e-9, "giaHanLuc phải là 16, nhận " + r.giaHanLuc); ok(r.trangThai === w, "t = " + t + ": phải là " + w + ", nhận " + r.trangThai); } const r = e.lich({ tu: 300, den: 390 }, 361); ok(r.giaHanLuc === 360 && r.trangThai === "gia_han", "tu = 300, den = 390: giaHanLuc 360, t = 361 là gia_han; nhận " + JSON.stringify(r)); } },
+      { name: "Đổi CA: đúng thứ tự", desc: "Tin cả hai → cấp lại → bỏ CA cũ → xong. Bước trước chưa xong ở mọi dịch vụ thì chưa sang bước sau.",
+        run(e) { buoc(e.doi([D("order", ["cu"], "cu"), D("payment", ["cu", "moi"], "cu")]), "tin_ca_hai", ["order"], "mới một nơi tin moi"); buoc(e.doi([D("order", ["cu", "moi"], "cu"), D("payment", ["moi", "cu"], "moi")]), "cap_lai", ["order"], "còn một cert cũ"); buoc(e.doi([D("order", ["cu", "moi"], "moi"), D("payment", ["moi"], "moi")]), "bo_ca_cu", ["order"], "hết cert cũ"); buoc(e.doi([D("order", ["moi"], "moi")]), "xong", [], "đã đổi xong"); buoc(e.doi([]), "xong", [], "không có dịch vụ"); } },
+      { name: "Đổi CA: trạng thái đã hỏng", desc: "Ai đó cấp cert mới hoặc gỡ root cũ quá sớm. Việc đầu tiên luôn là khôi phục “tin cả hai”.",
+        run(e) { buoc(e.doi([D("order", ["cu"], "cu"), D("payment", ["cu"], "moi")]), "tin_ca_hai", ["order", "payment"], "cấp lại trước khi tin"); buoc(e.doi([D("order", ["moi"], "moi"), D("payment", ["cu", "moi"], "cu")]), "tin_ca_hai", ["order"], "gỡ root cũ quá sớm"); } },
+    ];
+  },
+});
+</script>
+</body>
+</html>

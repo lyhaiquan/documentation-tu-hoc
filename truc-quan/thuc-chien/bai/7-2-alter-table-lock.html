@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.2 ALTER TABLE và hàng đợi khóa · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="7.2">
+<main>
+<div class="crumb">Phần 7 · Tiến hóa dữ liệu và migration · Bài 2</div>
+<h1>Hàng đợi khóa: một lệnh <code>ALTER TABLE</code> đang chờ khóa làm treo cả bảng, và cách dùng <code>lock_timeout</code></h1>
+<p class="lede">14:00, pipeline chạy một migration thêm một cột. Lệnh này chỉ cần 20 ms. Nhưng API đơn hàng đứng im suốt một phút, vì trên bảng đang có một báo cáo chạy dở.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Bảng <code>orders</code> đang nhận 20 request mỗi giây từ API, pool 50 kết nối. Một báo cáo đã chạy được 4 phút trên bảng này và còn 60 giây nữa mới xong. Đúng lúc đó, pipeline chạy:</p>
+<pre><span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> <span class="kw">COLUMN</span> coupon_code text;</pre>
+<p>Mười giây sau, hỏi database:</p>
+<pre><span class="kw">SELECT</span> pid, pg_blocking_pids(pid) <span class="kw">AS</span> blocked_by, wait_event_type, wait_event,
+       now() - xact_start <span class="kw">AS</span> xact_age, left(query, <span class="s">46</span>) <span class="kw">AS</span> query
+<span class="kw">FROM</span> pg_stat_activity
+<span class="kw">WHERE</span> datname = current_database() <span class="kw">AND</span> state &lt;&gt; <span class="s">'idle'</span> <span class="kw">AND</span> pid &lt;&gt; pg_backend_pid()
+<span class="kw">ORDER</span> <span class="kw">BY</span> xact_start;</pre>
+<pre>pid | blocked_by | wait_event_type | wait_event | xact_age | query
+----+------------+-----------------+------------+----------+------------------------------------------------
+201 | {}         |                 |            | 00:04:10 | SELECT date_trunc('day', created_at), sum(tot…
+305 | {201}      | Lock            | relation   | 00:00:10 | <b>ALTER TABLE orders ADD COLUMN coupon_code text</b>
+306 | {305}      | Lock            | relation   | 00:00:09 | SELECT * FROM orders WHERE id = $1
+307 | {305}      | Lock            | relation   | 00:00:09 | SELECT * FROM orders WHERE id = $1
+…   (48 dòng nữa giống hệt: cả pool 50 kết nối của API)</pre>
+<div class="callout">Đầu ra và số liệu trong bài là <b>minh họa</b> (dựng theo hành vi của PostgreSQL và mô hình ở lab), không phải số đo từ một hệ thống cụ thể.</div>
+<p>Đọc theo cột <code>blocked_by</code>:</p>
+<ul>
+<li><b>201</b> không chờ ai. Nó là một <code>SELECT</code> dài, đang giữ khóa <code>ACCESS SHARE</code> trên <code>orders</code>.</li>
+<li><b>305</b>, lệnh <code>ALTER</code>, cần khóa <code>ACCESS EXCLUSIVE</code>. Khóa này xung đột với mọi khóa khác, nên nó chờ 201.</li>
+<li><b>306 trở đi</b> là các câu đọc bình thường. Chúng không xung đột với 201. Chúng bị chặn bởi <b>305</b>, một lệnh còn chưa làm gì cả.</li>
+</ul>
+<p>Sau khi migration được chạy với <code>lock_timeout = '2s'</code> và tự thử lại, cùng tình huống đó cho log (lấy <code>random</code> = 0,5 cho dễ tính):</p>
+<pre>14:00:00.0  lần 1: ALTER TABLE orders ADD COLUMN coupon_code text
+14:00:02.0  55P03 canceling statement due to lock timeout, thử lại sau 0,5 s
+14:00:04.5  55P03, thử lại sau 1 s                       ← lần 2
+…           mỗi lần chờ 2 s rồi nhường, nghỉ dài dần, tối đa 7,5 s
+14:00:55.5  55P03, thử lại sau 7,5 s                     ← lần 9
+14:01:03.0  lần 10: <b>OK, 20 ms</b>                            (báo cáo đã xong lúc 14:01:00)</pre>
+<table>
+<tr><th>Trong lúc migration</th><th>Không timeout</th><th><code>lock_timeout</code> 2 s + thử lại</th></tr>
+<tr><td>Request <code>orders</code> phải chờ</td><td>1.200</td><td>360</td></tr>
+<tr><td>Một request chờ lâu nhất</td><td>60 s</td><td>2 s</td></tr>
+<tr><td>Đang chờ cùng lúc (pool 50)</td><td>đầy 50 sau 2,5 s, số còn lại xếp hàng ngoài pool</td><td>tối đa 40</td></tr>
+<tr><td>Migration xong sau</td><td>60 s</td><td>63 s</td></tr>
+</table>
+<p>Cách tính: 1.200 = 20 request/s × 60 s. 360 = 20 request/s × 2 s × 9 lần hụt. 40 = 20 × 2. Con số 40 nằm dưới pool 50 nên các API không dùng bảng <code>orders</code> vẫn còn kết nối. Nếu bảng của bạn nhận 100 request/s thì 2 giây đã là 200 request, pool 50 vẫn cạn, và phải hạ timeout hoặc chọn lúc khác.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: hủy tay, chạy lúc nửa đêm</h2>
+<p><b>Cấp cứu lúc đang treo:</b> hủy chính lệnh <code>ALTER</code> đang chờ.</p>
+<pre><span class="kw">SELECT</span> pg_cancel_backend(<span class="s">305</span>);   <span class="c">-- pid của ALTER, không phải của báo cáo</span></pre>
+<p>305 rời hàng đợi, các <code>SELECT</code> sau nó được cấp khóa ngay vì chúng hợp với báo cáo. Ở bài 6.6, hủy một phiên đang chờ không giúp gì vì người phía sau cũng cần đúng dòng mà <b>phiên gốc</b> đang giữ. Ở đây khác: người phía sau chỉ bị kẹt vì phiên đang chờ đứng trước họ. (Hủy 201 cũng tan hàng, nhưng mất 4 phút công của báo cáo.)</p>
+<table>
+<tr><th>Cách hay làm</th><th>Được gì, hỏng gì</th></tr>
+<tr><td>Chạy migration lúc 2 giờ sáng</td><td>Ít người bị ảnh hưởng hơn. Nhưng job đêm, backup, báo cáo cuối ngày lại hay chạy đúng giờ đó</td></tr>
+<tr><td>Kiểm “không có truy vấn dài” rồi mới chạy</td><td>Nên làm, nhưng một truy vấn dài có thể bắt đầu ngay sau khi bạn kiểm</td></tr>
+<tr><td>Thử trên staging thấy 20 ms</td><td>Staging không có ai đang giữ khóa. 20 ms là thời gian <b>làm</b>, không tính thời gian <b>chờ</b></td></tr>
+<tr><td>Đặt <code>statement_timeout = '2s'</code></td><td>Có chặn được việc chờ, nhưng cắt luôn cả những lệnh chạy lâu chính đáng</td></tr>
+</table>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Chờ ngắn thôi, rồi thử lại</h3>
+<p><code>lock_timeout</code> giới hạn thời gian <b>chờ</b> lấy một khóa. Quá hạn thì lệnh lỗi <code>55P03</code>, rời hàng đợi, và những người phía sau đi tiếp.</p>
+<pre><span class="kw">BEGIN</span>;
+<span class="kw">SET</span> LOCAL lock_timeout = <span class="s">'2s'</span>;     <span class="c">-- chỉ có tác dụng trong transaction này</span>
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> <span class="kw">COLUMN</span> coupon_code text;
+<span class="kw">COMMIT</span>;</pre>
+<p>Một lần thử có thể hụt, nên phải có vòng lặp bên ngoài:</p>
+<ul>
+<li>Lỗi <code>55P03</code> thì <code>ROLLBACK</code>, <b>ngủ</b>, rồi thử lại. Trong lúc ngủ không có ai đứng chắn, hàng request trôi hết. Thử lại ngay lập tức thì bảng gần như bị chặn liên tục.</li>
+<li>Thời gian ngủ tăng dần và có phần ngẫu nhiên: <code>random() × min(trần, gốc × 2^(lần−1))</code>. Ngẫu nhiên để không trùng nhịp với một job chạy đều đặn, hoặc với một migration khác cũng đang thử lại.</li>
+<li>Lỗi khác (cột đã tồn tại, sai tên bảng) thì dừng ngay. Thử lại không sửa được chúng.</li>
+<li>Có số lần tối đa. Hết lần thì báo lỗi cho pipeline, để người xem ai đang giữ khóa.</li>
+</ul>
+<div class="callout"><code>lock_timeout = '2s'</code> là con số cho bài này: 20 request/s × 2 s nhỏ hơn pool 50, và nhỏ hơn timeout của client. Nó cũng nên <b>lớn hơn</b> <code>deadlock_timeout</code> (mặc định 1 s). Lý do: autovacuum thường cũng cản được <code>ALTER</code>, và PostgreSQL chỉ hủy nó để nhường sau khi người chờ đã đợi quá <code>deadlock_timeout</code>. Đặt 500 ms thì lệnh của bạn bỏ cuộc trước, lần nào cũng vậy. Riêng autovacuum chống wraparound thì không bị hủy. Nếu tải lớn tới mức timeout phải dưới 1 s, cứ giữ nó ngắn để bảo vệ API, và xử lý autovacuum riêng (chạy lúc bảng không bị vacuum).</div>
+<h3>b. Biết lệnh nào làm gì với dữ liệu</h3>
+<p><code>lock_timeout</code> chỉ giới hạn lúc <b>chờ</b>. Đã lấy được khóa rồi thì giữ tới <code>COMMIT</code>. Nếu lệnh phải viết lại hay quét cả bảng 100 triệu dòng thì bảng vẫn đứng suốt thời gian đó. Vì vậy phải biết lệnh của mình thuộc loại nào (bảng đầy đủ ở mục ④), và dùng các cách sau.</p>
+<p><b>Thêm cột có giá trị mặc định.</b> Từ PostgreSQL 11, <code>DEFAULT</code> không phải hàm “volatile” thì chỉ ghi vào catalog:</p>
+<pre><span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> <span class="kw">COLUMN</span> channel text <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> <span class="s">'web'</span>;          <span class="c">-- nhanh, kể cả bảng lớn</span>
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> <span class="kw">COLUMN</span> ref uuid <span class="kw">DEFAULT</span> gen_random_uuid();           <span class="c">-- viết lại cả bảng</span></pre>
+<p>Lệnh thứ hai phải sinh một giá trị <b>khác nhau cho từng dòng</b> nên không thể chỉ ghi một chỗ. Cách làm: thêm cột không default, sau đó <code>ALTER COLUMN ref SET DEFAULT gen_random_uuid()</code> cho dòng mới, rồi backfill dòng cũ theo lô (bài 7.3).</p>
+<p><b>Thêm ràng buộc: khai báo trước, kiểm sau.</b></p>
+<pre><span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> CONSTRAINT orders_total_pos <span class="kw">CHECK</span> (total &gt; <span class="s">0</span>) <span class="kw">NOT</span> VALID;   <span class="c">-- không quét</span>
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders VALIDATE CONSTRAINT orders_total_pos;                          <span class="c">-- quét, vẫn đọc ghi được</span></pre>
+<p><code>NOT VALID</code> có hiệu lực ngay với dòng được thêm hoặc sửa, chỉ chưa kiểm dòng cũ. Khóa ngoại làm y như vậy. Hai câu phải nằm ở <b>hai transaction</b>: gộp lại thì khóa mạnh của câu đầu được giữ suốt lúc quét.</p>
+<p><b><code>SET NOT NULL</code> mà không quét dưới khóa mạnh.</b> Làm khi code đã luôn ghi giá trị và dòng cũ đã được backfill:</p>
+<pre><span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> CONSTRAINT orders_email_nn <span class="kw">CHECK</span> (email <span class="kw">IS</span> <span class="kw">NOT</span> <span class="kw">NULL</span>) <span class="kw">NOT</span> VALID;
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders VALIDATE CONSTRAINT orders_email_nn;
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ALTER</span> <span class="kw">COLUMN</span> email <span class="kw">SET</span> <span class="kw">NOT</span> <span class="kw">NULL</span>;      <span class="c">-- PostgreSQL 12+: thấy CHECK đã kiểm, khỏi quét</span>
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders DROP CONSTRAINT orders_email_nn;</pre>
+<p>Mỗi câu là một transaction, mỗi câu đều có <code>lock_timeout</code> và thử lại.</p>
+<p><b>Tạo index không chặn ghi.</b></p>
+<pre><span class="kw">SET</span> lock_timeout = <span class="s">0</span>;                                  <span class="c">-- xem lý do bên dưới</span>
+<span class="kw">SET</span> statement_timeout = <span class="s">0</span>;                             <span class="c">-- role của ứng dụng có thể đang đặt 10s (bài 6.6)</span>
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> CONCURRENTLY orders_coupon_idx <span class="kw">ON</span> orders (coupon_code);
+RESET lock_timeout;
+RESET statement_timeout;</pre>
+<ul>
+<li>Không chạy được trong <code>BEGIN … COMMIT</code>. Công cụ migration tự bọc transaction thì phải tắt cho file này.</li>
+<li>Nó phải chờ các transaction cũ kết thúc. <code>lock_timeout</code> áp cả vào lúc chờ đó, và bị cắt giữa chừng thì để lại rác. Chờ kiểu này không chặn <code>SELECT</code> hay <code>INSERT</code>, nên đặt <code>0</code>.</li>
+<li>Nếu thất bại (bị hủy, trùng khóa với <code>UNIQUE</code>, deadlock), index ở lại với trạng thái <code>INVALID</code>: truy vấn không dùng nó, nhưng tùy hỏng ở bước nào, mỗi lần ghi <b>có thể</b> vẫn phải cập nhật nó. Tìm và xóa:</li>
+</ul>
+<pre><span class="kw">SELECT</span> indexrelid::regclass <span class="kw">FROM</span> pg_index <span class="kw">WHERE</span> <span class="kw">NOT</span> indisvalid;   <span class="c">-- index đang dựng dở cũng hiện ở đây</span>
+DROP <span class="kw">INDEX</span> CONCURRENTLY orders_coupon_idx;</pre>
+<ul>
+<li>Đừng dựa vào <code>IF NOT EXISTS</code> khi chạy lại: nó thấy tên đã có và bỏ qua, index hỏng vẫn nằm đó mà migration báo thành công.</li>
+</ul>
+<p><code>ADD UNIQUE</code> thì tạo index trước bằng <code>CREATE UNIQUE INDEX CONCURRENTLY</code>, rồi gắn vào: <code>ALTER TABLE orders ADD CONSTRAINT orders_ref_uq UNIQUE USING INDEX orders_ref_uq;</code></p>
+<h3>c. Một lệnh, một transaction</h3>
+<pre><span class="kw">BEGIN</span>;
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> <span class="kw">COLUMN</span> coupon_code text;       <span class="c">-- lấy ACCESS EXCLUSIVE, giữ tới COMMIT</span>
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> order_items <span class="kw">ADD</span> <span class="kw">COLUMN</span> discount int;      <span class="c">-- chờ khóa bảng khác, orders vẫn bị khóa</span>
+<span class="kw">UPDATE</span> orders <span class="kw">SET</span> coupon_code = <span class="s">''</span> ;                  <span class="c">-- tệ nhất: backfill cả bảng dưới khóa</span>
+<span class="kw">COMMIT</span>;</pre>
+<p>Khóa không được trả khi câu lệnh xong mà khi transaction kết thúc. <code>lock_timeout</code> tính riêng cho <b>từng lần</b> lấy khóa, nên cả transaction có thể giữ bảng đầu lâu hơn nhiều so với 2 giây. Mỗi thay đổi schema một transaction; backfill để riêng.</p>
+<p>Đổi kiểu cột, đổi tên cột hay bỏ cột còn làm vỡ code đang chạy. Chuyện đó cần expand–contract (bài 7.1) hoặc công cụ đổi schema qua bảng bóng (bài 7.4).</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Vì sao người đang chờ cũng chặn</h3>
+<p>Bài 6.6 đã nói: khóa bảng có hàng đợi, và một yêu cầu mới phải xếp hàng nếu nó xung đột với khóa đang được giữ <b>hoặc</b> với yêu cầu đang đứng trước. Nhờ vậy <code>ALTER</code> không bị các <code>SELECT</code> liên tục làm chờ mãi. Cái giá là <code>ACCESS EXCLUSIVE</code> xung đột với tất cả, nên từ lúc nó vào hàng, mọi câu đọc và ghi mới đều phải đứng sau.</p>
+<p>Khóa của một câu <code>SELECT</code> cũng giữ tới hết transaction. Một phiên <code>BEGIN; SELECT …</code> rồi bỏ đó (<code>idle in transaction</code>) cản <code>ALTER</code> y như một báo cáo dài.</p>
+<h3>Lệnh nào chỉ đổi catalog, lệnh nào đụng dữ liệu</h3>
+<p><b>Catalog</b> là các bảng hệ thống mô tả schema. Sửa catalog tốn vài mili giây, không phụ thuộc bảng to hay nhỏ. <b>Quét</b> là đọc mọi dòng. <b>Viết lại</b> là chép cả bảng sang file mới và dựng lại mọi index, cần thêm chỗ trống trên đĩa cỡ bằng bản sao đó.</p>
+<table>
+<tr><th>Lệnh</th><th>Khóa trên bảng</th><th>Đụng dữ liệu</th></tr>
+<tr><td><code>ADD COLUMN</code>, không default hoặc default không volatile (<code>'web'</code>, <code>now()</code>)</td><td><code>ACCESS EXCLUSIVE</code></td><td>Chỉ catalog</td></tr>
+<tr><td><code>ADD COLUMN</code> với <code>gen_random_uuid()</code>, <code>clock_timestamp()</code>, <code>serial</code>, identity, <code>GENERATED … STORED</code></td><td><code>ACCESS EXCLUSIVE</code></td><td>Viết lại</td></tr>
+<tr><td><code>ALTER COLUMN TYPE</code>, ví dụ <code>int</code> → <code>bigint</code></td><td><code>ACCESS EXCLUSIVE</code></td><td>Viết lại</td></tr>
+<tr><td><code>varchar(50)</code> → <code>varchar(100)</code> hoặc <code>text</code></td><td><code>ACCESS EXCLUSIVE</code></td><td>Chỉ catalog</td></tr>
+<tr><td><code>DROP COLUMN</code>, <code>RENAME</code>, <code>SET DEFAULT</code>, <code>DROP NOT NULL</code></td><td><code>ACCESS EXCLUSIVE</code></td><td>Chỉ catalog</td></tr>
+<tr><td><code>SET NOT NULL</code></td><td><code>ACCESS EXCLUSIVE</code></td><td>Quét, trừ khi có <code>CHECK</code> đã validate</td></tr>
+<tr><td><code>ADD CHECK</code> / có <code>NOT VALID</code></td><td><code>ACCESS EXCLUSIVE</code></td><td>Quét / chỉ catalog</td></tr>
+<tr><td><code>ADD FOREIGN KEY</code> / có <code>NOT VALID</code></td><td><code>SHARE ROW EXCLUSIVE</code> trên cả hai bảng (chặn ghi, không chặn đọc)</td><td>Quét / chỉ catalog</td></tr>
+<tr><td><code>VALIDATE CONSTRAINT</code></td><td><code>SHARE UPDATE EXCLUSIVE</code> (không chặn đọc ghi)</td><td>Quét</td></tr>
+<tr><td><code>ADD PRIMARY KEY</code>, <code>ADD UNIQUE</code> (không <code>USING INDEX</code>)</td><td><code>ACCESS EXCLUSIVE</code></td><td>Quét để dựng index</td></tr>
+<tr><td><code>CREATE INDEX</code></td><td><code>SHARE</code> (chặn ghi)</td><td>Quét</td></tr>
+<tr><td><code>CREATE INDEX CONCURRENTLY</code></td><td><code>SHARE UPDATE EXCLUSIVE</code></td><td>Quét hai lần</td></tr>
+</table>
+<p>“Chỉ catalog” vẫn phải chờ lấy khóa, nên mọi dòng trong bảng đều cần <code>lock_timeout</code>, trừ <code>CONCURRENTLY</code> (mục ③).</p>
+<h3>Default không viết lại bảng bằng cách nào</h3>
+<p>Với default không volatile, PostgreSQL tính giá trị <b>một lần</b> lúc chạy <code>ALTER</code> và cất trong catalog. Dòng cũ trên đĩa không có cột đó. Khi đọc, database thấy thiếu thì điền giá trị đã cất. Vì vậy <code>DEFAULT now()</code> cho mọi dòng cũ cùng một thời điểm: thời điểm chạy migration.</p>
+<h3><code>CONCURRENTLY</code> đổi thời gian lấy việc không chặn</h3>
+<p>Nó khai báo index ở trạng thái chưa dùng được, quét bảng để dựng, quét thêm lần nữa để nhặt các thay đổi xảy ra trong lúc dựng, rồi mới bật <code>indisvalid</code>. Giữa các bước nó chờ những transaction có thể chưa biết tới index mới, hoặc còn nhìn dữ liệu cũ. Một transaction bỏ quên ở bất cứ đâu trong database cũng có thể làm nó chờ mãi. Theo dõi tiến độ ở <code>pg_stat_progress_create_index</code>.</p>
+
+<h2><span class="no">⑤</span>Lab: viết hàm chạy migration</h2>
+<p>Viết <code>migrate(db, steps, opts)</code>. <code>steps</code> là mảng câu SQL, mỗi câu một thay đổi. <code>opts = { lockTimeoutMs, maxAttempts, baseMs, capMs }</code>.</p>
+<ul>
+<li><code>db</code> giống pool của node-postgres: <code>const conn = await db.connect()</code>, <code>await conn.query(sql)</code> (mỗi lần một câu), <code>conn.release()</code>. <code>db.query(sql)</code> chạy trên một kết nối bất kỳ trong pool.</li>
+<li>Mỗi câu chạy trong <b>transaction riêng</b>, với <code>lock_timeout = lockTimeoutMs</code> chỉ trong transaction đó.</li>
+<li>Lỗi <code>55P03</code>: rollback, ngủ <code>random() * min(capMs, baseMs * 2 ** (lần - 1))</code> mili giây, thử lại câu đó. Tối đa <code>maxAttempts</code> lần <b>cho mỗi câu</b>; hết lần thì ném lỗi cuối ra ngoài, không ngủ thêm.</li>
+<li>Lỗi khác: rollback và ném ra ngay.</li>
+<li>Lúc ngủ không được giữ transaction hay kết nối nào của pool.</li>
+<li>Trả về mảng số lần thử của từng câu, ví dụ <code>[1, 4]</code>.</li>
+<li>Dùng <code>sleep(ms)</code> và <code>random()</code> có sẵn (đừng dùng <code>setTimeout</code>, <code>Math.random</code>): bài kiểm chạy trên đồng hồ ảo.</li>
+</ul>
+<p>Database giả có hàng đợi khóa như mục ④: báo cáo giữ <code>ACCESS SHARE</code>, <code>ALTER</code> cần <code>ACCESS EXCLUSIVE</code>, request đến sau một <code>ALTER</code> đang chờ thì phải chờ theo. Dòng nhỏ dưới mỗi bài kiểm cho biết bao nhiêu request đã phải chờ và chờ lâu nhất bao lâu. Lab tính 20 request/s cho mỗi bảng, không mô phỏng pool của API.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: hai vòng lặp</summary>
+<p>Vòng ngoài đi qua từng câu. Vòng trong đếm lần thử: <code>connect</code>, <code>try { BEGIN, SET LOCAL, câu SQL, COMMIT, break } catch { ROLLBACK, xét mã lỗi } finally { release }</code>. Lệnh ngủ nằm sau khối <code>try</code>, lúc kết nối đã được trả.</p></details>
+<details class="hint"><summary>Gợi ý: SET LOCAL đặt ở đâu</summary>
+<p>Sau <code>BEGIN</code> và trước câu <code>ALTER</code>, ở <b>mọi</b> lần thử. Ngoài transaction, <code>SET LOCAL</code> không có tác dụng. <code>ROLLBACK</code> cũng xóa nó.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy PostgreSQL và đợi nó sẵn sàng (lệnh cho bash):<br><code>docker run -d --name pgalter -e POSTGRES_PASSWORD=pg postgres:17</code><br><code>until docker exec pgalter pg_isready -h localhost; do sleep 1; done</code></li>
+<li>Mở bốn cửa sổ, mỗi cửa sổ chạy <code>docker exec -it pgalter psql -U postgres</code>. Ở cửa sổ 1 tạo dữ liệu:<br><code>CREATE TABLE orders AS SELECT g AS id, g % 1000 AS customer_id FROM generate_series(1, 1000000) g;</code></li>
+<li>Cửa sổ 1: <code>BEGIN; SELECT count(*) FROM orders;</code> rồi để đó. Cửa sổ 2: <code>ALTER TABLE orders ADD COLUMN coupon_code text;</code> (đứng im). Cửa sổ 3: <code>SELECT * FROM orders LIMIT 1;</code> (cũng đứng im).</li>
+<li>Cửa sổ 4 chạy câu <code>pg_stat_activity</code> ở mục ①. Sau đó bấm Ctrl+C ở cửa sổ 2: cửa sổ 3 trả kết quả ngay.</li>
+<li>Cửa sổ 2: <code>SET lock_timeout = '10s';</code> (để 10 giây cho kịp nhìn) rồi chạy lại <code>ALTER</code>, và chạy lại <code>SELECT</code> ở cửa sổ 3. Sau 10 giây <code>ALTER</code> lỗi, <code>SELECT</code> đi qua. Gõ <code>COMMIT;</code> ở cửa sổ 1.</li>
+<li>Xem lệnh nào viết lại bảng. <code>SELECT pg_relation_filenode('orders');</code> sau đó <code>ALTER TABLE orders ADD COLUMN channel text DEFAULT 'web';</code> rồi xem lại: số không đổi. <code>ALTER TABLE orders ADD COLUMN ref uuid DEFAULT gen_random_uuid();</code> rồi xem lại: số đã đổi.</li>
+<li>Index hỏng: <code>CREATE UNIQUE INDEX CONCURRENTLY orders_cust_uq ON orders (customer_id);</code> lỗi vì trùng. Chạy <code>SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;</code>, rồi <code>CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS orders_cust_uq ON orders (customer_id);</code> để thấy nó “thành công” mà index vẫn hỏng. Dọn: <code>DROP INDEX CONCURRENTLY orders_cust_uq;</code></li>
+<li>Xong: <code>docker rm -f pgalter</code></li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">migrate.js · node-postgres</div>
+<pre><span class="kw">async</span> <span class="kw">function</span> <span class="f">migrate</span>(pool, steps, { lockTimeoutMs = <span class="s">2000</span>, maxAttempts = <span class="s">30</span>, baseMs = <span class="s">1000</span>, capMs = <span class="s">15000</span> } = {}) {
+  <span class="kw">for</span> (<span class="kw">const</span> sql <span class="kw">of</span> steps) {                                  <span class="c">// mỗi phần tử đúng một câu lệnh</span>
+    <span class="kw">for</span> (<span class="kw">let</span> attempt = <span class="s">1</span>; ; attempt++) {
+      <span class="kw">const</span> db = <span class="kw">await</span> pool.<span class="f">connect</span>();
+      <span class="kw">const</span> onError = () =&gt; {};                               <span class="c">// mất kết nối giữa chừng: đừng để process chết</span>
+      db.<span class="f">on</span>(<span class="s">"error"</span>, onError);
+      <span class="kw">try</span> {
+        <span class="kw">await</span> db.<span class="f">query</span>(<span class="s">"BEGIN"</span>);
+        <span class="kw">await</span> db.<span class="f">query</span>(<span class="s">"SELECT set_config('lock_timeout', $1, true)"</span>, [<span class="s">`${lockTimeoutMs}ms`</span>]);   <span class="c">// true = như SET LOCAL</span>
+        <span class="kw">await</span> db.<span class="f">query</span>(sql);
+        <span class="kw">await</span> db.<span class="f">query</span>(<span class="s">"COMMIT"</span>);
+        console.<span class="f">log</span>(<span class="s">`OK sau ${attempt} lần: ${sql}`</span>);
+        break;
+      } <span class="kw">catch</span> (err) {
+        <span class="kw">await</span> db.<span class="f">query</span>(<span class="s">"ROLLBACK"</span>).<span class="kw">catch</span>(() =&gt; {});
+        <span class="kw">if</span> (err.code !== <span class="s">"55P03"</span> || attempt &gt;= maxAttempts) <span class="kw">throw</span> err;
+      } finally {
+        db.<span class="f">off</span>(<span class="s">"error"</span>, onError);
+        db.<span class="f">release</span>();
+      }
+      <span class="kw">const</span> wait = Math.<span class="f">random</span>() * Math.<span class="f">min</span>(capMs, baseMs * <span class="s">2</span> ** (attempt - <span class="s">1</span>));
+      console.<span class="f">log</span>(<span class="s">`lock timeout (lần ${attempt}), thử lại sau ${Math.round(wait)} ms: ${sql}`</span>);
+      <span class="kw">await</span> <span class="kw">new</span> <span class="f">Promise</span>(r =&gt; <span class="f">setTimeout</span>(r, wait));
+    }
+  }
+}</pre>
+<div class="file">check.sql · xem trước khi chạy migration, và khi lần nào cũng hụt</div>
+<pre><span class="c">-- transaction mở quá 1 phút: ứng viên đang cản (ngưỡng tùy hệ thống của bạn)</span>
+<span class="kw">SELECT</span> pid, usename, state, now() - xact_start <span class="kw">AS</span> xact_age, left(query, <span class="s">60</span>) <span class="kw">AS</span> query
+<span class="kw">FROM</span> pg_stat_activity
+<span class="kw">WHERE</span> xact_start &lt; now() - interval <span class="s">'1 minute'</span> <span class="kw">AND</span> backend_type <span class="kw">IN</span> (<span class="s">'client backend'</span>, <span class="s">'autovacuum worker'</span>)
+<span class="kw">ORDER</span> <span class="kw">BY</span> xact_start;</pre>
+<div class="callout"><code>CREATE INDEX CONCURRENTLY</code> không đi qua <code>migrate()</code> ở trên, vì hàm này bọc transaction. Chạy nó riêng như mục ③.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="206" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Wait Queue</a><span class="why">Hàng đợi công bằng: đúng cảnh một lệnh xin Access Exclusive làm cả SELECT phải xếp sau.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="140" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Other Rebuilding Methods</a><span class="why">Những lệnh dựng lại file của bảng, và chúng khóa bảng thế nào.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="62" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Schema flexibility</a><span class="why">Đổi schema trong mô hình quan hệ và document: ALTER thường nhanh, UPDATE cả bảng thì chậm.</span></li>
+<li><a class="book" data-file="Continuous Delivery (Humble, Farley).pdf" data-page="365" data-vi="Continuous Delivery (Humble, Farley).vi.mono.pdf">Continuous Delivery · Zero-Downtime Releases</a><span class="why">Tách việc đổi database khỏi việc đổi ứng dụng để phát hành không dừng.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const X = t => 40 + t * 12.8;                                   // trục thời gian 0 … 64 s
+const FAILS = [0, 2.5, 5.5, 9.5, 15.5, 25, 34.5, 44, 53.5];     // giờ bắt đầu các lần hụt (random = 0,5)
+const seg = n => FAILS.slice(0, n).map(a => [a, a + 2]);
+const HOLD = ["báo cáo 201", "access share", "ok"];
+const ALT = ["ALTER 305", "chờ 201", "warn"];
+const s = (t, hold, q, segs, stat, v, good, term, n) => ({ t, hold, q, segs, stat, v, good, term, n });
+const DDL = (cmd, cat, pages, fresh, lock, v, good, term, n) => ({ cmd, cat, pages, fresh, lock, v, good, term, n });
+const CIC = (at, wait, idx, st, v, good, term, n) => ({ at, wait, idx, st, v, good, term, n });
+TC.stepper({
+  el: "#demo", vb: [900, 412], aria: "Hàng đợi khóa khi ALTER TABLE chờ, lock_timeout và thử lại, lệnh viết lại bảng, CREATE INDEX CONCURRENTLY",
+  legend: [["ok", "được cấp / xong"], ["warn", "đang chờ / đang đọc"], ["fail", "request bị chặn"], ["hl", "đang thay đổi"]],
+  term: true,
+  modes: [
+    { name: "Không timeout", sub: "cả bảng đứng", steps: [
+      s(0, HOLD, [], [], ["0", "0 s", "0"], "Báo cáo còn chạy 60 s, chưa ai phải chờ", 1, [T("201: SELECT … sum(total) FROM orders …", "p")],
+        "Báo cáo giữ ACCESS SHARE trên orders. Khóa này hợp với mọi câu đọc và ghi thường, nên API vẫn chạy 20 request mỗi giây mà không ai thấy gì."),
+      s(0, HOLD, [ALT], [], ["0", "0 s", "0"], "ALTER phải chờ báo cáo", 0, [T("305: ALTER TABLE orders ADD COLUMN coupon_code text;", "p"), T("pg_blocking_pids(305) = {201}", "warn")],
+        "ALTER cần ACCESS EXCLUSIVE, xung đột với khóa 201 đang giữ. Nó vào hàng đợi. Bản thân việc thêm cột chỉ mất 20 ms, nhưng chưa được bắt đầu."),
+      s(1, HOLD, [ALT, ["SELECT 306", "chờ 305", "bad"], ["+ 19 SELECT", "chờ 305", "bad"]], [[0, 1]], ["20", "1 s", "20"], "SELECT mới xếp sau ALTER", 0, [T("pg_blocking_pids(306) = {305}", "err")],
+        "306 hợp với 201, nhưng xung đột với yêu cầu ACCESS EXCLUSIVE đang đứng trước nó. Database không cho chen. Mỗi giây thêm 20 request đứng lại."),
+      s(2.5, HOLD, [ALT, ["SELECT 306", "chờ 305", "bad"], ["+ 49 SELECT", "chờ 305", "bad"]], [[0, 2.5]], ["50", "2,5 s", "50"], "Pool 50 kết nối đã cạn", 0, [T("API: timeout khi chờ kết nối từ pool", "err")],
+        "Sau 2,5 giây, cả 50 kết nối đều đang đứng trong hàng. Từ đây request của những bảng khác cũng không lấy được kết nối. Một bảng bị chặn kéo cả API."),
+      s(60, ["ALTER 305", "access exclusive", "ok"], [["SELECT 306", "sắp chạy", "warn"], ["+ 1.199 request", "sắp chạy", "warn"]], [[0, 60]], ["1.200", "60 s", "1.200"], "Báo cáo xong, ALTER chạy 20 ms, hàng mới tan", 0, [T("201: xong lúc 60 s · 305: ALTER TABLE (20 ms)", "ok")],
+        "Chỉ khi báo cáo kết thúc, ALTER mới được cấp khóa và chạy trong 20 ms. Trong 60 giây đó có 1.200 request phải chờ, và mô hình coi tất cả đều ngồi chờ. Ngoài đời phần lớn đã hết hạn ở phía client, tức là lỗi trả về người dùng."),
+    ] },
+    { name: "lock_timeout", sub: "2 s, thử lại", steps: [
+      s(0.1, HOLD, [["ALTER (lần 1)", "chờ tối đa 2 s", "warn"], ["SELECT 306", "chờ ALTER", "bad"]], [[0, 0.1]], ["2", "0,1 s", "2"], "Vẫn chặn, nhưng có hẹn giờ", 0, [T("BEGIN; SET LOCAL lock_timeout = '2s'; ALTER …", "p")],
+        "Lúc đầu y hệt: ALTER vào hàng, SELECT xếp sau. Khác ở chỗ ALTER chỉ chịu đứng đó 2 giây."),
+      s(2, HOLD, [], seg(1), ["40", "2 s", "0"], "55P03: ALTER rời hàng, 40 SELECT chạy ngay", 1, [T("ERROR: canceling statement due to lock timeout (55P03)", "err")],
+        "Hết 2 giây, ALTER lỗi và ROLLBACK. Người chắn đường đã đi, mà các SELECT vốn hợp với báo cáo, nên cả 40 được cấp khóa cùng lúc."),
+      s(2.5, HOLD, [["ALTER (lần 2)", "chờ tối đa 2 s", "warn"]], seg(1), ["40", "2 s", "0"], "Ngủ 0,5 s rồi mới xếp hàng lại", 1, [T("ngủ random × 1 s = 0,5 s · thử lại", "p")],
+        "Khoảng ngủ là lúc bảng chạy bình thường. Ví dụ này lấy random = 0,5 cho dễ tính. Ngoài đời mỗi lần một số khác."),
+      s(27, HOLD, [], seg(6), ["240", "2 s", "0"], "Sáu lần hụt, khoảng nghỉ dài dần", 0, [T("lần 3, 4, 5, 6: 55P03 · ngủ 2, 4, 7,5 s …", "warn")],
+        "Khoảng nghỉ tăng 0,5 rồi 1, 2, 4 giây và dừng ở 7,5 giây, tức trần 15 giây nhân 0,5. Vạch đỏ thưa dần: thời gian bảng bị chắn ngày càng ít so với thời gian chạy bình thường."),
+      s(60, ["(không còn ai)", "báo cáo đã xong", ""], [], seg(9), ["360", "2 s", "0"], "Báo cáo xong trong lúc migration đang ngủ", 1, [T("lần 9 hụt lúc 55,5 s · 60 s: 201 COMMIT", "ok")],
+        "Lần thứ chín vẫn hụt. Báo cáo kết thúc ở giây 60, trong khoảng nghỉ. Không ai phải đứng chờ để canh khoảnh khắc này."),
+      s(63, ["ALTER (lần 10)", "access exclusive", "ok"], [], seg(9), ["360", "2 s", "0"], "Xong sau 63 s, không ai chờ quá 2 s", 1, [T("lần 10: ALTER TABLE · COMMIT", "ok")],
+        "Lần mười lấy được khóa ngay và chạy 20 ms. Đổi lại việc xong trễ 3 giây, số request phải chờ giảm từ 1.200 còn 360, và chờ lâu nhất từ 60 giây còn 2."),
+    ] },
+    { name: "Đụng dữ liệu?", sub: "catalog, quét, viết lại", steps: [
+      DDL("ADD COLUMN channel text DEFAULT 'web'", ["hl", "thêm cột, cất 'web'"], "", false, "access exclusive, vài ms", "Chỉ sửa catalog", 1, [T("ALTER TABLE orders ADD COLUMN channel text DEFAULT 'web';", "p")],
+        "Giá trị mặc định là một hằng, giống nhau cho mọi dòng cũ. Database cất nó một lần trong catalog và điền khi đọc. Không page nào bị đụng."),
+      DDL("ADD COLUMN ref uuid DEFAULT gen_random_uuid()", ["hl", "trỏ sang file mới"], "warn", true, "access exclusive suốt lúc chép", "Viết lại cả bảng và mọi index", 0, [T("… ADD COLUMN ref uuid DEFAULT gen_random_uuid();", "err")],
+        "Mỗi dòng cần một uuid riêng nên phải ghi lại từng dòng. Bảng được chép sang file mới. Khóa mạnh nhất được giữ suốt lúc đó, lock_timeout không giúp gì."),
+      DDL("ALTER COLUMN email SET NOT NULL", ["", "schema của orders"], "warn", false, "access exclusive suốt lúc quét", "Quét cả bảng dưới khóa mạnh", 0, [T("ALTER TABLE orders ALTER COLUMN email SET NOT NULL;", "err")],
+        "Database phải chắc không còn dòng nào NULL, nên đọc hết bảng. Không chép gì, nhưng đọc và ghi vẫn phải đợi tới khi quét xong."),
+      DDL("ADD CONSTRAINT … CHECK (…) NOT VALID", ["hl", "ràng buộc chưa kiểm"], "", false, "access exclusive, vài ms", "Bước 1: khai báo, không quét", 1, [T("… CHECK (email IS NOT NULL) NOT VALID;", "p")],
+        "Từ giờ mọi dòng mới hoặc được sửa phải thỏa điều kiện. Dòng cũ chưa kiểm. Lệnh xong ngay và trả khóa khi commit."),
+      DDL("VALIDATE CONSTRAINT …", ["hl", "đánh dấu đã kiểm"], "hl", false, "share update exclusive", "Bước 2: quét, đọc và ghi vẫn chạy", 1, [T("ALTER TABLE orders VALIDATE CONSTRAINT orders_email_nn;", "p")],
+        "Vẫn quét cả bảng, nhưng với khóa nhẹ hơn nhiều. Nó không chặn SELECT, INSERT, UPDATE. Vì dòng mới đã bị ràng buộc từ bước 1 nên chỉ cần kiểm dòng cũ."),
+      DDL("ALTER COLUMN email SET NOT NULL", ["hl", "email: not null"], "", false, "access exclusive, vài ms", "Có CHECK đã kiểm: khỏi quét", 1, [T("SET NOT NULL; rồi DROP CONSTRAINT orders_email_nn;", "ok")],
+        "PostgreSQL 12 trở lên thấy đã có CHECK được validate chứng minh không còn NULL, nên chỉ sửa catalog. Sau đó bỏ CHECK vì đã thừa."),
+    ] },
+    { name: "Index", sub: "concurrently", steps: [
+      CIC(0, "", "indisvalid = false", "", "Khai báo index, chưa ai dùng nó", 1, [T("CREATE UNIQUE INDEX CONCURRENTLY orders_ref_uq ON orders (ref);", "p")],
+        "Index được ghi vào catalog ở trạng thái chưa dùng được. Lệnh giữ SHARE UPDATE EXCLUSIVE, không xung đột với đọc và ghi."),
+      CIC(1, "chờ transaction cũ", "indisvalid = false", "", "Chờ người cũ xong, rồi quét để dựng", 1, [T("phase: waiting for writers before build", "warn")],
+        "Transaction bắt đầu trước đó chưa biết có index mới, nên phải đợi chúng kết thúc. Việc đợi này không chắn đường SELECT hay INSERT."),
+      CIC(2, "", "indisvalid = false", "", "Quét lần hai để nhặt phần thiếu", 1, [T("phase: index validation: scanning table", "p")],
+        "Trong lúc quét lần một, bảng vẫn được ghi. Lần quét thứ hai bổ sung các dòng còn thiếu trong index."),
+      CIC(3, "", "indisvalid = true", "ok", "Xong: truy vấn bắt đầu dùng index", 1, [T("CREATE INDEX", "ok")],
+        "Sau lần chờ cuối, index được đánh dấu hợp lệ. Tổng thời gian dài hơn CREATE INDEX thường, đổi lại bảng không lúc nào ngừng ghi."),
+      CIC(1, "", "INVALID, vẫn nằm đó", "bad", "Thất bại giữa chừng để lại index hỏng", 0, [T("ERROR: could not create unique index (23505)", "err")],
+        "Trùng khóa, bị hủy hay hết lock_timeout đều dừng lệnh, nhưng không xóa phần đã tạo. Index hỏng không giúp truy vấn nào, và tùy hỏng ở bước nào, mỗi lần ghi có thể vẫn phải cập nhật nó."),
+      CIC(-1, "", "INVALID, vẫn nằm đó", "bad", "IF NOT EXISTS báo xong, index vẫn hỏng", 0, [T("… IF NOT EXISTS orders_ref_uq → NOTICE: skipping", "warn")],
+        "Chạy lại migration với IF NOT EXISTS chỉ kiểm tên. Tên đã có nên lệnh bỏ qua và pipeline báo xanh, trong khi ràng buộc duy nhất bạn cần chưa được bảo đảm."),
+      CIC(0, "", "xóa, rồi tạo lại", "hl", "DROP INDEX CONCURRENTLY rồi làm lại", 1, [T("DROP INDEX CONCURRENTLY orders_ref_uq;", "p")],
+        "Sửa nguyên nhân trước, ví dụ dọn các dòng trùng. Sau đó xóa index hỏng bằng bản CONCURRENTLY để khỏi khóa bảng, rồi tạo lại."),
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    const say = () => g.text(450, 402, S.v, { anchor: "middle", size: 16, weight: 700, color: S.good ? "ok" : "bad" });
+    const two = (x, y, w, title, sub, state, key) => g.box(x, y, w, 58, { title, sub, state, center: true, key });
+    if (m < 2) {
+      g.text(20, 24, "đang giữ", { size: 15, weight: 700 });
+      g.text(300, 24, "hàng đợi, trái là trước", { size: 15, weight: 700 });
+      two(20, 38, 210, S.hold[0], S.hold[1], S.hold[2], "h" + S.hold[0]);
+      S.q.forEach((q, k) => two(300 + k * 196, 38, 188, q[0], q[1], q[2], "q" + k + q[0]));
+      if (S.q.length && S.q[0][0].startsWith("ALTER")) g.arrow([298, 82], [232, 82], "chờ", { bad: true, ly: 72, key: "w" });
+      g.text(40, 142, "báo cáo giữ khóa", { size: 15, weight: 700 });
+      g.text(40, 214, "SELECT mới phải chờ", { size: 15, weight: 700 });
+      for (const y of [164, 236]) g.line([X(0), y], [X(64), y], { width: 2 });
+      if (S.t > 0) g.line([X(0), 164], [X(Math.min(S.t, 60)), 164], { color: "warn", width: 14 });
+      S.segs.forEach(([a, b]) => g.line([X(a), 236], [X(b), 236], { color: "bad", width: 14, key: "s" + a + "-" + b }));
+      for (const y of [164, 236]) g.line([X(S.t), y - 13], [X(S.t), y + 13], { color: "acc", width: 4 });
+      [[0, "start"], [30, "middle"], [60, "middle"]].forEach(([t, anchor]) => g.text(X(t), 270, t + " s", { anchor, size: 14, color: "mu" }));
+      const lab = ["request đã phải chờ", "chờ lâu nhất", "đang chờ lúc này"];
+      S.stat.forEach((t, k) => two(20 + k * 295, 300, 270, t, lab[k], S.good || t === "0" ? "" : "bad", "n" + k + t));
+      say();
+    } else if (m === 2) {
+      g.text(450, 28, S.cmd, { anchor: "middle", size: 15, weight: 700, color: "acc", mono: true, key: "c" + S.cmd });
+      two(250, 46, 400, "catalog", S.cat[1], S.cat[0], "cat" + S.cat[1]);
+      g.text(20, 138, "file của bảng", { size: 15, weight: 700 });
+      for (let k = 0; k < 8; k++) g.box(20 + k * 109, 152, 96, 46, { title: "page " + (k + 1), center: true, ts: 14, state: S.pages, key: "p" + k });
+      if (S.fresh) {
+        g.text(20, 252, "file mới", { size: 15, weight: 700 });
+        for (let k = 0; k < 8; k++) g.box(20 + k * 109, 266, 96, 46, { title: "mới " + (k + 1), center: true, ts: 14, state: "hl", key: "f" + k });
+        g.arrow([450, 202], [450, 262], "chép", { lx: 495, key: "cp" });
+      }
+      g.text(450, 352, "khóa: " + S.lock, { anchor: "middle", size: 16, color: "mu", key: "l" + S.lock });
+      say();
+    } else {
+      const P = [["1. khai báo", "chưa dùng"], ["2. quét", "dựng index"], ["3. quét bù", "dòng còn thiếu"], ["4. bật valid", "dùng được"]];
+      P.forEach(([t, sub], k) => two(20 + k * 220, 30, 200, t, sub, k === S.at ? (S.st === "bad" ? "bad" : "hl") : k < S.at ? "ok" : "", "ph" + k));
+      if (S.wait) two(250, 116, 400, S.wait, "đọc và ghi không bị chặn", "warn", "wt");
+      two(250, 206, 400, "orders_ref_uq", S.idx, S.st, "ix" + S.idx);
+      two(250, 292, 400, "SELECT, INSERT, UPDATE", "vẫn chạy suốt", "ok", "traffic");
+      say();
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// db giống pool của node-postgres:
+//   const conn = await db.connect();  await conn.query(sql);  conn.release();
+// Có sẵn: sleep(ms), random() trả số trong [0, 1)
+// opts = { lockTimeoutMs, maxAttempts, baseMs, capMs }
+
+// “Cứ chạy lần lượt, chờ được thì chờ.” Viết lại.
+async function migrate(db, steps, opts) {
+  for (const sql of steps) await db.query(sql);
+  return steps.map(() => 1);
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+async function migrate(db, steps, opts) {
+  const { lockTimeoutMs, maxAttempts, baseMs, capMs } = opts;
+  const tries = [];
+  for (const sql of steps) {                       // mỗi câu một transaction riêng
+    for (let attempt = 1; ; attempt++) {
+      const conn = await db.connect();
+      try {
+        await conn.query("BEGIN");
+        await conn.query(\`SET LOCAL lock_timeout = '\${lockTimeoutMs}ms'\`);
+        await conn.query(sql);
+        await conn.query("COMMIT");
+        tries.push(attempt);
+        break;
+      } catch (err) {
+        await conn.query("ROLLBACK");
+        if (err.code !== "55P03" || attempt >= maxAttempts) throw err;
+      } finally {
+        conn.release();
+      }
+      // ngủ khi không còn đứng trong hàng đợi và đã trả kết nối
+      await sleep(random() * Math.min(capMs, baseMs * 2 ** (attempt - 1)));
+    }
+  }
+  return tries;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-7-2", file: "migrate.js", ntests: 9, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const RATE = 20;                                       // request/s trên mỗi bảng
+    const fail = (code, msg) => Object.assign(new Error(msg), { code });
+
+    // Database giả: khóa bảng có hàng đợi, hai chế độ AS (request, báo cáo) và AE (ALTER)
+    function makeDb(reports) {
+      const T = {}, log = [], applied = [];
+      for (const n of ["orders", "order_items"]) T[n] = { held: [], queue: [], since: null, spans: [] };
+      const clash = (a, b) => a === "AE" || b === "AE";
+      // request mới (AS) phải chờ khi có AE đang giữ hoặc đang đứng trong hàng
+      const watch = t => {
+        const blocked = t.held.concat(t.queue).some(x => x.mode === "AE");
+        if (blocked && t.since === null) t.since = now();
+        if (!blocked && t.since !== null) {
+          const prev = t.spans[t.spans.length - 1];
+          if (prev && prev[1] === t.since) prev[1] = now(); else t.spans.push([t.since, now()]);
+          t.since = null;
+        }
+      };
+      const pump = t => {
+        const ahead = [];
+        for (const w of [...t.queue]) {
+          if (t.held.some(h => h.owner !== w.owner && clash(h.mode, w.mode)) || ahead.some(a => clash(a.mode, w.mode))) { ahead.push(w); continue; }
+          t.queue.splice(t.queue.indexOf(w), 1); t.held.push(w); w.grant();
+        }
+        watch(t);
+      };
+      const acquire = (t, owner, mode, timeout) => new Promise((resolve, reject) => {
+        const w = { owner, mode, grant: resolve };
+        t.queue.push(w); pump(t);
+        if (timeout > 0 && t.queue.includes(w)) sleep(timeout).then(() => {
+          if (!t.queue.includes(w)) return;
+          t.queue.splice(t.queue.indexOf(w), 1);
+          reject(fail("55P03", "canceling statement due to lock timeout"));
+          pump(t);
+        });
+      });
+      const release = owner => { for (const t of Object.values(T)) { t.held = t.held.filter(h => h.owner !== owner); pump(t); } };
+
+      const report = async r => {
+        const me = { report: true };
+        await acquire(T[r.table], me, "AS", 0);
+        await sleep(r.ms);
+        release(me);
+      };
+      // báo cáo không có "from" đã chạy sẵn từ trước khi migration bắt đầu
+      for (const r of reports) if (r.from) sleep(r.from).then(() => report(r)); else report(r);
+
+      let ddl = 0;
+      const conns = [1, 2, 3].map(id => ({ id, tx: false, aborted: false, session: 0, local: null, pending: [], busy: false }));
+      const free = [...conns], waiting = [];
+      const end = (c, commit) => {
+        if (commit) applied.push(...c.pending);
+        c.pending = []; c.tx = false; c.aborted = false; c.local = null; release(c);
+      };
+      const ms = (v, unit) => +v * (unit === "s" ? 1000 : unit === "min" ? 60000 : 1);
+      async function run(c, text) {
+        await null;
+        const sql = String(text).trim().replace(/;\s*$/, "").trim();
+        if (sql.includes(";")) throw fail("42601", "database giả: mỗi lần query chỉ một câu");
+        let m;
+        if (/^(commit|end)\b/i.test(sql)) return end(c, !c.aborted);
+        if (/^(rollback|abort)\b/i.test(sql)) return end(c, false);
+        if (c.aborted) throw fail("25P02", "current transaction is aborted, commands ignored until end of transaction block");
+        if (/^(begin|start transaction)\b/i.test(sql)) { c.tx = true; return; }
+        if ((m = sql.match(/^set\s+(local\s+|session\s+)?lock_timeout\s*(?:=|\sto\s)\s*'?(\d+(?:\.\d+)?)\s*(ms|s|min)?'?$/i))) {
+          const v = ms(m[2], m[3]);
+          if (/local/i.test(m[1] || "")) { if (c.tx) c.local = v; }          // ngoài transaction: không tác dụng
+          else { c.session = v; c.local = null; }
+          return;
+        }
+        if ((m = sql.match(/^select\s+set_config\(\s*'lock_timeout'\s*,\s*'(\d+(?:\.\d+)?)\s*(ms|s|min)?'\s*,\s*(true|false)\s*\)$/i))) {
+          const v = ms(m[1], m[2]);
+          if (/true/i.test(m[3])) { if (c.tx) c.local = v; } else c.session = v;
+          return;
+        }
+        if (/^reset\s+lock_timeout$/i.test(sql)) { c.session = 0; c.local = null; return; }
+        if (!(m = sql.match(/^alter\s+table\s+(\w+)\s+\S/i))) throw fail("42601", "database giả không hiểu câu: " + sql);
+        if (++ddl > 100) return new Promise(() => {});
+        const t = T[m[1]], rec = { sql, start: now(), end: null, code: null, timeout: c.local === null ? c.session : c.local };
+        log.push(rec);
+        try {
+          if (!t) throw fail("42P01", 'relation "' + m[1] + '" does not exist');
+          await acquire(t, c, "AE", rec.timeout);
+          await sleep(20);
+          if (applied.includes(sql) || c.pending.includes(sql)) throw fail("42701", "column already exists");
+          if (c.tx) c.pending.push(sql); else { applied.push(sql); release(c); }
+          rec.end = now();
+        } catch (e) {
+          rec.end = now(); rec.code = e.code;
+          c.pending = []; release(c);                          // lỗi: khóa được trả ngay
+          if (c.tx) c.aborted = true;
+          throw e;
+        }
+      }
+      const connect = async () => {
+        if (!free.length) await new Promise(r => waiting.push(r));
+        const c = free.shift(); c.busy = true;
+        let done = false;
+        return {
+          query: q => done ? Promise.reject(fail("XX000", "kết nối đã release")) : run(c, q),
+          release() { if (done) return; done = true; c.busy = false; free.push(c); const w = waiting.shift(); if (w) w(); },
+        };
+      };
+      const stats = () => {
+        let stuck = 0, longest = 0;
+        for (const t of Object.values(T)) {
+          const spans = t.since === null ? t.spans : t.spans.concat([[t.since, now()]]);
+          for (const [a, b] of spans) { stuck += (b - a) * RATE / 1000; longest = Math.max(longest, b - a); }
+        }
+        return { stuck: Math.round(stuck), longest: Math.round(longest) };
+      };
+      const api = { connect, async query(q) { const c = await connect(); try { return await c.query(q); } finally { c.release(); } } };
+      return { api, log, applied, conns, stats, T };
+    }
+
+    function makeEnv(code) {
+      let rnd = () => 0.5;
+      let db = null, held = false;
+      const nap = t => { if (db && db.conns.some(c => c.busy)) held = true; return sleep(t); };
+      const { migrate } = load(code, ["migrate"], { sleep: nap, random: () => rnd() });
+      return {
+        setRandom(seq) { let i = 0; rnd = () => seq[i++ % seq.length]; },
+        async go(d, steps, o = {}) {
+          const opts = { lockTimeoutMs: 2000, maxAttempts: 30, baseMs: 1000, capMs: 15000, ...o };
+          let value, error;
+          db = d; held = false;
+          try { value = await migrate(d.api, [...steps], { ...opts }); } catch (e) { error = e; }
+          const st = d.stats();
+          last = { "request phải chờ": st.stuck, "chờ lâu nhất (ms)": st.longest, "số lần gửi ALTER": d.log.length, "xong lúc (s)": Math.round(now() / 100) / 10 };
+          d.heldAsleep = held;
+          return { value, error, at: now(), opts };
+        },
+      };
+    }
+    const A = "ALTER TABLE orders ADD COLUMN coupon_code text";
+    const B = "ALTER TABLE order_items ADD COLUMN discount int";
+    const why = r => r.error ? "lỗi " + (r.error.code || "") + " " + r.error.message : "trả về " + JSON.stringify(r.value);
+    const good = (r, value) => { ok(!r.error, "migrate() phải thành công, nhưng " + why(r)); ok(JSON.stringify(r.value) === JSON.stringify(value), "phải trả về " + JSON.stringify(value) + ", nhận " + JSON.stringify(r.value)); };
+    const clean = d => {
+      ok(!d.heldAsleep, "đang ngủ chờ thử lại mà vẫn giữ một kết nối của pool: release() trước rồi mới sleep()");
+      ok(d.conns.every(c => !c.busy), "còn kết nối chưa release()");
+      ok(d.conns.every(c => !c.tx), "có kết nối được trả về pool khi transaction còn mở: thiếu ROLLBACK hoặc COMMIT");
+      ok(d.conns.every(c => c.session === 0), "lock_timeout còn dính lại trên kết nối trong pool: dùng SET LOCAL trong transaction");
+    };
+    const once = (d, list) => ok(JSON.stringify(d.applied) === JSON.stringify(list), "các thay đổi đã commit phải là " + JSON.stringify(list) + ", nhận " + JSON.stringify(d.applied));
+    const timeouts = (d, want) => ok(d.log.every(x => x.timeout === want), "mọi lần gửi ALTER phải có lock_timeout = " + want + " ms, nhận " + JSON.stringify(d.log.map(x => x.timeout)) + " (0 = chờ vô hạn)");
+    const gaps = (d, want) => {
+      const got = d.log.slice(1).map((x, i) => Math.round(x.start - d.log[i].end));
+      ok(got.length === want.length && got.every((v, i) => Math.abs(v - want[i]) <= 2), "thời gian ngủ giữa các lần thử (ms) phải là " + JSON.stringify(want) + ", nhận " + JSON.stringify(got));
+    };
+    const TESTS = [
+      { name: "Tình huống đầu bài", desc: "Báo cáo còn 60 s, lock_timeout 2 s. Lần thứ mười thì được, không request nào chờ quá 2 s, tổng 360 request phải chờ.",
+        async run(e) { const d = makeDb([{ table: "orders", ms: 60000 }]); const r = await e.go(d, [A], { capMs: 15000 }); const st = d.stats(); ok(st.longest <= 2000, "có request phải chờ " + st.longest + " ms, không được quá lock_timeout 2000 ms"); good(r, [10]); once(d, [A]); ok(st.stuck === 360, "phải có 360 request chờ, nhận " + st.stuck); clean(d); } },
+      { name: "Không ai cản", desc: "Hai câu chạy ngay, mỗi câu một lần, không ngủ. lock_timeout lấy đúng từ opts.",
+        async run(e) { const d = makeDb([]); const r = await e.go(d, [A, B], { lockTimeoutMs: 3000 }); good(r, [1, 1]); once(d, [A, B]); timeouts(d, 3000); ok(r.at <= 100, "không có gì phải chờ mà tới " + r.at + " ms mới xong"); clean(d); } },
+      { name: "Ngủ đúng công thức", desc: "random() đổi mỗi lần, gốc 1000, trần 5000: ngủ random × 1000, × 2000, × 4000, rồi × 5000. lock_timeout có ở mọi lần thử.",
+        async run(e) { e.setRandom([0.9, 0.1, 0.5, 0.2, 0.8]); const d = makeDb([{ table: "orders", ms: 16500 }]); const r = await e.go(d, [A], { lockTimeoutMs: 1500, capMs: 5000 }); good(r, [6]); timeouts(d, 1500); gaps(d, [900, 200, 2000, 1000, 4000]); once(d, [A]); clean(d); } },
+      { name: "Hết số lần thử", desc: "Khóa bị giữ cả giờ, maxAttempts 4: gửi đúng 4 lần, ném lỗi 55P03 ngay sau lần cuối, không đổi gì.",
+        async run(e) { const d = makeDb([{ table: "orders", ms: 3600000 }]); const r = await e.go(d, [A, B], { maxAttempts: 4 }); ok(r.error && r.error.code === "55P03", "phải ném ra lỗi 55P03, nhưng " + why(r)); ok(d.log.length === 4, "phải gửi ALTER đúng 4 lần, nhận " + d.log.length); ok(r.at - d.log[3].end <= 2, "hết lần thử rồi thì ném lỗi ngay, đừng ngủ thêm"); gaps(d, [500, 1000, 2000]); once(d, []); clean(d); } },
+      { name: "Biên: một lần, hoặc không có câu nào", desc: "maxAttempts 1 thì không ngủ. Danh sách rỗng trả về mảng rỗng.",
+        async run(e) { const d = makeDb([{ table: "orders", ms: 10000 }]); const r = await e.go(d, [A], { maxAttempts: 1 }); ok(r.error && r.error.code === "55P03", "maxAttempts 1: phải ném 55P03, nhưng " + why(r)); ok(d.log.length === 1 && r.at <= 2002, "maxAttempts 1: đúng một lần gửi và không ngủ"); clean(d); const d2 = makeDb([]); good(await e.go(d2, []), []); ok(d2.log.length === 0, "không có câu nào thì không gửi gì"); } },
+      { name: "Lỗi khác thì dừng ngay", desc: "Sai tên bảng (42P01) hay cột đã có (42701): một lần, ném ra, không chạy câu sau.",
+        async run(e) { let d = makeDb([]); let r = await e.go(d, ["ALTER TABLE ordres ADD COLUMN x int", B]); ok(r.error && r.error.code === "42P01", "phải ném đúng lỗi 42P01, nhưng " + why(r)); ok(d.log.length === 1, "lỗi không phải 55P03 thì không thử lại và không chạy tiếp, nhận " + d.log.length + " lần gửi"); clean(d); d = makeDb([]); r = await e.go(d, [A, A, B]); ok(r.error && r.error.code === "42701", "thêm cùng một cột hai lần: phải ném 42701, nhưng " + why(r)); ok(d.log.length === 2, "sau lỗi 42701 không gửi thêm, nhận " + d.log.length + " lần gửi"); once(d, [A]); clean(d); } },
+      { name: "Câu sau bị cản thì câu trước đã xong", desc: "Báo cáo giữ order_items 20 s. Cột của orders được commit ngay và bảng orders không bị khóa lây.",
+        async run(e) { const d = makeDb([{ table: "order_items", ms: 20000 }]); const r = await e.go(d, [A, B]); good(r, [1, 6]); once(d, [A, B]); const long = Math.max(0, ...d.T.orders.spans.map(([a, b]) => b - a)); ok(long <= 100, "orders bị khóa tới " + long + " ms: ALTER trên orders phải commit trước khi đụng bảng khác"); ok(d.log.filter(x => x.sql === A).length === 1, "câu đã commit thì không gửi lại"); clean(d); } },
+      { name: "Đếm số lần cho từng câu", desc: "Cả hai bảng đều bị giữ, maxAttempts 5: mỗi câu cần 4 lần. Cộng lại là 8, quá 5, nhưng vẫn phải xong.",
+        async run(e) { const d = makeDb([{ table: "orders", ms: 8000 }, { table: "order_items", ms: 18000 }]); const r = await e.go(d, [A, B], { maxAttempts: 5 }); good(r, [4, 4]); once(d, [A, B]); ok(d.stats().longest <= 2000, "không request nào được chờ quá 2000 ms"); clean(d); } },
+      { name: "Báo cáo mới chen vào lúc đang ngủ", desc: "Báo cáo thứ hai bắt đầu khi migration đang nghỉ và chạy lâu hơn báo cáo đầu. Vẫn phải xong, không ai chờ quá 2 s.",
+        async run(e) { const d = makeDb([{ table: "orders", ms: 4000 }, { table: "orders", from: 2200, ms: 30000 }]); const r = await e.go(d, [A]); ok(!r.error, "phải thành công, nhưng " + why(r)); ok(d.stats().longest <= 2000, "có request chờ " + d.stats().longest + " ms"); ok(r.at >= 32200, "không thể xong khi báo cáo thứ hai còn giữ khóa"); once(d, [A]); clean(d); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last) : ""; }
+  },
+});
+</script>
+</body>
+</html>

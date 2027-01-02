@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.5 Goroutine, thread và scheduler M:N · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="2.5">
+<main>
+<div class="crumb">Phần 2 · Bộ nhớ, CPU và runtime · Bài 5</div>
+<h1>Goroutine, thread và process: scheduler M:N của Go hoạt động thế nào</h1>
+<p class="lede">Một server Java dùng mỗi request một luồng hệ điều hành, và gục ở 2.000 kết nối. Cùng logic viết bằng Go giữ được 100.000 kết nối với vài chục luồng. Nhưng chính dịch vụ Go đó lại chết với dòng <code>runtime: program exceeds 10000-thread limit</code> khi đọc file trên ổ mạng. Cả hai chuyện đều do cách runtime xếp goroutine lên luồng.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Hai câu chuyện trong cùng một công ty:</p>
+<ol>
+<li><b>Dịch vụ Java cũ</b> dùng mô hình mỗi request một luồng hệ điều hành (OS thread). Mỗi luồng giữ khoảng 1 MB stack, và kernel phải chuyển ngữ cảnh giữa chúng. Ở 2.000 kết nối WebSocket đồng thời, máy tốn hàng GB RAM chỉ cho stack, CPU dành phần lớn thời gian cho việc chuyển qua chuyển lại giữa các luồng.</li>
+<li><b>Dịch vụ Go mới</b> viết lại cùng logic, dễ dàng giữ 100.000 kết nối, mỗi kết nối một goroutine, mà <code>ps -T</code> chỉ thấy khoảng 20 luồng. Rồi một ngày, thư mục dữ liệu được chuyển sang ổ mạng NFS chậm, và dịch vụ chết:
+<pre>runtime: program exceeds 10000-thread limit
+fatal error: thread exhaustion</pre></li>
+</ol>
+<p>Vì sao 100.000 goroutine chờ mạng chỉ cần 20 luồng, mà vài nghìn goroutine đọc file lại cần tới 10.000 luồng? Câu trả lời nằm ở <b>scheduler M:N</b> của Go: M goroutine được xếp lên N luồng hệ điều hành, qua một tầng trung gian gọi là P. Và goroutine chờ <em>mạng</em> khác hẳn goroutine chờ <em>system call chặn</em>. Animation đi qua ba tình huống.</p>
+
+<div id="demo"></div>
+
+<p>Tóm lại:</p>
+<ul>
+<li><b>Chờ mạng</b> được runtime chuyển sang <b>netpoller</b> (epoll trên Linux, bài 3.5). Goroutine nằm chờ mà không giữ luồng nào.</li>
+<li><b>System call chặn</b> như đọc file hay một số thao tác cgo thì giữ chặt luồng hệ điều hành cho tới khi xong. Runtime phải tạo luồng mới để các goroutine khác chạy tiếp. Ổ đĩa chậm cộng nhiều goroutine đọc file cùng lúc thì số luồng tăng vọt.</li>
+</ul>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: giới hạn những gì chiếm luồng</h2>
+<p><b>Giới hạn số goroutine làm system call chặn cùng lúc</b> bằng semaphore. Đọc file song song quá số đĩa có thể phục vụ chẳng nhanh hơn, chỉ tốn thêm luồng:</p>
+<pre><span class="kw">var</span> diskSem = <span class="f">make</span>(<span class="kw">chan struct</span>{}, <span class="s">32</span>)   <span class="c">// tối đa 32 thao tác đĩa cùng lúc</span>
+
+<span class="kw">func</span> <span class="f">readFile</span>(p <span class="kw">string</span>) ([]<span class="kw">byte</span>, <span class="kw">error</span>) {
+    diskSem &lt;- <span class="kw">struct</span>{}{}
+    <span class="kw">defer func</span>() { &lt;-diskSem }()
+    <span class="kw">return</span> os.<span class="f">ReadFile</span>(p)
+}</pre>
+<p>Các công cụ nhìn vào scheduler:</p>
+<table>
+<tr><th>Công cụ</th><th>Cho biết</th></tr>
+<tr><td><code>runtime.NumGoroutine()</code>, <code>/debug/pprof/goroutine</code></td><td>Bao nhiêu goroutine và mỗi cái đang đứng ở đâu</td></tr>
+<tr><td><code>/debug/pprof/threadcreate</code>, <code>ps -o nlwp &lt;pid&gt;</code></td><td>Số luồng hệ điều hành, và đoạn code nào đã làm chúng được tạo</td></tr>
+<tr><td><code>GODEBUG=schedtrace=1000</code></td><td>Mỗi giây in: số P, số M, độ dài hàng đợi chung và hàng đợi riêng của từng P</td></tr>
+<tr><td><code>go tool trace</code></td><td>Dòng thời gian của từng P: goroutine nào chạy, chờ gì, bị cướp sang P nào</td></tr>
+</table>
+<div class="callout"><b>GOMAXPROCS trong container:</b> mặc định Go lấy số nhân của <em>máy</em>, không phải giới hạn CPU của container. Container giới hạn 2 CPU trên máy 64 nhân sẽ có 64 P tranh nhau 2 CPU. Go 1.25 trở lên tự đọc giới hạn cgroup; bản cũ hơn dùng gói <code>go.uber.org/automaxprocs</code>. Bài 3.8 đi sâu chuyện này.</div>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Goroutine không miễn phí</h3>
+<p>Mỗi goroutine tốn ít nhất 2 KB stack (lớn dần khi cần) và vài trăm ns để tạo. Một triệu goroutine là ít nhất 2 GB. Với tác vụ ngắn và rất nhiều, ví dụ xử lý từng dòng log, một <b>worker pool</b> cố định nhận việc qua channel thường rẻ hơn tạo một goroutine cho mỗi việc. Goroutine bị bỏ quên còn gây rò bộ nhớ (bài 2.7).</p>
+<h3>b. Bị chiếm CPU</h3>
+<p>Trước Go 1.14, một vòng lặp tính toán không gọi hàm nào có thể giữ P mãi, làm các goroutine khác (kể cả GC) phải chờ. Từ Go 1.14, runtime <b>ngắt bất đồng bộ</b>: luồng <code>sysmon</code> thấy goroutine chạy quá 10 ms thì gửi tín hiệu để dừng nó lại, nhường cho goroutine khác. Vòng lặp nặng vẫn được chia công bằng.</p>
+<h3>c. So sánh với các mô hình khác</h3>
+<table class="cmp">
+<tr><th>Mô hình</th><th>Ví dụ</th><th>Chờ I/O</th><th>Đánh đổi</th></tr>
+<tr><td>1:1, mỗi việc một luồng OS</td><td>Java cũ, C++ thread</td><td>Chặn luồng</td><td>Đơn giản; tốn bộ nhớ và chuyển ngữ cảnh khi có nghìn luồng</td></tr>
+<tr><td>Event loop, một luồng</td><td>Node.js, Nginx, Redis</td><td>Callback / async</td><td>Rất nhẹ; một tác vụ CPU nặng chặn mọi thứ</td></tr>
+<tr><td>M:N, scheduler trong runtime</td><td>Go, Erlang, Java virtual threads (21+)</td><td>Runtime tự chuyển sang poller</td><td>Viết code tuần tự mà vẫn nhẹ; runtime phức tạp</td></tr>
+<tr><td>async/await</td><td>Rust tokio, C#, Python asyncio</td><td>await nhường quyền</td><td>Nhẹ; hàm async “lây” lên cả chuỗi gọi</td></tr>
+</table>
+<h3>d. Khóa và channel cũng là điểm chờ</h3>
+<p>Goroutine chờ <code>sync.Mutex</code> hay channel thì được runtime đưa ra khỏi P (park), không giữ luồng. Khóa bị tranh chấp nặng vẫn tốn kém: goroutine bị đánh thức, chuyển P, mất cache CPU (bài 2.2).</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Ba nhân vật: G, M, P</h3>
+<ul>
+<li><b>G</b> (goroutine): một hàm đang chạy, có stack riêng (2 KB ban đầu) và trạng thái.</li>
+<li><b>M</b> (machine): một luồng hệ điều hành thật. Chỉ M mới chạy được mã máy.</li>
+<li><b>P</b> (processor): “giấy phép chạy code Go”. Có đúng <code>GOMAXPROCS</code> cái P. Một M phải cầm một P mới được chạy G. Mỗi P có một <b>hàng đợi riêng</b> chứa tối đa 256 G sẵn sàng chạy; ngoài ra có một <b>hàng đợi chung</b>.</li>
+</ul>
+<h3>M lấy việc tiếp theo ở đâu (<code>findRunnable</code>)</h3>
+<ol>
+<li>Cứ <b>61 lần</b> lập lịch, xem hàng đợi chung trước một lần, để G trong đó không bị bỏ đói nếu hàng đợi riêng lúc nào cũng có việc.</li>
+<li>Hàng đợi riêng của P mình.</li>
+<li>Hàng đợi chung: lấy một mẻ, chia đều theo số P, rồi chuyển phần còn lại vào hàng đợi riêng.</li>
+<li>Netpoller: các G có dữ liệu mạng vừa tới.</li>
+<li><b>Cướp việc</b> (work stealing): lấy <em>một nửa</em> hàng đợi riêng của một P khác.</li>
+<li>Không có gì thì M đi ngủ, trả P lại.</li>
+</ol>
+<h3>System call và luồng <code>sysmon</code></h3>
+<p>Khi G vào một system call có thể chặn, M mang theo G vào kernel. <code>sysmon</code> là một luồng không cần P, thức dậy định kỳ (20 µs tới 10 ms). Nó thấy M đó kẹt quá lâu thì <b>tước P</b> và giao cho một M khác, lấy từ chỗ M rảnh hoặc tạo mới, để các G còn lại tiếp tục chạy. System call xong, G cũ phải xin lại một P. Nhiều system call chậm cùng lúc thì runtime phải tạo nhiều M. Giới hạn mặc định là 10.000 (<code>debug.SetMaxThreads</code>), và đó là dòng lỗi ở mục ①.</p>
+
+<h2><span class="no">⑤</span>Lab: tự viết <code>findRunnable</code></h2>
+<p>Bạn sẽ viết <code>pickNext(state, p)</code>: chọn G tiếp theo cho P số <code>p</code>, theo đúng thứ tự ở mục ④. Hàm sửa trực tiếp các hàng đợi trong <code>state</code>. Bộ kiểm tra kiểm từng nguồn, rồi chạy một mô phỏng nhiều nhịp để chứng minh quy tắc 61 lần chặn được việc bỏ đói.</p>
+<table class="api">
+<tr><th><code>state</code></th><th>Dạng</th></tr>
+<tr><td><code>tick</code></td><td>Số lần đã lập lịch (bộ kiểm tra tự tăng sau mỗi lần gọi)</td></tr>
+<tr><td><code>procs</code></td><td><code>[{ id: 0, local: ["g1", "g2"] }, …]</code>; <code>p</code> là chỉ số trong mảng này</td></tr>
+<tr><td><code>global</code>, <code>netReady</code></td><td>Mảng tên G: hàng đợi chung, và G có dữ liệu mạng vừa tới</td></tr>
+<tr><td>Trả về</td><td><code>{ g, from }</code> với <code>from</code> là <code>"global61"</code>, <code>"local"</code>, <code>"global"</code>, <code>"netpoll"</code>, <code>"steal"</code>; không có gì thì <code>{ g: null, from: null }</code></td></tr>
+</table>
+<p><b>Quy tắc (đúng thứ tự):</b></p>
+<ol>
+<li><code>tick % 61 === 0</code> và hàng đợi chung không rỗng: lấy 1 G đầu hàng đợi chung (<code>"global61"</code>).</li>
+<li>Hàng đợi riêng không rỗng: lấy G đầu (<code>"local"</code>).</li>
+<li>Hàng đợi chung không rỗng: lấy <code>n = min(độ dài, floor(độ dài / số P) + 1)</code> G từ đầu. Trả về cái đầu tiên, <code>n − 1</code> cái còn lại đưa vào cuối hàng đợi riêng (<code>"global"</code>).</li>
+<li><code>netReady</code> không rỗng: lấy hết. Trả về cái đầu, phần còn lại đưa vào cuối hàng đợi chung (<code>"netpoll"</code>).</li>
+<li>Cướp việc: duyệt các P khác bắt đầu từ <code>p + 1</code>, vòng lại. Gặp P có hàng đợi riêng không rỗng thì lấy <code>ceil(độ dài / 2)</code> G từ đầu hàng đợi của nó. Trả về G <em>cuối cùng</em> trong số vừa lấy; phần còn lại đưa vào hàng đợi riêng của mình (<code>"steal"</code>).</li>
+</ol>
+
+<div id="ide"></div>
+
+<details class="hint"><summary>Gợi ý 1: lấy một mẻ từ đầu mảng</summary>
+<p><code>const batch = state.global.splice(0, n);</code> trả về phần bị cắt và sửa luôn mảng gốc. <code>const g = batch.shift(); me.local.push(...batch);</code></p></details>
+<details class="hint"><summary>Gợi ý 2: duyệt vòng các P khác</summary>
+<p><code>for (let k = 1; k &lt; N; k++) { const v = state.procs[(p + k) % N]; … }</code></p></details>
+<details class="hint"><summary>Gợi ý 3: vì sao lại là 61?</summary>
+<p>Đó là một số nguyên tố, nên ít trùng nhịp với các chu kỳ khác trong chương trình (ví dụ một goroutine cứ 64 lần lại làm gì đó). Không có quy tắc này, một P mà hàng đợi riêng lúc nào cũng có việc sẽ không bao giờ nhìn sang hàng đợi chung. Bài kiểm 6 dựng đúng tình huống đó.</p></details>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy chương trình ở mục ⑥ với <code>GODEBUG=schedtrace=1000</code>; xem số <code>threads</code> khi giữ 10.000 kết nối mạng.</li>
+<li>Đổi phần chờ mạng thành đọc file trên một ổ chậm. Có thể giả lập bằng <code>sleep</code> trong cgo, hoặc một thư mục FUSE chậm. Xem <code>threads</code> tăng; thêm semaphore ở mục ② rồi đo lại.</li>
+<li><code>go tool trace</code>: tìm các sự kiện “Proc steals”, xem goroutine bị cướp từ P này sang P khác.</li>
+<li>So với Java 21: chạy 10.000 virtual thread chờ <code>Thread.sleep</code>, đếm số luồng hệ điều hành bằng <code>jcmd &lt;pid&gt; Thread.print</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">conns.go · 10.000 goroutine chờ mạng, đếm số luồng</div>
+<pre><span class="kw">func</span> <span class="f">main</span>() {
+    ln, _ := net.<span class="f">Listen</span>(<span class="s">"tcp"</span>, <span class="s">":9000"</span>)
+    <span class="kw">go func</span>() {
+        <span class="kw">for</span> { c, _ := ln.<span class="f">Accept</span>(); <span class="kw">go</span> <span class="f">serve</span>(c) }      <span class="c">// mỗi kết nối một goroutine</span>
+    }()
+    <span class="kw">for</span> <span class="kw">range</span> time.<span class="f">Tick</span>(time.Second) {
+        <span class="kw">var</span> n <span class="kw">int</span>
+        <span class="kw">if</span> b, err := os.<span class="f">ReadFile</span>(<span class="s">"/proc/self/status"</span>); err == <span class="kw">nil</span> {
+            fmt.<span class="f">Sscanf</span>(<span class="f">find</span>(<span class="kw">string</span>(b), <span class="s">"Threads:"</span>), <span class="s">"Threads: %d"</span>, &amp;n)
+        }
+        log.<span class="f">Printf</span>(<span class="s">"goroutine=%d luồng OS=%d"</span>, runtime.<span class="f">NumGoroutine</span>(), n)
+    }
+}
+
+<span class="kw">func</span> <span class="f">serve</span>(c net.Conn) {
+    <span class="kw">defer</span> c.<span class="f">Close</span>()
+    buf := <span class="f">make</span>([]<span class="kw">byte</span>, <span class="s">512</span>)
+    <span class="kw">for</span> { <span class="kw">if</span> _, err := c.<span class="f">Read</span>(buf); err != <span class="kw">nil</span> { <span class="kw">return</span> } }   <span class="c">// chờ ở netpoller, không giữ luồng</span>
+}</pre>
+<div class="file">pool.go · worker pool cố định thay vì một goroutine cho mỗi việc nhỏ</div>
+<pre><span class="kw">func</span> <span class="f">process</span>(lines &lt;-<span class="kw">chan string</span>, workers <span class="kw">int</span>) {
+    <span class="kw">var</span> wg sync.WaitGroup
+    <span class="kw">for</span> i := <span class="s">0</span>; i &lt; workers; i++ {
+        wg.<span class="f">Add</span>(<span class="s">1</span>)
+        <span class="kw">go func</span>() { <span class="kw">defer</span> wg.<span class="f">Done</span>(); <span class="kw">for</span> l := <span class="kw">range</span> lines { <span class="f">handle</span>(l) } }()
+    }
+    wg.<span class="f">Wait</span>()
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Mastering Go 3rd Ed (Mihalis Tsoukalos).pdf" data-page="339">Mastering Go · Processes, threads, goroutines; The Go scheduler</a><span class="why">Mô hình G-M-P, hàng đợi, cướp việc.</span></li>
+<li><a class="book" data-file="Learning Go 2nd Ed (Jon Bodner).pdf" data-page="311" data-vi="Learning Go 2nd Ed (Jon Bodner).vi.mono.pdf">Learning Go 2nd Ed · Chương 12: Concurrency in Go</a><span class="why">Khi nào nên dùng goroutine, cách dọn goroutine, các mẫu đồng thời.</span></li>
+<li><a class="book" data-file="Operating Systems - Three Easy Pieces.pdf" data-page="284" data-vi="Operating Systems - Three Easy Pieces.vi.mono.pdf">OSTEP · 26–27 Concurrency, Thread API</a><span class="why">Luồng hệ điều hành là gì, chuyển ngữ cảnh tốn gì; nền để hiểu vì sao cần M:N.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: G, M, P ---------- */
+const PX = [16, 464], PW = 420, QW = 60;
+const T = (t, c) => [t, c];
+function col(g, i, P) {
+  const x = PX[i];
+  g.text(x + PW / 2, 26, "P" + i + (P.label ? " · " + P.label : ""), { anchor: "middle", size: 16, weight: 700 });
+  g.box(x, 40, 170, 44, { title: P.m || "M (luồng OS)", center: true, ts: 14, state: P.mst, key: "m" + i + (P.m || "") });
+  g.box(x + 182, 40, PW - 182, 44, { title: P.run ? "đang chạy " + P.run : "rảnh", center: true, ts: 14, state: P.run ? (P.rst || "ok") : "ghost", key: "r" + i + (P.run || "") });
+  g.text(x, 112, "hàng đợi riêng", { size: 13.5, color: "mu" });
+  (P.q || []).forEach((n, k) => g.box(x + k * (QW + 6), 122, QW, 36, { title: n, center: true, ts: 14, r: 6, state: (P.qst || {})[k], key: "q" + i + n }));
+}
+function draw(g, S) {
+  col(g, 0, S.p[0]); col(g, 1, S.p[1]);
+  g.box(16, 196, 420, 70, { fill: "none", state: S.np ? "hl" : "" });
+  g.text(30, 220, "netpoller (epoll): G chờ mạng", { size: 14, weight: 700 });
+  (S.np || []).forEach((n, k) => g.box(30 + k * 66, 228, 60, 30, { title: n, center: true, ts: 13.5, r: 6, state: "warn", key: "np" + n }));
+  g.box(464, 196, 420, 70, { fill: "none" });
+  g.text(478, 220, "hàng đợi chung", { size: 14, weight: 700 });
+  (S.gq || []).forEach((n, k) => g.box(478 + k * 66, 228, 60, 30, { title: n, center: true, ts: 13.5, r: 6, key: "gq" + n }));
+  if (S.sys) g.box(16, 290, 420, 60, { title: S.sys[0], sub: S.sys[1], state: S.sys[2] || "warn", key: "sys" + S.sys[0] });
+  if (S.mon) g.box(464, 290, 420, 60, { title: S.mon[0], sub: S.mon[1], state: S.mon[2] || "hl", key: "mon" + S.mon[0] });
+  for (const [a, b, lab, o] of S.ar || []) g.arrow(a, b, lab, o || {});
+}
+const P2 = (q, run, extra = {}) => ({ q, run, ...extra });
+TC.stepper({
+  el: "#demo", vb: [900, 372], aria: "Scheduler M:N của Go: G, M, P, netpoller, cướp việc",
+  legend: [["ok", "đang chạy"], ["warn", "đang chờ"], ["ent", "G sẵn sàng"], ["fail", "luồng bị chặn"]],
+  term: true,
+  modes: [
+    { name: "G, M, P và cướp việc", sub: "work stealing", steps: [
+      { p: [P2(["G2", "G3", "G4", "G5"], "G1"), P2([], "G6")], term: [T("GOMAXPROCS=2 · 2 P · 2 M · 6 G")],
+        n: "GOMAXPROCS = 2 nên có 2 P. Mỗi P được một M (luồng hệ điều hành thật) cầm để chạy. P0 đang chạy G1 và có 4 G chờ trong hàng đợi riêng; P1 đang chạy G6." },
+      { p: [P2(["G2", "G3", "G4", "G5", "G7"], "G1", { qst: { 4: "hl" } }), P2([], "G6")], term: [T("go handle(req)  → G7 vào cuối hàng đợi riêng của P0")],
+        n: "G1 gọi go handle(req): G7 ra đời (2 KB stack, vài trăm ns) và vào cuối hàng đợi riêng của P0. Không có system call nào, không có luồng mới nào được tạo." },
+      { p: [P2(["G2", "G3", "G4", "G5", "G7"], "G1"), P2([], null, { m: "M1 hết việc" })],
+        n: "G6 xong việc. Hàng đợi riêng của P1 rỗng, hàng đợi chung rỗng, netpoller không có gì. P1 không ngồi chờ." },
+      { p: [P2(["G5", "G7"], "G1"), P2(["G2", "G3"], "G4", { rst: "ok" })], ar: [[[PX[0] + 100, 160], [PX[1] + 40, 122], "cướp"]],
+        term: [T("P1 cướp 3/5 G từ đầu hàng đợi của P0: chạy G4, giữ G2, G3", "ok")],
+        n: "P1 cướp việc: lấy một nửa (làm tròn lên) hàng đợi riêng của P0, tức 3 G từ đầu hàng, chạy cái cuối (G4) và giữ hai cái kia. Hai nhân CPU lại cùng bận, không cần ai điều phối trung tâm." },
+    ] },
+    { name: "Chờ mạng", sub: "netpoller", steps: [
+      { p: [P2(["G2", "G3"], "G1"), P2(["G5"], "G4")], term: [T("G1: conn.Read(buf)  (chưa có dữ liệu)")],
+        n: "G1 gọi conn.Read nhưng client chưa gửi gì. Với mô hình mỗi việc một luồng, luồng sẽ bị chặn ở đây, có khi hàng phút." },
+      { p: [P2(["G3"], "G2"), P2(["G5"], "G4")], np: ["G1"], ar: [[[PX[0] + 300, 84], [92, 228], "park"]],
+        term: [T("socket đặt non-blocking → EAGAIN → G1 vào netpoller", "ok")],
+        n: "Runtime đặt mọi socket ở chế độ không chặn. Read trả về EAGAIN (“chưa có”), runtime đăng ký socket với epoll, đưa G1 vào netpoller, và M0 lập tức chạy G2. Không luồng nào bị chặn." },
+      { p: [P2([], "G3"), P2([], "G5")], np: ["G1", "G2", "G4"], term: [T("100.000 kết nối đang chờ · luồng OS: ~20")],
+        n: "Cứ thế, mọi goroutine chờ mạng đều nằm trong netpoller. 100.000 kết nối chờ cũng chỉ là 100.000 G (khoảng 2 KB mỗi cái) và một tập epoll, trong khi số luồng chỉ cỡ GOMAXPROCS cộng vài luồng phụ." },
+      { p: [P2(["G1"], "G3", { qst: { 0: "hl" } }), P2([], "G5")], np: ["G2", "G4"], ar: [[[90, 228], [PX[0] + 30, 158], "sẵn sàng"]],
+        term: [T("epoll_wait: socket của G1 có dữ liệu → G1 vào hàng đợi", "ok")],
+        n: "Client gửi dữ liệu. Khi một P rảnh hoặc sysmon hỏi netpoller (epoll_wait), socket của G1 báo sẵn sàng; G1 được đưa vào hàng đợi chạy. Lần tới được chạy, Read của nó trả về dữ liệu như thể chưa từng phải chờ." },
+    ] },
+    { name: "System call chặn", sub: "ổ đĩa chậm", steps: [
+      { p: [P2(["G2", "G3"], "G1"), P2(["G5"], "G4")], term: [T("G1: os.ReadFile(\"/nfs/data/x\")  (ổ mạng chậm 2 giây)")],
+        n: "G1 đọc file trên ổ NFS chậm. Đọc file không đi qua netpoller được: system call read chặn luồng cho tới khi xong." },
+      { p: [P2(["G2", "G3"], null, { m: "M0 kẹt (read)", mst: "bad" }), P2(["G5"], "G4")], sys: ["M0 + G1 đang ở trong kernel", "system call read() chưa trả về", "bad"],
+        n: "M0 mang G1 vào kernel và kẹt ở đó, nhưng vẫn đang cầm P0. G2 và G3 trong hàng đợi của P0 không ai chạy." },
+      { p: [P2(["G3"], "G2", { m: "M2 (mới tạo)", mst: "hl" }), P2(["G5"], "G4")], sys: ["M0 + G1 vẫn kẹt", "không cầm P", "bad"], mon: ["sysmon: M0 kẹt quá lâu", "tước P0 → giao cho M2", "hl"],
+        ar: [[[PX[1] + 30, 290], [PX[0] + 85, 84], "giao P0"]], term: [T("sysmon: tước P0 từ M0 đang trong syscall · tạo M2", "err")],
+        n: "sysmon (luồng giám sát, không cần P) thấy M0 kẹt trong system call quá vài chục micro giây, nên tước P0 và giao cho M khác. Không có M rảnh thì runtime tạo luồng mới (M2). G2 chạy tiếp được." },
+      { p: [P2([], "G9", { m: "M…9999", mst: "bad" }), P2([], "G8", { m: "M…", mst: "bad" })], sys: ["9.998 M kẹt trong read() trên NFS", "mỗi cái một luồng OS ~ 8 MB stack", "bad"],
+        term: [T("runtime: program exceeds 10000-thread limit", "err"), T("fatal error: thread exhaustion", "err")],
+        n: "Hàng nghìn goroutine cùng đọc file trên ổ chậm: mỗi cái giữ một M trong kernel, và runtime liên tục tạo M mới để giữ các P bận. Chạm giới hạn 10.000 luồng là chương trình chết. Cách sửa: giới hạn số thao tác đĩa đồng thời bằng semaphore (mục ②)." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: findRunnable ---------- */
+const LAB_START = `// state: { tick, procs: [{ id, local: [...] }], global: [...], netReady: [...] }
+// Chọn G tiếp theo cho state.procs[p]. Sửa trực tiếp các hàng đợi.
+function pickNext(state, p) {
+  const me = state.procs[p], N = state.procs.length;
+
+  // 1. cứ 61 nhịp: hàng đợi chung trước ("global61")
+  // 2. hàng đợi riêng ("local")
+  // 3. hàng đợi chung: một mẻ n = min(len, floor(len / N) + 1) ("global")
+  // 4. netReady: lấy hết, trả cái đầu, còn lại vào cuối hàng đợi chung ("netpoll")
+  // 5. cướp nửa (ceil) hàng đợi của P khác, duyệt từ p + 1 ("steal")
+  return { g: null, from: null };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu: rút gọn từ runtime.schedule / findRunnable
+function pickNext(state, p) {
+  const me = state.procs[p], N = state.procs.length;
+
+  if (state.tick % 61 === 0 && state.global.length)             // chống bỏ đói hàng đợi chung
+    return { g: state.global.shift(), from: "global61" };
+
+  if (me.local.length) return { g: me.local.shift(), from: "local" };
+
+  if (state.global.length) {
+    const n = Math.min(state.global.length, Math.floor(state.global.length / N) + 1);
+    const batch = state.global.splice(0, n);
+    const g = batch.shift();
+    me.local.push(...batch);
+    return { g, from: "global" };
+  }
+
+  if (state.netReady.length) {
+    const ready = state.netReady.splice(0);
+    const g = ready.shift();
+    state.global.push(...ready);
+    return { g, from: "netpoll" };
+  }
+
+  for (let k = 1; k < N; k++) {                                   // cướp việc
+    const v = state.procs[(p + k) % N];
+    if (!v.local.length) continue;
+    const stolen = v.local.splice(0, Math.ceil(v.local.length / 2));
+    const g = stolen.pop();
+    me.local.push(...stolen);
+    return { g, from: "steal" };
+  }
+  return { g: null, from: null };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-2-5", file: "find-runnable.js", ntests: 6, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { const { pickNext } = load(code, ["pickNext"]); return { pick: (s, p) => (last = pickNext(s, p)) }; }
+    const S = (o) => ({ tick: 1, procs: [{ id: 0, local: [] }, { id: 1, local: [] }], global: [], netReady: [], ...o });
+    const want = (r, g, from, what) => ok(r && r.g === g && r.from === from, what + ": mong đợi " + JSON.stringify({ g, from }) + ", nhận được " + JSON.stringify(r));
+    const eq = (a, b, what) => ok(JSON.stringify(a) === JSON.stringify(b), what + ": mong đợi " + JSON.stringify(b) + ", nhận được " + JSON.stringify(a));
+    const TESTS = [
+      { name: "Hàng đợi riêng trước", desc: "Có việc riêng và có việc chung, tick không chia hết cho 61 → lấy G đầu hàng đợi riêng.",
+        run(e) { const s = S({ procs: [{ id: 0, local: ["g1", "g2"] }, { id: 1, local: [] }], global: ["x"] }); want(e.pick(s, 0), "g1", "local", "P0"); eq(s.procs[0].local, ["g2"], "hàng đợi riêng còn lại"); } },
+      { name: "Quy tắc 61", desc: "tick = 122: hàng đợi chung được xem trước, dù hàng đợi riêng có việc.",
+        run(e) { const s = S({ tick: 122, procs: [{ id: 0, local: ["g1"] }, { id: 1, local: [] }], global: ["x", "y"] }); want(e.pick(s, 0), "x", "global61", "P0"); eq(s.global, ["y"], "hàng đợi chung còn lại"); } },
+      { name: "Lấy một mẻ từ hàng đợi chung", desc: "4 P, hàng đợi chung có 10 G → lấy 3 (10/4 + 1), chạy 1, đưa 2 vào hàng đợi riêng.",
+        run(e) { const g = Array.from({ length: 10 }, (_, i) => "q" + i);
+          const s = S({ procs: [0, 1, 2, 3].map(id => ({ id, local: [] })), global: g });
+          want(e.pick(s, 2), "q0", "global", "P2"); eq(s.procs[2].local, ["q1", "q2"], "hàng đợi riêng của P2"); eq(s.global.length, 7, "số G còn trong hàng đợi chung"); } },
+      { name: "Netpoller", desc: "Không có việc nào khác, 3 G vừa có dữ liệu mạng → chạy cái đầu, 2 cái còn lại vào hàng đợi chung.",
+        run(e) { const s = S({ netReady: ["n1", "n2", "n3"] }); want(e.pick(s, 1), "n1", "netpoll", "P1"); eq(s.global, ["n2", "n3"], "hàng đợi chung"); eq(s.netReady, [], "netReady"); } },
+      { name: "Cướp một nửa", desc: "P0 rảnh; P2 có 5 G → lấy 3 từ đầu, chạy cái thứ 3, giữ 2; bỏ qua P1 rỗng.",
+        run(e) { const s = S({ procs: [{ id: 0, local: [] }, { id: 1, local: [] }, { id: 2, local: ["a", "b", "c", "d", "e"] }] });
+          want(e.pick(s, 0), "c", "steal", "P0"); eq(s.procs[0].local, ["a", "b"], "P0 giữ"); eq(s.procs[2].local, ["d", "e"], "P2 còn"); } },
+      { name: "Không bỏ đói hàng đợi chung", desc: "P0 có goroutine cứ chạy xong lại sinh G mới vào hàng đợi riêng; G \"chờ-lâu\" trong hàng đợi chung phải được chạy trong vòng 61 nhịp.",
+        run(e) { const s = S({ tick: 1, procs: [{ id: 0, local: ["w0"] }, { id: 1, local: [] }], global: ["chờ-lâu"] });
+          let at = -1;
+          for (let t = 1; t <= 130; t++) {
+            s.tick = t; const r = e.pick(s, 0);
+            if (r.g === "chờ-lâu") { at = t; break; }
+            s.procs[0].local.push("w" + t);          // luôn có việc mới
+          }
+          ok(at > 0 && at <= 61, "G \"chờ-lâu\" phải được chạy trong vòng 61 nhịp; " + (at > 0 ? "được chạy ở nhịp " + at : "không bao giờ được chạy (bị bỏ đói)")); } },
+    ];
+    function metaOf() { return last ? "kết quả cuối: " + JSON.stringify(last) : ""; }
+  },
+});
+</script>
+</body>
+</html>

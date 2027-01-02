@@ -1,0 +1,1018 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>8.4 Namespace · Lập trình hệ thống và kernel</title>
+<link rel="stylesheet" href="../../thuc-chien/assets/tc.css">
+<link rel="stylesheet" href="../assets/ht.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="8.4" data-course="Lập trình hệ thống và kernel" data-seen="he-thong-da-doc" data-ten-sang="Nền bơ" data-ten-toi="Nền sô cô la">
+<main>
+<div class="crumb">Phần 8 · Module, cách ly và quan sát · Bài 4</div>
+<h1>Namespace: tự dựng container từ <code>clone</code> và <code>pivot_root</code></h1>
+<p class="lede">Trong "container", <code>ps</code> hiện đúng một chương trình, <code>id</code> báo root, tên máy lạ hoắc. Trông như một máy ảo. Nhìn từ ngoài, đó là một tiến trình thường của một người dùng thường, chạy trên cùng kernel.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Dưới đây là một "container" do chính chương trình 140 dòng ở mục ⑥ dựng ra, không cần root, không cần Docker. Bên trong chạy vài lệnh (đầu ra đã lược dòng tiêu đề và thông báo phụ):</p>
+<pre>$ ./box r /bin/sh /tmp/inside.sh
+hostname           → hop
+id                 → uid=0 gid=0 groups=0,65534
+ps -e -o pid,ppid,user,cmd   (lược cột USER)
+    1     0  ./box r /bin/sh /tmp/inside.sh
+    2     1  /bin/sh /tmp/inside.sh
+    5     2  ps -e -o pid,ppid,user,cmd
+ls /               → bin dev etc lib lib64 proc tmp
+/proc/net/dev      → chỉ có lo</pre>
+<p>Cùng lúc đó, một hộp khác đang chạy <code>sleep</code>, nhìn từ bên ngoài:</p>
+<pre>$ ps -o pid,ppid,user,cmd
+  PID  PPID USER     CMD
+  410    12 hocvien  ./box r /bin/sleep 3
+  412   410 hocvien  ./box r /bin/sleep 3          ← bên trong: PID 1
+  413   412 hocvien  /bin/sleep 3                  ← bên trong: PID 2
+$ grep NSpid /proc/412/status
+NSpid:  412     1
+$ uname -r        → 6.6.87.2-microsoft-standard-WSL2   (trong hộp cũng vậy)</pre>
+<p><code>root</code> trong hộp là <code>hocvien</code> bên ngoài. Vậy container là gì, che cái gì và không che cái gì?</p>
+<p>Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo. Không dùng <code>sudo</code>. Một số bản phân phối chặn người thường tạo user namespace; khi đó <code>box</code> sẽ lỗi ở ngay bước đầu.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: chroot</h2>
+<p><code>chroot</code> đổi <b>gốc</b> của một tiến trình: đường dẫn bắt đầu bằng <code>/</code> sẽ tính từ thư mục mới. Thử hai điều, với quyền root trong một user namespace riêng (<code>unshare -Ur</code>) để không đụng máy:</p>
+<pre>$ unshare -Ur ./thoat j            ← j là thư mục rootfs
+trong chroot          : dev lib proc tmp bin lib64 etc  (7 mục)
+sau khi thoát         : lost+found lib.usr-is-merged media bin.usr-is-merged dev sys lib mnt  (28 mục)
+
+$ … mount --rbind /proc j2/proc; chroot j2 /bin/sh -c "ps -e -o pid,cmd"
+    1 /init                         ← các tiến trình của cả máy
+    6 plan9 --control-socket 6 …</pre>
+<ul>
+<li>Thoát ra được vì <code>chroot</code> chỉ đổi con trỏ gốc, không đụng thư mục hiện tại. <code>thoat.c</code> để thư mục hiện tại nằm ngoài gốc mới rồi <code>cd ..</code> leo lên.</li>
+<li><code>ps</code> vẫn thấy hết, vì <code>chroot</code> không động tới bảng tiến trình, mạng, hay tên máy.</li>
+</ul>
+<p><code>chroot</code> không được thiết kế làm nhà giam an toàn. Nó cần <code>CAP_SYS_CHROOT</code>, và tiến trình bên trong còn quyền đó thì thoát được.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: namespace</h2>
+<p><b>Namespace</b> là một bản riêng của một bảng toàn cục trong kernel. Tiến trình ở trong đó chỉ thấy bản của mình.</p>
+<table class=api>
+<tr><th>Cờ clone</th><th>Che riêng cái gì</th></tr>
+<tr><td><code>CLONE_NEWUSER</code></td><td>ánh xạ uid/gid, và phạm vi hiệu lực của capability</td></tr>
+<tr><td><code>CLONE_NEWNS</code></td><td>cây mount (tên cờ cũ nhất nên không có chữ "mnt")</td></tr>
+<tr><td><code>CLONE_NEWPID</code></td><td>bảng số tiến trình</td></tr>
+<tr><td><code>CLONE_NEWNET</code></td><td>card mạng, bảng định tuyến, cổng. Mới tạo chỉ có <code>lo</code> (nối ra ngoài bằng veth: bài 7.4)</td></tr>
+<tr><td><code>CLONE_NEWUTS</code></td><td>hostname, domainname</td></tr>
+<tr><td><code>CLONE_NEWIPC</code></td><td>message queue, shared memory, semaphore kiểu System V, và POSIX mq. POSIX <code>shm</code> (bài 7.2) là file trong <code>/dev/shm</code>, nên đi theo mount</td></tr>
+<tr><td><code>CLONE_NEWCGROUP</code></td><td>gốc của cây cgroup mà tiến trình nhìn thấy. <b>Giới hạn</b> CPU, RAM là việc của cgroup (bài 8.5)</td></tr>
+<tr><td><code>CLONE_NEWTIME</code></td><td>độ lệch của <code>CLOCK_MONOTONIC</code> và <code>CLOCK_BOOTTIME</code>. Chỉ tạo bằng <code>unshare</code> hoặc <code>clone3</code></td></tr>
+</table>
+<p><code>box</code> làm theo thứ tự:</p>
+<ol>
+<li><code>clone</code> với bảy cờ đầu. Con chờ trên một ống, chưa làm gì.</li>
+<li>Cha ghi <code>setgroups=deny</code>, <code>uid_map</code>, <code>gid_map</code> cho con, rồi ghi một byte vào ống.</li>
+<li>Con đặt mọi mount thành <code>private</code>, chồng <b>overlayfs</b> lên rootfs, mượn <code>/dev/null</code>, mount <code>/proc</code> mới.</li>
+<li><code>pivot_root(".", ".")</code> rồi <code>umount2(".", MNT_DETACH)</code>: cây file của máy biến mất khỏi hộp.</li>
+<li><code>sethostname</code>, bỏ hết capability, <code>no_new_privs</code>, một bộ lọc seccomp nhỏ.</li>
+<li>Con trở thành một PID 1 bé xíu: <code>fork</code> rồi <code>exec</code> chương trình, gặt mọi con, chuyển <code>SIGTERM</code>/<code>SIGINT</code>.</li>
+</ol>
+<p>Rootfs ở đây không tải image: <code>mkroot.sh</code> chép vài binary và đúng các thư viện mà <code>ldd</code> liệt kê (vài MB). Đó là lớp dưới, chỉ đọc; mọi thay đổi rơi vào lớp trên. Bài 6.1 đã nói overlayfs là nền của image container. Nhìn sau khi hộp sửa một file và xóa một file:</p>
+<pre>$ cat r/lower/etc/ghi-chu   → ban goc o lop duoi      (lớp dưới không đổi)
+$ cat r/upper/etc/ghi-chu   → sua                     (bản chép đã sửa)
+$ ls -l r/upper/bin
+c--------- 2 hocvien hocvien 0, 0 uname               ← whiteout: "uname đã bị xóa"</pre>
+<p>Tùy chọn <code>userxattr</code> để overlayfs ghi chú thích của nó vào xattr <code>user.*</code>, loại người thường được phép ghi. Image nhiều lớp: bài 1.7 khóa Bên dưới lớp vỏ.</p>
+<p>Docker và runc dựa trên chính các cơ chế này, thêm cgroup, mạng và nhiều lớp phòng thủ. <code>box</code> là bản học, <b>đừng dùng để chạy code không tin cậy</b>.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>nsproxy: mỗi task trỏ tới một bộ namespace</h3>
+<div class="file">include/linux/nsproxy.h (v6.6, lược)</div>
+<pre><span class="kw">struct</span> nsproxy {
+  refcount_t count;
+  <span class="kw">struct</span> uts_namespace *uts_ns;
+  <span class="kw">struct</span> ipc_namespace *ipc_ns;
+  <span class="kw">struct</span> mnt_namespace *mnt_ns;
+  <span class="kw">struct</span> pid_namespace *pid_ns_for_children;
+  <span class="kw">struct</span> net *net_ns;
+  <span class="kw">struct</span> time_namespace *time_ns, *time_ns_for_children;
+  <span class="kw">struct</span> cgroup_namespace *cgroup_ns;
+};</pre>
+<p>User namespace không nằm đây mà nằm trong <code>cred</code>. <code>copy_namespaces</code>: không có cờ namespace nào thì chỉ tăng <code>count</code> và dùng chung. Có cờ thì đòi <code>CAP_SYS_ADMIN</code> trong user namespace của con, rồi <code>create_new_namespaces</code> tạo từng cái. <code>copy_process</code> gọi <code>copy_creds</code> (tạo user namespace) trước <code>copy_namespaces</code>, nên người thường xin được cả bộ trong một lần <code>clone</code>.</p>
+<p>Mỗi namespace hiện thành một liên kết trong <code>/proc/PID/ns/</code>, số trong ngoặc là inode, dùng để so hai tiến trình có chung hay không:</p>
+<pre>ngoài hộp                      trong hộp
+pid:[4026532220]               pid:[4026532225]
+net:[4026531840]               net:[4026532227]
+time:[4026531834]              time:[4026531834]      ← không xin, nên dùng chung</pre>
+<p><code>setns(fd, …)</code> trên các liên kết đó đưa tiến trình vào namespace có sẵn; lệnh <code>nsenter -t PID -U -m -p -u -n --preserve-credentials</code> làm đúng việc ấy, và từ ngoài vào hộp thấy <code>hostname</code> là <code>hop</code>. Namespace sống khi còn tiến trình, còn fd mở tới liên kết, hoặc còn một bind mount của liên kết đó.</p>
+<h3>PID: một tiến trình, nhiều số</h3>
+<p>Bài 2.2 nói WSL chạy trong PID namespace riêng nên không thấy kernel thread. Kiểm được: PID namespace gốc có inode cố định <code>0xEFFFFFFC</code> = 4026531836 (<code>PROC_PID_INIT_INO</code>), còn shell trên máy đo ở 4026532220.</p>
+<div class="file">include/linux/pid.h (v6.6, lược)</div>
+<pre><span class="kw">struct</span> upid { <span class="kw">int</span> nr; <span class="kw">struct</span> pid_namespace *ns; };
+<span class="kw">struct</span> pid  { …; <span class="kw">unsigned</span> <span class="kw">int</span> level; …; <span class="kw">struct</span> upid numbers[]; };</pre>
+<p><code>alloc_pid</code> xin một số ở <b>mọi tầng</b> từ tầng của tiến trình lên gốc. <code>/proc/PID/status</code> in <code>NSpid</code> bắt đầu từ tầng của procfs đang đọc trở xuống, nên từ trong WSL bạn không thấy số ở tầng gốc. <code>unshare(CLONE_NEWPID)</code>, hay <code>setns</code> vào một PID namespace, không đổi namespace của người gọi, chỉ của con sinh sau (tên trường là <code>pid_ns_for_children</code>); vì thế <code>unshare</code> cần <code>--fork</code>.</p>
+<h3>PID 1 và tín hiệu</h3>
+<p>Bài 2.7 hẹn chuyện PID 1 trong container. <code>copy_process</code> đánh dấu tiến trình đầu tiên của namespace là <code>SIGNAL_UNKILLABLE</code> và ghi nó làm <code>child_reaper</code>. <code>pid1.c</code> ở mục ⑥ gửi tín hiệu tới một PID 1 không cài handler:</p>
+<pre>SIGTERM gửi từ trong   → bị bỏ, PID 1 vẫn sống
+SIGKILL gửi từ trong   → bị bỏ, PID 1 vẫn sống
+SIGTERM gửi từ ngoài   → bị bỏ, PID 1 vẫn sống
+SIGKILL gửi từ ngoài   → PID 1 chết</pre>
+<p><code>sig_task_ignored</code> vứt tín hiệu để mặc định gửi tới tiến trình <code>UNKILLABLE</code>, trừ khi nó là <code>SIGKILL</code>/<code>SIGSTOP</code> và <code>force</code>. Người gửi không có số trong namespace của người nhận, tức ở tầng tổ tiên, thì <code>force</code> bật. Tín hiệu đang bị <b>chặn</b> thì không bị vứt, nên <code>box</code> chặn rồi nhận bằng <code>sigwait</code> và chuyển tiếp: <code>kill -TERM</code> vào PID 1 (nhìn từ ngoài) cho <code>box</code> thoát mã 143 (128 + 15).</p>
+<p>Hai hệ quả nữa:</p>
+<ul>
+<li><b>PID 1 thoát thì cả namespace chết.</b> <code>zap_pid_ns_processes</code> cấm cấp PID mới, gửi <code>SIGKILL</code> cho mọi tiến trình còn lại (kể cả trong namespace lồng bên trong), rồi gặt chúng. <code>kill -KILL</code> PID 1 của hộp: <code>box</code> thoát 137 và <code>sleep</code> biến mất theo.</li>
+<li><b>Trẻ mồ côi về PID 1 của namespace</b> (hoặc một subreaper gần hơn trong cùng namespace). PID 1 không <code>wait</code> thì chúng thành zombie:</li>
+</ul>
+<pre>$ unshare -Urpf --mount-proc ./zombie
+  PID  PPID STAT CMD
+    1     0 R+   ps -o pid,ppid,stat,cmd
+    2     1 Z+   [zombie] &lt;defunct&gt;
+    3     1 Z+   [zombie] &lt;defunct&gt;</pre>
+<p>Vòng lặp init đúng cách, <code>docker stop</code> chờ 10 giây, <code>tini</code>: bài 1.6 khóa Bên dưới lớp vỏ. Lưu ý thêm: giết tiến trình <code>box</code> ngoài cùng không giết được hộp, vì nó chỉ đang <code>waitpid</code>. Runtime thật phải lo việc đó.</p>
+<h3>User namespace: root nhưng chỉ ở trong</h3>
+<p>Dòng <code>0 1000 1</code> nghĩa là: uid 0 bên trong, ứng với uid 1000 ở namespace cha, dài 1 uid. Kernel lưu mọi chủ sở hữu bằng <b>kuid</b> (số ở gốc), chỉ dịch lúc nhận vào và lúc trả ra. Không dịch được thì trả ra 65534 (<code>from_kuid_munged</code>), nên <code>ls -ld /root</code> trong user namespace hiện <code>nobody nogroup</code>.</p>
+<p>Quy tắc ghi: mỗi file chỉ ghi được một lần; người thường chỉ ánh xạ được đúng một id là của mình; muốn ghi <code>gid_map</code> phải ghi <code>deny</code> vào <code>setgroups</code> trước (nếu không, có thể bỏ một nhóm phụ để qua mặt file cấm nhóm đó).</p>
+<p>Capability luôn đi kèm một câu hỏi "trên namespace nào?". Hàm quyết định, trong <code>security/commoncap.c</code>:</p>
+<div class="file">cap_capable (v6.6, lược)</div>
+<pre><span class="kw">for</span> (;;) {
+  <span class="kw">if</span> (ns == cred-&gt;user_ns)          <span class="c">// đúng namespace: xét capability đang có</span>
+    <span class="kw">return</span> <span class="f">cap_raised</span>(cred-&gt;cap_effective, cap) ? <span class="s">0</span> : -EPERM;
+  <span class="kw">if</span> (ns-&gt;level &lt;= cred-&gt;user_ns-&gt;level)
+    <span class="kw">return</span> -EPERM;                  <span class="c">// không đi ngược lên được</span>
+  <span class="kw">if</span> ((ns-&gt;parent == cred-&gt;user_ns) &amp;&amp; <span class="f">uid_eq</span>(ns-&gt;owner, cred-&gt;euid))
+    <span class="kw">return</span> <span class="s">0</span>;                       <span class="c">// người tạo ra nó, đứng ở cha, có mọi quyền</span>
+  ns = ns-&gt;parent;                  <span class="c">// có quyền ở cha thì có ở con</span>
+}</pre>
+<p><code>ns</code> ban đầu là namespace <b>sở hữu tài nguyên</b> đang bị đụng tới. Mỗi mount, net, uts namespace nhớ user namespace chủ của nó. Trên máy đo (<code>unshare -Ur</code>, tùy trường hợp thêm <code>-m</code> hay <code>-u</code>):</p>
+<table class=api>
+<tr><th>Thao tác</th><th>Kết quả, và ai bị hỏi</th></tr>
+<tr><td>mount tmpfs (<code>-m</code>)</td><td>được: <code>ns_capable</code> hỏi chủ của mount namespace</td></tr>
+<tr><td><code>hostname</code> (<code>-u</code>)</td><td>được. Không có <code>-u</code> thì bị từ chối: uts namespace vẫn của gốc</td></tr>
+<tr><td><code>mknod … c 1 3</code></td><td><code>EPERM</code>: <code>capable(CAP_MKNOD)</code>, hỏi ở gốc</td></tr>
+<tr><td><code>date -s</code></td><td><code>EPERM</code>: <code>capable(CAP_SYS_TIME)</code></td></tr>
+<tr><td>ghi <code>drop_caches</code></td><td><code>Permission denied</code></td></tr>
+</table>
+<h3>Mount namespace: bản sao cây, và gỡ cây cũ</h3>
+<p>Namespace mới nhận bản sao cây mount. Mỗi mount còn có kiểu <b>propagation</b>: <code>shared</code> (mount thêm vào thì lan hai chiều), <code>slave</code> (chỉ nhận), <code>private</code>. Trong một user namespace, đặt một mount là <code>shared</code> rồi <code>unshare -m</code>:</p>
+<pre>giữ nguyên shared  → mount mới ở trong: bên ngoài CÓ thấy
+đổi private        → bên ngoài không thấy</pre>
+<p>Khi tạo mount namespace <b>kèm user namespace mới</b>, kernel tự đổi <code>shared</code> thành <code>slave</code> (<code>CL_SHARED_TO_SLAVE</code>), và <b>khóa</b> các mount chép sang (<code>MNT_LOCKED</code>): không được tháo lẻ để lộ thứ nằm dưới. Đó là lý do <code>mount --bind /usr m</code> trong <code>unshare -Urm</code> thất bại trên máy đo (<code>/usr</code> có mount con), còn <code>--rbind</code> thì được. <code>box</code> vẫn đặt <code>MS_PRIVATE</code> để không nhận thêm mount nào từ ngoài.</p>
+<p><code>pivot_root(new, put_old)</code> khác <code>chroot</code> ở chỗ nó sắp lại <b>cây mount</b>: mount mới lên làm gốc, mount cũ chuyển sang <code>put_old</code>. Dùng <code>(".", ".")</code> thì cây cũ chồng ngay trên gốc mới, và <code>umount2(".", MNT_DETACH)</code> gỡ nó cùng mọi mount con. Sau đó <code>..</code> không còn gì phía trên để leo.</p>
+<p><code>box</code> mount <code>/proc</code> mới <b>trước</b> khi gỡ cây cũ. Theo mã (<code>mount_too_revealing</code>), trong user namespace kernel chỉ cho mount proc mới khi mount namespace còn sẵn một proc nhìn thấy trọn vẹn, để hộp không dùng proc mới mở lại chỗ đã bị che. Trên máy đo, thứ tự ngược vẫn chạy được; suy ra WSL còn giữ một proc như vậy ngoài tầm đường dẫn (chưa kiểm được). Trên máy khác, đừng dựa vào đó.</p>
+<h3>Bỏ quyền, rồi thêm seccomp</h3>
+<p>Dựng xong, hộp bỏ hết quyền: xóa khỏi bounding set, xóa bằng <code>capset</code>, bật <code>no_new_privs</code> (<code>exec</code> không cấp thêm quyền qua setuid). Đọc <b>sau</b> <code>exec</code>: <code>CapEff: 0</code>, <code>CapBnd: 0</code>, <code>NoNewPrivs: 1</code>, <code>Seccomp: 2</code>.</p>
+<p>Bộ lọc seccomp của <code>box</code> chỉ làm một việc: <code>unshare()</code> trả <code>EPERM</code>, để trong hộp không tạo thêm user namespace. Chỉ là minh họa (<code>clone(CLONE_NEWUSER)</code> vẫn lọt); bộ lọc của runtime thật dài và chặt hơn nhiều.</p>
+<h3>Cái không được cách ly</h3>
+<table class=api>
+<tr><th>Thứ</th><th>Trong hộp thấy</th></tr>
+<tr><td>Kernel</td><td>cùng một bản. Lỗ hổng kernel là lỗ hổng của cả máy</td></tr>
+<tr><td><code>dmesg</code></td><td>đọc được log khởi động của máy đo (máy bật hạn chế thì không)</td></tr>
+<tr><td>RAM, CPU, uptime</td><td>của cả máy. Giới hạn tài nguyên là cgroup (bài 8.5)</td></tr>
+<tr><td>Keyring của kernel</td><td>trong 6.6, danh sách keyring có tên và keyring bền theo uid gắn với user namespace (đọc mã, chưa thử)</td></tr>
+<tr><td>Đồng hồ treo tường</td><td>chung. time namespace chỉ lệch monotonic/boottime: thử lệch 100000 giây thì uptime từ 140 thành 100140</td></tr>
+<tr><td><code>/proc/sys</code></td><td>phần của net, uts, ipc thì riêng; <code>vm.*</code> là của gốc, hộp không ghi được</td></tr>
+</table>
+<p>Máy ảo thì khác ở tầng này: mỗi máy ảo chạy <b>kernel riêng</b> trên phần cứng ảo, ranh giới là hypervisor, nhỏ hơn nhiều so với toàn bộ bề mặt system call. Đổi lại phải khởi động cả một hệ điều hành (bài này không đo máy ảo).</p>
+<h3>Giá</h3>
+<p><code>bench.c</code> đo <code>clone</code> tới lúc <code>wait</code> xong, 100 lần mỗi loại, ba lượt, trong <code>unshare -Ur</code>:</p>
+<table class=api>
+<tr><th>Namespace thêm</th><th>Trung vị</th></tr>
+<tr><td>không có</td><td>360–610 µs</td></tr>
+<tr><td>uts, ipc, pid, cgroup</td><td>340–610 µs (lẫn trong dao động)</td></tr>
+<tr><td>user</td><td>380–660 µs</td></tr>
+<tr><td>mnt (chép cả cây mount)</td><td>800–830 µs</td></tr>
+<tr><td>net</td><td>1,1–1,5 ms</td></tr>
+</table>
+<p>Cả hộp, từ <code>./box</code> tới khi <code>sh -c :</code> thoát (trung vị 30 lần): <b>4,1–4,3 ms</b>, so với 0,6 ms khi chạy <code>sh -c :</code> trần. Số gồm cả cách đo (Python gọi tiến trình). Container khởi động nhanh vì nó chỉ là một tiến trình.</p>
+
+<h2><span class="no">⑤</span>Lab: viết PID nhiều tầng, quyền và pivot_root</h2>
+<p>Viết lại bốn phần của kernel trên mô hình nhỏ, theo thứ tự.</p>
+<table class=api>
+<tr><th>Dữ liệu</th><th>Ý nghĩa</th></tr>
+<tr><td><code>pidns</code></td><td><code>{ parent, level, last, reaper, dead }</code>. <code>last</code> là số đã cấp gần nhất, không dùng lại số</td></tr>
+<tr><td><code>task</code></td><td><code>{ ns, parent, nums, state, handlers, inbox }</code>. <code>nums[tầng] = { ns, nr }</code>, <code>state</code> là <code>"song"</code> hoặc <code>"zombie"</code></td></tr>
+<tr><td><code>k.tasks</code></td><td>mọi task còn trong bảng (kể cả zombie)</td></tr>
+<tr><td>user ns</td><td><code>{ parent, level, owner, map: [[trong, ngoài_ở_cha, dài]] }</code>. Gốc không có <code>parent</code></td></tr>
+<tr><td><code>cred</code></td><td><code>{ ns, euid (kuid), caps: [] }</code></td></tr>
+<tr><td><code>sys.mounts</code></td><td><code>Map</code> id → <code>{ id, parent, at, locked }</code>; <code>sys.procs</code> là <code>[{ root }]</code></td></tr>
+</table>
+<ol>
+<li><code>fork(k, parent, {newPidNs})</code> và <code>pidIn(task, ns)</code>: số của task nhìn từ <code>ns</code>, không thấy thì 0. Task đầu tiên của namespace mới là <code>reaper</code>.</li>
+<li><code>kill(k, from, nr, sig)</code> trả <code>"esrch"</code>, <code>"ignored"</code>, <code>"handled"</code>, <code>"killed"</code> hoặc <code>"ok"</code> (đích là zombie). <code>nr</code> tính trong namespace của <code>from</code>. <code>exit(k, task)</code>: task thành zombie; nếu là <code>reaper</code> thì namespace đó chết và mọi task trong nó (kể cả tầng lồng) bị xóa khỏi bảng; nếu không, con của task về <code>reaper</code> của namespace task đó. (Lab bỏ qua subreaper.) Kernel thật trả 0 cả khi tín hiệu bị bỏ; lab trả chữ để kiểm được.</li>
+<li><code>toKuid(ns, uid)</code> (không ánh xạ được: -1), <code>showUid(ns, kuid)</code> (không thấy: 65534) và <code>capable(cred, ns, cap)</code> theo vòng lặp ở mục ④.</li>
+<li><code>pivotRoot(sys, me, newId)</code> là <code>pivot_root(".", ".")</code> với <code>.</code> là mount <code>newId</code>: trả <code>"ebusy"</code> nếu là gốc hiện tại, <code>"einval"</code> nếu không nằm dưới gốc hoặc đang khóa. Gốc mới nhận <code>parent</code> và <code>at</code> của gốc cũ; gốc cũ chồng lên gốc mới (<code>at = "/"</code>); khóa chuyển từ cũ sang mới; mọi tiến trình đang ở gốc cũ chuyển sang gốc mới. <code>umountDetach(sys, me)</code> gỡ mount đang chồng ở <code>"/"</code> trên gốc của <code>me</code> cùng mọi mount con; không có hoặc bị khóa thì <code>"einval"</code>.</li>
+</ol>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: cấp số ở mọi tầng</summary>
+<p>Đi từ <code>ns</code> của task theo <code>parent</code> lên gốc, mỗi tầng <code>++n.last</code>. <code>pidIn</code> phải so cả namespace, không chỉ tầng: hai namespace anh em cùng tầng.</p></details>
+<details class="hint"><summary>Gợi ý: showUid qua nhiều tầng</summary>
+<p>Dịch từ gốc xuống (đệ quy tới cha trước). Tầng nào không ánh xạ được thì dừng, trả 65534, đừng đem 65534 ánh xạ tiếp.</p></details>
+<details class="hint"><summary>Gợi ý: pivot</summary>
+<p>Ghi <code>parent</code>, <code>at</code> của gốc mới trước, rồi mới sửa gốc cũ. Nhớ cả các tiến trình khác đang đứng ở gốc cũ.</p></details>
+<h3>Làm lại trên Linux thật (tùy chọn, 20 phút)</h3>
+<p>Cần <code>gcc</code>, không cần root. Nếu <code>unshare -Ur true</code> báo lỗi thì máy chặn user namespace; dùng máy ảo riêng, đừng tắt chốt của máy đang dùng.</p>
+<div class="lab">
+<ol>
+<li>Lưu <code>box.c</code>, <code>mkroot.sh</code> vào một thư mục trống: <code>gcc -O1 -Wall box.c -o box &amp;&amp; bash mkroot.sh r &amp;&amp; ./box r /bin/sh</code>. Gõ <code>ps -e</code>, <code>id</code>, <code>ls /</code>, <code>exit</code>.</li>
+<li>Ở cửa sổ khác khi hộp đang chạy: <code>ps -ef | grep box</code>, rồi <code>grep NSpid /proc/&lt;pid&gt;/status</code>.</li>
+<li><code>gcc -O1 -Wall pid1.c -o pid1 &amp;&amp; ./pid1</code>, rồi <code>gcc -O1 -Wall zombie.c -o zombie &amp;&amp; unshare -Urpf --mount-proc ./zombie</code>.</li>
+<li><code>gcc -O1 -Wall thoat.c -o thoat &amp;&amp; mkdir -p j &amp;&amp; cp -a r/lower/. j &amp;&amp; unshare -Ur ./thoat j</code>.</li>
+<li><code>gcc -O1 -Wall bench.c -o bench &amp;&amp; unshare -Ur ./bench</code>.</li>
+<li>Dọn: <code>chmod -R u+rwx r/work &amp;&amp; rm -rf r j</code> (overlayfs tạo thư mục <code>work/work</code> không quyền).</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">box.c · container không root</div>
+<pre>#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;linux/audit.h&gt;
+#<span class="kw">include</span> &lt;linux/capability.h&gt;
+#<span class="kw">include</span> &lt;linux/filter.h&gt;
+#<span class="kw">include</span> &lt;linux/seccomp.h&gt;
+#<span class="kw">include</span> &lt;sched.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stddef.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/mount.h&gt;
+#<span class="kw">include</span> &lt;sys/prctl.h&gt;
+#<span class="kw">include</span> &lt;sys/stat.h&gt;
+#<span class="kw">include</span> &lt;sys/syscall.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+#<span class="kw">define</span> <span class="f">CHECK</span>(x) <span class="kw">do</span> { <span class="kw">if</span> ((x) == -<span class="s">1</span>) { <span class="f">perror</span>(#x); <span class="f">_exit</span>(<span class="s">1</span>); } } <span class="kw">while</span> (<span class="s">0</span>)
+
+<span class="kw">static</span> <span class="kw">int</span> go[<span class="s">2</span>];                      /* ống: cha báo <span class="s">"đã ghi uid_map xong"</span> */
+<span class="kw">static</span> <span class="kw">char</span> **cmd;
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">write_file</span>(<span class="kw">const</span> <span class="kw">char</span> *path, <span class="kw">const</span> <span class="kw">char</span> *text) {
+  <span class="kw">int</span> fd = <span class="f">open</span>(path, O_WRONLY);
+  <span class="f">CHECK</span>(fd);
+  <span class="f">CHECK</span>(<span class="f">write</span>(fd, text, <span class="f">strlen</span>(text)));  /* uid_map chỉ nhận đúng một lần write */
+  <span class="f">close</span>(fd);
+}
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">build_root</span>(<span class="kw">void</span>) {
+  /* mọi mount từ đây không lan ra ngoài và không nhận từ ngoài vào */
+  <span class="f">CHECK</span>(<span class="f">mount</span>(<span class="kw">NULL</span>, <span class="s">"/"</span>, <span class="kw">NULL</span>, MS_REC | MS_PRIVATE, <span class="kw">NULL</span>));
+  <span class="f">CHECK</span>(<span class="f">mount</span>(<span class="s">"overlay"</span>, <span class="s">"merged"</span>, <span class="s">"overlay"</span>, <span class="s">0</span>,
+              <span class="s">"lowerdir=lower,upperdir=upper,workdir=work,userxattr"</span>));
+  /* không mknod được thiết bị, nên mượn /dev/null của máy */
+  <span class="f">CHECK</span>(<span class="f">mount</span>(<span class="s">"/dev/null"</span>, <span class="s">"merged/dev/null"</span>, <span class="kw">NULL</span>, MS_BIND, <span class="kw">NULL</span>));
+  /* mount /proc khi cây cũ còn đó (mục ④ nói vì sao) */
+  <span class="f">CHECK</span>(<span class="f">mount</span>(<span class="s">"proc"</span>, <span class="s">"merged/proc"</span>, <span class="s">"proc"</span>, MS_NOSUID | MS_NODEV | MS_NOEXEC, <span class="kw">NULL</span>));
+  <span class="f">CHECK</span>(<span class="f">chdir</span>(<span class="s">"merged"</span>));
+  <span class="f">CHECK</span>(<span class="f">syscall</span>(SYS_pivot_root, <span class="s">"."</span>, <span class="s">"."</span>));  /* cây cũ chồng lên trên cây mới */
+  <span class="f">CHECK</span>(<span class="f">umount2</span>(<span class="s">"."</span>, MNT_DETACH));           /* gỡ lớp trên cùng: cây cũ */
+  <span class="f">CHECK</span>(<span class="f">chdir</span>(<span class="s">"/"</span>));
+}
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">drop_privileges</span>(<span class="kw">void</span>) {
+  <span class="kw">for</span> (<span class="kw">int</span> cap = <span class="s">0</span>; <span class="f">prctl</span>(PR_CAPBSET_READ, cap) &gt;= <span class="s">0</span>; cap++)
+    <span class="f">CHECK</span>(<span class="f">prctl</span>(PR_CAPBSET_DROP, cap));
+  <span class="kw">struct</span> __user_cap_header_struct h = { _LINUX_CAPABILITY_VERSION_3, <span class="s">0</span> };
+  <span class="kw">struct</span> __user_cap_data_struct d[<span class="s">2</span>] = {<span class="s">0</span>};
+  <span class="f">CHECK</span>(<span class="f">syscall</span>(SYS_capset, &amp;h, d));
+  <span class="f">CHECK</span>(<span class="f">prctl</span>(PR_SET_NO_NEW_PRIVS, <span class="s">1</span>, <span class="s">0</span>, <span class="s">0</span>, <span class="s">0</span>));
+  /* seccomp: <span class="f">unshare</span>() trả EPERM, mọi syscall khác cho qua (ví dụ tối thiểu, x86-<span class="s">64</span>) */
+  <span class="kw">struct</span> sock_filter f[] = {
+    <span class="f">BPF_STMT</span>(BPF_LD | BPF_W | BPF_ABS, <span class="f">offsetof</span>(<span class="kw">struct</span> seccomp_data, arch)),
+    <span class="f">BPF_JUMP</span>(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, <span class="s">1</span>, <span class="s">0</span>),
+    <span class="f">BPF_STMT</span>(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+    <span class="f">BPF_STMT</span>(BPF_LD | BPF_W | BPF_ABS, <span class="f">offsetof</span>(<span class="kw">struct</span> seccomp_data, nr)),
+    <span class="f">BPF_JUMP</span>(BPF_JMP | BPF_JEQ | BPF_K, SYS_unshare, <span class="s">0</span>, <span class="s">1</span>),
+    <span class="f">BPF_STMT</span>(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+    <span class="f">BPF_STMT</span>(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  <span class="kw">struct</span> sock_fprog prog = { <span class="kw">sizeof</span> f / <span class="kw">sizeof</span> f[<span class="s">0</span>], f };
+  <span class="f">CHECK</span>(<span class="f">prctl</span>(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &amp;prog));
+}
+
+/* PID <span class="s">1</span>: gặt mọi con, chuyển SIGTERM/SIGINT cho chương trình chính */
+<span class="kw">static</span> <span class="kw">int</span> <span class="f">run_init</span>(<span class="kw">void</span>) {
+  sigset_t set, old;
+  <span class="f">sigemptyset</span>(&amp;set);
+  <span class="f">sigaddset</span>(&amp;set, SIGCHLD);
+  <span class="f">sigaddset</span>(&amp;set, SIGTERM);
+  <span class="f">sigaddset</span>(&amp;set, SIGINT);
+  <span class="f">CHECK</span>(<span class="f">sigprocmask</span>(SIG_BLOCK, &amp;set, &amp;old));
+  <span class="kw">pid_t</span> app = <span class="f">fork</span>();
+  <span class="f">CHECK</span>(app);
+  <span class="kw">if</span> (app == <span class="s">0</span>) {
+    <span class="f">sigprocmask</span>(SIG_SETMASK, &amp;old, <span class="kw">NULL</span>);
+    <span class="kw">char</span> *env[] = { <span class="s">"PATH=/bin"</span>, <span class="s">"HOME=/"</span>, <span class="s">"PS1=box# "</span>, <span class="kw">NULL</span> };
+    <span class="f">execve</span>(cmd[<span class="s">0</span>], cmd, env);
+    <span class="f">perror</span>(cmd[<span class="s">0</span>]);
+    <span class="f">_exit</span>(<span class="s">127</span>);
+  }
+  <span class="kw">for</span> (;;) {
+    <span class="kw">int</span> sig, st;
+    <span class="f">sigwait</span>(&amp;set, &amp;sig);
+    <span class="kw">if</span> (sig != SIGCHLD) { <span class="f">kill</span>(app, sig); <span class="kw">continue</span>; }
+    <span class="kw">pid_t</span> p;                             /* nhiều con chết có thể chỉ báo một lần */
+    <span class="kw">while</span> ((p = <span class="f">waitpid</span>(-<span class="s">1</span>, &amp;st, WNOHANG)) &gt; <span class="s">0</span>)
+      <span class="kw">if</span> (p == app)                      /* chương trình chính xong: cả hộp đóng */
+        <span class="kw">return</span> <span class="f">WIFEXITED</span>(st) ? <span class="f">WEXITSTATUS</span>(st) : <span class="s">128</span> + <span class="f">WTERMSIG</span>(st);
+  }
+}
+
+<span class="kw">static</span> <span class="kw">int</span> <span class="f">child</span>(<span class="kw">void</span> *arg) {
+  (<span class="kw">void</span>)arg;
+  <span class="kw">char</span> c;
+  <span class="f">close</span>(go[<span class="s">1</span>]);
+  <span class="kw">if</span> (<span class="f">read</span>(go[<span class="s">0</span>], &amp;c, <span class="s">1</span>) != <span class="s">1</span>) <span class="kw">return</span> <span class="s">1</span>;   /* chưa có uid_map thì chưa làm gì */
+  <span class="f">close</span>(go[<span class="s">0</span>]);
+  <span class="f">CHECK</span>(<span class="f">setresgid</span>(<span class="s">0</span>, <span class="s">0</span>, <span class="s">0</span>));
+  <span class="f">CHECK</span>(<span class="f">setresuid</span>(<span class="s">0</span>, <span class="s">0</span>, <span class="s">0</span>));
+  <span class="f">build_root</span>();
+  <span class="f">CHECK</span>(<span class="f">sethostname</span>(<span class="s">"hop"</span>, <span class="s">3</span>));
+  <span class="f">drop_privileges</span>();
+  <span class="kw">return</span> <span class="f">run_init</span>();
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">static</span> <span class="kw">char</span> stack[<span class="s">1</span> &lt;&lt; <span class="s">20</span>];
+  <span class="kw">if</span> (argc &lt; <span class="s">3</span>) { <span class="f">fprintf</span>(stderr, <span class="s">"dùng: box &lt;thư mục&gt; &lt;lệnh&gt;…\n"</span>); <span class="kw">return</span> <span class="s">2</span>; }
+  <span class="f">CHECK</span>(<span class="f">chdir</span>(argv[<span class="s">1</span>]));
+  cmd = argv + <span class="s">2</span>;
+  <span class="f">CHECK</span>(<span class="f">pipe2</span>(go, O_CLOEXEC));
+  <span class="kw">int</span> flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS |
+              CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWCGROUP;
+  <span class="kw">pid_t</span> pid = <span class="f">clone</span>(child, stack + <span class="kw">sizeof</span> stack, flags | SIGCHLD, <span class="kw">NULL</span>);
+  <span class="f">CHECK</span>(pid);
+  <span class="f">close</span>(go[<span class="s">0</span>]);
+
+  <span class="kw">char</span> path[<span class="s">64</span>], map[<span class="s">64</span>];
+  <span class="f">snprintf</span>(path, <span class="kw">sizeof</span> path, <span class="s">"/proc/%d/setgroups"</span>, pid);
+  <span class="f">write_file</span>(path, <span class="s">"deny"</span>);                       /* bắt buộc trước gid_map */
+  <span class="f">snprintf</span>(path, <span class="kw">sizeof</span> path, <span class="s">"/proc/%d/uid_map"</span>, pid);
+  <span class="f">snprintf</span>(map, <span class="kw">sizeof</span> map, <span class="s">"0 %d 1"</span>, <span class="f">getuid</span>());  /* <span class="s">0</span> bên trong = mình bên ngoài */
+  <span class="f">write_file</span>(path, map);
+  <span class="f">snprintf</span>(path, <span class="kw">sizeof</span> path, <span class="s">"/proc/%d/gid_map"</span>, pid);
+  <span class="f">snprintf</span>(map, <span class="kw">sizeof</span> map, <span class="s">"0 %d 1"</span>, <span class="f">getgid</span>());
+  <span class="f">write_file</span>(path, map);
+  <span class="f">CHECK</span>(<span class="f">write</span>(go[<span class="s">1</span>], <span class="s">"x"</span>, <span class="s">1</span>));
+  <span class="f">close</span>(go[<span class="s">1</span>]);
+
+  <span class="kw">int</span> st;
+  <span class="f">CHECK</span>(<span class="f">waitpid</span>(pid, &amp;st, <span class="s">0</span>));
+  <span class="kw">return</span> <span class="f">WIFEXITED</span>(st) ? <span class="f">WEXITSTATUS</span>(st) : <span class="s">128</span> + <span class="f">WTERMSIG</span>(st);
+}</pre>
+<div class="file">mkroot.sh · rootfs từ file có sẵn</div>
+<pre>#!/bin/bash
+# dựng lớp dưới của rootfs từ file có sẵn trên máy: binary + thư viện mà ldd liệt kê
+set -e
+root=$1
+mkdir -p $root/lower/{bin,proc,dev,tmp,etc} $root/upper $root/work $root/merged
+touch $root/lower/dev/null
+for p in sh ls ps cat id sleep hostname uname grep rm mknod mount unshare readlink; do
+  f=$(command -p -v $p 2&gt;/dev/null); [ -x "$f" ] || f=/usr/bin/$p
+  cp -L $f $root/lower/bin/$p
+  for so in $(ldd $f | grep -o '/[^ ]*'); do
+    mkdir -p $root/lower$(dirname $so); cp -L $so $root/lower$so
+  done
+done
+echo "ban goc o lop duoi" &gt; $root/lower/etc/ghi-chu</pre>
+<div class="file">pid1.c · PID 1 và tín hiệu</div>
+<pre>/* PID <span class="s">1</span> của một PID namespace nhận tín hiệu thế nào */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;sched.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">int</span> sig, from_inside;
+
+<span class="kw">static</span> <span class="kw">int</span> <span class="f">init_fn</span>(<span class="kw">void</span> *arg) {                 /* PID <span class="s">1</span>: không cài handler nào */
+  <span class="kw">int</span> *ready = arg;
+  <span class="kw">if</span> (from_inside) {
+    <span class="kw">if</span> (<span class="f">fork</span>() == <span class="s">0</span>) { <span class="f">kill</span>(<span class="s">1</span>, sig); <span class="f">_exit</span>(<span class="s">0</span>); }
+    <span class="f">wait</span>(<span class="kw">NULL</span>);
+    <span class="f">usleep</span>(<span class="s">100000</span>);
+    <span class="f">_exit</span>(<span class="s">0</span>);                                    /* còn sống tới đây: tín hiệu bị bỏ */
+  }
+  <span class="kw">if</span> (<span class="f">write</span>(ready[<span class="s">1</span>], <span class="s">"x"</span>, <span class="s">1</span>) != <span class="s">1</span>) <span class="f">_exit</span>(<span class="s">1</span>);
+  <span class="f">usleep</span>(<span class="s">300000</span>);
+  <span class="f">_exit</span>(<span class="s">0</span>);
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="kw">static</span> <span class="kw">char</span> stack[<span class="s">65536</span>];
+  <span class="kw">int</span> sigs[] = { SIGTERM, SIGKILL };
+  <span class="kw">for</span> (from_inside = <span class="s">1</span>; from_inside &gt;= <span class="s">0</span>; from_inside--)
+    <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">2</span>; i++) {
+      <span class="kw">int</span> ready[<span class="s">2</span>], st;
+      <span class="kw">char</span> c;
+      sig = sigs[i];
+      <span class="kw">if</span> (<span class="f">pipe</span>(ready)) <span class="kw">return</span> <span class="s">1</span>;
+      <span class="kw">pid_t</span> p = <span class="f">clone</span>(init_fn, stack + <span class="kw">sizeof</span> stack,
+                      CLONE_NEWUSER | CLONE_NEWPID | SIGCHLD, ready);
+      <span class="kw">if</span> (p &lt; <span class="s">0</span>) { <span class="f">perror</span>(<span class="s">"clone"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+      <span class="kw">if</span> (!from_inside) {
+        <span class="kw">if</span> (<span class="f">read</span>(ready[<span class="s">0</span>], &amp;c, <span class="s">1</span>) != <span class="s">1</span>) <span class="kw">return</span> <span class="s">1</span>;
+        <span class="f">kill</span>(p, sig);
+      }
+      <span class="f">waitpid</span>(p, &amp;st, <span class="s">0</span>);
+      <span class="f">printf</span>(<span class="s">"%-7s gửi từ %-7s → %s\n"</span>, sig == SIGTERM ? <span class="s">"SIGTERM"</span> : <span class="s">"SIGKILL"</span>,
+             from_inside ? <span class="s">"trong"</span> : <span class="s">"ngoài"</span>,
+             <span class="f">WIFSIGNALED</span>(st) ? <span class="s">"PID 1 chết"</span> : <span class="s">"bị bỏ, PID 1 vẫn sống"</span>);
+      <span class="f">fflush</span>(stdout);
+      <span class="f">close</span>(ready[<span class="s">0</span>]); <span class="f">close</span>(ready[<span class="s">1</span>]);
+    }
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">zombie.c · PID 1 không wait</div>
+<pre>#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+/* làm PID <span class="s">1</span> mà không wait: con mồ côi thành zombie */
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="kw">if</span> (<span class="f">fork</span>() == <span class="s">0</span>) {                       /* con */
+    <span class="kw">if</span> (<span class="f">fork</span>() == <span class="s">0</span>) { <span class="f">usleep</span>(<span class="s">200000</span>); <span class="f">_exit</span>(<span class="s">0</span>); }   /* cháu: sẽ mồ côi */
+    <span class="f">_exit</span>(<span class="s">0</span>);
+  }
+  <span class="f">usleep</span>(<span class="s">500000</span>);
+  <span class="f">execlp</span>(<span class="s">"ps"</span>, <span class="s">"ps"</span>, <span class="s">"-o"</span>, <span class="s">"pid,ppid,stat,cmd"</span>, (<span class="kw">char</span> *)<span class="kw">NULL</span>);
+  <span class="kw">return</span> <span class="s">1</span>;
+}</pre>
+<div class="file">thoat.c · thoát chroot</div>
+<pre>/* thoát khỏi chroot khi còn CAP_SYS_CHROOT (ở đây: root của user namespace) */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;dirent.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;sys/stat.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">list</span>(<span class="kw">const</span> <span class="kw">char</span> *label) {
+  DIR *d = <span class="f">opendir</span>(<span class="s">"/"</span>);
+  <span class="kw">struct</span> dirent *e;
+  <span class="kw">int</span> n = <span class="s">0</span>;
+  <span class="f">printf</span>(<span class="s">"%-22s:"</span>, label);
+  <span class="kw">while</span> (d &amp;&amp; (e = <span class="f">readdir</span>(d)))
+    <span class="kw">if</span> (e-&gt;d_name[<span class="s">0</span>] != <span class="s">'.'</span> &amp;&amp; n++ &lt; <span class="s">8</span>) <span class="f">printf</span>(<span class="s">" %s"</span>, e-&gt;d_name);
+  <span class="f">printf</span>(<span class="s">"  (%d mục)\n"</span>, n);
+  <span class="kw">if</span> (d) <span class="f">closedir</span>(d);
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">if</span> (argc &lt; <span class="s">2</span> || <span class="f">chdir</span>(argv[<span class="s">1</span>]) || <span class="f">chroot</span>(<span class="s">"."</span>)) { <span class="f">perror</span>(<span class="s">"chroot"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="f">list</span>(<span class="s">"trong chroot"</span>);
+  <span class="f">mkdir</span>(<span class="s">"x"</span>, <span class="s">0700</span>);
+  <span class="kw">if</span> (<span class="f">chroot</span>(<span class="s">"x"</span>)) { <span class="f">perror</span>(<span class="s">"chroot x"</span>); <span class="kw">return</span> <span class="s">1</span>; }  /* cwd giờ nằm NGOÀI gốc mới */
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">64</span>; i++)
+    <span class="kw">if</span> (<span class="f">chdir</span>(<span class="s">".."</span>)) <span class="kw">break</span>;                           /* không gặp gốc nên leo tới đỉnh */
+  <span class="kw">if</span> (<span class="f">chroot</span>(<span class="s">"."</span>)) { <span class="f">perror</span>(<span class="s">"chroot ."</span>); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="f">list</span>(<span class="s">"sau khi thoát"</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">bench.c · giá của từng namespace</div>
+<pre>/* đo thời gian tạo (clone tới lúc wait xong) theo từng loại namespace */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;sched.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">int</span> <span class="f">nothing</span>(<span class="kw">void</span> *a) { (<span class="kw">void</span>)a; <span class="kw">return</span> <span class="s">0</span>; }
+<span class="kw">static</span> double <span class="f">us</span>(<span class="kw">void</span>) {
+  <span class="kw">struct</span> timespec t;
+  <span class="f">clock_gettime</span>(CLOCK_MONOTONIC, &amp;t);
+  <span class="kw">return</span> t.tv_sec * 1e6 + t.tv_nsec / 1e3;
+}
+<span class="kw">static</span> <span class="kw">int</span> <span class="f">cmp</span>(<span class="kw">const</span> <span class="kw">void</span> *a, <span class="kw">const</span> <span class="kw">void</span> *b) {
+  double d = *(<span class="kw">const</span> double *)a - *(<span class="kw">const</span> double *)b;
+  <span class="kw">return</span> d &lt; <span class="s">0</span> ? -<span class="s">1</span> : d &gt; <span class="s">0</span>;
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="kw">static</span> <span class="kw">char</span> stack[<span class="s">65536</span>];
+  <span class="kw">struct</span> { <span class="kw">const</span> <span class="kw">char</span> *name; <span class="kw">int</span> flags; } k[] = {
+    { <span class="s">"không namespace"</span>, <span class="s">0</span> }, { <span class="s">"uts"</span>, CLONE_NEWUTS }, { <span class="s">"ipc"</span>, CLONE_NEWIPC },
+    { <span class="s">"pid"</span>, CLONE_NEWPID }, { <span class="s">"cgroup"</span>, CLONE_NEWCGROUP }, { <span class="s">"mnt"</span>, CLONE_NEWNS },
+    { <span class="s">"user"</span>, CLONE_NEWUSER }, { <span class="s">"net"</span>, CLONE_NEWNET },
+  };
+  <span class="kw">enum</span> { N = <span class="s">100</span> };
+  <span class="kw">static</span> double v[N];
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">8</span>; i++) {
+    <span class="kw">for</span> (<span class="kw">int</span> j = <span class="s">0</span>; j &lt; N; j++) {
+      double t = <span class="f">us</span>();
+      <span class="kw">pid_t</span> p = <span class="f">clone</span>(nothing, stack + <span class="kw">sizeof</span> stack, k[i].flags | SIGCHLD, <span class="kw">NULL</span>);
+      <span class="kw">if</span> (p &lt; <span class="s">0</span>) { <span class="f">perror</span>(k[i].name); <span class="kw">return</span> <span class="s">1</span>; }
+      <span class="f">waitpid</span>(p, <span class="kw">NULL</span>, <span class="s">0</span>);
+      v[j] = <span class="f">us</span>() - t;
+      <span class="f">usleep</span>(<span class="s">2000</span>);                      /* chừa chỗ cho phần dọn chạy nền */
+    }
+    <span class="f">qsort</span>(v, N, <span class="kw">sizeof</span> v[<span class="s">0</span>], cmp);
+    <span class="f">printf</span>(<span class="s">"%-18s trung vị %7.0f µs   p90 %7.0f µs\n"</span>, k[i].name, v[N / <span class="s">2</span>], v[N * <span class="s">9</span> / <span class="s">10</span>]);
+  }
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="callout">Trên production: namespace chỉ là nửa đầu. Đừng gắn <code>docker.sock</code> hay <code>/</code> của máy vào container, đừng dùng <code>--privileged</code>, giữ seccomp mặc định, chạy bằng uid thường hoặc bật userns-remap, và đặt giới hạn cgroup (bài 8.5). Cần cách ly khách hàng không tin nhau thì dùng máy ảo (hoặc microVM).</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="55" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security · Linux Namespaces</a><span class="why">Bảng các namespace và cách xem chúng; chương 4 dựng dần một container.</span></li>
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="68" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security · User Namespace</a><span class="why">Root trong container là ai ở ngoài máy.</span></li>
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="88" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security · Disadvantages of Virtual Machines</a><span class="why">So container với máy ảo.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="411" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">The Linux Programming Interface · chroot()</a><span class="why">Vì sao chroot không phải nhà giam an toàn (sang trang 412).</span></li>
+<li><a class="book" data-file="Linux Kernel Development 3rd Ed (Robert Love).pdf" data-page="65" data-vi="Linux Kernel Development 3rd Ed (Robert Love).vi.mono.pdf">Linux Kernel Development · Parentless Task</a><span class="why">Con mồ côi được giao cho ai. Sách viết cho 2.6.34.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../../thuc-chien/assets/tc-core.js"></script>
+<script src="../assets/ht-3d.js"></script>
+<script src="../../thuc-chien/assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const SLOT = [["user", 150, 300], ["mnt", 370, 300], ["pid", 590, 300], ["uts", 810, 300], ["ipc", 260, 440], ["net", 480, 440], ["cgroup", 700, 440]];
+HT.scene({
+  el: "#demo", vb: [960, 580], aria: "Các ô namespace của một tiến trình, hai số PID, chroot so với pivot_root, và uid_map",
+  legend: [["kem", "dùng chung với máy"], ["coban", "namespace mới của hộp"], ["bo", "tiến trình, con trỏ"], ["loi", "bị từ chối hoặc thoát ra"], ["ok", "xong đúng"]],
+  term: true,
+  modes: [
+    { name: "Bảy ô namespace", sub: "clone với 7 cờ", steps: [
+      { m: 0, on: [], v: "Tiến trình thường: ô nào cũng trỏ về máy", n: "Mỗi task có con trỏ tới các namespace của nó. Con bình thường chỉ tăng bộ đếm tham chiếu, dùng chung cả bộ với cha.", term: [T("ls -l /proc/self/ns", "p")] },
+      { m: 0, on: [0], pid: "uid 0", v: "user namespace được tạo đầu tiên", n: "copy_creds chạy trước copy_namespaces. Nhờ vậy tiến trình con có đủ capability trong user namespace mới để xin các namespace còn lại mà không cần root.", term: [T("clone(CLONE_NEWUSER | …)", "p")] },
+      { m: 0, on: [0, 1, 2], pid: "PID 1", v: "mnt và pid: cây mount riêng, đếm lại từ 1", n: "Ô mnt nhận bản sao cây mount. Ô pid áp cho tiến trình vừa sinh, nên nó là số 1 của bảng mới.", term: [T("CLONE_NEWNS | CLONE_NEWPID", "p")] },
+      { m: 0, on: [0, 1, 2, 3, 4, 5, 6], pid: "PID 1", good: 1, v: "Đủ bảy ô: đây là thứ gọi là container", n: "Tên máy, hàng đợi IPC, card mạng và cây cgroup nhìn thấy đều là của riêng. Vẫn là một task_struct bình thường trong cùng kernel.", term: [T("… | NEWUTS | NEWIPC | NEWNET | NEWCGROUP", "ok")] },
+      { m: 0, on: [0, 1, 2, 3, 4, 5, 6], pid: "PID 1", k: 1, v: "Dưới bảy ô vẫn là một kernel", n: "Phiên bản kernel, dmesg, tổng RAM, số CPU, uptime đều giống hệt ngoài máy. Lỗi trong kernel là lỗi chung. Đồng hồ treo tường không có namespace.", term: [T("uname -r : 6.6.87.2 ở cả hai nơi", "warn")] },
+      { m: 0, on: [], bad: 1, err: 1, v: "Bỏ CLONE_NEWUSER: không root thì EPERM", n: "Sáu cờ kia đòi CAP_SYS_ADMIN trong user namespace hiện tại. Người thường không có, nên kernel từ chối cả lần clone.", term: [T("clone(NEWNS|NEWPID|…): Operation not permitted", "err")] },
+    ] },
+    { name: "Một tiến trình, hai số", sub: "PID nhiều tầng", steps: [
+      { m: 1, t: ["410"], h: ["-"], v: "Trước clone: chỉ có bảng PID của máy", n: "box là tiến trình bình thường. Nó chỉ có một số.", term: [T("$ ./box r /bin/sleep 3", "p")] },
+      { m: 1, t: ["410", "412"], h: ["-", "1"], v: "Con đầu tiên: 412 ở ngoài, 1 ở trong", n: "struct pid của nó có một mảng upid, mỗi tầng một cặp (số, namespace). Hai số là hai mục của cùng một mảng.", term: [T("NSpid: 412 1", "ok")] },
+      { m: 1, t: ["410", "412", "413"], h: ["-", "1", "2"], v: "sleep: số 413 và số 2", n: "Kernel xin số ở mọi tầng từ tầng của tiến trình lên gốc. Vì thế bên ngoài luôn nhìn thấy nó.", term: [T("NSpid: 413 2", "p")] },
+      { m: 1, t: ["410", "412", "413"], h: ["-", "1", "2"], mo: 1, v: "ps trong hộp chỉ thấy hai số của tầng hộp", n: "box không có số ở tầng hộp, nên với bên trong nó không tồn tại. Đây là lý do ps trong container ngắn như vậy.", term: [T("ps trong hộp: PID 1, 2", "p")] },
+      { m: 1, t: ["410", "412", "413"], h: ["-", "1", "2"], kl: "in", bad: 1, v: "Từ trong gọi kill 410: ESRCH", n: "Số 410 được tra trong bảng của người gửi. Tầng hộp không có số đó.", term: [T("kill(410): No such process", "err")] },
+      { m: 1, t: ["410", "412", "413"], h: ["-", "1", "2"], kl: "term", v: "SIGTERM tới PID 1 không có handler: bị bỏ", n: "Giả sử PID 1 không cài gì, như pid1.c. Nó được đánh dấu SIGNAL_UNKILLABLE, nên tín hiệu để mặc định bị vứt đi, dù gửi từ trong hay từ ngoài.", term: [T("kill -TERM 412 → không có gì xảy ra", "warn")] },
+      { m: 1, t: ["410", "412", "413"], h: ["-", "1", "2"], kl: "kill", bad: 1, v: "SIGKILL từ ngoài: PID 1 chết, cả hộp chết", n: "Người gửi ở namespace tổ tiên nên SIGKILL không bị bỏ. PID 1 thoát thì kernel gửi SIGKILL cho mọi tiến trình còn lại trong namespace.", term: [T("zap_pid_ns_processes", "err")] },
+    ] },
+    { name: "chroot, pivot_root", sub: "thoát được hay không", steps: [
+      { m: 2, root: 0, cwd: 1, v: "Sắp nhốt mình vào /jail", n: "Mỗi tiến trình giữ hai con trỏ: gốc (root) và thư mục hiện tại (cwd). chroot chỉ đổi con trỏ gốc.", term: [T("chdir(\"/jail\")", "p")] },
+      { m: 2, root: 1, cwd: 1, v: "chroot: gốc dời xuống /jail", n: "Đường dẫn tuyệt đối giờ bắt đầu ở /jail. Cây của máy vẫn nguyên đó, chỉ là không đi tới được bằng tên.", term: [T("chroot(\".\")", "p")] },
+      { m: 2, root: 2, cwd: 1, k: 1, v: "chroot lần nữa: cwd nằm ngoài gốc", n: "Tiến trình còn CAP_SYS_CHROOT thì dời gốc xuống thư mục con mà không dời cwd.", term: [T("mkdir x; chroot(\"x\")", "warn")] },
+      { m: 2, root: 2, cwd: 0, v: "cd .. leo qua đầu gốc", n: "Kernel chỉ chặn .. khi đang đứng đúng ở gốc. cwd không ở dưới gốc nên không bao giờ chạm nó.", term: [T("chdir(\"..\") × 64", "warn")] },
+      { m: 2, root: 0, cwd: 0, bad: 1, esc: 1, v: "chroot lần cuối: ra khỏi lồng", n: "Gốc trở về cây của máy. Đo thật: trong chroot thấy 7 mục, sau khi thoát thấy 28 mục của máy.", term: [T("chroot(\".\") → thấy /sys, /mnt, /media…", "err")] },
+      { m: 2, pv: 1, v: "Hộp dùng mount thật, không chỉ đổi con trỏ", n: "Rootfs mới là một mount (overlay). Tiến trình đứng trong đó, bên trên là cây của máy.", term: [T("chdir(\"merged\")", "p")] },
+      { m: 2, pv: 2, v: "pivot_root(\".\", \".\"): hai mount đổi chỗ", n: "Mount mới thành gốc của namespace, cây cũ chồng lên trên đúng điểm đó. Mọi tiến trình đang đứng ở gốc cũ được chuyển sang gốc mới.", term: [T("pivot_root(\".\", \".\") = 0", "p")] },
+      { m: 2, pv: 3, good: 1, v: "umount2: cây cũ bị gỡ hẳn", n: "Không còn mount nào của máy nằm trong namespace này để leo tới. Chạy lại chiêu chroot ở đây chỉ lên được gốc của hộp.", term: [T("umount2(\".\", MNT_DETACH) = 0", "ok")] },
+    ] },
+    { name: "uid 0 là ai", sub: "uid_map và quyền", steps: [
+      { m: 3, in: "65534", out: "1000", v: "Chưa có uid_map: bên trong là nobody", n: "user namespace mới chưa biết uid nào tương ứng với uid nào. Kernel trả 65534 cho mọi uid không ánh xạ được.", term: [T("id → uid=65534(nobody)", "p")] },
+      { m: 3, in: "0", out: "1000", map: 1, v: "uid_map: 0 bên trong = 1000 bên ngoài", n: "Cha ghi một dòng vào /proc/PID/uid_map. Người thường chỉ ánh xạ được đúng uid của mình, và chỉ ghi được một lần.", term: [T("echo '0 1000 1' > uid_map", "ok")] },
+      { m: 3, in: "0", out: "1000", map: 1, f: ["nobody", "0", "/root"], v: "File của root máy hiện thành nobody", n: "kernel lưu chủ file là kuid 0. Namespace này không ánh xạ kuid 0, nên hiển thị 65534 và root trong hộp không chạm được.", term: [T("ls -ld /root → nobody nogroup", "warn")] },
+      { m: 3, in: "0", out: "1000", map: 1, f: ["0", "1000", "a.txt"], v: "File tạo bên trong thuộc uid 1000 thật", n: "Ghi xuống đĩa là kuid. Ra ngoài nhìn, đó chỉ là file của bạn.", term: [T("touch a.txt → ngoài: chủ uid 1000", "p")] },
+      { m: 3, in: "0", out: "1000", map: 1, q: ["mount tmpfs", "namespace mnt của hộp", 1], good: 1, v: "mount tmpfs: hỏi quyền trong hộp → được", n: "may_mount dùng ns_capable với chủ sở hữu của mount namespace. Chủ đó là user namespace của hộp, nơi bạn có đủ quyền.", term: [T("mount -t tmpfs t /mnt → 0", "ok")] },
+      { m: 3, in: "0", out: "1000", map: 1, q: ["mknod c 1 3", "namespace gốc", 0], bad: 1, v: "mknod thiết bị: hỏi ở gốc → EPERM", n: "vfs_mknod gọi capable(), tức là hỏi quyền trong user namespace gốc. uid 0 của hộp không có gì ở đó. Nạp module và chỉnh đồng hồ cũng vậy.", term: [T("mknod: Operation not permitted", "err")] },
+    ] },
+  ],
+  draw(g, S) {
+    if (S.m === 0) {
+      g.block("p", 480, 160, { r: 52, h: 42, text: S.pid || "sh", ts: 19, tone: S.err ? "loi" : "bo" });
+      g.text("tp", 480, 62, "task: cred (user) + nsproxy", { size: 19, weight: 800 });
+      SLOT.forEach(([ten, x, y], i) => {
+        g.plate("s" + i, x, y, 74);
+        const on = S.on.includes(i);
+        g.block((on ? "new" : "old") + i, x, y - 12, { r: 34, h: 28, text: on ? "mới" : "máy", ts: 17, tone: on ? "coban" : "kem", from: on ? "p" : null, lift: 20, at: on ? [i * .07, .4 + i * .07] : [0, .4] });
+        g.text("l" + i, x, y + 60, ten, { size: 19, weight: 800, mono: 1 });
+      });
+      if (S.k) { g.orb("kn", 800, 140, { r: 34, on: 1 }); g.text("tk", 800, 62, "một kernel", { size: 19, weight: 800 }); g.wire("kw", "p:r", "kn:l", { tone: "kem" }); g.pulse("kw", { tone: "bo" }); }
+      if (S.err) { g.pill("ep", 790, 140, "EPERM", { tone: "loi" }); g.shock("p"); }
+      return;
+    }
+    if (S.m === 1) {
+      const X = [370, 580, 790], TEN = ["box", "init", "sleep"];
+      g.text("r1", 130, 357, "số ở tầng máy", { size: 19, weight: 800, tone: "bo" });
+      g.text("r2", 130, 447, "số ở tầng hộp", { size: 19, weight: 800, tone: "coban" });
+      const chet = S.kl === "kill";
+      X.forEach((x, i) => {
+        g.plate("c" + i, x, 260, 80);
+        const co = i < S.t.length;
+        if (co) g.block("t" + i, x, 246, { r: 48, h: 36, text: TEN[i], ts: 18, tone: chet && i ? "loi" : i ? "coban" : "kem", from: i ? "t" + (i - 1) : null, lift: 40, al: S.mo && !i ? .3 : 1, ghost: chet && i ? 1 : 0 });
+        g.slab("a" + i, x - 80, 330, 160, 54, { text: co ? S.t[i] : "", tone: !co || (chet && i) ? "mo" : "bo", al: S.mo && !i ? .3 : 1 });
+        g.slab("b" + i, x - 80, 420, 160, 54, { text: co ? (S.h[i] === "-" ? "không có" : S.h[i]) : "", tone: co && S.h[i] !== "-" && !(chet && i) ? "coban" : "mo" });
+      });
+      if (S.kl === "in") { g.wire("kw", "t2:t", "t0:t", { tone: "loi", dash: 1, muiten: 1, label: "kill(410)" }); g.pulse("kw", { tone: "loi", stop: .55 }); }
+      if (S.kl === "term") { g.wire("kt", "t0:t", "t1:t", { tone: "bo", muiten: 1, label: "SIGTERM" }); g.pulse("kt", { tone: "bo", stop: .8 }); g.shock("t1", { tone: "bo", at: [.6, .95] }); }
+      if (S.kl === "kill") { g.wire("kk", "t0:t", "t1:t", { tone: "loi", muiten: 1, label: "SIGKILL" }); g.pulse("kk", { tone: "loi", at: [.05, .45] }); g.shock("t1", { at: [.4, .7] }); g.shock("t2", { at: [.65, .95] }); }
+      return;
+    }
+    if (S.m === 2) {
+      if (S.pv) {
+        const up = S.pv >= 2;
+        if (S.pv < 3) g.slab("old", 300, up ? 120 : 250, 360, 60, { text: "cây của máy", tone: "socola", ts: 20 });
+        g.slab("new", 300, up ? 250 : 380, 360, 60, { text: "rootfs mới (overlay)", tone: "coban", ts: 20 });
+        g.block("pr", 150, 305, { r: 44, h: 36, text: "gốc", ts: 19, tone: "bo", lift: 30 });
+        g.wire("wr", "pr:r", (S.pv === 1 ? "old" : "new") + ":l", { muiten: 1 });
+        g.block("pc", 810, up ? 305 : 435, { r: 44, h: 36, text: "cwd", ts: 19, tone: "coban", lift: 30 });
+        g.wire("wc", "pc:l", "new:r", { tone: "coban", muiten: 1 });
+        if (S.pv === 2) g.text("on", 480, 80, "cây cũ chồng trên gốc mới", { size: 19, weight: 800, tone: "bo" });
+        if (S.pv === 3) { g.pill("gone", 480, 150, "đã gỡ", { tone: "ok" }); g.shock("new", { tone: "ok" }); }
+        return;
+      }
+      const F = [["cây của máy  /", "socola"], ["/jail", "kem"], ["/jail/x", "kem"]];
+      F.forEach(([t, c], i) => g.slab("f" + i, 300, 110 + i * 135, 360, 60, { text: t, tone: S.esc && i === 0 ? "loi" : c, ts: 20, al: i === 2 && S.root !== 2 && S.cwd !== 0 ? .35 : 1 }));
+      g.block("pr", 150, 165 + S.root * 135, { r: 44, h: 36, text: "gốc", ts: 19, tone: "bo", lift: 30 });
+      g.wire("wr", "pr:r", "f" + S.root + ":l", { muiten: 1 });
+      g.block("pc", 810, 165 + S.cwd * 135, { r: 44, h: 36, text: "cwd", ts: 19, tone: "coban", lift: 30 });
+      g.wire("wc", "pc:l", "f" + S.cwd + ":r", { tone: "coban", muiten: 1 });
+      if (S.k) g.shock("pc", { tone: "loi" });
+      if (S.esc) g.shock("f0", { at: [.45, .9] });
+      return;
+    }
+    g.plate("pin", 210, 250, 110); g.plate("pout", 750, 250, 110);
+    g.text("tin", 210, 62, "trong hộp", { size: 20, weight: 800, tone: "coban" });
+    g.text("tout", 750, 62, "kernel (kuid)", { size: 20, weight: 800, tone: "bo" });
+    g.block("ui", 210, 236, { r: 52, h: 46, text: S.in, ts: 20, tone: S.in === "65534" ? "kem" : "coban" });
+    g.block("uo", 750, 236, { r: 52, h: 46, text: S.out, ts: 20, tone: "bo" });
+    if (S.map) { g.pill("mp", 480, 130, "uid_map: 0 1000 1", { tone: "ok" }); g.wire("wm", "ui:r", "uo:l", { tone: "bo" }); if (!S.f && !S.q) g.pulse("wm", { tone: "bo" }); }
+    if (S.f) {
+      const [trong, ngoai, ten] = S.f;
+      g.slab("fi", 80, 360, 260, 60, { text: ten, sub: "chủ: " + trong, tone: trong === "nobody" ? "mo" : "coban" });
+      g.slab("fo", 620, 360, 260, 60, { text: ten, sub: "chủ: kuid " + ngoai, tone: "bo" });
+      g.wire("wf", "fo:l", "fi:r", { tone: "bo", muiten: 1 }); g.pulse("wf", { tone: "bo" });
+    }
+    if (S.q) {
+      const [lenh, noi, duoc] = S.q;
+      g.slab("qc", 80, 380, 260, 60, { text: lenh, tone: duoc ? "ok" : "loi", mono: 1 });
+      g.slab("qn", 560, 380, 360, 60, { text: noi, sub: duoc ? "chủ là userns của hộp" : "hộp không có quyền ở đây", tone: duoc ? "coban" : "socola" });
+      g.wire("wq", "qc:r", "qn:l", { tone: duoc ? "ok" : "loi", muiten: 1 }); g.pulse("wq", { tone: duoc ? "ok" : "loi", stop: duoc ? undefined : .6 });
+      g.shock("qc", { tone: duoc ? "ok" : "loi", at: [.65, .95] });
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// k = { tasks: [] , init }   task = { ns, parent, nums: [{ns, nr}], state: "song"|"zombie", handlers, inbox }
+// pidns = { parent, level, last, reaper, dead }
+// Bản này coi như cả máy chỉ có một bảng PID, root là toàn quyền, và pivot_root giống chroot.
+
+// ── 1. PID nhiều tầng ──
+function fork(k, parent, opt) {
+  const ns = parent.ns;
+  const t = { ns, parent, nums: [], state: "song", handlers: {}, inbox: [] };
+  t.nums[0] = { ns, nr: ++ns.last };
+  k.tasks.push(t);
+  return t;
+}
+function pidIn(task, ns) { return task.nums[0].nr; }
+
+// ── 2. tín hiệu và cái chết ──
+function kill(k, from, nr, sig) {
+  const t = k.tasks.find(x => pidIn(x, from.ns) === nr);
+  if (!t) return "esrch";
+  if (t.handlers[sig]) { t.inbox.push(sig); return "handled"; }
+  exit(k, t);
+  return "killed";
+}
+function exit(k, task) {
+  task.state = "zombie";
+}
+
+// ── 3. user namespace ── ns = { parent, level, owner, map: [[inside, outside, count]] }
+function toKuid(ns, uid) { return uid; }
+function showUid(ns, kuid) { return kuid; }
+function capable(cred, target, cap) { return cred.euid === 0 || cred.caps.includes(cap); }
+
+// ── 4. pivot_root và umount ── sys = { mounts: Map id → {id, parent, at, locked}, procs: [{root}] }
+function pivotRoot(sys, me, newId) {
+  me.root = newId;
+  return "ok";
+}
+function umountDetach(sys, me) {
+  return "ok";
+}
+`;
+const LAB_SOL = `// ── 1. PID nhiều tầng ──────────────────────────────
+function fork(k, parent, opt) {
+  let ns = parent.ns;
+  if (ns.dead) return null;
+  if (opt && opt.newPidNs) ns = { parent: ns, level: ns.level + 1, last: 0, reaper: null, dead: false };
+  const t = { ns, parent, nums: [], state: "song", handlers: {}, inbox: [] };
+  for (let n = ns; n; n = n.parent) t.nums[n.level] = { ns: n, nr: ++n.last };
+  if (!ns.reaper) ns.reaper = t;
+  k.tasks.push(t);
+  return t;
+}
+function pidIn(task, ns) {
+  const u = task.nums[ns.level];
+  return u && u.ns === ns ? u.nr : 0;
+}
+// ── 2. tín hiệu và cái chết ────────────────────────
+function kill(k, from, nr, sig) {
+  const t = k.tasks.find(x => pidIn(x, from.ns) === nr);
+  if (!t) return "esrch";
+  if (t.state !== "song") return "ok";
+  const handled = sig !== "SIGKILL" && !!t.handlers[sig];
+  if (t === t.ns.reaper && !handled) {
+    const fromAncestor = pidIn(from, t.ns) === 0;
+    if (!(fromAncestor && sig === "SIGKILL")) return "ignored";
+  }
+  if (handled) { t.inbox.push(sig); return "handled"; }
+  exit(k, t);
+  return "killed";
+}
+function exit(k, task) {
+  if (task.state !== "song") return;
+  task.state = "zombie";
+  const ns = task.ns;
+  if (ns.reaper === task) {
+    ns.dead = true;
+    k.tasks = k.tasks.filter(t => t === task || pidIn(t, ns) === 0);
+    return;
+  }
+  for (const c of k.tasks) if (c.parent === task) c.parent = ns.reaper;
+}
+// ── 3. user namespace ──────────────────────────────
+function toKuid(ns, uid) {
+  for (; ns.parent; ns = ns.parent) {
+    const e = ns.map.find(([inside, , count]) => uid >= inside && uid < inside + count);
+    if (!e) return -1;
+    uid = e[1] + (uid - e[0]);
+  }
+  return uid;
+}
+function showUid(ns, kuid) {
+  const down = n => {
+    if (!n.parent) return kuid;
+    const v = down(n.parent);
+    const e = n.map.find(([, outside, count]) => v >= outside && v < outside + count);
+    return e ? e[0] + (v - e[1]) : -1;
+  };
+  const v = down(ns);
+  return v < 0 ? 65534 : v;
+}
+function capable(cred, target, cap) {
+  for (let ns = target; ; ns = ns.parent) {
+    if (ns === cred.ns) return cred.caps.includes(cap);
+    if (ns.level <= cred.ns.level) return false;
+    if (ns.parent === cred.ns && ns.owner === cred.euid) return true;
+  }
+}
+// ── 4. pivot_root và umount ────────────────────────
+function under(mounts, id, top) {
+  for (let m = mounts.get(id); m; m = mounts.get(m.parent)) if (m.id === top) return true;
+  return false;
+}
+function pivotRoot(sys, me, newId) {
+  const nu = sys.mounts.get(newId), old = sys.mounts.get(me.root);
+  if (nu === old) return "ebusy";
+  if (!under(sys.mounts, newId, old.id) || nu.locked) return "einval";
+  nu.parent = old.parent; nu.at = old.at;
+  old.parent = nu.id; old.at = "/";
+  if (old.locked) { nu.locked = true; old.locked = false; }
+  for (const p of sys.procs) if (p.root === old.id) p.root = nu.id;
+  return "ok";
+}
+function umountDetach(sys, me) {
+  const top = [...sys.mounts.values()].find(m => m.parent === me.root && m.at === "/");
+  if (!top || top.locked) return "einval";
+  const gone = [...sys.mounts.keys()].filter(id => under(sys.mounts, id, top.id));
+  for (const id of gone) sys.mounts.delete(id);
+  return "ok";
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "ht-lab-8-4", file: "ns.js", ntests: 12, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const NAMES = ["fork", "pidIn", "kill", "exit", "toKuid", "showUid", "capable", "pivotRoot", "umountDetach"];
+    function makeEnv(code) {
+      const f = load(code, NAMES);
+      const may = (n, x) => { ok(f[n], "thiếu hàm " + n); return x; };
+      return { f, may, code };
+    }
+    const rnd = seed => () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    /* mô hình đối chiếu cho PID: mỗi task giữ chuỗi namespace từ gốc, không dùng con trỏ parent của ns */
+    function pidModel() {
+      const M = { tasks: [], last: new Map(), seq: 0 };
+      const nr = ns => { M.last.set(ns, (M.last.get(ns) || 0) + 1); return M.last.get(ns); };
+      M.boot = () => { const t = { id: M.seq++, path: [0], num: { 0: nr(0) }, parent: null, state: "song", h: {} }; M.tasks.push(t); M.reaper = { 0: t }; M.nsSeq = 1; return t; };
+      M.fork = (p, neu) => { const path = neu ? [...p.path, M.nsSeq++] : p.path, t = { id: M.seq++, path, num: {}, parent: p, state: "song", h: {} }; for (const n of path) t.num[n] = nr(n); if (neu) M.reaper[path[path.length - 1]] = t; M.tasks.push(t); return t; };
+      M.own = t => t.path[t.path.length - 1];
+      M.pidIn = (t, ns) => t.num[ns] || 0;
+      M.exit = t => {
+        if (t.state !== "song") return;
+        t.state = "zombie";
+        const ns = M.own(t);
+        if (M.reaper[ns] === t) { M.tasks = M.tasks.filter(x => x === t || !x.path.includes(ns)); return; }
+        for (const c of M.tasks) if (c.parent === t) c.parent = M.reaper[ns];
+      };
+      M.kill = (from, n, sig) => {
+        const t = M.tasks.find(x => M.pidIn(x, M.own(from)) === n);
+        if (!t) return "esrch";
+        if (t.state !== "song") return "ok";
+        const handled = sig !== "SIGKILL" && t.h[sig];
+        if (M.reaper[M.own(t)] === t && !handled && !(sig === "SIGKILL" && !from.path.includes(M.own(t)))) return "ignored";
+        if (handled) return "handled";
+        M.exit(t);
+        return "killed";
+      };
+      return M;
+    }
+    /* chạy một dãy thao tác trên cả hai bên; trả về câu báo lỗi đầu tiên hoặc null. Số thứ tự task chọn theo modulo nên dãy rút gọn vẫn chạy được */
+    function runPid(code, ops) {
+      const { f, may } = makeEnv(code);
+      ["fork", "pidIn", "kill", "exit"].forEach(may);
+      const M = pidModel(), root = { parent: null, level: 0, last: 0, reaper: null, dead: false };
+      const init = { ns: root, parent: null, nums: [{ ns: root, nr: 1 }], state: "song", handlers: {}, inbox: [] };
+      root.last = 1; root.reaper = init;
+      const k = { tasks: [init], init };
+      const all = [[M.boot(), init]], nsMap = new Map([[0, root]]);
+      const ten = m => "t" + all.findIndex(a => a[0] === m);
+      const log = [];
+      for (const [op, a, b, c] of ops) {
+        const live = all.filter(([m]) => m.state === "song" && M.tasks.includes(m));
+        const [m, t] = live[a % live.length];
+        if (op === "fork") {
+          if (live.length > 12) continue;
+          const neu = b % 4 === 0 && m.path.length < 4;
+          const m2 = M.fork(m, neu), t2 = f.fork(k, t, neu ? { newPidNs: true } : undefined);
+          log.push("t" + all.length + " = fork(" + ten(m) + (neu ? ", {newPidNs:true}" : "") + ")");
+          if (!t2) return log.join("; ") + " → fork trả null";
+          all.push([m2, t2]); nsMap.set(M.own(m2), t2.ns);
+        } else if (op === "handle") {
+          const s = b % 2 ? "SIGTERM" : "SIGINT"; m.h[s] = true; t.handlers[s] = true;
+          log.push(ten(m) + " cài handler " + s);
+        } else if (op === "exit") {
+          if (m === all[0][0]) continue;
+          log.push("exit(" + ten(m) + ")"); M.exit(m); f.exit(k, t);
+        } else {
+          const tar = all[b % all.length][0], s = ["SIGTERM", "SIGKILL", "SIGINT"][c % 3], n = c % 7 === 0 ? 99 : M.pidIn(tar, M.own(m)) || 1 + (b % 5);
+          const vic = M.tasks.find(x => M.pidIn(x, M.own(m)) === n);
+          if (vic === all[0][0]) continue;
+          const want = M.kill(m, n, s), got = f.kill(k, t, n, s);
+          log.push("kill(từ " + ten(m) + ", " + n + ", " + s + ")");
+          if (got !== want) return log.join("; ") + " → phải trả \"" + want + "\", bạn trả " + JSON.stringify(got);
+        }
+        /* so toàn bộ trạng thái */
+        const co = k.tasks.length, can = M.tasks.length;
+        if (co !== can) return log.join("; ") + " → còn " + can + " task trong bảng, bạn có " + co;
+        for (const [m2, t2] of all) {
+          if (!M.tasks.includes(m2)) { if (k.tasks.includes(t2)) return log.join("; ") + " → " + ten(m2) + " phải bị dọn khỏi bảng"; continue; }
+          if (!k.tasks.includes(t2)) return log.join("; ") + " → " + ten(m2) + " phải còn trong bảng";
+          if (t2.state !== m2.state) return log.join("; ") + " → " + ten(m2) + " phải ở trạng thái " + m2.state;
+          for (const [id, ns] of nsMap) { const w = M.pidIn(m2, id), g = f.pidIn(t2, ns); if (w !== g) return log.join("; ") + " → pidIn(" + ten(m2) + ", namespace " + id + ") phải là " + w + ", bạn trả " + g; }
+          if (m2.parent && m2.state === "song") { const p = all.find(a => a[0] === m2.parent)[1]; if (t2.parent !== p) return log.join("; ") + " → cha của " + ten(m2) + " phải là " + ten(m2.parent); }
+        }
+      }
+      return null;
+    }
+    function genPid(seed, n) {
+      const r = rnd(seed), int = () => Math.floor(r() * 1000);
+      return Array.from({ length: n }, () => { const x = r(); return [x < .42 ? "fork" : x < .52 ? "handle" : x < .62 ? "exit" : "kill", int(), int(), int()]; });
+    }
+    const shrink = (ops, bad) => {
+      let cur = ops;
+      for (let step = Math.ceil(cur.length / 2); step >= 1; step = Math.floor(step / 2))
+        for (let i = 0; i < cur.length;) { const t = [...cur.slice(0, i), ...cur.slice(i + step)]; if (bad(t)) cur = t; else i += step; }
+      return cur;
+    };
+    const chay = (fn, ops) => { try { return fn(ops); } catch (x) { return "ném lỗi: " + (x.fail || x.message); } };
+
+    /* user namespace */
+    const ROOTNS = () => ({ parent: null, level: 0, owner: 0, map: [[0, 0, 4294967295]] });
+    const uns = (parent, owner, map) => ({ parent, level: parent.level + 1, owner, map });
+    function expectUid(ns, kuid) {                       // đối chiếu: liệt kê chuỗi rồi đi từ gốc xuống
+      const chain = []; for (let n = ns; n.parent; n = n.parent) chain.unshift(n);
+      let v = kuid;
+      for (const n of chain) { const e = n.map.filter(x => v - x[1] >= 0 && v - x[1] < x[2])[0]; if (!e) return 65534; v = v - e[1] + e[0]; }
+      return v;
+    }
+    function expectKuid(ns, uid) {
+      if (!ns.parent) return uid;
+      const e = ns.map.filter(x => uid - x[0] >= 0 && uid - x[0] < x[2])[0];
+      return e ? expectKuid(ns.parent, uid - e[0] + e[1]) : -1;
+    }
+    function expectCap(cred, t, cap) {
+      const up = []; for (let n = t; n; n = n.parent) up.push(n);
+      if (up.includes(cred.ns) && cred.caps.includes(cap)) return true;
+      return up.some(n => n.parent === cred.ns && n.owner === cred.euid);
+    }
+    function runUns(code, seed, rounds) {
+      const { f, may } = makeEnv(code);
+      ["toKuid", "showUid", "capable"].forEach(may);
+      const r = rnd(seed), int = n => Math.floor(r() * n);
+      for (let i = 0; i < rounds; i++) {
+        const list = [ROOTNS()], moTa = ["ns0 = gốc"];
+        for (let j = 1; j <= 3; j++) {
+          const p = list[int(list.length)], owner = int(3) ? 1000 : 1001;
+          const map = [[int(3), int(2) ? 1000 : int(4), 1 + int(3)]];
+          if (int(3) === 0) map.push([map[0][0] + map[0][2] + int(2), map[0][1] + map[0][2] + 1 + int(3), 1 + int(2)]);
+          list.push(uns(p, owner, map)); moTa.push("ns" + j + " = {cha ns" + list.indexOf(p) + ", owner " + owner + ", map " + JSON.stringify(map) + "}");
+        }
+        const ns = list[int(4)], id = list.indexOf(ns);
+        const uid = int(3) ? int(7) : [1000, 1001, 1002, 65534][int(4)];
+        const k1 = f.toKuid(ns, uid), w1 = expectKuid(ns, uid);
+        if (k1 !== w1) return moTa.join("; ") + " → toKuid(ns" + id + ", " + uid + ") phải là " + w1 + ", bạn trả " + k1;
+        const k2 = f.showUid(ns, uid), w2 = expectUid(ns, uid);
+        if (k2 !== w2) return moTa.join("; ") + " → showUid(ns" + id + ", " + uid + ") phải là " + w2 + ", bạn trả " + k2;
+        const a = list[int(4)], cred = { ns: a, euid: int(2) ? 1000 : int(2) ? 1001 : 0, caps: int(2) ? ["SYS_ADMIN"] : [] };
+        const c = f.capable(cred, ns, "SYS_ADMIN"), wc = expectCap(cred, ns, "SYS_ADMIN");
+        if (!!c !== wc) return moTa.join("; ") + " → capable({ns: ns" + list.indexOf(a) + ", euid: " + cred.euid + ", caps: " + JSON.stringify(cred.caps) + "}, ns" + id + ") phải là " + wc + ", bạn trả " + c;
+      }
+      return null;
+    }
+
+    /* mount */
+    function world(extra) {                              // 1 rootfs ← 2 gốc máy ← {3 /proc, 4 /new ← {5 /new/proc}}
+      const m = [[1, null, "/"], [2, 1, "/"], [3, 2, "/proc"], [4, 2, "/new"], [5, 4, "/proc"], ...(extra || [])];
+      const mounts = new Map(m.map(([id, parent, at, locked]) => [id, { id, parent, at, locked: !!locked }]));
+      return { mounts, procs: [{ root: 2 }, { root: 2 }, { root: 4 }, { root: 1 }] };
+    }
+    const dump = s => [...s.mounts.values()].sort((a, b) => a.id - b.id).map(m => m.id + "←" + m.parent + "@" + m.at + (m.locked ? "(khóa)" : "")).join(" ") + " | root: " + s.procs.map(p => p.root).join(",");
+    const soM = (s, want, khi) => ok(dump(s) === want, khi + ": cây mount phải là  " + want + "  — bạn có  " + dump(s));
+
+    const TESTS = [
+      { name: "Số PID ở mỗi tầng", desc: "fork trong namespace con cấp số ở mọi tầng; namespace con bắt đầu lại từ 1", run(env) {
+        const e = chay(o => runPid(env.code, o), [["fork", 0, 1], ["fork", 0, 1], ["fork", 2, 0], ["fork", 3, 1], ["fork", 4, 0], ["fork", 5, 1]]);
+        ok(!e, e);
+      } },
+      { name: "Không nhìn lên được", desc: "pidIn của tiến trình ngoài namespace là 0; kill số không có trong namespace của mình trả esrch", run(env) {
+        const e = chay(o => runPid(env.code, o), [["fork", 0, 1], ["fork", 1, 0], ["fork", 2, 1], ["kill", 2, 1, 1], ["kill", 2, 1, 7], ["kill", 3, 0, 4], ["fork", 0, 0], ["fork", 0, 0]]);
+        ok(!e, e);
+        const z = chay(o => runPid(env.code, o), [["fork", 0, 1], ["exit", 1], ["kill", 0, 1, 1]]);
+        ok(!z, z);
+      } },
+      { name: "PID 1 chỉ chết vì SIGKILL từ tổ tiên", desc: "không handler thì tín hiệu bị bỏ, kể cả SIGKILL gửi từ trong", run(env) {
+        const e = chay(o => runPid(env.code, o), [["fork", 0, 0], ["fork", 1, 1], ["kill", 2, 1, 1], ["kill", 2, 1, 3], ["kill", 1, 1, 4], ["kill", 0, 1, 3], ["kill", 0, 1, 4]]);
+        ok(!e, e);
+      } },
+      { name: "PID 1 có handler", desc: "SIGTERM được giao cho handler; SIGKILL không bao giờ vào handler", run(env) {
+        const e = chay(o => runPid(env.code, o), [["fork", 0, 0], ["fork", 1, 1], ["handle", 1, 1], ["kill", 2, 1, 3], ["kill", 0, 1, 3], ["handle", 2, 1], ["kill", 1, 2, 6], ["kill", 0, 2, 4]]);
+        ok(!e, e);
+      } },
+      { name: "PID 1 chết thì cả cây chết", desc: "mọi tiến trình trong namespace đó và các namespace lồng bên trong bị dọn; bên ngoài còn nguyên", run(env) {
+        const e = chay(o => runPid(env.code, o), [["fork", 0, 1], ["fork", 0, 0], ["fork", 2, 1], ["fork", 2, 0], ["fork", 4, 1], ["exit", 3], ["exit", 2], ["fork", 0, 1]]);
+        ok(!e, e);
+      } },
+      { name: "Mồ côi về init của namespace", desc: "cha chết trước thì con được giao cho PID 1 của namespace cha đang đứng, không phải init của máy", run(env) {
+        const e = chay(o => runPid(env.code, o), [["fork", 0, 0], ["fork", 1, 1], ["fork", 2, 1], ["fork", 3, 1], ["exit", 3], ["fork", 2, 0], ["exit", 2], ["exit", 2]]);
+        ok(!e, e);
+      } },
+      { name: "PID: ngẫu nhiên 5 hạt giống", desc: "so với mô hình đối chiếu; khi sai, in dãy thao tác đã rút gọn", run(env) {
+        for (const seed of [11, 23, 37, 41, 59]) for (let v = 0; v < 12; v++) {
+          const ops = genPid(seed * 100 + v, 30), fn = o => chay(x => runPid(env.code, x), o);
+          if (fn(ops)) { const s = shrink(ops, o => fn(o)); ok(false, "hạt " + seed + ": " + fn(s)); }
+        }
+      } },
+      { name: "uid_map qua hai tầng", desc: "toKuid đi lên từng tầng; showUid đi từ gốc xuống; không ánh xạ được thì -1 hoặc 65534", run(env) {
+        const f = env.f, r = ROOTNS(), a = uns(r, 1000, [[0, 1000, 1], [1, 100000, 10]]), b = uns(a, 1000, [[5, 0, 1], [6, 3, 2]]);
+        const eq = (g, w, t) => ok(g === w, t + " phải là " + w + ", bạn trả " + g);
+        eq(f.toKuid(a, 0), 1000, "toKuid(a, 0)"); eq(f.toKuid(a, 1), 100000, "toKuid(a, 1)"); eq(f.toKuid(a, 10), 100009, "toKuid(a, 10)"); eq(f.toKuid(a, 11), -1, "toKuid(a, 11): ngoài khoảng");
+        eq(f.toKuid(b, 5), 1000, "toKuid(b, 5): qua hai tầng"); eq(f.toKuid(b, 7), 100003, "toKuid(b, 7)"); eq(f.toKuid(b, 0), -1, "toKuid(b, 0): b không ánh xạ 0");
+        eq(f.showUid(a, 1000), 0, "showUid(a, 1000)"); eq(f.showUid(a, 0), 65534, "showUid(a, 0): file của root máy"); eq(f.showUid(a, 100009), 10, "showUid(a, 100009)"); eq(f.showUid(a, 100010), 65534, "showUid(a, 100010)");
+        eq(f.showUid(b, 1000), 5, "showUid(b, 1000)"); eq(f.showUid(b, 100002), 6, "showUid(b, 100002)"); eq(f.showUid(b, 0), 65534, "showUid(b, 0): không qua được tầng a"); eq(f.showUid(r, 0), 0, "showUid(gốc, 0)");
+        const d = uns(a, 1000, [[7, 65534, 1]]); eq(f.showUid(d, 0), 65534, "showUid(d, 0): a không thấy kuid 0 thì d cũng không, dù map của d có dòng 7 65534 1");
+      } },
+      { name: "Quyền chỉ đi xuống", desc: "root trong namespace con không có quyền trên cha; cha có quyền trên con cháu; chủ sở hữu ở namespace cha có mọi quyền", run(env) {
+        const f = env.f, r = ROOTNS(), a = uns(r, 1000, [[0, 1000, 1]]), b = uns(a, 1000, [[0, 0, 1]]), c = uns(r, 1001, [[0, 1001, 1]]);
+        const eq = (cred, t, w, msg) => ok(!!f.capable(cred, t, "SYS_ADMIN") === w, msg + ": phải là " + w);
+        const inA = { ns: a, euid: 1000, caps: ["SYS_ADMIN"] }, inAno = { ns: a, euid: 1000, caps: [] }, user = { ns: r, euid: 1000, caps: [] }, hostRoot = { ns: r, euid: 0, caps: ["SYS_ADMIN"] };
+        eq(inA, a, true, "root trong a, đối với a"); eq(inA, b, true, "root trong a, đối với namespace con b"); eq(inA, r, false, "root trong a, đối với gốc (mknod, nạp module)"); eq(inA, c, false, "root trong a, đối với namespace anh em c");
+        eq(inAno, a, false, "đã bỏ capability, đối với chính a"); eq(user, a, true, "người tạo a, đứng ở gốc (nsenter vào container của mình)"); eq(user, b, true, "quyền chủ sở hữu a lan xuống b"); eq(user, c, false, "không phải chủ của c");
+        eq(hostRoot, c, true, "root của máy đối với c"); eq(inAno, b, true, "cùng euid với owner của b, đứng ở cha trực tiếp của b"); eq({ ns: r, euid: 1001, caps: [] }, a, false, "người khác đối với a");
+        eq({ ns: c, euid: 1000, caps: [] }, b, false, "cùng số với chủ của b nhưng đứng trong c, không phải cha của b"); eq({ ns: a, euid: 0, caps: [] }, a, false, "euid 0 mà không còn capability");
+      } },
+      { name: "uid và quyền: ngẫu nhiên 5 hạt giống", desc: "cây namespace sinh ngẫu nhiên, so với mô hình đối chiếu", run(env) {
+        for (const seed of [5, 17, 29, 43, 61]) { const e = chay(() => runUns(env.code, seed, 300), 0); ok(!e, "hạt " + seed + ": " + e); }
+      } },
+      { name: "pivot_root đổi chỗ hai mount", desc: "mount mới nhận chỗ của gốc cũ, gốc cũ chồng lên trên; mọi tiến trình đang đứng ở gốc cũ được chuyển sang", run(env) {
+        const s = world();
+        ok(env.f.pivotRoot(s, s.procs[0], 4) === "ok", "pivotRoot(sys, me, 4) phải trả ok");
+        soM(s, "1←null@/ 2←4@/ 3←2@/proc 4←1@/ 5←4@/proc | root: 4,4,4,1", "sau pivot_root");
+        ok(env.f.umountDetach(s, s.procs[0]) === "ok", "umountDetach phải trả ok");
+        soM(s, "1←null@/ 4←1@/ 5←4@/proc | root: 4,4,4,1", "sau umount2(MNT_DETACH): cả cây cũ biến mất, /proc mới còn");
+      } },
+      { name: "Lỗi và mount bị khóa", desc: "ebusy, einval; khóa chuyển từ gốc cũ sang gốc mới nên gỡ được cây cũ", run(env) {
+        const f = env.f;
+        let s = world(); const t0 = dump(s);
+        ok(f.pivotRoot(s, s.procs[0], 2) === "ebusy", "pivot vào chính gốc hiện tại phải trả ebusy"); soM(s, t0, "khi lỗi thì không đổi gì");
+        ok(f.pivotRoot(s, s.procs[2], 3) === "einval", "mount nằm ngoài gốc của tiến trình phải trả einval"); soM(s, t0, "khi lỗi thì không đổi gì");
+        s = world(); s.mounts.get(4).locked = true; const t1 = dump(s);
+        ok(f.pivotRoot(s, s.procs[0], 4) === "einval", "gốc mới đang bị khóa phải trả einval"); soM(s, t1, "khi lỗi thì không đổi gì");
+        ok(f.umountDetach(s, s.procs[0]) === "einval", "không có gì chồng trên gốc thì trả einval");
+        s = world(); s.mounts.get(2).locked = true;
+        ok(f.pivotRoot(s, s.procs[0], 4) === "ok", "gốc cũ bị khóa vẫn pivot được");
+        soM(s, "1←null@/ 2←4@/ 3←2@/proc 4←1@/(khóa) 5←4@/proc | root: 4,4,4,1", "khóa phải chuyển sang gốc mới");
+        ok(f.umountDetach(s, s.procs[0]) === "ok", "cây cũ không còn khóa nên gỡ được");
+        s = world([[6, 4, "/", true]]);
+        ok(f.umountDetach(s, s.procs[2]) === "einval", "mount đang bị khóa thì không gỡ được");
+      } },
+    ];
+  },
+});
+</script>
+</body>
+</html>

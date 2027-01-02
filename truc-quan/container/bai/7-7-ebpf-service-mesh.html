@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.7 eBPF và service mesh · Container và Kubernetes</title>
+<link rel="stylesheet" href="../../thuc-chien/assets/tc.css">
+<link rel="stylesheet" href="../assets/ct.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="7.7" data-course="Container và Kubernetes" data-seen="container-da-doc">
+<main>
+<div class="crumb">Phần 7 · Mạng của cụm · Bài 7</div>
+<h1>eBPF và service mesh: đi vòng qua iptables, và khi nào không cần mesh</h1>
+<p class="lede">Hai thứ hay được bán chung một gói. eBPF giúp gói tin đi ít bước hơn. Service mesh bắt nó đi nhiều bước hơn để đổi lấy mã hóa và số đo. Bài này đo cái thứ nhất, tính giá cái thứ hai, rồi chỉ ra lúc nào bạn không cần cả hai.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề <span class="bac">Cơ bản</span></h2>
+<p>Hai đội, hai lời than:</p>
+<ul>
+<li>Đội hạ tầng: cụm có 10.000 Service. Mở kết nối mới chậm dần, và chậm khác nhau tùy Service.</li>
+<li>Đội bảo mật: request giữa các pod là HTTP trần. Ai nghe được dây mạng là đọc được. Và <code>kho</code> không có cách nào biết chắc người gọi là <code>web</code>.</li>
+</ul>
+<p>Tôi dựng lại chuyện thứ nhất bằng iptables thật, mỗi Service một luật, rồi đo thời gian <code>connect()</code> tới Service đầu, giữa và cuối bảng:</p>
+<div class="file">đo trên Ubuntu 24.04 trong WSL2, trung vị</div>
+<pre>== 10 Service
+  Service đầu      9 µs   giữa     10 µs   cuối     10 µs
+…
+== 1000 Service
+  Service đầu     11 µs   giữa     14 µs   cuối     29 µs
+…
+== 10000 Service
+  Service đầu     18 µs   giữa     45 µs   cuối     <b>73 µs</b></pre>
+<p>Cùng một pod trả lời. Service nằm cuối bảng 10.000 luật mở kết nối chậm gấp bảy lần so với cụm chỉ có 10 Service.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: thay dò danh sách bằng tra bảng <span class="bac">Cơ bản</span></h2>
+<p>iptables đọc luật từ trên xuống tới khi khớp. Mười nghìn Service là tới mười nghìn phép so cho mỗi kết nối mới. nftables cho phép tra <b>bảng băm</b>: tính ra vị trí từ IP và cổng, tới thẳng đó. Cùng phép đo:</p>
+<table>
+<tr><th>Số Service</th><th>iptables, Service cuối</th><th>nftables, Service cuối</th></tr>
+<tr><td>10</td><td>10 µs</td><td>10 µs</td></tr>
+<tr><td>1.000</td><td>29 µs</td><td>13 µs</td></tr>
+<tr><td>10.000</td><td>73 µs</td><td>15 µs</td></tr>
+</table>
+<p>Cập nhật cũng khác. Đổi một Service khi đang có 10.000:</p>
+<div class="file">đo trên Ubuntu 24.04 trong WSL2</div>
+<pre>iptables: thêm một luật, kiểu nạp lại cả bảng
+  nạp luật <b>35 ms</b>
+nftables: thêm một phần tử
+  nạp luật <b>4 ms</b></pre>
+<p>Đọc cho đúng cỡ: ngay cả trường hợp tệ nhất cũng chỉ là 73 <b>micro</b> giây, và chỉ trả một lần lúc mở kết nối. Cụm vài trăm Service thì không thấy gì. Kube-proxy chế độ <code>nftables</code> (<a href="7-3-endpointslice-kube-proxy.html">bài 7.3</a>) đã đủ cho phần lớn mọi người.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao <span class="bac">Nâng cao</span></h2>
+<h3>eBPF: đổi địa chỉ trước khi có gói tin</h3>
+<p>Với iptables và nftables, app gửi gói tới IP ảo, rồi kernel sửa <b>từng gói</b>. eBPF cho phép gắn một chương trình nhỏ vào ngay lời gọi <code>connect()</code>. Chương trình thấy app xin nối tới IP ảo, tra bảng, và thay luôn địa chỉ. Gói đầu tiên sinh ra đã mang IP của pod.</p>
+<p>Tôi viết chương trình đó, 17 lệnh, và nạp bảng 10.000 Service:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>== nạp
+đã nạp 17 lệnh, bảng có 10000 Service
+== gọi IP ảo
+connect(5, {sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr("<b>10.96.0.7</b>")}, 16) = -1 EINPROGRESS (Operation now in progress)
+xin chao tu pod
+== trên dây
+IP 10.200.9.5.53960 &gt; <b>10.200.9.5.8080</b>: Flags [S], seq 784982461,</pre>
+<p>App nói <code>10.96.0.7:80</code>. Trên dây, ngay từ gói <code>SYN</code> đầu tiên, đã là <code>10.200.9.5:8080</code>. Không có luật NAT nào cho IP ảo này, và gói trả lời cũng không cần sửa ngược.</p>
+<h3>Service mesh: thêm một người gác cho mỗi pod</h3>
+<p>Mesh giải bài toán của đội bảo mật. Mỗi pod có một proxy đứng cạnh, và mọi request đi qua hai proxy: một ở bên gọi, một ở bên nhận. Hai proxy đó:</p>
+<ul>
+<li><b>Mã hóa hai chiều</b> (mTLS): cả hai bên đều xuất trình chứng chỉ.</li>
+<li><b>Thử lại, đặt giờ chờ, chia tỉ lệ</b>, mà app không phải sửa.</li>
+<li><b>Đếm</b> mỗi request: bao nhiêu, chậm cỡ nào, lỗi mấy phần trăm.</li>
+</ul>
+<table>
+<tr><th>Kiểu</th><th>Proxy ở đâu</th><th>Đại diện</th></tr>
+<tr><td>Sidecar</td><td>một container thêm trong <b>mỗi pod</b></td><td>Istio kiểu cũ, Linkerd</td></tr>
+<tr><td>Không sidecar</td><td>một proxy tầng 4 mỗi <b>node</b>, proxy HTTP chỉ khi cần</td><td>Istio ambient, Cilium</td></tr>
+</table>
+<h3>Giá của mesh</h3>
+<p>Tài liệu hiệu năng của Istio (bản 1.24, 1.000 request mỗi giây) cho con số để tính:</p>
+<table>
+<tr><th>Phần</th><th>RAM</th><th>CPU</th></tr>
+<tr><td>một sidecar</td><td>khoảng 60 MB</td><td>0,20 nhân</td></tr>
+<tr><td>một ztunnel (mỗi node, kiểu ambient)</td><td>khoảng 12 MB</td><td>0,06 nhân</td></tr>
+<tr><td>một waypoint (proxy HTTP dùng chung)</td><td>khoảng 60 MB</td><td>0,25 nhân</td></tr>
+</table>
+<p>Cụm 500 pod trên 25 node: sidecar cần 500 × 60 MB = <b>30 GB RAM</b> chỉ cho proxy. Kiểu ambient cần 25 × 12 MB = 0,3 GB, cộng vài waypoint. Ngoài RAM còn có mỗi request qua thêm hai chặng, và một hệ thống nữa phải nâng cấp, theo dõi, gỡ lỗi.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết <span class="bac">Đào sâu</span></h2>
+<h3>Ba chỗ gắn eBPF trên đường mạng</h3>
+<p>Bạn đã biết eBPF là gì: đoạn code nhỏ, được kernel kiểm tra rồi mới cho chạy (<a href="../../he-thong/bai/8-6-kprobe-ftrace-ebpf.html">khóa Lập trình hệ thống, bài 8.6</a>). Với mạng, chọn chỗ gắn là chọn thời điểm:</p>
+<table>
+<tr><th>Chỗ gắn</th><th>Chạy khi nào</th><th>Dùng để</th></tr>
+<tr><td>socket (<code>cgroup/connect4</code>)</td><td>app gọi <code>connect()</code>, chưa có gói</td><td>cân bằng tải trong cụm</td></tr>
+<tr><td><code>tc</code></td><td>gói vào hoặc ra một card, kể cả veth của pod</td><td>NetworkPolicy, định tuyến pod</td></tr>
+<tr><td>XDP</td><td>gói vừa rời card mạng, kernel chưa cấp bộ nhớ cho nó</td><td>chống DDoS, cân bằng tải từ ngoài vào</td></tr>
+</table>
+<p>Càng sớm càng rẻ, nhưng càng biết ít. Ở socket thì biết pod nào đang gọi. Ở XDP chỉ có một dãy byte.</p>
+<h3>Chương trình 17 lệnh làm gì</h3>
+<p>Viết lại bằng C cho dễ đọc:</p>
+<pre><span class="f">SEC</span>(<span class="s">"cgroup/connect4"</span>)
+<span class="kw">int</span> <span class="f">doi_dich</span>(<span class="kw">struct</span> bpf_sock_addr *ctx) {
+    <span class="kw">struct</span> khoa k = { ctx-&gt;user_ip4, ctx-&gt;user_port };           <span class="c">// app muốn nối tới đâu</span>
+    <span class="kw">struct</span> dich *d = <span class="f">bpf_map_lookup_elem</span>(&amp;service, &amp;k);          <span class="c">// tra bảng băm</span>
+    <span class="kw">if</span> (d) { ctx-&gt;user_ip4 = d-&gt;ip; ctx-&gt;user_port = d-&gt;cong; }  <span class="c">// là IP ảo thì thay</span>
+    <span class="kw">return</span> <span class="s">1</span>;                                                    <span class="c">// cho connect() đi tiếp</span>
+}</pre>
+<p>Bảng <code>service</code> nằm trong kernel, còn người ghi vào nó là một agent đọc EndpointSlice, y như kube-proxy. <b>Thêm một Service là ghi một phần tử</b>, chương trình không phải nạp lại. Bản thật còn phải chọn ngẫu nhiên giữa nhiều pod và lo cả UDP ở <code>sendmsg</code>, vì DNS thường không gọi <code>connect()</code>.</p>
+<h3>Cái mất khi rời iptables</h3>
+<table>
+<tr><th>Bạn quen làm</th><th>Với eBPF</th></tr>
+<tr><td><code>iptables-save</code> để xem Service</td><td>không thấy gì. Dùng <code>cilium-dbg service list</code></td></tr>
+<tr><td><code>tcpdump</code> tìm IP ảo</td><td>không bao giờ thấy, chỉ có IP pod</td></tr>
+<tr><td>kernel cũ</td><td>thiếu tính năng, phải xem bảng yêu cầu của CNI</td></tr>
+</table>
+<p>Đây là cái giá ít người nói tới: cả đội phải học lại cách gỡ lỗi. Có một chỗ xung đột nữa. Sidecar cần thấy IP ảo để biết request thuộc Service nào, mà eBPF đã đổi mất từ lúc <code>connect()</code>. Cilium có tùy chọn <code>socketLB.hostNamespaceOnly=true</code> để nhường phần đó cho mesh.</p>
+<h3>mTLS: chứng chỉ thay cho địa chỉ IP</h3>
+<p>NetworkPolicy nhận người bằng IP, mà IP của pod đổi liên tục và được dùng lại. Mesh cấp cho mỗi pod một chứng chỉ ghi <b>tên</b> của nó, theo chuẩn SPIFFE:</p>
+<pre>spiffe://cluster.local/ns/shop/sa/web
+          tên miền tin cậy   │      └ ServiceAccount
+                             └ namespace</pre>
+<p>Các bước cho một kết nối:</p>
+<ul>
+<li>Proxy tạo cặp khóa, gửi yêu cầu ký kèm token của ServiceAccount.</li>
+<li>Bộ cấp chứng chỉ của mesh kiểm token với API server, rồi ký. Chứng chỉ sống ngắn, thường 24 giờ, và được đổi tự động.</li>
+<li>Hai proxy bắt tay TLS, <b>mỗi bên kiểm chứng chỉ của bên kia</b>: đúng người ký, còn hạn.</li>
+<li>Bên nhận đọc tên trong chứng chỉ và hỏi luật: <code>web</code> có được gọi <code>GET /gia</code> không?</li>
+</ul>
+<p>Tên đó gắn với ServiceAccount. Mọi pod dùng chung ServiceAccount <code>default</code> thì có chung một tên, và luật không phân biệt được ai. Mỗi dịch vụ một ServiceAccount là việc phải làm trước khi nghĩ tới mesh.</p>
+<h3>Chỗ dễ hỏng: thử lại chồng lên thử lại</h3>
+<p>App thử lại 3 lần. Proxy của mesh thử lại 3 lần cho mỗi lần đó. Dịch vụ phía sau cũng có proxy và cũng thử 3 lần. Một request của khách thành 27 lần gõ vào database, đúng lúc database đang mệt. Chọn <b>một tầng</b> để thử lại, và tắt ở các tầng còn lại.</p>
+<h3>Khi nào không cần</h3>
+<table>
+<tr><th>Bạn cần</th><th>Thử cách này trước</th></tr>
+<tr><td>chặn pod lạ</td><td>NetworkPolicy (<a href="7-6-network-policy.html">bài 7.6</a>)</td></tr>
+<tr><td>mã hóa đường giữa các node</td><td>WireGuard có sẵn trong Calico, Cilium</td></tr>
+<tr><td>chia 10% cho bản mới</td><td>Gateway API (<a href="7-5-ingress-gateway.html">bài 7.5</a>)</td></tr>
+<tr><td>thử lại, giờ chờ</td><td>thư viện trong app, nếu chỉ có một hai ngôn ngữ</td></tr>
+<tr><td>số đo từng request</td><td>OpenTelemetry</td></tr>
+</table>
+<p>Mesh đáng tiền khi bạn cần <b>nhiều</b> dòng ở bảng này cùng lúc, có nhiều ngôn ngữ lập trình, và có người chuyên trông nó. Dưới vài chục dịch vụ thì thường là chưa.</p>
+
+<h2><span class="no">⑤</span>Lab: bảng băm và người gác cổng</h2>
+<p>Phần đầu, bạn viết hai cách tìm Service và đếm số bước. Phần sau là việc của proxy ở bên nhận.</p>
+<table class=api>
+<tr><th>Hàm</th><th>Trả về</th></tr>
+<tr><td><code>timLuat(luat, khoa)</code></td><td><code>{ dich, buoc }</code>, dò từ đầu danh sách</td></tr>
+<tr><td><code>taoBang(cho)</code></td><td>bảng băm có <code>cho</code> ô: <code>{ ghi, tim, xoa }</code></td></tr>
+<tr><td><code>gac(chung, req, luat, gio)</code></td><td><code>"cho qua"</code> hoặc lý do từ chối</td></tr>
+<tr><td><code>bam(khoa)</code></td><td>có sẵn: đổi chuỗi thành số nguyên không âm</td></tr>
+</table>
+<p><code>luat</code> của <code>timLuat</code> là mảng <code>{ khoa, dich }</code>. <code>khoa</code> có dạng <code>"10.96.0.7:80"</code>. <code>buoc</code> là số mục đã so, không thấy thì <code>dich: null</code>.</p>
+<p>Luật chơi của <code>taoBang</code>, kiểu dò tuần tự:</p>
+<ul>
+<li>Ô bắt đầu là <code>bam(khoa) % cho</code>. Ô có người khác thì sang ô kế, hết bảng thì vòng về đầu.</li>
+<li><code>ghi(khoa, dich)</code> trả <code>true</code>. Khóa đã có thì thay <code>dich</code>. Bảng đầy mà khóa mới thì trả <code>false</code>.</li>
+<li><code>tim(khoa)</code> trả <code>{ dich, buoc }</code>, <code>buoc</code> là số ô đã xem, tính cả ô trống làm nó dừng. Không quá <code>cho</code> bước.</li>
+<li><code>xoa(khoa)</code> trả <code>true</code> hoặc <code>false</code>. Xóa xong, các khóa khác <b>vẫn phải tìm thấy</b>, và chỗ vừa xóa phải dùng lại được.</li>
+</ul>
+<p>Luật chơi của <code>gac</code>. <code>chung</code> là <code>{ ten, ca, tu, den }</code>, <code>req</code> là <code>{ cach, duong }</code>, <code>luat</code> là <code>{ ca, cho: [{ ten, cach, duong }] }</code>:</p>
+<ul>
+<li>Không có chứng chỉ (<code>null</code>): <code>"thiếu chứng chỉ"</code>. Khác <code>ca</code>: <code>"người ký lạ"</code>. Ngoài khoảng từ <code>tu</code> tới trước <code>den</code>: <code>"hết hạn"</code>. Xét theo thứ tự này.</li>
+<li>Một mục trong <code>cho</code> khớp khi cả ba điều đúng: <code>ten</code> khớp, <code>cach</code> là mảng có chứa cách gọi (thiếu là mọi cách), <code>duong</code> là phần đầu của đường dẫn (thiếu là mọi đường).</li>
+<li><code>ten</code> có thể kết thúc bằng <code>*</code>, nghĩa là khớp phần đầu. Không mục nào khớp thì <code>"không có quyền"</code>.</li>
+</ul>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý 1: ô đã xóa khác ô trống</summary>
+<p>Nếu xóa bằng cách để trống, lần tìm sau sẽ dừng ở đó và không thấy khóa nằm phía sau. Đặt một dấu riêng, ví dụ <code>XOA</code>, để tìm thì đi tiếp mà ghi thì dùng lại được.</p></details>
+<details class="hint"><summary>Gợi ý 2: ghi phải nhìn hết</summary>
+<p>Gặp ô đã xóa thì nhớ chỗ đó, nhưng đi tiếp tới ô trống. Khóa có thể đang nằm ở phía sau, và ghi ngay sẽ thành hai bản.</p></details>
+<details class="hint"><summary>Gợi ý 3: tên có dấu sao</summary>
+<p><code>m.endsWith("*") ? ten.startsWith(m.slice(0, -1)) : ten === m</code>.</p></details>
+<h3>Làm lại trên máy thật</h3>
+<p>Phép đo ở mục ① và ②, trong network namespace riêng, không đụng tới tường lửa của máy. Cần gói <code>iptables</code> và <code>nftables</code>. Tôi đã chạy khối này trên Ubuntu 24.04.</p>
+<div class="file">lam-lai.sh</div>
+<pre>cat &gt; thu-<span class="s">7</span>-<span class="s">7.</span>sh &lt;&lt;<span class="s">'HET'</span>
+mount -t tmpfs t /run; mkdir -p /run/netns; ip link set lo up
+ip netns add k; ip link add vk type veth peer name eth0 netns k
+ip addr add <span class="s">10.200.0.1</span>/<span class="s">24</span> dev vk; ip link set vk up; ip addr add <span class="s">10.200.9.5</span>/<span class="s">32</span> dev lo
+ip -n k addr add <span class="s">10.200.0.9</span>/<span class="s">24</span> dev eth0; ip -n k link set eth0 up; ip -n k route add default via <span class="s">10.200.0.1</span>
+sysctl -qw net.ipv4.ip_forward=<span class="s">1</span>
+python3 -c '
+import socket
+s = socket.socket(); s.setsockopt(<span class="s">1</span>, <span class="s">2</span>, <span class="s">1</span>); s.bind((<span class="s">"10.200.9.5"</span>, <span class="s">8080</span>)); s.listen(<span class="s">500</span>)
+while <span class="s">1</span>: s.accept()[<span class="s">0</span>].close()' &amp; may=$!
+cat &gt; /run/do.py &lt;&lt;<span class="s">'P'</span>
+import socket, time
+def do(i):
+    r = []
+    for _ in range(<span class="s">300</span>):
+        s = socket.socket(); t = time.perf_counter(); s.connect((f<span class="s">"10.96.{i &gt;&gt; 8}.{i &amp; 255}"</span>, <span class="s">80</span>))
+        r.append(time.perf_counter() - t); s.close()
+    return sorted(r)[<span class="s">150</span>] * 1e6
+do(<span class="s">1</span>); print(<span class="s">"  Service đầu %.0f µs, cuối %.0f µs"</span> % (do(<span class="s">1</span>), do(<span class="s">10000</span>)))
+P
+L=$(command -v iptables-legacy-restore || command -v iptables-restore)
+echo <span class="s">"iptables, 10.000 luật"</span>
+{ printf <span class="s">'*nat\n:DV - [0:0]\n-A PREROUTING -j DV\n'</span>
+  for i in $(seq <span class="s">10000</span>); do echo <span class="s">"-A DV -d 10.96.$((i&gt;&gt;8)).$((i&amp;255))/32 -p tcp --dport 80 -j DNAT --to-destination 10.200.9.5:8080"</span>; done
+  echo COMMIT; } | $L
+ip netns exec k python3 /run/do.py
+printf <span class="s">'*nat\nCOMMIT\n'</span> | $L                               <span class="c"># xóa luật</span>
+echo <span class="s">"nftables, bảng 10.000 phần tử"</span>
+{ echo 'table ip t { map dich { type ipv4_addr . inet_service : verdict; }
+  chain sep { meta l4proto tcp dnat to <span class="s">10.200.9.5</span>:<span class="s">8080</span>; }
+  chain pre { type nat hook prerouting priority -<span class="s">100</span>; ip daddr . tcp dport vmap @dich
+  }
+}'; } | nft -f -
+for d in <span class="s">0</span> <span class="s">2000</span> <span class="s">4000</span> <span class="s">6000</span> <span class="s">8000</span>; do
+  echo <span class="s">"add element ip t dich { $(for i in $(seq $((d+1)) $((d+2000))); do printf '10.96.%d.%d . 80 : goto sep, ' $((i&gt;&gt;8)) $((i&amp;255)); done) }"</span> | nft -f -
+done
+ip netns exec k python3 /run/do.py; kill $may
+HET
+unshare -Urnm bash thu-<span class="s">7</span>-<span class="s">7.</span>sh        <span class="c"># thoát ra là mọi luật tự mất</span>
+rm thu-<span class="s">7</span>-<span class="s">7.</span>sh</pre>
+
+<h2><span class="no">⑥</span>Code</h2>
+<p>Bật phần thay kube-proxy của Cilium, rồi kiểm:</p>
+<pre>helm install cilium cilium/cilium -n kube-system --set kubeProxyReplacement=true \
+  --set k8sServiceHost=IP_API_SERVER --set k8sServicePort=<span class="s">6443</span>       <span class="c"># không còn kube-proxy để tìm API server</span>
+kubectl -n kube-system exec ds/cilium -- cilium-dbg status | grep KubeProxyReplacement
+kubectl -n kube-system exec ds/cilium -- cilium-dbg service list</pre>
+<p>Luật cho mesh Istio, chỉ <code>web</code> được đọc giá:</p>
+<pre><span class="kw">apiVersion</span>: security.istio.io/v1
+<span class="kw">kind</span>: AuthorizationPolicy
+<span class="kw">metadata</span>: { name: kho-chi-web, namespace: shop }
+<span class="kw">spec</span>:
+  <span class="kw">selector</span>: { matchLabels: { app: kho } }
+  <span class="kw">action</span>: ALLOW
+  <span class="kw">rules</span>:
+  - <span class="kw">from</span>: [ { source: { principals: [ <span class="s">"cluster.local/ns/shop/sa/web"</span> ] } } ]
+    <span class="kw">to</span>:   [ { operation: { methods: [ GET ], paths: [ <span class="s">"/gia*"</span> ] } } ]</pre>
+<table>
+<tr><th>Cụm của bạn</th><th>Nên dùng</th></tr>
+<tr><td>dưới 1.000 Service</td><td>kube-proxy, chế độ <code>nftables</code></td></tr>
+<tr><td>nhiều nghìn Service, hoặc cần xem luồng mạng</td><td>CNI eBPF</td></tr>
+<tr><td>bắt buộc mã hóa và nhận danh từng dịch vụ</td><td>mesh, thử kiểu không sidecar trước</td></tr>
+</table>
+<div class="callout"><b>Nhớ ba điều.</b> iptables dò từng luật, nftables và eBPF tra bảng băm, và chênh lệch chỉ đáng kể khi có hàng nghìn Service. eBPF đổi địa chỉ ngay lúc <code>connect()</code>, nên trên dây không bao giờ thấy IP ảo. Mesh cho mã hóa và nhận danh theo tên, đổi lấy một proxy trên đường đi của mọi request.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="194" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security, tr. 194–200</a><span class="why">eBPF, Cilium, và bảng nhận dạng thay cho IP.</span></li>
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="214" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security, tr. 214–217</a><span class="why">mTLS giữa các container và chứng chỉ sống ngắn.</span></li>
+<li><a class="book" data-file="Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf" data-page="201" data-vi="Cloud Native DevOps with Kubernetes (Arundel, Domingus).vi.mono.pdf">Cloud Native DevOps with Kubernetes, tr. 201–202</a><span class="why">Istio và Envoy.</span></li>
+<li><a class="book" data-file="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf" data-page="246" data-vi="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.mono.pdf">Kubernetes: Up and Running, tr. 246</a><span class="why">Service mesh và lúc nào nên cân nhắc.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../../thuc-chien/assets/tc-core.js"></script>
+<script src="../assets/ct-tang.js"></script>
+<script src="../../thuc-chien/assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const pod = [["a", 0, 120, 50, "web", "", "Pod gọi."], ["b", 0, 880, 50, "kho", "", "Pod nhận, 10.200.1.3."]];
+CT.scene({
+  el: "#demo", cao: 560,
+  tang: [
+    { ten: "", con: ["pod gọi", "pod nhận"], d: 116, o: [[20, 460], [540, 980]], nhan: [[12, 107], [12, 107]] },
+    { ten: "", con: ["kernel của node", "control plane của mesh"], d: 92, o: [[20, 980], [20, 980]], nhan: [[14, 80], [14, 80]] },
+  ],
+  khoi: [
+    ["p1", 0, 330, 50, 150, 48, "proxy", "Sidecar của web.", "vat"],
+    ["p2", 0, 670, 50, 150, 48, "proxy", "Sidecar của kho.", "vat"],
+    ["so", 1, 130, 44, 150, 46, "connect()", "Lời gọi hệ thống của app.", "thoi"],
+    ["bg", 1, 380, 44, 180, 48, "bảng Service", "Danh sách luật hoặc bảng băm.", "so"],
+    ["ct", 1, 620, 44, 150, 46, "conntrack", "Sổ ghi kết nối đã đổi địa chỉ.", "tep"],
+    ["dy", 1, 860, 44, 150, 46, "card mạng", "Từ đây sang node kia.", "luc"],
+    ["ca", 1, 500, 44, 220, 48, "bộ cấp chứng chỉ", "Kiểm token của pod rồi ký chứng chỉ.", "khien"],
+  ],
+  pod,
+  duong: { "ca>p1": {}, "ca>p2": {}, "a>so": {}, "so>bg": {}, "bg>ct": {}, "ct>dy": {}, "dy>b": {}, "a>p1": {}, "p1>p2": {}, "p2>b": {}, "bg>so": {}, "bg>dy": {} },
+  modes: [
+    { ten: "iptables", phu: "dò từng luật", mau: "do", hinh: "thu", giau: ["1.1"], co: ["a", "b"], steps: [
+      { t: "App gọi IP ảo", n: "web gọi 10.96.0.7 cổng 80. Không máy nào mang IP này. Gói đầu tiên vẫn được tạo ra với IP ảo làm đích.", mau: "coban", mat: ["ca", "p1", "p2"], d: [["a>so"]], nhan: { a: "gọi kho", b: "chờ", so: "tới IP ảo", bg: "10.000 luật" }, bang: { ten: "Gói tin", h: [["tới", "10.96.0.7:80"]] } },
+      { t: "Dò từ luật đầu tiên", n: "So IP với luật 1, luật 2, luật 3. Service nằm cuối bảng phải chờ so xong tất cả.", mat: ["ca", "p1", "p2"], d: [["so>bg", "so từng luật"]], nhan: { a: "gọi kho", b: "chờ", so: "tới IP ảo", bg: "luật 10.000" }, bang: { ten: "Mở kết nối mất", h: [["Service đầu", "18 µs", "duoc"], ["Service cuối", "73 µs", "loi"]] } },
+      { t: "Đổi đích và ghi sổ", n: "Đích thành IP của pod. conntrack nhớ lại để sửa ngược từng gói trả lời.", mau: "vang", mat: ["ca", "p1", "p2"], d: [["bg>ct", "đổi đích"], ["ct>dy"], ["dy>b"]], nhan: { a: "gọi kho", b: "đã nhận", bg: "10.000 luật", ct: "ghi 1 dòng" }, bang: { ten: "Gói tin", h: [["tới", ["10.96.0.7:80", "10.200.1.3:8080"]]] } },
+    ] },
+    { ten: "Bảng băm và eBPF", phu: "đổi đích lúc connect()", mau: "xanh", hinh: "thu", giau: ["1.1"], co: ["a", "b"], steps: [
+      { t: "Chặn ở connect()", n: "Chương trình eBPF gắn vào lời gọi connect. Lúc này chưa có gói tin nào.", mau: "coban", mat: ["ca", "p1", "p2", "ct"], d: [["a>so"]], nhan: { a: "gọi kho", b: "chờ", so: "tới IP ảo", bg: "10.000 ô" }, bang: { ten: "App xin nối tới", h: [["đích", "10.96.0.7:80"]] } },
+      { t: "Tra một lần là ra", n: "Tính vị trí từ IP và cổng, tới thẳng ô đó. Có 10 hay 10.000 Service thì vẫn chừng ấy bước.", mat: ["ca", "p1", "p2", "ct"], d: [["so>bg", "tra bảng"]], nhan: { a: "gọi kho", b: "chờ", so: "tới IP pod", bg: "1 lần tra" }, bang: { ten: "App xin nối tới", h: [["đích", ["10.96.0.7:80", "10.200.1.3:8080"], "duoc"]] } },
+      { t: "Gói sinh ra đã đúng địa chỉ", n: "Không có bước đổi đích, và gói trả lời không phải sửa ngược. tcpdump không bao giờ thấy IP ảo.", mat: ["ca", "p1", "p2", "ct"], d: [["bg>dy", "IP pod"], ["dy>b"]], nhan: { a: "gọi kho", b: "đã nhận", so: "tới IP pod", bg: "10.000 ô" }, bang: { ten: "Trên dây", h: [["IP ảo", "không có"], ["IP pod", "từ gói đầu", "duoc"]] } },
+    ] },
+    { ten: "Service mesh", phu: "proxy cạnh mỗi pod", mau: "vang", hinh: "thu", giau: ["1.0"], co: ["a", "b"], steps: [
+      { t: "Request rẽ vào proxy", n: "Mỗi proxy đã được cấp chứng chỉ từ trước. App vẫn gọi HTTP, luật mạng trong pod lái kết nối sang proxy.", mau: "coban", mat: ["so", "bg", "ct", "dy"], d: [["ca>p1", "chứng chỉ web"], ["ca>p2", "chứng chỉ kho"], ["a>p1", "HTTP"]], nhan: { ca: "hạn 24 giờ", a: "gọi kho", b: "chờ", p1: "tên: sa/web", p2: "tên: sa/kho" }, bang: { ten: "Đoạn đường", h: [["web tới proxy", "HTTP"]] } },
+      { t: "Hai bên xem chứng chỉ của nhau", n: "Chứng chỉ ghi tên dịch vụ, không phải IP. Dây mạng ở giữa chỉ còn thấy dữ liệu đã mã hóa.", mat: ["so", "bg", "ct", "dy"], d: [["p1>p2", "mTLS"]], nhan: { ca: "hạn 24 giờ", a: "gọi kho", b: "chờ", p1: "đưa chứng chỉ", p2: "đưa chứng chỉ" }, bang: { ten: "Đoạn đường", h: [["web tới proxy", "HTTP"], ["proxy tới proxy", "mã hóa", "duoc"]] } },
+      { t: "Hỏi luật rồi mới giao", n: "Proxy bên nhận biết chắc người gọi là web, đọc được GET /gia, và so với luật.", mau: "xanh", mat: ["so", "bg", "ct", "dy"], d: [["p2>b", "GET /gia"]], nhan: { ca: "hạn 24 giờ", a: "gọi kho", b: "đã nhận", p1: "tên: sa/web", p2: "cho qua" }, bang: { ten: "Luật của kho", h: [["sa/web, GET", "cho", "duoc"], ["còn lại", "từ chối"]] } },
+      { t: "Trả giá cho mỗi pod", n: "Mỗi sidecar chừng 60 MB. 500 pod là 30 GB RAM, và mọi request đi thêm hai chặng.", mau: "do", mat: ["so", "bg", "ct", "dy"], d: [["a>p1"], ["p1>p2"], ["p2>b"]], nhan: { ca: "hạn 24 giờ", a: "gọi kho", b: "đã nhận", p1: "60 MB", p2: "60 MB" }, mauK: { p1: "do", p2: "do" }, bang: { ten: "500 pod, 25 node", h: [["sidecar", "30 GB", "loi"], ["proxy mỗi node", "0,3 GB", "duoc"]] } },
+    ] },
+  ],
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// luat: [{ khoa: "10.96.0.7:80", dich }]
+function timLuat(luat, khoa) {
+  const l = luat.find(l => l.khoa === khoa);
+  return { dich: l.dich, buoc: 1 };
+}
+
+// Bảng băm có đúng "cho" ô, dò tuần tự. bam(khoa) có sẵn
+function taoBang(cho) {
+  const o = Array(cho).fill(null);
+  return {
+    ghi(khoa, dich) { o[bam(khoa) % cho] = { khoa, dich }; return true; },
+    tim(khoa) { return { dich: o[bam(khoa) % cho].dich, buoc: 1 }; },
+    xoa(khoa) { o[bam(khoa) % cho] = null; return true; },
+  };
+}
+
+// chung: { ten, ca, tu, den }; req: { cach, duong }; luat: { ca, cho: [{ ten, cach, duong }] }
+function gac(chung, req, luat, gio) {
+  return "cho qua";
+}
+`;
+const LAB_SOL = `// luat: [{ khoa: "10.96.0.7:80", dich }]
+function timLuat(luat, khoa) {
+  const i = luat.findIndex(l => l.khoa === khoa);
+  return i < 0 ? { dich: null, buoc: luat.length } : { dich: luat[i].dich, buoc: i + 1 };
+}
+
+// Bảng băm có đúng "cho" ô, dò tuần tự. bam(khoa) có sẵn
+function taoBang(cho) {
+  const o = Array(cho).fill(null), XOA = { khoa: null };   // null: chưa ai dùng; XOA: từng có người
+  function do_(khoa) {
+    let trong = -1;
+    for (let n = 0; n < cho; n++) {
+      const i = (bam(khoa) + n) % cho;
+      if (o[i] === null) return { i: -1, trong: trong < 0 ? i : trong, buoc: n + 1 };
+      if (o[i] === XOA) { if (trong < 0) trong = i; }
+      else if (o[i].khoa === khoa) return { i, trong, buoc: n + 1 };
+    }
+    return { i: -1, trong, buoc: cho };
+  }
+  return {
+    ghi(khoa, dich) {
+      const r = do_(khoa), i = r.i < 0 ? r.trong : r.i;
+      if (i < 0) return false;
+      o[i] = { khoa, dich };
+      return true;
+    },
+    tim(khoa) {
+      const r = do_(khoa);
+      return { dich: r.i < 0 ? null : o[r.i].dich, buoc: r.buoc };
+    },
+    xoa(khoa) {
+      const r = do_(khoa);
+      if (r.i < 0) return false;
+      o[r.i] = XOA;
+      return true;
+    },
+  };
+}
+
+// chung: { ten, ca, tu, den }; req: { cach, duong }; luat: { ca, cho: [{ ten, cach, duong }] }
+function gac(chung, req, luat, gio) {
+  if (!chung) return "thiếu chứng chỉ";
+  if (chung.ca !== luat.ca) return "người ký lạ";
+  if (gio < chung.tu || gio >= chung.den) return "hết hạn";
+  const khopTen = m => m.endsWith("*") ? chung.ten.startsWith(m.slice(0, -1)) : chung.ten === m;
+  const duoc = luat.cho.some(l => khopTen(l.ten)
+    && (!l.cach || l.cach.includes(req.cach))
+    && (!l.duong || req.duong.startsWith(l.duong)));
+  return duoc ? "cho qua" : "không có quyền";
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "ct-lab-7-7", file: "bang-bam.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+function bam(s) { if (/^#\d+/.test(s)) return parseInt(s.slice(1)); let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); h ^= h >>> 15; h = Math.imul(h, 2246822507); return (h ^ (h >>> 13)) >>> 0; }
+const S = JSON.stringify, W = "spiffe://cum/ns/shop/sa/web", CC = o => ({ ten: W, ca: "cum", tu: 0, den: 100, ...o });
+function makeEnv(code) {
+  const f = load(code, ["timLuat", "taoBang", "gac"]); ok(f.timLuat && f.taoBang && f.gac, "Thiếu hàm timLuat, taoBang hoặc gac.");
+  const T = (b, k, d, n, vi = "") => { const r = b.tim(k); ok(r && r.dich === d && (n === undefined || r.buoc === n), `tim("${k}") cần dich ${S(d)}${n === undefined ? "" : ` sau ${n} bước`}, nhận ${S(r)}. ${vi}`); };
+  const G = (c, q, l, g, can, vi = "") => { const r = f.gac(c, q, l, g); ok(r === can, `gac(${S(c)}, ${S(q)}, ${S(l)}, ${g}) cần "${can}", nhận ${S(r)}. ${vi}`); };
+  return { f, T, G };
+}
+const metaOf = () => "";
+const TESTS = [
+  { name: "Dò từng luật", desc: "Đếm đúng số mục đã so.", run(e) { const l = Array.from({ length: 10000 }, (_, i) => ({ khoa: `10.96.${i >> 8}.${i & 255}:80`, dich: "p" + i })); for (const [k, d, b] of [["10.96.0.0:80", "p0", 1], ["10.96.0.7:80", "p7", 8], [l[9999].khoa, "p9999", 10000], ["1.1.1.1:80", null, 10000]]) { const r = e.f.timLuat(l, k); ok(r && r.dich === d && r.buoc === b, `timLuat(10.000 luật, "${k}") cần ${S({ dich: d, buoc: b })}, nhận ${S(r)}.`); } } },
+  { name: "Ghi rồi tìm", desc: "Không thấy thì null.", run(e) { const b = e.f.taoBang(8); ok(b.ghi("#3a", "x") === true, "ghi phải trả true."); e.T(b, "#3a", "x", 1); e.T(b, "#5b", null, 1, "Ô đầu tiên đã trống."); e.T(b, "#3c", null, 2, "Ô 3 có người khác, ô 4 trống."); } },
+  { name: "Đụng ô", desc: "Sang ô kế, hết bảng thì vòng về đầu.", run(e) { const b = e.f.taoBang(4); b.ghi("#3a", "a"); b.ghi("#3b", "b"); b.ghi("#7c", "c"); e.T(b, "#3a", "a", 1); e.T(b, "#3b", "b", 2); e.T(b, "#7c", "c", 3); } },
+  { name: "Ghi đè", desc: "Cùng khóa thì thay, không thêm ô.", run(e) { const b = e.f.taoBang(2); b.ghi("#0a", "cu"); b.ghi("#0a", "moi"); e.T(b, "#0a", "moi", 1); ok(b.ghi("#0b", "b") === true, "Ghi đè không được chiếm thêm ô."); } },
+  { name: "Bảng đầy", desc: "Khóa mới thì từ chối, khóa cũ vẫn sửa được.", run(e) { const b = e.f.taoBang(3); for (const k of ["#0a", "#0b", "#0c"]) b.ghi(k, k); ok(b.ghi("#1d", "d") === false, "Bảng đầy phải trả false."); ok(b.ghi("#0c", "moi") === true, "Khóa đã có thì vẫn sửa được khi bảng đầy."); e.T(b, "#0c", "moi", 3); e.T(b, "#1d", null, 3, "Xem hết bảng rồi dừng."); } },
+  { name: "Xóa không làm lạc", desc: "Khóa phía sau vẫn tìm thấy.", run(e) { const b = e.f.taoBang(8); for (const k of ["#2a", "#2b", "#2c"]) b.ghi(k, k); ok(b.xoa("#2b") === true, "xoa khóa có thật phải trả true."); ok(b.xoa("#2b") === false, "xoa lần hai phải trả false."); e.T(b, "#2c", "#2c", undefined, "Xóa #2b đã làm đứt đường tới #2c."); e.T(b, "#2b", null); } },
+  { name: "Dùng lại chỗ đã xóa", desc: "Mà không tạo hai bản.", run(e) { const b = e.f.taoBang(4); for (const k of ["#0a", "#0b", "#0c"]) b.ghi(k, k); b.xoa("#0a"); b.ghi("#0c", "moi"); b.xoa("#0c"); e.T(b, "#0c", null, undefined, "Đã xóa mà vẫn còn một bản."); const c = e.f.taoBang(2); for (let i = 0; i < 50; i++) { ok(c.ghi("#1k" + i, i) === true, `Bảng 2 ô, mỗi lần chỉ có một khóa, mà lần ghi thứ ${i + 1} bị từ chối.`); e.T(c, "#1k" + i, i); c.xoa("#1k" + i); } } },
+  { name: "10.000 Service", desc: "Trung bình vài bước, không phải 5.000.", run(e) { const b = e.f.taoBang(16384), k = i => `10.96.${i >> 8}.${i & 255}:80`; for (let i = 0; i < 10000; i++) b.ghi(k(i), i); let t = 0; for (let i = 0; i < 10000; i++) { const r = b.tim(k(i)); ok(r.dich === i, `Service thứ ${i} tìm ra ${S(r)}.`); t += r.buoc; } ok(t / 10000 < 4, `Trung bình ${(t / 10000).toFixed(1)} bước mỗi lần tìm, cần dưới 4.`); ok(t / 10000 > 1.05, "Trung bình đúng 1 bước là không thể: có ô bị đụng mà không được đếm."); } },
+  { name: "Xét chứng chỉ", desc: "Thiếu, người ký lạ, hết hạn, theo thứ tự.", run(e) { const l = { ca: "cum", cho: [{ ten: W }] }, q = { cach: "GET", duong: "/" }; e.G(null, q, l, 5, "thiếu chứng chỉ"); e.G(CC({ ca: "la", den: 1 }), q, l, 5, "người ký lạ"); e.G(CC(), q, l, 100, "hết hạn"); e.G(CC(), q, l, 99, "cho qua"); e.G(CC({ tu: 10 }), q, l, 9, "hết hạn", "Chưa tới giờ có hiệu lực."); e.G(CC({ tu: 10 }), q, l, 10, "cho qua"); e.G(CC({ ten: "x" }), q, l, 100, "hết hạn"); } },
+  { name: "Luật theo tên", desc: "Cách gọi và đường dẫn phải cùng một mục.", run(e) { const l = { ca: "cum", cho: [{ ten: W, cach: ["GET"], duong: "/gia" }, { ten: W, cach: ["POST"], duong: "/don" }] }; e.G(CC(), { cach: "GET", duong: "/gia/1" }, l, 1, "cho qua"); e.G(CC(), { cach: "POST", duong: "/don" }, l, 1, "cho qua"); e.G(CC(), { cach: "POST", duong: "/gia" }, l, 1, "không có quyền", "GET /gia và POST /don không cộng lại thành POST /gia."); e.G(CC(), { cach: "GET", duong: "/x/gia" }, l, 1, "không có quyền"); e.G(CC(), { cach: "GET", duong: "/" }, { ca: "cum", cho: [] }, 1, "không có quyền"); } },
+  { name: "Tên có dấu sao", desc: "Khớp phần đầu; không sao thì đúng từng chữ.", run(e) { const q = { cach: "GET", duong: "/" }; e.G(CC(), q, { ca: "cum", cho: [{ ten: "spiffe://cum/ns/shop/*" }] }, 1, "cho qua"); e.G(CC({ ten: "spiffe://cum/ns/shop2/sa/web" }), q, { ca: "cum", cho: [{ ten: "spiffe://cum/ns/shop/*" }] }, 1, "không có quyền"); e.G(CC({ ten: W + "-gia" }), q, { ca: "cum", cho: [{ ten: W }] }, 1, "không có quyền", "sa/web-gia không phải sa/web."); e.G(CC(), q, { ca: "cum", cho: [{ ten: "*" }] }, 1, "cho qua"); } },
+];
+  },
+});
+</script>
+</body>
+</html>

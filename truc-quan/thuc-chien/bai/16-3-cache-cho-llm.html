@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>16.3 Cache cho LLM · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="16.3">
+<main>
+<div class="crumb">Phần 16 · Backend cho ứng dụng AI · Bài 3</div>
+<h1>Cache cho LLM: prompt caching và semantic cache</h1>
+<p class="lede">Trợ lý của shop gửi 8.000 token hướng dẫn và danh mục giống hệt nhau trong mỗi request. Tiền token vào chiếm hơn 90% hóa đơn. Bật prompt caching xong, tỉ lệ trúng vẫn là 0% và hóa đơn còn tăng.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Trợ lý trả lời khách của một shop. Mỗi lần khách hỏi, backend gửi cho mô hình khoảng 8.400 token: <b>8.000 token không đổi</b> (khai báo công cụ 1.200, hướng dẫn 2.800, danh mục và chính sách 4.000) và <b>400 token đổi</b> (vài lượt chat và câu hỏi). Câu trả lời khoảng 150 token.</p>
+<p>Giá trong bài là <b>số minh họa</b>: token vào 3 đô cho 1 triệu, token ra 15 đô. Ghi vào cache tính 1,25 lần giá vào, đọc từ cache tính 0,1 lần. Một request không cache tốn 0,0252 đô tiền vào và 0,00225 đô tiền ra: <b>92% là tiền vào</b>. Với 10.000 request mỗi ngày: 252 đô vào, 22,5 đô ra.</p>
+<p>Đội bật prompt caching. Một ngày sau, log usage (tên trường đã đổi cho trung tính) như sau:</p>
+<pre>TRƯỚC (minh họa) · dòng đầu của prompt: "Bây giờ là 2026-12-24 09:14:07"
+  token_vao=8400  doc_cache=0     ghi_cache=8000  thuong=400   <b>tỉ lệ trúng 0%</b>
+  token_vao=8400  doc_cache=0     ghi_cache=8000  thuong=400
+  tiền vào mỗi request: (8000×1,25 + 400) × 3 / 1.000.000 = <b>0,0312 đô</b></pre>
+<ul>
+<li><code>doc_cache=0</code>: không request nào dùng lại được gì của request trước.</li>
+<li><code>ghi_cache=8000</code>: request nào cũng trả tiền ghi cache cho một bản không ai đọc.</li>
+<li>0,0312 đô so với 0,0252 đô khi tắt cache: <b>đắt hơn 24%</b>. Mỗi ngày 312 đô thay vì 252.</li>
+</ul>
+<p>Sửa một chỗ: chuyển dòng giờ xuống sau phần không đổi.</p>
+<pre>SAU
+  token_vao=8400  doc_cache=8000  ghi_cache=0     thuong=400   <b>tỉ lệ trúng 95%</b>
+  tiền vào mỗi request: (8000×0,1 + 400) × 3 / 1.000.000 = <b>0,0036 đô</b></pre>
+<p>Tiền vào còn khoảng 36 đô mỗi ngày, với giả định request tới đều (10.000 một ngày là khoảng 9 giây một cái) nên cache gần như không bao giờ hết hạn. Bài này giải thích vì sao một dòng chữ đổi được hóa đơn như vậy, và hai kiểu cache khác mà người ta hay gọi chung một tên.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: cache câu trả lời theo khóa chính xác</h2>
+<p>Ý đầu tiên của dev backend: băm cả request thành khóa, lưu câu trả lời vào Redis.</p>
+<pre>khóa = SHA-256( mô hình + tham số + công cụ + toàn bộ prompt )  +  tenant
+trúng → trả ngay, không gọi mô hình: 0 đô, vài mili giây</pre>
+<p>Đúng và an toàn, vì chỉ trả lại khi đầu vào giống từng byte. Nhưng chỉ cần khác một dấu cách, một lượt lịch sử hay dòng giờ là trượt. Trong chat tự do, hai request giống hệt nhau rất hiếm. Nó hợp với việc lặp lại nguyên văn: phân loại cùng một email bị gửi lại, job chạy lại sau lỗi (bài 9.1), tóm tắt cùng một tài liệu.</p>
+<p>Ba điều cần làm đúng:</p>
+<ul>
+<li><b>Đủ thành phần khóa.</b> Thiếu mô hình hay <code>temperature</code> thì đổi cấu hình vẫn nhận câu cũ.</li>
+<li><b>Chỉ lưu câu trả lời trọn vẹn.</b> Lỗi, bị từ chối, bị cắt vì hết token: không lưu.</li>
+<li><b>Gộp request trùng đang chạy.</b> 50 request giống nhau tới cùng lúc khi cache còn trống thì cả 50 đều gọi mô hình. Giữ một <code>Map</code> từ khóa tới promise đang chạy, cho người sau chờ chung (single-flight, bài 8.3).</li>
+</ul>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: ba tầng, đừng trộn</h2>
+<table>
+<tr><th></th><th>Khóa chính xác</th><th>Prompt caching</th><th>Semantic cache</th></tr>
+<tr><td>Ở đâu</td><td>Backend của bạn</td><td>Phía nhà cung cấp mô hình</td><td>Backend của bạn</td></tr>
+<tr><td>Trúng khi</td><td>Request giống hệt</td><td><b>Tiền tố</b> giống hệt</td><td>Câu hỏi <b>gần nghĩa</b></td></tr>
+<tr><td>Dùng lại cái gì</td><td>Cả câu trả lời</td><td>Phần tính sẵn của tiền tố</td><td>Cả câu trả lời của câu khác</td></tr>
+<tr><td>Câu trả lời</td><td>Cũ</td><td><b>Sinh mới</b></td><td>Cũ</td></tr>
+<tr><td>Tiết kiệm</td><td>Toàn bộ lời gọi</td><td>Giá phần vào và thời gian chờ chữ đầu (TTFT)</td><td>Toàn bộ lời gọi</td></tr>
+<tr><td>Trả sai được không</td><td>Chỉ khi dữ liệu gốc đã đổi mà khóa không biết</td><td>Không đổi nội dung mô hình nhận</td><td><b>Được</b>, kể cả khi mọi thứ chạy đúng thiết kế</td></tr>
+</table>
+<p>Với tình huống ở đầu bài, thứ cần là tầng giữa. Nó không đổi câu trả lời, chỉ đổi giá.</p>
+<h3>a. Prompt caching: xếp prompt theo độ ổn định</h3>
+<p>Thứ gì ít đổi đứng trước. Bài giả sử giờ đứng trước tất cả; API nào luôn đặt công cụ lên đầu thì giờ trong hướng dẫn chỉ làm hỏng từ hướng dẫn trở đi.</p>
+<ol>
+<li><b>Khai báo công cụ.</b> Thứ tự công cụ cố định.</li>
+<li><b>Hướng dẫn hệ thống.</b> Không nhét giờ, mã phiên, tên khách vào đây.</li>
+<li><b>Tài liệu tĩnh:</b> danh mục, chính sách.</li>
+<li><b>Lịch sử hội thoại</b>, chỉ nối thêm.</li>
+<li><b>Phần đổi mỗi lần:</b> giờ hiện tại, dữ liệu vừa tra, câu hỏi.</li>
+</ol>
+<p>Có hãng tự nhận ra tiền tố trùng. Có hãng cần bạn đặt <b>điểm đánh dấu</b> (cache breakpoint). Với kiểu sau, điểm đánh dấu phải nằm ở khối cuối cùng còn giống nhau giữa các request. Đặt nó sau phần đổi thì chuyển giờ xuống cuối cũng vô ích.</p>
+<p>Lỗi khó thấy nhất là JSON. Cùng một object mà hai lần tuần tự hóa ra hai thứ tự khóa thì tiền tố đã khác. Chuyện này xảy ra khi object được dựng từ nhiều nguồn theo thứ tự khác nhau, hoặc khi bạn tự ghép chuỗi bằng <code>range</code> trên map trong Go (<code>json.Marshal</code> thì đã sắp khóa map):</p>
+<pre>{"name":"tra_don","strict":true}
+{"strict":true,"name":"tra_don"}     <b>cùng nghĩa, khác byte, mất cache</b></pre>
+<p>Sắp khóa ở <b>mọi tầng</b> trước khi ghép vào prompt, giữ nguyên thứ tự mảng.</p>
+<h3>b. Semantic cache: chỉ cho câu hỏi chung</h3>
+<p>Đổi câu hỏi thành vector (embedding), tìm câu đã hỏi có <b>cosine</b> cao nhất, vượt ngưỡng thì trả lại câu trả lời của nó. Cách tạo embedding và tìm nhanh trong hàng triệu vector là bài 16.4.</p>
+<p>Điểm cosine đo độ gần, không đo "cùng một câu trả lời". Bảng dưới là <b>số minh họa</b>, 10 cặp câu đã gắn nhãn tay:</p>
+<table>
+<tr><th>Câu mới so với câu đã lưu</th><th>Cosine</th><th>Dùng chung câu trả lời?</th></tr>
+<tr><td>"Đơn A1043 đang ở đâu" với "Đơn A1042 đang ở đâu"</td><td>0,98</td><td>Không</td></tr>
+<tr><td>"Shop cho đổi trả mấy ngày" với "Đổi trả trong bao nhiêu ngày"</td><td>0,97</td><td>Có</td></tr>
+<tr><td>"Hàng nào không được đổi trả" với "Hàng nào được đổi trả"</td><td>0,96</td><td>Không</td></tr>
+<tr><td>"Phí ship đi Hà Nội" với "Phí ship đi Huế"</td><td>0,94</td><td>Không</td></tr>
+<tr><td>"Thời hạn hoàn hàng là bao lâu" với "Đổi trả trong bao nhiêu ngày"</td><td>0,93</td><td>Có</td></tr>
+<tr><td>"Giao tới Huế tốn bao nhiêu" với "Phí ship đi Huế"</td><td>0,91</td><td>Có</td></tr>
+<tr><td>"Đơn quốc tế đổi trả mấy ngày" với "Đổi trả trong bao nhiêu ngày"</td><td>0,90</td><td>Không</td></tr>
+<tr><td>"Muốn trả lại hàng thì làm sao" với "Cách hoàn hàng thế nào"</td><td>0,88</td><td>Có</td></tr>
+<tr><td>"Đổi sang màu khác được không" với "Đổi sang size khác được không"</td><td>0,87</td><td>Không</td></tr>
+<tr><td>"Bên mình còn cho đổi hàng ko" với "Shop có cho đổi hàng không"</td><td>0,85</td><td>Có</td></tr>
+</table>
+<p>Quét ngưỡng trên 10 cặp đó:</p>
+<table>
+<tr><th>Ngưỡng</th><th>Trúng đúng (trên 5)</th><th>Trúng <b>sai</b> (trên 5)</th></tr>
+<tr><td>0,99</td><td>0</td><td>0</td></tr>
+<tr><td>0,95</td><td>1</td><td>2</td></tr>
+<tr><td>0,92</td><td>2</td><td>3</td></tr>
+<tr><td>0,89</td><td>3</td><td>4</td></tr>
+<tr><td>0,84</td><td>5</td><td>5</td></tr>
+</table>
+<p>Trong bộ này, không ngưỡng nào tách được hai loại. Dữ liệu và mô hình embedding của bạn sẽ cho số khác, nên phải tự đo trên cặp câu lấy từ log thật, và chọn ngưỡng theo <b>cái giá của một lần trả sai</b>. Vài miếng vá giảm lỗi: bắt mã đơn và con số trong hai câu phải trùng khít, chỉ cache một danh sách chủ đề chung đã duyệt. Vá không bắt được "không được" hay "Hà Nội".</p>
+<p><b>Không dùng semantic cache</b> cho: câu trả lời phụ thuộc người hỏi (đơn của tôi, số dư), dữ liệu sống (tồn kho, trạng thái, giá đang đổi), hành động có tác dụng phụ, và chỗ mà sai một lần là thiệt hại thật (y tế, pháp lý, tiền).</p>
+<h3>c. Phạm vi của một mục cache</h3>
+<p>Hai câu giống nhau từ hai người chưa chắc được cùng câu trả lời. Mỗi mục phải gắn:</p>
+<table>
+<tr><th>Thành phần</th><th>Thiếu thì</th></tr>
+<tr><td><code>tenant</code></td><td>Khách của shop A nhận chính sách, hoặc dữ liệu, của shop B</td></tr>
+<tr><td>Tập quyền (đã sắp)</td><td>Khách thường nhận câu sinh từ tài liệu chỉ nhân viên được đọc</td></tr>
+<tr><td>Phiên bản tài liệu</td><td>Đổi chính sách rồi vẫn trả câu cũ</td></tr>
+<tr><td>Ngôn ngữ</td><td>Hỏi tiếng Anh nhận câu tiếng Việt</td></tr>
+</table>
+<p>So phạm vi là so <b>bằng</b>, lọc trước rồi mới tìm câu gần nhất. Tài liệu đổi thì tăng phiên bản: mục cũ tự thành không trúng được, TTL dọn chúng sau. Cách này tránh phải tìm và xóa từng mục (bài 8.2). Câu trả lời do mô hình viết từ dữ liệu ngoài là dữ liệu không tin cậy, lưu vào cache là phát lại cho nhiều người (bài 16.5).</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Vì sao chỉ dùng lại được tiền tố</h3>
+<p>Mô hình đọc prompt theo token. Ở mỗi tầng attention, mỗi token sinh ra một cặp vector <b>key</b> và <b>value</b> để các token sau nhìn lại. Gọi chung là <b>KV cache</b>. Trong mô hình sinh chữ, token thứ i chỉ nhìn các token từ 1 tới i. Suy ra:</p>
+<ul>
+<li>Hai prompt giống nhau ở token 1 đến j thì KV của j token đó giống nhau, tính một lần dùng được cho cả hai.</li>
+<li>Token thứ 1 khác đi thì KV của mọi token sau nó khác từ tầng thứ hai trở lên, dù chữ y hệt, vì chúng đã "nhìn" thấy một đầu câu khác.</li>
+</ul>
+<p>Vậy không có chuyện dùng lại "đoạn giữa". Dòng giờ ở đầu làm cả 8.000 token phía sau phải tính lại. Câu trả lời vẫn được sinh mới từ KV đó, nên prompt caching không đổi việc mô hình nhìn thấy gì. Token ra vẫn tính giá thường.</p>
+<h3>Những thứ làm hỏng tiền tố</h3>
+<ul>
+<li>Giờ, ngày, mã request, tên người dùng ở đầu prompt.</li>
+<li>Thứ tự khóa JSON hoặc thứ tự công cụ không ổn định.</li>
+<li>Thêm, bớt, sửa mô tả một công cụ giữa hội thoại.</li>
+<li>Đổi mô hình. Một số tham số cũng làm mất một phần cache, tùy hãng.</li>
+<li>Cắt lịch sử từ đầu, hoặc tóm tắt lại lịch sử. Vẫn nên làm khi ngữ cảnh quá dài, nhưng cắt thưa và cắt một mảng lớn, đừng mỗi lượt cắt một ít.</li>
+</ul>
+<h3>Độ dài tối thiểu, TTL và giá</h3>
+<p>Các con số này đổi theo hãng và mô hình. Theo tài liệu prompt caching của Anthropic, OpenAI và Google Gemini, xem tháng 12/2026:</p>
+<ul>
+<li><b>Tối thiểu:</b> tiền tố ngắn hơn khoảng 512 tới 4.096 token (tùy mô hình) thì không được cache, và thường <b>không báo lỗi</b>. Chỉ thấy <code>doc_cache=0</code>.</li>
+<li><b>TTL:</b> từ vài phút tới hàng giờ. Có nơi mỗi lần đọc lại gia hạn, có nơi chỉ là cố gắng hết sức, không hứa.</li>
+<li><b>Giá ghi:</b> có nơi không phụ thu, có nơi 1,25 lần tới hơn 2 lần giá vào cho TTL dài.</li>
+<li><b>Giá đọc:</b> nhiều mô hình mới khoảng 0,1 lần giá vào hoặc thấp hơn; mô hình cũ có thể khác.</li>
+<li><b>Tên trường usage khác nghĩa:</b> có API báo token vào <b>đã gồm</b> phần đọc cache, có API báo <b>chưa gồm</b>. Cộng nhầm thì tỉ lệ trúng ra số vô lý.</li>
+</ul>
+<h3>Điểm hòa vốn</h3>
+<p>Gọi w là hệ số ghi, r là hệ số đọc. Ghi một lần rồi đọc k lần tốn <code>w + k·r</code>, không cache tốn <code>1 + k</code> (đơn vị: giá một lần gửi tiền tố). Cache có lãi khi <code>k &gt; (w − 1) / (1 − r)</code>.</p>
+<table>
+<tr><th>Hệ số ghi / đọc (minh họa)</th><th>Số lần đọc tối thiểu trong TTL</th><th>Tỉ lệ trúng tối thiểu</th></tr>
+<tr><td>1,25 / 0,1</td><td>1</td><td>21,7%</td></tr>
+<tr><td>2 / 0,1</td><td>2</td><td>52,6%</td></tr>
+</table>
+<p>Cột cuối là <code>(w − 1) / (w − r)</code>, giả định mỗi lần trượt đều ghi mới. Request thưa hơn TTL thì lần nào cũng là ghi, và bạn trả phụ thu mà không được gì. Đó là trường hợp 0,0312 đô ở đầu bài, chỉ khác nguyên nhân.</p>
+<h3>Hội thoại nhiều lượt</h3>
+<p>Mỗi lượt gửi lại toàn bộ lịch sử. Nếu điểm đánh dấu đi theo cuối lịch sử, lượt sau đọc được mọi thứ lượt trước đã ghi và chỉ ghi thêm phần mới. Đây là chỗ cache đáng tiền nhất, vì phần gửi lại dài dần.</p>
+<h3>Request song song lúc cache còn trống</h3>
+<p>Mục cache phía hãng chỉ đọc được sau khi request ghi nó đã được xử lý một phần (tài liệu Anthropic ghi: sau khi response đầu bắt đầu). Bắn 20 request cùng tiền tố một lúc thì cả 20 đều ghi. Với việc chạy theo lô: gửi một request, chờ chữ đầu tiên, rồi gửi phần còn lại.</p>
+
+<h2><span class="no">⑤</span>Lab: xếp prompt, tính tiền, semantic cache</h2>
+<p>Worker có sẵn <code>tach(s)</code> (tokenizer đồ chơi: mỗi từ kèm khoảng trắng phía trước là một token), <code>embed(cau)</code> (embedding đồ chơi: bảng vector định sẵn, <b>chưa chuẩn hóa</b>) và <code>now()</code> (đồng hồ ảo, giây). Không gọi mạng.</p>
+<table class=api>
+<tr><th>Viết</th><th>Phải làm gì</th></tr>
+<tr><td><code>jsonOnDinh(x)</code></td><td><code>x</code> là dữ liệu JSON thuần. Như <code>JSON.stringify(x)</code> không thụt lề, nhưng khóa object ở mọi tầng theo <code>Object.keys(o).sort()</code>. Mảng giữ thứ tự. Giá trị <code>undefined</code> xử lý như <code>JSON.stringify</code></td></tr>
+<tr><td><code>xepPrompt(p)</code></td><td><code>p</code> gồm <code>congCu, huongDan, taiLieu, lichSu, gio, cauHoi</code>. Trả <code>{ onDinh, thayDoi }</code> là hai chuỗi. <code>onDinh</code>: công cụ (sắp theo <code>name</code>), hướng dẫn, tài liệu. <code>thayDoi</code>: lịch sử từ cũ tới mới, rồi giờ, rồi câu hỏi. Không sửa <code>p</code></td></tr>
+<tr><td><code>moPhong(reqs, c)</code></td><td>Mỗi request <code>{ t, onDinh: [token], thayDoi: số_token }</code>. <code>c</code> gồm <code>khoi, toiThieu, ttl, gia, heSoGhi, heSoDoc</code>. Trả mảng <code>{ doc, ghi, thuong, tien }</code></td></tr>
+<tr><td><code>SemanticCache</code></td><td><code>new SemanticCache({ embed, now, nguong, ttl })</code>, <code>set(cau, traLoi, pv, co)</code>, <code>get(cau, pv)</code></td></tr>
+</table>
+<p><b>Quy tắc của <code>moPhong</code>:</b> cache làm việc theo khối <code>khoi</code> token. L là độ dài <code>onDinh</code> làm tròn xuống theo khối. L nhỏ hơn <code>toiThieu</code> thì không đọc không ghi. Ngược lại <code>doc</code> là tiền tố chung dài nhất (làm tròn xuống theo khối) với các mục còn hạn, dưới <code>toiThieu</code> thì coi là 0. <code>ghi = L − doc</code>, có ghi thì lưu L token đầu. Mục hết hạn khi <code>t − lần_dùng_cuối ≥ ttl</code>; được đọc thì gia hạn. <code>thuong</code> là phần còn lại. <code>tien = (thuong + ghi×heSoGhi + doc×heSoDoc) × gia / 1.000.000</code>.</p>
+<p><b>Quy tắc của <code>SemanticCache</code>:</b></p>
+<ul>
+<li><code>pv</code> là <code>{ tenant, quyen: [..], phienBan, ngonNgu }</code>. Bốn phần đều phải bằng nhau, quyền không tính thứ tự.</li>
+<li><code>set</code> không lưu và trả <code>false</code> nếu <code>co.riengTu</code> hoặc <code>co.duLieuSong</code>; ngược lại trả <code>true</code>.</li>
+<li><code>get</code> chỉ xét mục đúng phạm vi, còn hạn (<code>now() − lúc_lưu &lt; ttl</code>), và có cùng tập mã/số trong câu (dùng <code>maTrong(cau)</code> có sẵn, trả một chuỗi). Trong số đó lấy mục có cosine cao nhất; <code>≥ nguong</code> thì trả <code>{ traLoi, diem }</code>, không thì <code>null</code>.</li>
+</ul>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: tiền tố chung</summary>
+<p>Đi song song hai mảng token, dừng ở chỗ khác nhau <b>đầu tiên</b>. Không đếm những token trùng nhau nằm sau chỗ đó.</p></details>
+<details class="hint"><summary>Gợi ý: khóa phạm vi</summary>
+<p>Đừng nối chuỗi bằng dấu gạch hay dấu hai chấm, vì giá trị có thể chứa đúng dấu đó và hai phạm vi khác nhau ra một khóa. <code>JSON.stringify([...])</code> không bị.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy <code>node chinh-xac.mjs</code> ở mục ⑥ (Node 18 trở lên, không cần khóa API): 20 request trùng chỉ gọi mô hình giả một lần.</li>
+<li>Chạy <code>node usage.mjs</code> để thấy vì sao phải biết API của mình báo usage theo kiểu nào.</li>
+<li>Với một API thật: đọc trang prompt caching của hãng, lấy độ dài tối thiểu của đúng mô hình bạn dùng. Khóa đọc từ biến môi trường. Gửi hai request có tiền tố đủ dài và giống nhau, cái sau gửi khi cái trước đã trả lời xong. In nguyên khối <code>usage</code>.</li>
+<li>Thêm dòng giờ vào đầu prompt, gửi lại hai lần và so.</li>
+<li>Đưa tỉ lệ trúng và <code>ghi_cache</code> lên dashboard (bài 13.1). Tỉ lệ rơi đột ngột sau một lần deploy thường là do prompt đã đổi.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">chinh-xac.mjs · cache theo khóa chính xác, gộp request trùng</div>
+<pre><span class="kw">import</span> { createHash } from <span class="s">"node:crypto"</span>;
+
+<span class="kw">const</span> onDinh = x =&gt; Array.<span class="f">isArray</span>(x) ? <span class="s">"["</span> + x.<span class="f">map</span>(onDinh).<span class="f">join</span>(<span class="s">","</span>) + <span class="s">"]"</span>
+  : x &amp;&amp; typeof x === <span class="s">"object"</span>
+    ? <span class="s">"{"</span> + Object.<span class="f">keys</span>(x).<span class="f">sort</span>().<span class="f">map</span>(k =&gt; JSON.<span class="f">stringify</span>(k) + <span class="s">":"</span> + <span class="f">onDinh</span>(x[k])).<span class="f">join</span>(<span class="s">","</span>) + <span class="s">"}"</span>
+    : JSON.<span class="f">stringify</span>(x);
+
+<span class="kw">const</span> kho = <span class="kw">new</span> <span class="f">Map</span>(), dangChay = <span class="kw">new</span> <span class="f">Map</span>();        <span class="c">// production: Redis có TTL</span>
+
+<span class="kw">async</span> <span class="kw">function</span> <span class="f">hoi</span>(tenant, req, goiModel) {
+  <span class="kw">const</span> khoa = <span class="f">createHash</span>(<span class="s">"sha256"</span>).<span class="f">update</span>(<span class="f">onDinh</span>([tenant, req])).<span class="f">digest</span>(<span class="s">"hex"</span>);
+  <span class="kw">if</span> (kho.<span class="f">has</span>(khoa)) <span class="kw">return</span> kho.<span class="f">get</span>(khoa);
+  <span class="kw">if</span> (dangChay.<span class="f">has</span>(khoa)) <span class="kw">return</span> dangChay.<span class="f">get</span>(khoa); <span class="c">// chờ chung, bài 8.3</span>
+  <span class="kw">const</span> p = <span class="f">goiModel</span>(req).<span class="f">then</span>(kq =&gt; {
+    <span class="kw">if</span> (kq.lyDoDung === <span class="s">"xong"</span>) kho.<span class="f">set</span>(khoa, kq);   <span class="c">// không lưu câu bị cắt hay bị từ chối</span>
+    <span class="kw">return</span> kq;
+  }).<span class="f">finally</span>(() =&gt; dangChay.<span class="f">delete</span>(khoa));           <span class="c">// lỗi cũng phải gỡ</span>
+  dangChay.<span class="f">set</span>(khoa, p);
+  <span class="kw">return</span> p;
+}
+
+<span class="kw">let</span> soLanGoi = <span class="s">0</span>;
+<span class="kw">const</span> modelGia = <span class="kw">async</span> () =&gt; { soLanGoi++; <span class="kw">await</span> <span class="kw">new</span> <span class="f">Promise</span>(r =&gt; <span class="f">setTimeout</span>(r, <span class="s">50</span>)); <span class="kw">return</span> { chu: <span class="s">"7 ngày"</span>, lyDoDung: <span class="s">"xong"</span> }; };
+<span class="kw">const</span> req = { model: <span class="s">"mo-hinh-vi-du"</span>, temperature: <span class="s">0</span>, messages: [{ role: <span class="s">"user"</span>, content: <span class="s">"Đổi trả mấy ngày?"</span> }] };
+<span class="kw">await</span> Promise.<span class="f">all</span>(Array.<span class="f">from</span>({ length: <span class="s">20</span> }, () =&gt; <span class="f">hoi</span>(<span class="s">"shop-a"</span>, req, modelGia)));
+<span class="kw">await</span> <span class="f">hoi</span>(<span class="s">"shop-a"</span>, req, modelGia);
+console.<span class="f">log</span>(<span class="s">"gọi mô hình:"</span>, soLanGoi);              <span class="c">// 1</span>
+<span class="kw">await</span> <span class="f">hoi</span>(<span class="s">"shop-b"</span>, req, modelGia);
+console.<span class="f">log</span>(<span class="s">"sau khi shop-b hỏi:"</span>, soLanGoi);       <span class="c">// 2</span></pre>
+<div class="file">usage.mjs · đưa hai kiểu usage về một, rồi mới tính tỉ lệ trúng</div>
+<pre><span class="c">// kiểu "chưa gồm": vao chỉ là phần giá thường, phải cộng thêm đọc và ghi</span>
+<span class="c">// kiểu "đã gồm":   vao là tổng, đọc và ghi nằm bên trong</span>
+<span class="kw">function</span> <span class="f">chuan</span>(u, kieu) {
+  <span class="kw">const</span> doc = u.doc ?? <span class="s">0</span>, ghi = u.ghi ?? <span class="s">0</span>;
+  <span class="kw">const</span> tong = kieu === <span class="s">"chua-gom"</span> ? u.vao + doc + ghi : u.vao;
+  <span class="kw">return</span> { tong, doc, ghi, tiLeTrung: tong ? doc / tong : <span class="s">0</span> };
+}
+console.<span class="f">log</span>(<span class="f">chuan</span>({ vao: <span class="s">400</span>, doc: <span class="s">8000</span> }, <span class="s">"chua-gom"</span>).tiLeTrung.<span class="f">toFixed</span>(<span class="s">3</span>));  <span class="c">// 0.952</span>
+console.<span class="f">log</span>(<span class="f">chuan</span>({ vao: <span class="s">8400</span>, doc: <span class="s">8000</span> }, <span class="s">"da-gom"</span>).tiLeTrung.<span class="f">toFixed</span>(<span class="s">3</span>));   <span class="c">// 0.952</span>
+console.<span class="f">log</span>((<span class="s">8000</span> / <span class="s">400</span>).<span class="f">toFixed</span>(<span class="s">1</span>), <span class="s">"← chia nhầm: tỉ lệ 2000%"</span>);</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Understanding AI Infra v1.0 EN (Bojie Li).pdf" data-page="56" data-vi="Understanding AI Infra v1.0 EN (Bojie Li).vi.mono.pdf">Understanding AI Infra · 2.3 Context State Representation</a><span class="why">KV của mỗi token được lưu ra sao và tốn bao nhiêu bộ nhớ.</span></li>
+<li><a class="book" data-file="Understanding AI Infra v1.0 EN (Bojie Li).pdf" data-page="409" data-vi="Understanding AI Infra v1.0 EN (Bojie Li).vi.mono.pdf">Understanding AI Infra · 8.3.3 Prefix reuse across conversations</a><span class="why">Máy phục vụ dùng lại KV của tiền tố chung giữa các hội thoại.</span></li>
+<li><a class="book" data-file="Understanding AI Infra v1.0 EN (Bojie Li).pdf" data-page="468" data-vi="Understanding AI Infra v1.0 EN (Bojie Li).vi.mono.pdf">Understanding AI Infra · 9.5 KV Distribution and Sharing</a><span class="why">Khóa của một trạng thái KV phải gồm những gì thì mới được dùng thay nhau.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="474" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Keeping Systems in Sync</a><span class="why">Giữ cache và dữ liệu gốc khớp nhau, nền cho việc hủy mục khi tài liệu đổi.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const SO = [["công cụ", "1.200", 160], ["hướng dẫn", "2.800", 180], ["danh mục", "4.000", 230]];
+function hang(g, y, ten, gioDau, st, key) {
+  g.text(20, y - 14, ten, { size: 15, weight: 700 });
+  const o = [...(gioDau ? [["giờ", gioDau, 110, st.gio]] : []), ...SO.map((s, i) => [s[0], s[1], s[2], st.on[i]]), [gioDau ? "hỏi" : "giờ, hỏi", "400", 150, st.hoi]];
+  let x = 20;
+  o.forEach(([t, s, w, state], i) => { g.box(x, y, w, 62, { title: t, sub: s, center: true, state, key: key + i + t }); x += w + 8; });
+}
+const tong = (g, d, w, t, tien, good) => {
+  [["đọc cache", d, d !== "0" ? "ok" : ""], ["ghi cache", w, w !== "0" ? "warn" : ""], ["giá thường", t, ""]].forEach(([a, b, s], i) =>
+    g.box(20 + i * 293, 274, 274, 62, { title: a, sub: b + " token", center: true, state: s, key: "t" + i + b }));
+  g.text(450, 384, tien, { anchor: "middle", size: 17, weight: 700, color: good ? "ok" : "bad" });
+};
+const N = ["", "", ""], W3 = ["warn", "warn", "warn"], OK3 = ["ok", "ok", "ok"], B3 = ["bad", "bad", "bad"];
+TC.stepper({
+  el: "#demo", vb: [900, 420], aria: "Tiền tố được cache thế nào, khi nào có lãi, và semantic cache trả sai ra sao",
+  legend: [["hit", "đọc từ cache / trúng"], ["miss", "ghi vào cache"], ["fail", "khác tiền tố / trả sai"], ["hl", "đang xét"]],
+  term: true,
+  modes: [
+    { name: "Giờ ở dòng đầu", sub: "trúng 0%", steps: [
+      { g1: "09:14:07", a: { gio: "hl", on: W3, hoi: "" }, t: ["0", "8.000", "400"], tien: "0,0312 đô tiền vào",
+        term: [T("req 1: doc=0 ghi=8000 thuong=400", "warn")],
+        n: "Request đầu tiên chưa có gì trong cache. Hãng xử lý toàn bộ, lưu phần tiền tố lại và tính giá ghi. Lần đầu trượt là bình thường." },
+      { g1: "09:14:07", g2: "09:14:16", a: { gio: "hl", on: W3, hoi: "" }, b: { gio: "bad", on: B3, hoi: "" }, t: ["0", "8.000", "400"], tien: "khác ngay token đầu: ghi lại cả 8.000",
+        term: [T("req 2: doc=0 ghi=8000 thuong=400", "err")],
+        n: "Request thứ hai khác đúng một dòng giờ ở đầu. KV của mọi token phía sau phụ thuộc dòng đó, nên 8.000 token giống từng chữ vẫn không dùng lại được." },
+      { g1: "09:14:07", g2: "09:14:16", a: { gio: "bad", on: B3, hoi: "" }, b: { gio: "bad", on: B3, hoi: "" }, t: ["0", "8.000", "400"], tien: "0,0312 so với 0,0252 khi tắt cache: đắt hơn 24%",
+        term: [T("tỉ lệ trúng 0% · 312 đô/ngày thay vì 252", "err")],
+        n: "Request nào cũng trả phụ thu ghi cho một mục không bao giờ được đọc. Bật cache mà xếp prompt sai thì tốn hơn là không bật." },
+    ] },
+    { name: "Giờ ở cuối", sub: "trúng 95%", steps: [
+      { a: { on: W3, hoi: "" }, t: ["0", "8.000", "400"], tien: "lần đầu: 0,0312 đô",
+        term: [T("req 1: doc=0 ghi=8000 thuong=400", "warn")],
+        n: "Cùng nội dung, chỉ đổi chỗ: giờ đi cùng câu hỏi ở cuối. Điểm đánh dấu cache nằm ngay sau danh mục, là khối cuối cùng còn giống nhau." },
+      { a: { on: OK3, hoi: "" }, b: { on: OK3, hoi: "hl" }, t: ["8.000", "0", "400"], tien: "0,0036 đô: rẻ hơn tắt cache 7 lần",
+        term: [T("req 2: doc=8000 ghi=0 thuong=400", "ok")],
+        n: "Request sau trùng 8.000 token đầu nên đọc lại KV đã tính. Chỉ 400 token đuôi phải tính mới. Câu trả lời vẫn được sinh mới hoàn toàn." },
+      { a: { on: OK3, hoi: "" }, b: { on: ["bad", "bad", "bad"], hoi: "" }, t: ["0", "8.000", "400"], tien: "một công cụ đổi mô tả: mất cả 8.000",
+        term: [T("deploy sửa mô tả 1 công cụ → doc=0 một lượt", "err")],
+        n: "Công cụ đứng đầu prompt, nên sửa một chữ trong đó làm hỏng toàn bộ phần sau. Sau deploy thấy một đợt ghi là bình thường; thấy ghi mãi thì có thứ đang đổi từng request." },
+    ] },
+    { name: "Hội thoại", sub: "nối thêm hay cắt đầu", steps: [
+      { r: [["lượt 1", "warn"]], term: [T("lượt 1: ghi 8.000", "warn")],
+        n: "Lượt đầu ghi phần ổn định. Ở chế độ này điểm đánh dấu đi theo cuối lịch sử, mỗi lượt hỏi đáp dài khoảng 300 token." },
+      { r: [["lượt 2", "ok"], ["hỏi đáp 1", "warn"]], term: [T("lượt 2: doc 8.000, ghi 300", "ok")],
+        n: "Lượt hai gửi lại phần ổn định, thêm cặp hỏi đáp của lượt một. Phần cũ đọc từ cache, chỉ phần mới phải ghi." },
+      { r: [["lượt 3", "ok"], ["hỏi đáp 1", "ok"], ["hỏi đáp 2", "warn"]], term: [T("lượt 3: doc 8.300, ghi 300", "ok")],
+        n: "Vì chỉ nối thêm, mọi thứ lượt trước đã ghi vẫn là tiền tố của lượt này. Phần đọc dài dần, phần ghi giữ nhỏ." },
+      { r: [["lượt 4", "ok"], null, ["hỏi đáp 2", "bad"], ["hỏi đáp 3", "bad"]], term: [T("lượt 4 cắt hỏi đáp 1: doc 8.000, ghi lại 600", "err")],
+        n: "Để tiết kiệm, backend bỏ cặp cũ nhất. Phần sau nó giờ đứng ở vị trí khác và sau một tiền tố khác, nên phải ghi lại. Cắt mỗi lượt thì lịch sử không bao giờ được đọc từ cache." },
+    ] },
+    { name: "Hòa vốn", sub: "đọc mấy lần", steps: [
+      { w: 1.25, k: 0, term: [T("ghi 1,25 · đọc 0,1", "p")],
+        n: "Đơn vị là giá một lần gửi tiền tố không cache. Ghi mà không ai đọc trong TTL thì lỗ đúng phần phụ thu." },
+      { w: 1.25, k: 1, term: [T("1 lần đọc: 1,35 so với 2", "ok")],
+        n: "Chỉ một lần đọc lại là đã có lãi: phần đọc rẻ hơn giá thường 0,9, lớn hơn phụ thu 0,25." },
+      { w: 1.25, k: 5, term: [T("5 lần đọc: 1,75 so với 6", "ok")],
+        n: "Đọc càng nhiều, chi phí trung bình càng tiến về giá đọc. Đây là lý do tiền tố dùng chung cho mọi khách đáng cache hơn tiền tố riêng của một người." },
+      { w: 2, k: 1, term: [T("ghi 2 · 1 lần đọc: 2,1 so với 2", "err")],
+        n: "TTL dài thường có giá ghi cao hơn. Với hệ số 2, một lần đọc vẫn chưa gỡ được vốn." },
+      { w: 2, k: 2, term: [T("2 lần đọc: 2,2 so với 3", "ok")],
+        n: "Từ lần đọc thứ hai mới có lãi. Request thưa thì tính xem trong một TTL thật sự có mấy lần đọc." },
+    ] },
+    { name: "Semantic cache", sub: "gần nghĩa, có thể sai", steps: [
+      { q: "Đổi trả trong bao nhiêu ngày", c: "chưa có mục nào", s: null, v: "gọi mô hình rồi lưu", th: 0.92,
+        term: [T("MISS · lưu (shop-a, khách, chính sách v7, vi)", "warn")],
+        n: "Câu đầu tiên phải gọi mô hình. Mục được lưu kèm phạm vi: shop, quyền, phiên bản tài liệu và ngôn ngữ." },
+      { q: "Shop cho đổi trả mấy ngày", s: 0.97, th: 0.92, hit: 1, v: "trúng đúng: không gọi mô hình",
+        term: [T("HIT 0.97", "ok")],
+        n: "Chữ khác nhưng ý trùng. Khóa chính xác sẽ trượt, semantic cache trả lại câu cũ trong vài mili giây." },
+      { c: "Đơn A1042 đang ở đâu", q: "Đơn A1043 đang ở đâu", s: 0.98, th: 0.92, hit: 1, bad: 1, v: "trúng SAI: đơn của người khác",
+        term: [T("HIT 0.98 → trả trạng thái đơn A1042", "err")],
+        n: "Hai câu khác đúng một chữ số, điểm cao hơn cả cặp đúng ở bước trước. Đây còn là dữ liệu riêng và dữ liệu sống: loại câu này không được đưa vào cache ngay từ đầu." },
+      { c: "Hàng nào được đổi trả", q: "Hàng nào không được đổi trả", s: 0.96, th: 0.92, hit: 1, bad: 1, v: "trúng SAI: nghĩa ngược hẳn",
+        term: [T("HIT 0.96 → liệt kê đúng điều ngược lại", "err")],
+        n: "Một chữ “không” đảo nghĩa nhưng hầu như không đổi chủ đề, nên vector vẫn gần. Lọc theo mã đơn không cứu được trường hợp này." },
+      { c: "Đổi trả trong bao nhiêu ngày", q: "Thời hạn hoàn hàng là bao lâu", s: 0.93, th: 0.99, v: "ngưỡng 0,99: hết sai, mà cũng hết trúng",
+        term: [T("MISS 0.93 < 0.99", "warn")],
+        n: "Nâng ngưỡng để chặn hai lỗi trên thì câu cùng nghĩa này cũng trượt. Ngưỡng là đánh đổi giữa trả sai và bỏ lỡ, không phải công tắc đúng sai." },
+      { c: "Đổi trả trong bao nhiêu ngày", q: "Đổi trả trong bao nhiêu ngày", s: 1, th: 0.92, scope: 1, v: "shop-b hỏi: phạm vi khác, không xét",
+        term: [T("MISS · shop-b không thấy mục của shop-a", "ok")],
+        n: "Câu giống hệt, điểm 1,0, nhưng của shop khác. Lọc phạm vi chạy trước khi so điểm, nên chính sách của shop A không lọt sang shop B." },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m < 2) {
+      hang(g, 50, "request 1", m ? "" : S.g1, S.a, "a");
+      if (S.b) hang(g, 168, "request 2", m ? "" : S.g2, S.b, "b");
+      tong(g, S.t[0], S.t[1], S.t[2], S.tien, m === 1 && S.t[0] !== "0");
+    } else if (m === 2) {
+      S.r.forEach((c, k) => {
+        if (!c) return g.box(20 + k * 220, 120, 200, 70, { title: "đã cắt", center: true, state: "ghost", key: "cut" });
+        g.box(20 + k * 220, 120, 200, 70, { title: k ? c[0] : "phần ổn định", sub: k ? "300 token" : "8.000 token", center: true, state: c[1], key: "h" + k + c[0] });
+      });
+      g.text(450, 60, "prompt gửi ở " + (S.r[0][0]) + " (thêm câu hỏi mới ở cuối)", { anchor: "middle", size: 16, weight: 700 });
+    } else if (m === 3) {
+      const so = x => String(Math.round(x * 100) / 100).replace(".", ","), co = S.w + 0.1 * S.k, khong = 1 + S.k;
+      g.text(450, 40, "ghi 1 lần, đọc " + S.k + " lần · hệ số ghi " + so(S.w), { anchor: "middle", size: 17, weight: 700 });
+      [["có cache", co, co < khong ? "ok" : "bad", 80], ["không cache", khong, "", 220]].forEach(([t, v, s, y]) => {
+        g.text(20, y + 8, t + ": " + so(v), { size: 16, weight: 700 });
+        g.box(20, y + 26, Math.max(30, v * 140), 56, { state: s, key: t + v });
+      });
+      g.text(450, 370, co < khong ? "có lãi" : "đang lỗ", { anchor: "middle", size: 18, weight: 700, color: co < khong ? "ok" : "bad" });
+    } else {
+      g.text(20, 34, "mục đã lưu (shop-a)", { size: 15, weight: 700 });
+      g.box(20, 48, 860, 56, { title: S.c || "Đổi trả trong bao nhiêu ngày", center: true, state: S.scope ? "ghost" : S.bad ? "bad" : "", key: "c" + S.c });
+      g.text(20, 144, S.scope ? "câu mới, từ shop-b" : "câu mới, từ shop-a", { size: 15, weight: 700 });
+      g.box(20, 158, 860, 56, { title: S.q, center: true, state: "hl", key: "q" + i });
+      if (S.s != null) {
+        const X = v => 60 + (v - 0.8) * 3900;
+        g.line([60, 290], [840, 290], { width: 3 });
+        g.line([X(S.th), 260], [X(S.th), 320], { color: "warn", width: 4 });
+        g.text(Math.min(X(S.th), 780), 350, "ngưỡng " + String(S.th).replace(".", ","), { anchor: "middle", size: 15, color: "warn" });
+        if (!S.scope) {
+          g.dot(X(S.s), 290, { r: 11, color: S.bad ? "bad" : S.hit ? "ok" : "warn", key: "d" + i });
+          g.text(Math.min(X(S.s), 780), 250, "cosine " + String(S.s).replace(".", ","), { anchor: "middle", size: 15, weight: 700 });
+        }
+      }
+      g.text(450, 400, S.v, { anchor: "middle", size: 17, weight: 700, color: S.bad ? "bad" : S.hit || S.scope ? "ok" : "warn" });
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Bản ngây thơ: ghép prompt theo thứ tự tiện tay, cache theo câu gần giống đầu tiên.
+function jsonOnDinh(x) {
+  return JSON.stringify(x);
+}
+
+function xepPrompt(p) {
+  const onDinh = "GIỜ " + p.gio + "\\nHƯỚNG DẪN " + p.huongDan +
+    "\\nCÔNG CỤ " + jsonOnDinh(p.congCu) + "\\nTÀI LIỆU " + p.taiLieu;
+  const thayDoi = p.lichSu.join("\\n") + "\\nHỎI " + p.cauHoi;
+  return { onDinh, thayDoi };
+}
+
+function moPhong(reqs, c) {
+  return reqs.map(r => {
+    const tong = r.onDinh.length + r.thayDoi;
+    return { doc: 0, ghi: 0, thuong: tong, tien: tong * c.gia / 1e6 };
+  });
+}
+
+class SemanticCache {
+  constructor({ embed, now, nguong, ttl }) {
+    Object.assign(this, { embed, now, nguong, ttl, muc: [] });
+  }
+  set(cau, traLoi, pv, co) {
+    this.muc.push({ v: this.embed(cau), traLoi });
+    return true;
+  }
+  get(cau, pv) {
+    const v = this.embed(cau);
+    for (const m of this.muc) {
+      const diem = v.reduce((s, x, i) => s + x * m.v[i], 0);
+      if (diem >= this.nguong) return { traLoi: m.traLoi, diem };
+    }
+    return null;
+  }
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function jsonOnDinh(x) {
+  if (Array.isArray(x)) return "[" + x.map(v => v === undefined ? "null" : jsonOnDinh(v)).join(",") + "]";
+  if (x && typeof x === "object")
+    return "{" + Object.keys(x).filter(k => x[k] !== undefined).sort()
+      .map(k => JSON.stringify(k) + ":" + jsonOnDinh(x[k])).join(",") + "}";
+  return JSON.stringify(x);
+}
+
+function xepPrompt(p) {
+  const congCu = [...p.congCu].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  const onDinh = "CÔNG CỤ " + jsonOnDinh(congCu) + "\\nHƯỚNG DẪN " + p.huongDan + "\\nTÀI LIỆU " + p.taiLieu;
+  const thayDoi = p.lichSu.map(l => "\\n" + l).join("") + "\\nGIỜ " + p.gio + "\\nHỎI " + p.cauHoi;
+  return { onDinh, thayDoi };
+}
+
+function tienToChung(a, b) {
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  return i;
+}
+
+function moPhong(reqs, c) {
+  const kho = [];
+  const tron = n => Math.floor(n / c.khoi) * c.khoi;
+  return reqs.map(r => {
+    const L = tron(r.onDinh.length);
+    let doc = 0, ghi = 0;
+    if (L >= c.toiThieu) {
+      let trung = null;
+      for (const m of kho) {
+        if (r.t - m.luc >= c.ttl) continue;
+        const k = tron(tienToChung(m.tokens, r.onDinh));
+        if (k >= c.toiThieu && k > doc) { doc = k; trung = m; }
+      }
+      if (trung) trung.luc = r.t;
+      ghi = L - doc;
+      if (ghi > 0) kho.push({ tokens: r.onDinh.slice(0, L), luc: r.t });
+    }
+    const thuong = r.onDinh.length + r.thayDoi - doc - ghi;
+    const tien = (thuong + ghi * c.heSoGhi + doc * c.heSoDoc) * c.gia / 1e6;
+    return { doc, ghi, thuong, tien };
+  });
+}
+
+function cosine(a, b) {
+  let ab = 0, aa = 0, bb = 0;
+  for (let i = 0; i < a.length; i++) { ab += a[i] * b[i]; aa += a[i] * a[i]; bb += b[i] * b[i]; }
+  return aa && bb ? ab / Math.sqrt(aa * bb) : 0;
+}
+
+const khoaPhamVi = pv => JSON.stringify([pv.tenant, [...pv.quyen].sort(), pv.phienBan, pv.ngonNgu]);
+
+class SemanticCache {
+  constructor({ embed, now, nguong, ttl }) {
+    Object.assign(this, { embed, now, nguong, ttl, muc: [] });
+  }
+  set(cau, traLoi, pv, co = {}) {
+    if (co.riengTu || co.duLieuSong) return false;
+    this.muc.push({ v: this.embed(cau), khoa: khoaPhamVi(pv), ma: maTrong(cau), traLoi, luc: this.now() });
+    return true;
+  }
+  get(cau, pv) {
+    const v = this.embed(cau), khoa = khoaPhamVi(pv), ma = maTrong(cau);
+    let tot = null;
+    for (const m of this.muc) {
+      if (m.khoa !== khoa || m.ma !== ma || this.now() - m.luc >= this.ttl) continue;   // lọc trước
+      const diem = cosine(v, m.v);
+      if (diem >= this.nguong && (!tot || diem > tot.diem)) tot = { traLoi: m.traLoi, diem };
+    }
+    return tot;
+  }
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-16-3", file: "llm-cache.js", ntests: 15, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const tach = s => String(s).match(/\s*\S+/g) || [];
+    const maTrong = s => (String(s).match(/[A-Z]*\d+/g) || []).sort().join(",");
+    /* embedding đồ chơi: mỗi chủ đề dùng 2 chiều, cosine với câu gốc đúng bằng số đã cho; vector dài ngắn khác nhau */
+    const vec = (cd, cos, dai) => { const v = new Array(12).fill(0); v[2 * cd] = cos * dai; v[2 * cd + 1] = Math.sqrt(1 - cos * cos) * dai; return v; };
+    const VEC = {
+      "Đổi trả mấy ngày": vec(0, 1, 3), "Shop cho đổi trả bao lâu": vec(0, 0.97, 5), "Hoàn hàng trong bao lâu": vec(0, 0.93, 2), "Đổi trả đơn quốc tế": vec(0, 0.90, 4),
+      "Đơn A1042 đang ở đâu": vec(1, 1, 3), "Đơn A1043 đang ở đâu": vec(1, 0.98, 5), "Đơn A1042 tới đâu rồi": vec(1, 0.95, 2),
+      "Cửa hàng mở mấy giờ": [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], "Mấy giờ mở cửa": [0, 0, 0, 0, 3, 4, 0, 0, 0, 0, 0, 0],
+    };
+    const embed = s => [...(VEC[s] || new Array(12).fill(0))];
+    function makeEnv(code) {
+      const m = load(code, ["jsonOnDinh", "xepPrompt", "moPhong", "SemanticCache"], { tach, maTrong, embed, now });
+      return { ...m, moi(o = {}) { return new m.SemanticCache({ embed, now, nguong: 0.92, ttl: 100, ...o }); } };
+    }
+    const eq = (got, want, what) => { last = got; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const tools = () => [{ name: "tra_don", input: { type: "object", props: { ma: { type: "string", enum: ["b", "a"] } } } }, { name: "doi_tra", input: { type: "object" } }];
+    const P = (o = {}) => ({ congCu: tools(), huongDan: "Trả lời ngắn về đơn hàng.", taiLieu: "Đổi trả trong 7 ngày.", lichSu: ["khách: chào", "trợ lý: dạ"], gio: "09:14:07", cauHoi: "ship bao lâu", ...o });
+    const CF = { khoi: 100, toiThieu: 1000, ttl: 300, gia: 3, heSoGhi: 1.25, heSoDoc: 0.1 };
+    const toks = (n, p = "a", dau = 0) => Array.from({ length: n }, (_, i) => (i < dau ? "x" : p) + i);
+    const R = (t, onDinh, thayDoi = 400) => ({ t, onDinh, thayDoi });
+    const gon = a => a.map(r => [r.doc, r.ghi, r.thuong]);
+    const tienGan = (got, want, what) => ok(Math.abs(got - want) < 1e-9, what + ": tien = " + got + ", phải là " + want);
+    const PV = (o = {}) => ({ tenant: "shop-a", quyen: ["khach", "vip"], phienBan: 7, ngonNgu: "vi", ...o });
+    const lay = r => r && r.traLoi;
+    const TESTS = [
+      { name: "JSON ổn định", desc: "Khóa được sắp ở mọi tầng; mảng giữ nguyên thứ tự; null, chuỗi có ngoặc kép, undefined xử lý như JSON.stringify.",
+        run(e) { eq(e.jsonOnDinh({ b: 1, a: { d: [{ z: 1, y: null }, 3, 1], c: "x\"y" } }), '{"a":{"c":"x\\"y","d":[{"y":null,"z":1},3,1]},"b":1}', "object lồng"); eq(e.jsonOnDinh([2, undefined, 1]), "[2,null,1]", "mảng"); eq(e.jsonOnDinh({ b: undefined, a: false }), '{"a":false}', "undefined"); } },
+      { name: "Phần ổn định không đổi", desc: "Đổi giờ, câu hỏi, lịch sử, thứ tự công cụ và thứ tự khóa: onDinh vẫn giống từng ký tự. Đầu vào không bị sửa.",
+        run(e) { const p0 = P(); const a = e.xepPrompt(p0); eq(p0.congCu.map(t => t.name), ["tra_don", "doi_tra"], "thứ tự p.congCu sau khi gọi"); const t2 = tools().reverse().map(t => ({ input: t.input, name: t.name })); const p = P({ congCu: t2, gio: "23:59:59", cauHoi: "khác hẳn", lichSu: [] }); const b = e.xepPrompt(p); eq(b.onDinh, a.onDinh, "onDinh"); ok(!a.onDinh.includes("09:14") && !a.onDinh.includes("ship bao") && !a.onDinh.includes("chào"), "onDinh không được chứa giờ, câu hỏi hay lịch sử"); } },
+      { name: "Thứ tự các phần", desc: "Công cụ (sắp theo name), rồi hướng dẫn, rồi tài liệu. Phần đổi: lịch sử cũ tới mới, giờ, câu hỏi.",
+        run(e) { const a = e.xepPrompt(P()); const tang = (s, ds) => { const vt = ds.map(x => s.indexOf(x)); ok(vt.every((v, i) => v >= 0 && (!i || v > vt[i - 1])), "sai thứ tự hoặc thiếu: " + ds.join(" → ")); }; tang(a.onDinh, ["doi_tra", "tra_don", "Trả lời ngắn", "Đổi trả trong 7 ngày"]); tang(a.thayDoi, ["khách: chào", "trợ lý: dạ", "09:14:07", "ship bao lâu"]); } },
+      { name: "Lượt sau nối thêm", desc: "Lượt 2 có thêm lịch sử: toàn bộ prompt lượt 1 tính tới hết lịch sử cũ vẫn là tiền tố của lượt 2.",
+        run(e) { const a = e.xepPrompt(P()); const b = e.xepPrompt(P({ lichSu: ["khách: chào", "trợ lý: dạ", "khách: ship bao lâu"], gio: "09:15:00" })); const dau = a.onDinh + "\nkhách: chào\ntrợ lý: dạ"; const x = a.onDinh + a.thayDoi, y = b.onDinh + b.thayDoi; let i = 0; while (i < x.length && x[i] === y[i]) i++; ok(i >= x.indexOf("trợ lý: dạ") + "trợ lý: dạ".length && x.startsWith(a.onDinh), "hai lượt khác nhau quá sớm, ở ký tự " + i + " / " + dau.length); } },
+      { name: "Xếp đúng thì trúng", desc: "Nối hai hàm: hai request khác giờ, câu hỏi, thứ tự công cụ và thứ tự khóa vẫn đọc được cả phần ổn định, không ghi lại.",
+        run(e) { const tl = "Đổi trả trong 7 ngày. ".repeat(300); const a = e.xepPrompt(P({ taiLieu: tl })); const b = e.xepPrompt(P({ taiLieu: tl, gio: "09:14:16", cauHoi: "đổi size được không", congCu: tools().reverse().map(t => ({ input: t.input, name: t.name })) })); const req = (t, x) => R(t, tach(x.onDinh), tach(x.thayDoi).length); const L = Math.floor(tach(a.onDinh).length / 100) * 100; const r = e.moPhong([req(0, a), req(9, b)], CF); eq([r[1].doc, r[1].ghi], [L, 0], "request 2 [doc, ghi]"); } },
+      { name: "Ghi rồi đọc", desc: "8.000 token ổn định và 400 token đổi: lần đầu 0,0312 đô, lần sau 0,0036 đô.",
+        run(e) { const s = toks(8000); const r = e.moPhong([R(0, s), R(9, s)], CF); eq(gon(r), [[0, 8000, 400], [8000, 0, 400]], "[doc, ghi, thuong]"); tienGan(r[0].tien, 0.0312, "lần đầu"); tienGan(r[1].tien, 0.0036, "lần sau"); } },
+      { name: "Khác token đầu và khác giữa chừng", desc: "Khác token đầu: không đọc gì, dù phần sau giống. Khác ở token 2.150: chỉ đọc được 2.100 (làm tròn theo khối). Lấy mục trùng dài nhất.",
+        run(e) { const s = toks(8000); const dau = toks(8000, "a", 1); const giua = [...s.slice(0, 2150), ...toks(5850, "g")]; const gan = [...s.slice(0, 6000), ...toks(2000, "h")]; eq(gon(e.moPhong([R(0, s), R(1, dau)], CF))[1], [0, 8000, 400], "khác token đầu"); eq(gon(e.moPhong([R(0, s), R(1, giua)], CF))[1], [2100, 5900, 400], "khác ở giữa"); eq(gon(e.moPhong([R(0, giua), R(1, s), R(2, gan)], CF))[2], [6000, 2000, 400], "hai mục, lấy mục dài hơn"); } },
+      { name: "Độ dài tối thiểu và phần lẻ", desc: "999 token: không đọc không ghi, giá thường. Đúng 1.000: được cache. 1.050 token: cache 1.000, 50 token lẻ tính giá thường. Trùng dưới mức tối thiểu coi là 0.",
+        run(e) { const n = toks(999); const r = e.moPhong([R(0, n), R(1, n)], CF); eq(gon(r), [[0, 0, 1399], [0, 0, 1399]], "999 token"); tienGan(r[0].tien, 1399 * 3e-6, "999 token"); const m = toks(1000); eq(gon(e.moPhong([R(0, m), R(1, m)], CF)), [[0, 1000, 400], [1000, 0, 400]], "1.000 token"); const l = toks(1050); eq(gon(e.moPhong([R(0, l), R(1, l)], CF))[1], [1000, 0, 450], "1.050 token"); const s = toks(3000); const k = [...s.slice(0, 900), ...toks(2100, "k")]; eq(gon(e.moPhong([R(0, s), R(1, k)], CF))[1], [0, 3000, 400], "trùng 900"); } },
+      { name: "TTL và gia hạn", desc: "ttl 300: đọc ở giây 200 gia hạn, nên giây 450 vẫn trúng; tới đúng 300 giây không ai đọc thì hết hạn.",
+        run(e) { const s = toks(2000); eq(gon(e.moPhong([R(0, s), R(200, s), R(450, s), R(750, s)], CF)).map(x => x[0]), [0, 2000, 2000, 0], "token đọc"); eq(gon(e.moPhong([R(0, s), R(299, s)], CF))[1][0], 2000, "giây 299"); eq(gon(e.moPhong([R(0, s), R(300, s)], CF))[1][0], 0, "giây 300"); } },
+      { name: "Cosine, không phải tích vô hướng", desc: "Câu cùng nghĩa trúng với điểm 0,97; câu 0,90 trượt ngưỡng 0,92; câu lạ (vector 0) trượt.",
+        run(e) { const c = e.moi(); c.set("Đổi trả mấy ngày", "7 ngày", PV()); const r = c.get("Shop cho đổi trả bao lâu", PV()); ok(r && r.traLoi === "7 ngày", "câu cùng nghĩa phải trúng"); ok(Math.abs(r.diem - 0.97) < 1e-6, "diem phải là cosine 0,97, nhận " + r.diem); eq(c.get("Đổi trả đơn quốc tế", PV()), null, "điểm 0,90"); eq(c.get("câu chưa biết", PV()), null, "vector 0"); } },
+      { name: "Gần nhất, và đúng ngưỡng", desc: "Nhiều mục qua ngưỡng thì lấy điểm cao nhất, không phải mục lưu trước. Điểm đúng bằng ngưỡng là trúng.",
+        run(e) { const c = e.moi(); c.set("Hoàn hàng trong bao lâu", "cũ", PV()); c.set("Đổi trả mấy ngày", "đúng nhất", PV()); c.set("Đổi trả đơn quốc tế", "khác", PV()); eq(lay(c.get("Đổi trả mấy ngày", PV())), "đúng nhất", "mục gần nhất"); const d = e.moi({ nguong: 0.6 }); d.set("Cửa hàng mở mấy giờ", "8h", PV()); eq(lay(d.get("Mấy giờ mở cửa", PV())), "8h", "cosine đúng bằng 0,6"); } },
+      { name: "Phạm vi", desc: "Khác tenant, quyền, phiên bản tài liệu hay ngôn ngữ đều trượt. Thứ tự quyền không quan trọng. Dấu phân cách trong giá trị không làm hai phạm vi va nhau.",
+        run(e) { const c = e.moi(); c.set("Đổi trả mấy ngày", "A", PV()); eq(lay(c.get("Đổi trả mấy ngày", PV({ quyen: ["vip", "khach"] }))), "A", "đảo thứ tự quyền"); for (const [o, ten] of [[{ tenant: "shop-b" }, "tenant khác"], [{ quyen: ["khach"] }, "ít quyền hơn"], [{ quyen: ["khach", "vip", "nv"] }, "nhiều quyền hơn"], [{ phienBan: 8 }, "phiên bản mới"], [{ ngonNgu: "en" }, "ngôn ngữ khác"], [{ quyen: ["khach,vip"] }, "một quyền có dấu phẩy"]]) eq(c.get("Đổi trả mấy ngày", PV(o)), null, ten); const d = e.moi(); d.set("Đổi trả mấy ngày", "B", PV({ tenant: "a|b", quyen: ["c"] })); eq(d.get("Đổi trả mấy ngày", PV({ tenant: "a", quyen: ["b|c"] })), null, "dấu gạch đứng"); } },
+      { name: "Lọc trước, tìm sau", desc: "Mục của shop khác điểm cao hơn không được che mất mục hợp lệ của mình.",
+        run(e) { const c = e.moi(); c.set("Đổi trả mấy ngày", "của B", PV({ tenant: "shop-b" })); c.set("Hoàn hàng trong bao lâu", "của A", PV()); eq(lay(c.get("Đổi trả mấy ngày", PV())), "của A", "shop-a hỏi"); } },
+      { name: "Mã đơn, dữ liệu riêng", desc: "A1042 và A1043 không dùng chung dù điểm 0,98; cùng mã thì trúng. Câu riêng tư hoặc dữ liệu sống không được lưu.",
+        run(e) { const c = e.moi(); eq(c.set("Đơn A1042 đang ở đâu", "kho", PV()), true, "set câu thường"); eq(c.get("Đơn A1043 đang ở đâu", PV()), null, "khác mã"); eq(lay(c.get("Đơn A1042 tới đâu rồi", PV())), "kho", "cùng mã"); for (const co of [{ riengTu: true }, { duLieuSong: true }]) { const d = e.moi(); eq(d.set("Đổi trả mấy ngày", "x", PV(), co), false, "set với " + JSON.stringify(co)); eq(d.get("Đổi trả mấy ngày", PV()), null, "get sau đó"); } } },
+      { name: "Hết hạn", desc: "ttl 100: giây 99 còn trúng, giây 100 trượt. Đọc không gia hạn. Mục mới lưu lại thì trúng.",
+        async run(e) { const c = e.moi(); c.set("Đổi trả mấy ngày", "cũ", PV()); await sleep(99); eq(lay(c.get("Đổi trả mấy ngày", PV())), "cũ", "giây 99"); await sleep(1); eq(c.get("Đổi trả mấy ngày", PV()), null, "giây 100"); c.set("Đổi trả mấy ngày", "mới", PV()); eq(lay(c.get("Đổi trả mấy ngày", PV())), "mới", "sau khi lưu lại"); } },
+    ];
+    function metaOf() { return last === null ? "" : JSON.stringify(last).slice(0, 220); }
+  },
+});
+</script>
+</body>
+</html>

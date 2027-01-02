@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>14.3 Sở hữu dữ liệu · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="14.3">
+<main>
+<div class="crumb">Phần 14 · Kiến trúc và đánh đổi · Bài 3</div>
+<h1>Sở hữu dữ liệu: thay câu JOIN bằng lời gọi API và cái giá phải trả</h1>
+<p class="lede">Trang “đơn hàng của tôi” từng là một câu JOIN ba bảng chạy 4 ms. Tách thành ba dịch vụ xong, cùng trang đó gửi 41 lời gọi API và mất 205 ms. Gom lại được, nhưng có những câu hỏi mà gọi API kiểu nào cũng không trả lời rẻ được.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Trang hiện 20 đơn mới nhất của một khách, mỗi đơn kèm tên sản phẩm và trạng thái giao. Để dễ tính, mỗi đơn trong bài có đúng một sản phẩm. Trước khi tách, ba bảng nằm chung một database:</p>
+<pre><span class="kw">SELECT</span> o.id, o.created_at, p.name, p.price, s.status
+<span class="kw">FROM</span> orders o
+<span class="kw">JOIN</span> products  p <span class="kw">ON</span> p.id = o.product_id
+<span class="kw">JOIN</span> shipments s <span class="kw">ON</span> s.order_id = o.id
+<span class="kw">WHERE</span> o.customer_id = <span class="s">42</span>
+<span class="kw">ORDER</span> <span class="kw">BY</span> o.created_at <span class="kw">DESC</span> <span class="kw">LIMIT</span> <span class="s">20</span>;</pre>
+<pre>EXPLAIN (ANALYZE), rút gọn, số minh họa
+Limit (actual rows=20 loops=1)
+  -&gt; Nested Loop (actual rows=20 loops=1)
+     -&gt; Nested Loop (actual rows=20 loops=1)
+        -&gt; Index Scan Backward using orders_customer_created on orders o (rows=20 loops=1)
+        -&gt; Index Scan using products_pkey on products p (rows=1 loops=20)
+     -&gt; Index Scan using shipments_order_id_key on shipments s (rows=1 loops=20)
+Execution Time: 4.1 ms                        <b>← một lượt đi về tới database</b></pre>
+<p><code>loops=20</code> nghĩa là database vẫn tra <code>products</code> 20 lần. Nhưng 20 lần đó là đọc bộ nhớ trong cùng một tiến trình, không qua mạng.</p>
+<p>Sau đó ba đội tách ra: <b>orders</b>, <b>catalog</b> (sản phẩm), <b>shipping</b> (giao hàng), mỗi dịch vụ một database. Câu JOIN được dịch từng dòng thành code, và trace của một lần mở trang (bài 13.3) trông thế này:</p>
+<pre>GET /don-hang                                   205 ms   (số minh họa)
+  GET orders:    /orders?customer=42&amp;limit=20     5 ms
+  GET catalog:   /products/7                      4 ms   ┐ × 20, nối đuôi nhau  = 80 ms
+  GET shipping:  /shipments?order=881             6 ms   ┘ × 20, nối đuôi nhau  = 120 ms
+  số lời gọi: 41</pre>
+<p>41 = 1 lời gọi lấy danh sách, rồi 2 lời gọi cho mỗi đơn. 205 = 5 + 20 × 4 + 20 × 6. Không lời gọi nào chậm, chỉ là chúng xếp hàng. Đây là N+1 qua mạng (bài 5.3).</p>
+<p>Cùng trang đó sau khi gom lô và gọi song song (cách làm ở mục ②):</p>
+<pre>GET /don-hang                                    15 ms   (số minh họa)
+  GET  orders:   /orders?customer=42&amp;limit=20     5 ms
+  POST catalog:  /products:batchGet   14 id       8 ms   ┐ chạy cùng lúc
+  POST shipping: /shipments:batchGet  20 id      10 ms   ┘
+  số lời gọi: 3</pre>
+<p>20 đơn chỉ có 14 sản phẩm khác nhau nên lô catalog ngắn hơn. 15 = 5 + max(8, 10). Vẫn gấp gần 4 lần câu JOIN, và còn các vấn đề mà gom lô không chạm tới.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: ai sở hữu thì người đó trả lời</h2>
+<h3>Một bảng, một dịch vụ được ghi</h3>
+<p>Luật của việc tách: mỗi bảng có đúng <b>một</b> dịch vụ được ghi, và dịch vụ khác muốn biết gì thì hỏi qua API hoặc sự kiện. Nếu cả orders lẫn catalog cùng ghi <code>products</code>, thì quy tắc như “giá không âm” phải viết hai nơi, và không ai biết dòng sai do bên nào.</p>
+<p>“Tôi chỉ <b>đọc</b> thôi” cũng dính. Câu <code>SELECT</code> của orders dựa vào tên cột, kiểu dữ liệu và ý nghĩa từng cột của catalog. Catalog đổi <code>name</code> thành bảng dịch nhiều ngôn ngữ thì orders gãy, nên hai đội phải hẹn ngày deploy cùng nhau (bài 14.2). Bảng lúc này là một API công khai mà không ai khai báo, không có phiên bản (bài 5.7). Muốn luật này không chỉ nằm trên giấy, cấp cho mỗi dịch vụ một database, hoặc ít nhất một schema và một role chỉ thấy schema của mình.</p>
+<h3>API composition</h3>
+<p>Một chỗ (dịch vụ orders, hoặc một lớp gateway/BFF) gọi các chủ dữ liệu rồi ghép trong bộ nhớ. Năm việc phải làm đủ:</p>
+<ol>
+<li><b>Gom lô:</b> gom ID, bỏ trùng, gọi một lần, ghép bằng map. Giới hạn cỡ lô và nói rõ ID không tồn tại thì sao.</li>
+<li><b>Song song</b> những lời gọi không phụ thuộc nhau. Tổng thời gian là nhánh chậm nhất, không phải tổng.</li>
+<li><b>Giới hạn song song</b> khi một trang cần nhiều lô, để một request không dùng hết connection pool của dịch vụ dưới.</li>
+<li><b>Timeout</b> cho từng nhánh, nằm trong deadline của cả trang (bài 11.1, 5.8).</li>
+<li><b>Chọn phần nào được phép thiếu.</b> Không có đơn thì không có trang. Không có trạng thái giao thì vẫn hiện đơn, ghi “đang cập nhật”. Đừng điền trạng thái mặc định: “chưa giao” khác “không biết”.</li>
+</ol>
+<h3>Cái giá về độ khả dụng</h3>
+<p>Câu JOIN cần một thứ sống. Trang ghép cần cả ba. Giả sử mỗi dịch vụ sẵn sàng 99,9% và hỏng <b>độc lập</b> với nhau:</p>
+<table>
+<tr><th>Trang cần</th><th>Xác suất trang chạy đủ</th><th>Thời gian hỏng trong 30 ngày</th></tr>
+<tr><td>Một database (JOIN)</td><td>99,9%</td><td>khoảng 43 phút</td></tr>
+<tr><td>orders, catalog và shipping</td><td>0,999³ ≈ 99,7%</td><td>khoảng 130 phút</td></tr>
+<tr><td>orders và catalog, shipping được phép thiếu</td><td>0,999² ≈ 99,8%</td><td>khoảng 86 phút</td></tr>
+</table>
+<p>Hỏng chung một nguyên nhân (cùng cụm, cùng mạng) thì con số thật khác đi. Ý chính vẫn đúng: mỗi phụ thuộc <b>bắt buộc</b> là một thừa số nhỏ hơn 1.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: giữ một bản sao, cập nhật bằng sự kiện</h2>
+<h3>Chỗ composition bó tay</h3>
+<p>Khách sỉ có 1.200 đơn bấm lọc “đang giao”. Trạng thái nằm ở shipping, thứ tự đơn nằm ở orders. Orders phải lấy 100 đơn, hỏi shipping 100 đơn đó đang ở đâu, lọc, rồi lấy tiếp cho tới đủ 20. Nếu chỉ 12 đơn đang giao thì <b>phải quét hết</b>: 12 lượt × (5 + 10) ms = 180 ms, để trả 12 dòng. Phân trang theo cursor của orders (bài 5.4) cũng không còn khớp với số dòng sau lọc. Với màn hình quản trị trên 2 triệu đơn, đó là 20.000 lượt.</p>
+<p>Cùng loại: sắp theo ngày giao dự kiến, tìm theo tên sản phẩm, đếm đơn theo trạng thái. Điểm chung: <b>lọc hoặc sắp theo cột của người khác</b>.</p>
+<h3>Read model</h3>
+<p>Dịch vụ lo trang này giữ một bảng riêng, đã ghép sẵn, và cập nhật nó bằng sự kiện mà catalog và shipping phát ra (outbox, bài 9.2). Ghi đi một đường, đọc đi một đường: đó là CQRS ở dạng nhỏ nhất.</p>
+<pre><span class="c">-- thuộc dịch vụ orders, chỉ orders ghi</span>
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> order_view (
+  order_id     bigint <span class="kw">PRIMARY</span> <span class="kw">KEY</span>,
+  customer_id  bigint,
+  created_at   timestamptz,
+  product_id   bigint,
+  product_name text,        <span class="c">-- chụp lúc mua</span>
+  price        bigint,      <span class="c">-- chụp lúc mua</span>
+  ship_status  text,        <span class="c">-- bản sao của shipping</span>
+  ship_ver     bigint       <span class="c">-- phiên bản do shipping đánh</span>
+);
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> <span class="kw">ON</span> order_view (customer_id, created_at <span class="kw">DESC</span>);
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> <span class="kw">ON</span> order_view (customer_id, ship_status, created_at <span class="kw">DESC</span>);</pre>
+<p>Trang giờ là một câu <code>SELECT</code> trên một bảng, có lọc và sắp theo trạng thái, và vẫn chạy khi shipping sập (dữ liệu chỉ cũ đi).</p>
+<h3>Chụp lại không phải là sao chép thừa</h3>
+<p><code>product_name</code> và <code>price</code> trông giống dữ liệu của catalog. Không phải. Đó là <b>tên và giá mà khách đã đồng ý lúc mua</b>, một sự thật của đơn hàng. Mai catalog đổi giá, đơn cũ không đổi. Hai cột này orders tự ghi lúc đặt và không bao giờ cập nhật theo sự kiện. Địa chỉ giao cũng vậy.</p>
+<p>Ngược lại <code>ship_status</code>, hay ảnh hiện tại của sản phẩm, là <b>bản sao</b>: chủ thật ở nơi khác, bên giữ bản sao chỉ được đọc, và phải chấp nhận nó cũ.</p>
+<h3>Bốn việc của bên giữ bản sao</h3>
+<table>
+<tr><th>Chuyện xảy ra</th><th>Cách xử lý</th></tr>
+<tr><td>Sự kiện đến hai lần (bài 9.1)</td><td>Áp lại không đổi kết quả</td></tr>
+<tr><td>v3 đến trước v2 (bài 9.3)</td><td>Chủ dữ liệu đánh <code>version</code> tăng dần cho từng đối tượng; chỉ áp khi version mới hơn</td></tr>
+<tr><td>Trạng thái giao đến trước đơn</td><td>Giữ lại theo <code>order_id</code>, ghép khi đơn tới. Đừng vứt</td></tr>
+<tr><td>Khách yêu cầu xóa dữ liệu</td><td>Xóa trong bản sao, và nhớ “đã xóa” để sự kiện cũ phát lại không dựng nó dậy</td></tr>
+</table>
+<p>Cách lọc theo version chỉ đúng khi mỗi sự kiện mang <b>trạng thái đầy đủ</b> (<code>status = đang giao</code>). Sự kiện kiểu chênh lệch (<code>cộng thêm 1</code>) thì bỏ qua một cái là sai mãi, phải giữ đủ và đúng thứ tự.</p>
+<h3>So ba cách</h3>
+<p>Độ trễ là số minh họa của bài. Độ khả dụng dùng giả định 99,9% và độc lập ở trên.</p>
+<table>
+<tr><th></th><th>JOIN</th><th>API composition</th><th>Bản sao (read model)</th></tr>
+<tr><td>Độ trễ trang</td><td>4 ms</td><td>15 ms</td><td>khoảng 4 ms (một bảng, database cục bộ)</td></tr>
+<tr><td>Độ cũ</td><td>không</td><td>mới ở lúc hỏi, nhưng ba câu trả lời không cùng một thời điểm</td><td>bằng độ trễ sự kiện, ví dụ p99 2 giây</td></tr>
+<tr><td>Khả dụng</td><td>99,9%</td><td>99,7%</td><td>99,9% khi đọc</td></tr>
+<tr><td>Lọc, sắp theo cột khác</td><td>dễ</td><td>đắt</td><td>dễ, với cột đã chép</td></tr>
+<tr><td>Công sức</td><td>thấp</td><td>vừa: client, timeout, lô</td><td>cao: sự kiện, version, dựng lại, đối soát</td></tr>
+</table>
+<p>Thứ tự nên thử: composition trước. Chỉ dựng bản sao cho màn hình nào composition không đáp ứng được.</p>
+<h3>Thống kê thì đưa đi chỗ khác</h3>
+<p>“Doanh thu theo danh mục sản phẩm quý này” cần dữ liệu của nhiều đội và quét hàng triệu dòng. Đừng ghép bằng API, cũng đừng dựng read model cho từng câu hỏi. Đổ dữ liệu của các dịch vụ sang một <b>kho phân tích</b> (bằng sự kiện, CDC hoặc xuất định kỳ) rồi JOIN ở đó.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Đo độ cũ</h3>
+<p>Mỗi sự kiện mang <code>committed_at</code> do chủ dữ liệu ghi. Khi áp, đo <code>applied_at − committed_at</code> và theo dõi p99 (đồng hồ hai máy lệch nhau thì số này lệch theo). Chỉ đo vậy chưa đủ: consumer chết thì <b>không có sự kiện nào để đo</b>, biểu đồ im lặng trông như khỏe. Thêm một trong hai thứ: chủ dữ liệu phát tin nhịp tim định kỳ, hoặc đo số tin chưa đọc của consumer. Thỉnh thoảng đối soát một mẫu bản sao với API của chủ, để bắt những lỗi mà độ trễ không thấy.</p>
+<h3>Đọc sau khi ghi</h3>
+<p>Khách đặt đơn, được chuyển về danh sách, không thấy đơn đâu. Nếu read model nằm <b>trong database của orders</b>, hãy ghi dòng <code>order_view</code> cùng transaction với đơn: phần của chính mình thì không có độ trễ. Phần của người khác thì hiển thị đúng thứ đang biết (“đang chuẩn bị”). Nếu read model nằm ở dịch vụ khác, client gửi kèm version vừa nhận để server chờ hoặc hỏi thẳng chủ, cùng ý với đọc theo LSN (bài 6.9).</p>
+<h3>Dựng lại từ đầu</h3>
+<p>Thêm cột mới, sửa bug, hay mất bảng đều cần dựng lại. Hàng đợi thường không giữ sự kiện mãi, nên không phát lại từ số 0 được.</p>
+<ol>
+<li><b>Ghi lại vị trí hiện tại</b> trong luồng sự kiện.</li>
+<li>Lấy snapshot từ các chủ dữ liệu (API xuất theo trang), kèm version và <b>danh sách đã xóa</b>.</li>
+<li>Nạp vào bảng mới.</li>
+<li>Phát lại sự kiện <b>từ vị trí ở bước 1</b>. Đoạn chồng lên snapshot vô hại nhờ version và ID.</li>
+<li>Đuổi kịp thì đổi ứng dụng sang bảng mới.</li>
+</ol>
+<p>Đảo bước 1 và 2 thì thay đổi xảy ra trong lúc chụp bị mất. Thời gian lấy snapshot phải ngắn hơn thời gian hàng đợi còn giữ tin.</p>
+<h3>CDC: tiện, nhưng coi chừng</h3>
+<p>CDC (bài 7.7) đọc thẳng log của database, không phải sửa code ghi. Nhưng nếu consumer nhận nguyên từng dòng bảng <code>products</code>, nó lại phụ thuộc vào tên cột của catalog, đúng cái vừa cấm. Cách gọn: chủ dữ liệu ghi sự kiện có hợp đồng vào bảng outbox, rồi CDC chỉ đọc bảng đó.</p>
+<h3>Xóa dữ liệu cá nhân</h3>
+<p>Mỗi bản sao là thêm một nơi phải xóa. Cần một sự kiện <code>customer.erased</code> mà mọi bên giữ bản sao đều nghe, và một danh sách các bên đó. Đừng quên log sự kiện, snapshot và backup: nhét ít dữ liệu cá nhân vào sự kiện ngay từ đầu thì đỡ phải dọn. Đơn gốc có thể phải giữ lại theo quy định kế toán; bản sao phục vụ hiển thị thì thường không có lý do giữ.</p>
+<h3>Những thứ đã mất</h3>
+<ul>
+<li><b>Khóa ngoại:</b> <code>orders.product_id</code> không còn gì bảo đảm trỏ tới sản phẩm có thật. Catalog nên ẩn (soft delete) thay vì xóa hẳn.</li>
+<li><b>Transaction chung:</b> trừ kho và tạo đơn không còn cùng <code>COMMIT</code>. Đó là việc của saga (khóa Hệ phân tán).</li>
+<li><b>Ràng buộc giữa các bảng:</b> “không quá hạn mức công nợ” trên hai dịch vụ phải do một bên làm chủ cả quyết định. Nếu hai dữ liệu lúc nào cũng phải đúng cùng nhau, đó là dấu hiệu chúng thuộc <b>cùng một dịch vụ</b>.</li>
+</ul>
+
+<h2><span class="no">⑤</span>Lab: viết read model cho trang đơn hàng</h2>
+<p>Sự kiện tới có thể trùng, sai thứ tự, thiếu cha. Kho của bạn là <code>db</code> do <code>newDb()</code> tạo. Viết ba hàm.</p>
+<table>
+<tr><th>Sự kiện</th><th>Trường</th></tr>
+<tr><td><code>order_placed</code></td><td><code>orderId, customerId, at, productId, name, price, address</code> (không đổi sau khi đặt)</td></tr>
+<tr><td><code>shipment_updated</code></td><td><code>orderId, ver, status</code></td></tr>
+<tr><td><code>product_updated</code></td><td><code>productId, ver, name, image</code></td></tr>
+<tr><td><code>customer_erased</code></td><td><code>customerId</code></td></tr>
+</table>
+<p><b><code>apply(db, ev)</code></b> áp một sự kiện.</p>
+<ul>
+<li>Trạng thái giao và ảnh sản phẩm: giữ bản có <code>ver</code> lớn nhất, tính <b>riêng cho từng</b> <code>orderId</code>, <code>productId</code>. Chúng có thể tới trước đơn.</li>
+<li><code>customer_erased</code>: trong <code>db</code> không còn đơn hay địa chỉ nào của khách đó, và <code>order_placed</code> tới sau cũng không được lưu.</li>
+</ul>
+<p><b><code>page(db, customerId, { status, limit })</code></b> trả mảng <code>{ orderId, name, price, address, status, image }</code>.</p>
+<ul>
+<li><code>name</code>, <code>price</code> lấy từ đơn, không lấy từ sản phẩm. Chưa biết trạng thái hay ảnh thì là <code>null</code>, đơn vẫn hiện.</li>
+<li>Mới nhất trước (<code>at</code> giảm dần, bằng nhau thì <code>orderId</code> giảm dần). Có <code>status</code> thì chỉ lấy đơn đang ở trạng thái đó. <code>limit</code> mặc định 20.</li>
+</ul>
+<p><b><code>rebuild(snapshot, events)</code></b> trả một <code>db</code> mới. <code>snapshot = { orders, shipments, products, erased }</code>: ba mảng đầu là sự kiện cùng dạng ở trên, <code>erased</code> là mảng <code>customerId</code>. <code>events</code> là đoạn luồng phát lại, có thể chồng lên snapshot.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: thiếu cha mà không cần hàng chờ</summary>
+<p>Đừng dán trạng thái vào dòng đơn. Cất trạng thái vào một map riêng theo <code>orderId</code>, và chỉ ghép khi <code>page()</code> đọc. Đến trước hay đến sau thành chuyện không còn quan trọng.</p></details>
+<details class="hint"><summary>Gợi ý: xóa rồi vẫn sống lại</summary>
+<p>Xóa các dòng là chưa đủ. Sự kiện cũ có thể được phát lại, nên phải nhớ “khách này đã xóa” (<code>db.erased</code>) và kiểm trước khi lưu đơn. <code>rebuild</code> cũng phải nạp danh sách đó.</p></details>
+<details class="hint"><summary>Gợi ý: lọc và cắt trang</summary>
+<p>Ghép trạng thái, lọc, sắp, rồi mới cắt <code>limit</code>. Cắt trước thì trang lọc bị thiếu dòng, đúng cái lỗi của composition.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<ol>
+<li>Lưu hai file ở mục ⑥: <code>owner.sql</code> và <code>view.sql</code>.</li>
+<li>Chạy lần lượt trong một shell kiểu bash:</li>
+<li><code>docker run -d --name pg143 -e POSTGRES_PASSWORD=pg postgres:17</code></li>
+<li><code>until docker exec pg143 pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done</code></li>
+<li><code>docker exec -i pg143 psql -U postgres &lt; owner.sql</code>: câu <code>SELECT</code> của <code>orders_app</code> phải báo <code>permission denied</code>.</li>
+<li><code>docker exec -i pg143 psql -U postgres &lt; view.sql</code>: kết quả cuối là <code>dang giao</code>, version 2, dù v1 đến sau và v2 đến hai lần.</li>
+<li>Dọn: <code>docker rm -f pg143</code></li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">compose.go · gom lô, song song, shipping được phép thiếu</div>
+<pre><span class="kw">func</span> (s *Service) <span class="f">MyOrders</span>(ctx context.Context, customer int64) (Page, <span class="kw">error</span>) {
+    orders, <span class="kw">err</span> := s.repo.<span class="f">Latest</span>(ctx, customer, <span class="s">20</span>)        <span class="c">// dữ liệu của chính mình</span>
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> Page{}, <span class="kw">err</span> }
+
+    <span class="kw">var</span> products <span class="kw">map</span>[int64]Product
+    <span class="kw">var</span> ships <span class="kw">map</span>[int64]Shipment
+    <span class="kw">var</span> shipErr <span class="kw">error</span>
+    <span class="kw">var</span> g errgroup.Group
+    g.<span class="f">Go</span>(<span class="kw">func</span>() (<span class="kw">err</span> <span class="kw">error</span>) {                              <span class="c">// bắt buộc</span>
+        c, cancel := context.<span class="f">WithTimeout</span>(ctx, <span class="s">100</span>*time.Millisecond)
+        <span class="kw">defer</span> <span class="f">cancel</span>()
+        products, <span class="kw">err</span> = s.catalog.<span class="f">BatchGet</span>(c, <span class="f">uniqueProductIDs</span>(orders))
+        <span class="kw">return</span>
+    })
+    g.<span class="f">Go</span>(<span class="kw">func</span>() <span class="kw">error</span> {                                    <span class="c">// được phép thiếu: không trả lỗi ra ngoài</span>
+        c, cancel := context.<span class="f">WithTimeout</span>(ctx, <span class="s">100</span>*time.Millisecond)
+        <span class="kw">defer</span> <span class="f">cancel</span>()
+        ships, shipErr = s.shipping.<span class="f">BatchGet</span>(c, <span class="f">orderIDs</span>(orders))
+        <span class="kw">return</span> <span class="kw">nil</span>
+    })
+    <span class="kw">if</span> <span class="kw">err</span> := g.<span class="f">Wait</span>(); <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> Page{}, <span class="kw">err</span> }
+    <span class="c">// shipErr != nil → giao diện ghi “đang cập nhật trạng thái”, không ghi “chưa giao”</span>
+    <span class="kw">return</span> <span class="f">join</span>(orders, products, ships, shipErr != <span class="kw">nil</span>), <span class="kw">nil</span>
+}</pre>
+<div class="file">owner.sql · mỗi dịch vụ một schema, một role</div>
+<pre><span class="kw">CREATE</span> SCHEMA catalog;
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> catalog.products (id bigint <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, name text);
+<span class="kw">CREATE</span> ROLE orders_app LOGIN;
+<span class="kw">SET</span> ROLE orders_app;
+<span class="kw">SELECT</span> * <span class="kw">FROM</span> catalog.products;     <span class="c">-- ERROR: permission denied for schema catalog</span>
+RESET ROLE;</pre>
+<div class="file">view.sql · áp sự kiện theo version, chịu được trùng và sai thứ tự</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> ship_view (order_id bigint <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, ver bigint, status text);
+
+PREPARE ap(bigint, bigint, text) <span class="kw">AS</span>
+  <span class="kw">INSERT</span> <span class="kw">INTO</span> ship_view <span class="kw">VALUES</span> ($<span class="s">1</span>, $<span class="s">2</span>, $<span class="s">3</span>)
+  <span class="kw">ON</span> <span class="kw">CONFLICT</span> (order_id) <span class="kw">DO</span> <span class="kw">UPDATE</span> <span class="kw">SET</span> ver = EXCLUDED.ver, status = EXCLUDED.status
+  <span class="kw">WHERE</span> ship_view.ver &lt; EXCLUDED.ver;
+
+EXECUTE ap(<span class="s">881</span>, <span class="s">2</span>, <span class="s">'dang giao'</span>);
+EXECUTE ap(<span class="s">881</span>, <span class="s">1</span>, <span class="s">'dang dong goi'</span>);   <span class="c">-- đến muộn: bị bỏ</span>
+EXECUTE ap(<span class="s">881</span>, <span class="s">2</span>, <span class="s">'dang giao'</span>);       <span class="c">-- trùng: bị bỏ</span>
+<span class="kw">SELECT</span> * <span class="kw">FROM</span> ship_view;</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="251" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · API composition</a><span class="why">Mẫu ghép API: ai làm bộ ghép, được gì và mất gì.</span></li>
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="258" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · CQRS</a><span class="why">Vì sao có truy vấn ghép API không làm nổi, và view dựng từ sự kiện.</span></li>
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="266" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · Thiết kế view CQRS</a><span class="why">Chọn kho, xử lý sự kiện trùng, dựng view mới.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="476" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Change Data Capture</a><span class="why">Log của database làm nguồn cho dữ liệu dẫn xuất, snapshot ban đầu.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="526" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Dataflow</a><span class="why">Giữ bản sao cục bộ cập nhật bằng luồng thay vì gọi đồng bộ.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const L4 = [{ x: 120, t: "bộ ghép" }, { x: 340, t: "orders" }, { x: 560, t: "catalog" }, { x: 780, t: "shipping" }];
+const Q = (a, b) => ["GET orders", 0, 1, "", a], R = ["20 đơn", 1, 0, "ok"];
+const flow = (msgs, v, good, st, bars) => ({ msgs, v, good, st, bars });
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Từ câu JOIN tới gọi API, rồi tới bản sao cập nhật bằng sự kiện",
+  legend: [["hl", "đang chạy"], ["ok", "xong, đúng"], ["warn", "chờ hoặc thiếu"], ["fail", "lỗi"]],
+  term: true,
+  modes: [
+    { name: "Từ JOIN tới N+1", sub: "41 lời gọi", steps: [
+      { k: "seq", db: 1, ...flow([["1 câu JOIN", 0, 1, ""], ["20 dòng", 1, 0, "ok", "4 ms"]], "Một database: một lượt đi về, 4 ms", 1),
+        n: "Trước khi tách, cả ba bảng nằm trong một database. Một câu SQL, một lượt đi về. Database tra bảng sản phẩm và giao hàng 20 lần, nhưng trong bộ nhớ của chính nó.",
+        term: [["$ EXPLAIN ANALYZE ... JOIN ...", "p"], ["Execution Time: 4.1 ms", "ok"]] },
+      { k: "seq", ...flow([Q(""), ["20 đơn", 1, 0, "ok", "5 ms"]], "Đơn chỉ có product_id, chưa có tên"),
+        n: "Sau khi tách, dịch vụ orders chỉ trả phần nó sở hữu. Tên sản phẩm và trạng thái giao nằm ở hai database khác, nên phải đi hỏi.",
+        term: [["GET /orders?limit=20   5 ms", "p"]] },
+      { k: "seq", ...flow([Q(""), ["20 đơn", 1, 0, "ok", "5 ms"], ["/products/7", 0, 2, ""], ["tên", 2, 0, "ok", "9 ms"], ["/shipments/881", 0, 3, ""], ["trạng thái", 3, 0, "ok", "15 ms"]], "Một đơn xong: thêm 4 + 6 = 10 ms"),
+        n: "Vòng lặp hỏi catalog rồi hỏi shipping cho đơn đầu tiên. Mỗi lời gọi chỉ vài mili giây, nên trên máy lập trình viên với ba đơn mẫu không ai thấy gì.",
+        term: [["GET /products/7        4 ms", "p"], ["GET /shipments/881     6 ms", "p"]] },
+      { k: "seq", ...flow([Q(""), ["20 đơn", 1, 0, "ok", "5 ms"], ["/products/7", 0, 2, ""], ["tên", 2, 0, "ok", "9 ms"], ["/shipments/881", 0, 3, ""], ["trạng thái", 3, 0, "ok", "15 ms"], ["×19 đơn nữa", 0, 3, "bad", "205 ms"]], "41 lời gọi, 205 ms: 5 + 20×4 + 20×6"),
+        n: "Thời gian của 40 lời gọi cộng lại vì chúng nối đuôi nhau. Trang chậm gấp 50 lần câu JOIN mà không có dịch vụ nào chậm.",
+        term: [["... lặp 19 lần nữa", "p"], ["tổng 205 ms, 41 lời gọi", "err"]] },
+    ] },
+    { name: "Gom lô, song song", sub: "3 lời gọi", steps: [
+      { k: "seq", ...flow([Q(""), ["20 đơn", 1, 0, "ok", "5 ms"]], "Gom ID: 14 sản phẩm, 20 đơn"),
+        n: "Lấy xong danh sách thì gom hết ID trước khi gọi tiếp. 20 đơn chỉ trỏ tới 14 sản phẩm khác nhau, bỏ trùng là bớt việc cho catalog.",
+        term: [["GET /orders?limit=20   5 ms", "p"]] },
+      { k: "seq", ...flow([Q(""), ["20 đơn", 1, 0, "ok", "5 ms"], ["14 id", 0, 2, ""], ["14 tên", 2, 0, "ok", "13 ms"], ["20 id", 0, 3, ""], ["20 trạng thái", 3, 0, "ok", "23 ms"]], "Gom lô, còn nối tiếp: 5 + 8 + 10 = 23 ms"),
+        n: "Hai lô thay cho 40 lời gọi: từ 205 ms còn 23 ms. Nhưng shipping vẫn phải đợi catalog trả xong, dù nó không cần gì từ catalog.",
+        term: [["POST /products:batchGet   8 ms", "p"], ["POST /shipments:batchGet 10 ms", "p"]] },
+      { k: "seq", ...flow([Q(""), ["20 đơn", 1, 0, "ok", "5 ms"], ["14 id", 0, 2, ""], ["20 id", 0, 3, ""], ["14 tên", 2, 0, "ok", "13 ms"], ["20 trạng thái", 3, 0, "ok", "15 ms"]], "Song song: 5 + max(8, 10) = 15 ms", 1),
+        n: "Hai lô gửi cùng lúc, trang chờ nhánh chậm hơn. Đây là mức tốt nhất của cách ghép: vẫn hai chặng mạng nối tiếp vì phải có đơn mới biết hỏi ID nào.",
+        term: [["hai lô chạy song song", "p"], ["tổng 15 ms, 3 lời gọi", "ok"]] },
+    ] },
+    { name: "Một nhánh hỏng", sub: "shipping treo", steps: [
+      { k: "seq", ...flow([Q(""), ["20 đơn", 1, 0, "ok", "5 ms"], ["14 id", 0, 2, ""], ["20 id", 0, 3, ""], ["14 tên", 2, 0, "ok", "13 ms"]], "Catalog đã trả, shipping im lặng", 0, { 3: "warn" }, [[0, 4, 6, "warn"]]),
+        n: "Shipping không báo lỗi, chỉ không trả lời. Không có timeout thì trang chờ mãi, và request treo tích lại cho tới khi dịch vụ gọi nó cũng gục (bài 11.9).",
+        term: [["shipping: ... chưa trả lời", "warn"]] },
+      { k: "seq", ...flow([Q(""), ["20 đơn", 1, 0, "ok", "5 ms"], ["14 id", 0, 2, ""], ["20 id", 0, 3, ""], ["14 tên", 2, 0, "ok", "13 ms"], ["hủy ở 100 ms", 0, 3, "bad", "105 ms"]], "Trả một phần: đơn và tên, thiếu trạng thái", 1, { 3: "warn" }, [[0, 4, 5, "warn"]]),
+        n: "Timeout 100 ms tính từ lúc gọi. Trạng thái giao được phép thiếu nên trang vẫn hiện, ghi rõ là đang cập nhật. Khách vẫn xem được đơn.",
+        term: [["shipping: timeout 100 ms", "err"], ["200 OK, partial=true, 105 ms", "ok"]] },
+      { k: "seq", ...flow([Q(""), ["20 đơn", 1, 0, "ok", "5 ms"], ["14 id", 0, 2, ""], ["503", 2, 0, "bad", "9 ms"]], "Phụ thuộc bắt buộc hỏng: cả trang hỏng", 0, { 2: "bad" }),
+        n: "Nếu catalog là phụ thuộc bắt buộc thì catalog sập kéo trang đơn hàng sập theo. Ba phụ thuộc bắt buộc, mỗi cái 99,9% và hỏng độc lập, cho khoảng 99,7%.",
+        term: [["catalog: 503 → trang lỗi", "err"], ["0,999³ ≈ 99,7%", "warn"]] },
+    ] },
+    { name: "Đọc ké bảng", sub: "chỉ SELECT", steps: [
+      { k: "shared", col: "name", a: "ok", n: "Lối tắt hấp dẫn: cho orders đọc thẳng bảng products của catalog. Không ghi gì, chỉ SELECT, và câu JOIN quay lại như cũ.",
+        v: "orders đọc cột name của bảng người khác", good: 1, term: [["SELECT name FROM catalog.products", "p"]] },
+      { k: "shared", col: "title_vi", a: "bad", n: "Đội catalog thêm đa ngôn ngữ và đổi cột. Họ không biết ai đang đọc bảng này. Code của catalog đã sửa theo, code của orders thì chưa.",
+        v: "Đổi cột bên catalog, trang đơn hàng gãy", term: [["ERROR: column \"name\" does not exist", "err"]] },
+      { k: "shared", col: "title_vi", a: "api", n: "Qua API thì catalog đổi bảng tùy ý, miễn câu trả lời vẫn giữ trường cũ. Hợp đồng được khai báo, có phiên bản, và biết ai đang gọi.",
+        v: "Hợp đồng là API, bảng là chuyện riêng của chủ", good: 1, term: [["GET /products/7 → { \"name\": ... }", "ok"]] },
+    ] },
+    { name: "Bản sao bằng sự kiện", sub: "trùng, muộn, xóa", steps: [
+      { k: "view", src: 0, ev: "đặt đơn 881", row: ["Tai nghe A", "ảnh v1", "chưa rõ", "ver 0"], hl: [0], v: "Đơn chụp lại tên và giá lúc mua", good: 1,
+        n: "Khách đặt đơn. Orders ghi đơn và dòng của read model trong cùng transaction, chép cả tên và giá đang hiện. Chưa có tin gì từ shipping, ô trạng thái để trống.",
+        term: [["order_placed 881 name=Tai nghe A", "p"]] },
+      { k: "view", src: 1, ev: "đổi tên, v2", row: ["Tai nghe A", "ảnh v2", "chưa rõ", "ver 0"], hl: [1], v: "Ảnh cập nhật theo, tên trong đơn giữ nguyên", good: 1,
+        n: "Catalog đổi tên và ảnh sản phẩm. Ảnh là bản sao nên đổi theo. Tên trong đơn là điều khách đã mua, không được đổi.",
+        term: [["product_updated 7 v2 (tên mới, ảnh mới)", "p"]] },
+      { k: "view", src: 2, ev: "giao, v2", row: ["Tai nghe A", "ảnh v2", "đang giao", "ver 2"], hl: [2, 3], v: "v2 mới hơn ver 0: áp", good: 1,
+        n: "Shipping báo đơn đang giao, kèm version 2. Version do chủ dữ liệu đánh, tăng dần cho từng đơn.",
+        term: [["shipment_updated 881 v2 đang giao", "ok"]] },
+      { k: "view", src: 2, ev: "đóng gói, v1", bad: true, row: ["Tai nghe A", "ảnh v2", "đang giao", "ver 2"], v: "v1 cũ hơn ver 2: bỏ",
+        n: "Tin đóng gói bị kẹt ở một lần gửi lại và giờ mới tới. Áp theo thứ tự đến thì đơn lùi về đóng gói. So version thì bỏ được.",
+        term: [["shipment_updated 881 v1 đang đóng gói", "warn"], ["bỏ: 1 < 2", "warn"]] },
+      { k: "view", src: 2, ev: "giao, v2", bad: true, row: ["Tai nghe A", "ảnh v2", "đang giao", "ver 2"], v: "Tin trùng: áp hay bỏ đều ra một kết quả",
+        n: "Hàng đợi giao ít nhất một lần, nên v2 tới lần nữa. Điều kiện chỉ nhận version lớn hơn nên nó không làm gì.",
+        term: [["shipment_updated 881 v2 (trùng)", "warn"], ["bỏ: 2 không lớn hơn 2", "warn"]] },
+      { k: "view", src: 2, ev: "902 giao, v1", row: ["Tai nghe A", "ảnh v2", "đang giao", "ver 2"], wait: "giữ: đơn 902 = đang giao", v: "Đơn 902 chưa tới: giữ lại, đừng vứt",
+        n: "Tin của shipping đi đường khác nên tới trước tin đặt đơn. Vứt đi thì đơn 902 không bao giờ có trạng thái. Cất theo order_id rồi ghép khi đơn tới.",
+        term: [["shipment_updated 902 v1 (đơn chưa có)", "warn"]] },
+      { k: "view", src: 0, ev: "xóa khách 42", row: null, wait: "nhớ: khách 42 đã xóa", v: "Bản sao cũng phải xóa, và phải nhớ đã xóa",
+        n: "Khách yêu cầu xóa dữ liệu. Dòng trong read model có địa chỉ và lịch sử mua, nên phải đi theo. Ghi lại rằng khách này đã xóa.",
+        term: [["customer_erased 42", "err"]] },
+      { k: "view", src: 0, ev: "đặt đơn 881", bad: true, row: null, wait: "nhớ: khách 42 đã xóa", v: "Sự kiện cũ phát lại: không được sống dậy", good: 1,
+        n: "Khi dựng lại hoặc khi hàng đợi phát lại, tin đặt đơn cũ quay về. Không có dấu đã xóa thì dữ liệu vừa xóa sẽ xuất hiện trở lại.",
+        term: [["order_placed 881 (phát lại) → bỏ", "ok"]] },
+    ] },
+  ],
+  draw(g, S) {
+    const verdict = () => S.v && g.text(450, 426, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+    if (S.k === "seq") return seq(g, S, S.db ? [L4[0], { x: 340, t: "database" }] : L4, { h: 440, w: 170, dy: 44 });
+    if (S.k === "shared") {
+      const bad = S.a === "bad", api = S.a === "api";
+      g.box(20, 40, 260, 72, { title: "orders", sub: bad ? "trang lỗi 500" : "trang đơn hàng", center: true, state: bad ? "bad" : "" });
+      g.box(620, 40, 260, 72, { title: "catalog", sub: "chủ của bảng", center: true });
+      g.box(320, 260, 260, 72, { title: "bảng products", sub: "cột: " + S.col, center: true, mono: true, state: bad || api ? "hl" : "", key: "t" + S.col });
+      g.arrow([750, 114], [560, 258], "ghi", { ok: true, key: "w" });
+      if (api) g.arrow([282, 76], [618, 76], "GET", { ok: true, key: "api" });
+      else g.arrow([150, 114], [340, 258], "đọc", { bad, ok: !bad, key: "r" + S.a });
+      verdict();
+      return;
+    }
+    ["orders", "catalog", "shipping"].forEach((t, i) => g.box(20 + i * 300, 16, 260, 56, { title: t, center: true, state: S.src === i ? "hl" : "", key: "s" + t }));
+    g.arrow([150 + S.src * 300, 74], [150 + S.src * 300, 134], "", { bad: S.bad, key: "a" + S.ev });
+    g.box(20 + S.src * 300, 136, 260, 46, { title: S.ev, center: true, state: S.bad ? "warn" : "hl", key: "ev" + S.ev });
+    g.text(20, 222, "order_view · đơn 881 của khách 42", { size: 15, weight: 700 });
+    ["tên lúc mua", "ảnh hiện tại", "trạng thái", "version giao"].forEach((h, i) => {
+      if (S.row) g.box(20 + i * 218, 238, 206, 66, { title: S.row[i], sub: h, center: true, state: (S.hl || []).includes(i) ? "ok" : "", key: "c" + i + S.row[i] });
+      else g.box(20 + i * 218, 238, 206, 66, { title: "đã xóa", sub: h, center: true, state: "ghost", key: "x" + i });
+    });
+    if (S.wait) g.box(240, 332, 420, 50, { title: S.wait, center: true, state: "warn", key: "wt" + S.wait });
+    verdict();
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `function newDb() {
+  return { orders: new Map(), shipments: new Map(), images: new Map(), erased: new Set() };
+}
+
+// Bản ngây thơ: tin nào tới sau thì thắng
+function apply(db, ev) {
+  if (ev.type === "order_placed") db.orders.set(ev.orderId, { ...ev, status: null, image: null });
+  if (ev.type === "shipment_updated") {
+    const row = db.orders.get(ev.orderId);
+    if (row) row.status = ev.status;
+  }
+  if (ev.type === "product_updated") {
+    for (const row of db.orders.values())
+      if (row.productId === ev.productId) { row.name = ev.name; row.image = ev.image; }
+  }
+  if (ev.type === "customer_erased") {
+    for (const [id, row] of db.orders)
+      if (row.customerId === ev.customerId) db.orders.delete(id);
+  }
+}
+
+function page(db, customerId, { status, limit = 20 } = {}) {
+  return [...db.orders.values()]
+    .filter(r => r.customerId === customerId)
+    .slice(0, limit)
+    .filter(r => !status || r.status === status)
+    .map(r => ({ orderId: r.orderId, name: r.name, price: r.price, address: r.address, status: r.status, image: r.image }));
+}
+
+function rebuild(snapshot, events) {
+  const db = newDb();
+  for (const ev of [...snapshot.orders, ...events]) apply(db, ev);
+  return db;
+}
+`;
+const LAB_SOL = `function newDb() {
+  return { orders: new Map(), shipments: new Map(), images: new Map(), erased: new Set() };
+}
+
+// Chỉ nhận bản mới hơn: chịu được cả trùng lẫn sai thứ tự
+function keepNewest(map, key, ev) {
+  const cur = map.get(key);
+  if (!cur || ev.ver > cur.ver) map.set(key, ev);
+}
+
+function apply(db, ev) {
+  if (ev.type === "order_placed") {
+    if (!db.erased.has(ev.customerId) && !db.orders.has(ev.orderId)) db.orders.set(ev.orderId, ev);
+  } else if (ev.type === "shipment_updated") {
+    keepNewest(db.shipments, ev.orderId, ev);          // đơn chưa tới cũng giữ
+  } else if (ev.type === "product_updated") {
+    keepNewest(db.images, ev.productId, ev);
+  } else if (ev.type === "customer_erased") {
+    db.erased.add(ev.customerId);                      // nhớ để tin cũ không sống lại
+    for (const [id, order] of db.orders)
+      if (order.customerId === ev.customerId) db.orders.delete(id);
+  }
+}
+
+// Ghép lúc đọc; name và price luôn là của đơn
+function page(db, customerId, { status, limit = 20 } = {}) {
+  return [...db.orders.values()]
+    .filter(o => o.customerId === customerId)
+    .sort((a, b) => b.at - a.at || b.orderId - a.orderId)
+    .map(o => ({
+      orderId: o.orderId, name: o.name, price: o.price, address: o.address,
+      status: db.shipments.get(o.orderId)?.status ?? null,
+      image: db.images.get(o.productId)?.image ?? null,
+    }))
+    .filter(r => !status || r.status === status)       // lọc trước
+    .slice(0, limit);                                  // cắt trang sau
+}
+
+function rebuild(snapshot, events) {
+  const db = newDb();
+  for (const customerId of snapshot.erased) apply(db, { type: "customer_erased", customerId });
+  for (const ev of [...snapshot.orders, ...snapshot.shipments, ...snapshot.products, ...events]) apply(db, ev);
+  return db;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-14-3", file: "don-hang-view.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const O = (orderId, at, o = {}) => ({ type: "order_placed", orderId, customerId: 42, at, productId: 7, name: "Tai nghe A", price: 450000, address: "12 Đường Mẫu " + orderId, ...o });
+    const S = (orderId, ver, status) => ({ type: "shipment_updated", orderId, ver, status });
+    const P = (productId, ver, image, name = "Tên mới " + ver) => ({ type: "product_updated", productId, ver, image, name });
+    const X = customerId => ({ type: "customer_erased", customerId });
+    const copy = x => JSON.parse(JSON.stringify(x));
+    function makeEnv(code) {
+      const f = load(code, ["newDb", "apply", "page", "rebuild"]);
+      const e = {
+        db: () => f.newDb(),
+        feed(db, ...evs) { for (const ev of evs) f.apply(db, copy(ev)); return db; },
+        with(...evs) { return e.feed(f.newDb(), ...evs); },
+        page(db, c = 42, opt) { const r = opt ? f.page(db, c, { ...opt }) : f.page(db, c); ok(Array.isArray(r), "page() phải trả một mảng"); last = r; return r; },
+        rebuild(snap, evs) { return f.rebuild(copy(snap), copy(evs)); },
+      };
+      return e;
+    }
+    const eq = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want));
+    const ids = r => r.map(x => x.orderId);
+    const stored = db => JSON.stringify(db, (k, v) => v instanceof Map ? [...v] : v instanceof Set ? [...v] : v);
+    const TESTS = [
+      { name: "Một đơn, có trạng thái", desc: "Đặt đơn rồi shipping báo v1, v2 → một dòng đủ trường, trạng thái theo v2.",
+        run(e) { const db = e.with(O(1, 100), S(1, 1, "packing"), S(1, 2, "shipping"), P(7, 1, "a.jpg")); eq(e.page(db), [{ orderId: 1, name: "Tai nghe A", price: 450000, address: "12 Đường Mẫu 1", status: "shipping", image: "a.jpg" }], "trang"); } },
+      { name: "Đến trùng", desc: "Mọi sự kiện đến hai lần, kể cả order_placed đến lại sau trạng thái → vẫn một dòng, không mất trạng thái.",
+        run(e) { const db = e.with(O(1, 100), P(7, 1, "a.jpg"), S(1, 1, "packing"), O(1, 100), S(1, 1, "packing"), P(7, 1, "a.jpg")); const r = e.page(db); eq(ids(r), [1], "các đơn"); eq([r[0].status, r[0].image], ["packing", "a.jpg"], "trạng thái, ảnh"); } },
+      { name: "Sai thứ tự", desc: "Version cũ tới sau bị bỏ. Version tính riêng cho từng đơn và từng sản phẩm.",
+        run(e) { const db = e.with(O(1, 100), O(2, 200, { productId: 8 }), S(1, 3, "delivered"), S(1, 2, "shipping"), S(2, 1, "packing"), P(7, 5, "new.jpg"), P(7, 4, "old.jpg"), P(8, 1, "b.jpg")); eq(e.page(db).map(r => [r.orderId, r.status, r.image]), [[2, "packing", "b.jpg"], [1, "delivered", "new.jpg"]], "[đơn, trạng thái, ảnh]"); } },
+      { name: "Thiếu cha", desc: "Trạng thái và ảnh tới trước đơn thì được giữ. Đơn chưa có tin giao vẫn hiện, status và image là null.",
+        run(e) { const db = e.with(S(5, 2, "shipping"), P(7, 1, "a.jpg"), S(5, 1, "packing")); eq(e.page(db), [], "chưa có đơn nào"); e.feed(db, O(5, 100), O(6, 200, { productId: 9 })); eq(e.page(db).map(r => [r.orderId, r.status, r.image]), [[6, null, null], [5, "shipping", "a.jpg"]], "[đơn, trạng thái, ảnh]"); } },
+      { name: "Tên và giá lúc mua", desc: "Catalog đổi tên sau (hoặc trước) khi đặt → đơn giữ tên, giá đã chụp; chỉ ảnh đổi theo.",
+        run(e) { const db = e.with(P(7, 2, "b.jpg", "Tai nghe A Pro"), O(1, 100), P(7, 3, "c.jpg", "Tai nghe B")); const r = e.page(db)[0]; ok(r, "phải có đơn 1"); eq([r.name, r.price, r.image], ["Tai nghe A", 450000, "c.jpg"], "tên, giá, ảnh"); } },
+      { name: "Mới nhất trước", desc: "Thứ tự theo at rồi orderId, không theo thứ tự tin đến. Chỉ đơn của đúng khách.",
+        run(e) { const evs = [O(9, 100), O(3, 300), O(5, 200), O(4, 200), O(8, 400, { customerId: 7 })]; eq(ids(e.page(e.with(...evs))), [3, 5, 4, 9], "thứ tự"); eq(ids(e.page(e.with(...evs.slice().reverse()))), [3, 5, 4, 9], "thứ tự khi tin đến ngược"); eq(e.page(e.with(...evs), 999), [], "khách không có đơn"); eq(e.page(e.db()), [], "kho rỗng"); } },
+      { name: "Lọc rồi mới cắt trang", desc: "25 đơn, chỉ 3 đơn cũ nhất đang giao → lọc ra đúng chúng. limit mặc định 20.",
+        run(e) { const db = e.db(); for (let i = 1; i <= 25; i++) e.feed(db, O(i, i * 10), S(i, 1, i <= 3 ? "shipping" : "delivered")); eq(ids(e.page(db, 42, { status: "shipping" })), [3, 2, 1], "lọc shipping"); eq(ids(e.page(db, 42, { status: "shipping", limit: 2 })), [3, 2], "lọc shipping, limit 2"); eq(e.page(db).length, 20, "số dòng mặc định"); eq(ids(e.page(db, 42, { limit: 2 })), [25, 24], "limit 2"); eq(e.page(db, 42, { status: "packing" }), [], "không đơn nào khớp"); } },
+      { name: "Xóa dữ liệu khách", desc: "Sau customer_erased, trong db không còn địa chỉ nào của khách đó; khách khác không bị ảnh hưởng.",
+        run(e) { const db = e.with(O(1, 100), O(2, 200), O(3, 300, { customerId: 7 }), S(1, 1, "shipping"), X(42)); eq(e.page(db), [], "trang của khách đã xóa"); const s = stored(db); ok(!s.includes("Đường Mẫu 1") && !s.includes("Đường Mẫu 2"), "trong db vẫn còn địa chỉ của khách đã xóa. Ẩn lúc đọc chưa phải là xóa."); eq(ids(e.page(db, 7)), [3], "khách 7"); } },
+      { name: "Tin cũ sau khi xóa", desc: "order_placed tới sau lệnh xóa (phát lại, hoặc đơn chưa từng thấy) không được lưu.",
+        run(e) { const db = e.with(O(1, 100), X(42), O(1, 100), O(2, 200)); eq(e.page(db), [], "trang"); ok(!stored(db).includes("Đường Mẫu"), "địa chỉ sống lại trong db sau khi xóa"); const early = e.with(X(42), O(3, 300), O(4, 400, { customerId: 7 })); eq(e.page(early), [], "xóa tới trước đơn"); eq(ids(e.page(early, 7)), [4], "khách 7"); } },
+      { name: "Dựng lại từ snapshot", desc: "Snapshot rồi phát lại đoạn chồng lên nó: tin cũ không đè bản mới, tin mới vẫn được áp.",
+        run(e) { const snap = { orders: [O(1, 100), O(2, 200)], shipments: [S(1, 3, "delivered"), S(2, 1, "packing")], products: [P(7, 4, "d.jpg")], erased: [] }; const db = e.rebuild(snap, [O(2, 200), S(1, 2, "shipping"), P(7, 3, "c.jpg"), S(2, 2, "shipping"), O(3, 300), S(3, 1, "packing")]); eq(e.page(db).map(r => [r.orderId, r.status, r.image]), [[3, "packing", "d.jpg"], [2, "shipping", "d.jpg"], [1, "delivered", "d.jpg"]], "[đơn, trạng thái, ảnh]"); const none = e.rebuild({ orders: [O(1, 100)], shipments: [S(1, 1, "packing")], products: [], erased: [] }, []); eq(e.page(none).map(r => r.status), ["packing"], "snapshot không kèm sự kiện nào"); } },
+      { name: "Dựng lại không làm sống dữ liệu đã xóa", desc: "Khách 42 đã xóa trước khi chụp; đoạn phát lại vẫn còn đơn cũ của họ.",
+        run(e) { const snap = { orders: [O(3, 300, { customerId: 7 })], shipments: [], products: [], erased: [42] }; const db = e.rebuild(snap, [O(1, 100), S(1, 1, "shipping")]); eq(e.page(db), [], "trang khách 42"); ok(!stored(db).includes("Đường Mẫu 1"), "địa chỉ đã xóa quay lại sau khi dựng lại"); eq(ids(e.page(db, 7)), [3], "khách 7"); const late = e.rebuild({ orders: [O(1, 100)], shipments: [], products: [], erased: [] }, [X(42)]); eq(e.page(late), [], "xóa nằm trong đoạn phát lại"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

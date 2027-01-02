@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.9 Nagle và delayed ACK · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="4.9">
+<main>
+<div class="crumb">Phần 4 · Mạng bên dưới HTTP · Bài 9</div>
+<h1>Nagle và delayed ACK: vì sao một request nhỏ bị trễ đúng 40 ms</h1>
+<p class="lede">Hai dịch vụ cùng data center, ping 0,2 ms, vậy mà mỗi lời gọi RPC mất <em>đúng</em> 40 ms, không hơn không kém. Một con số tròn như thế hiếm khi là do code chậm. Đó là hai tối ưu tốt của TCP, mỗi cái đều hợp lý, nhưng gặp nhau thì đứng chờ nhau.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một client RPC tự viết (giao thức nhị phân trên TCP) gửi mỗi request bằng hai lần ghi: header 16 byte, rồi body.</p>
+<pre>sock.sendall(header)        <span class="c"># 16 byte</span>
+sock.sendall(body)          <span class="c"># 200 byte</span>
+resp = sock.recv(4096)      <span class="c"># chờ trả lời</span></pre>
+<pre>p50: 40,3 ms   p99: 41,1 ms     ← mạng 0,2 ms, server xử lý 0,1 ms
+$ tcpdump -ttt -n port 9000
+ 0.000000 C &gt; S  [P.] len 16          ← header đi ngay
+ 0.040112 S &gt; C  [.]  ack 17           ← server chờ 40 ms mới ACK
+ 0.000031 C &gt; S  [P.] len 200         ← lúc đó body mới được gửi
+ 0.000180 S &gt; C  [P.] len 48           ← trả lời</pre>
+<ul>
+<li><b>Thuật toán Nagle</b> (phía gửi, bật mặc định): nếu còn dữ liệu đã gửi mà chưa được ACK, thì <em>giữ</em> các đoạn nhỏ lại, gom cho tới khi ACK về (hoặc đủ một đoạn đầy). Mục đích: tránh làm ngập mạng bằng hàng nghìn gói 1 byte (kiểu gõ phím qua telnet).</li>
+<li><b>Delayed ACK</b> (phía nhận, bật mặc định): không ACK ngay mỗi gói, mà chờ một chút (Linux tối thiểu 40 ms) để gộp ACK vào gói trả lời, hoặc ACK một lần cho hai gói.</li>
+</ul>
+<p>Client gửi header, rồi Nagle giữ body vì header chưa được ACK. Server nhận header, nhưng request chưa đủ nên chưa trả lời, và delayed ACK chờ 40 ms. Hai bên chờ nhau đúng 40 ms. Animation đi từng bước.</p>
+
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu</h2>
+<ol>
+<li><b>Gom request thành một lần ghi:</b> ghép header và body vào một bộ đệm rồi ghi một lần (hoặc <code>writev</code> / <code>sendmsg</code> với nhiều đoạn). Đây là cách sửa đúng nhất: ít system call hơn (bài 3.1), và không phụ thuộc tùy chọn TCP nào.</li>
+<li><b>Tắt Nagle cho kết nối có tính tương tác</b>: <code>setsockopt(TCP_NODELAY, 1)</code>. Gần như mọi giao thức request/response (HTTP, gRPC, Redis, database) nên bật. Go bật sẵn <code>TCP_NODELAY</code> cho mọi kết nối TCP; nhiều runtime và thư viện khác thì không, phải tự kiểm tra.</li>
+</ol>
+<div class="callout"><b>TCP_NODELAY không thay cho việc gom dữ liệu:</b> tắt Nagle mà vẫn ghi từng mẩu 16 byte thì sẽ gửi ra rất nhiều gói nhỏ, tốn header (40 byte cho mỗi gói) và tốn CPU. Ghi một lần, rồi mới bật NODELAY để gói đó đi ngay.</div>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Phía nhận: TCP_QUICKACK</h3>
+<p>Linux có <code>TCP_QUICKACK</code> để ACK ngay thay vì chờ. Nhưng nó không cố định: kernel có thể tự quay lại chế độ delayed ACK, nên phải đặt lại sau mỗi lần đọc. Chỉ dùng khi không sửa được phía gửi.</p>
+<h3>b. Phía gửi số lượng lớn: TCP_CORK</h3>
+<p>Ngược với NODELAY: <code>TCP_CORK</code> giữ mọi dữ liệu lại cho tới khi đủ đoạn đầy hoặc ứng dụng “mở nút”. Hữu ích khi gửi header HTTP rồi gọi <code>sendfile</code> cho phần thân file: cả hai đi chung trong gói đầu thay vì header một gói riêng.</p>
+<h3>c. Khi các đoạn đầy cũng bị kẹt</h3>
+<p>Nagle không chỉ ảnh hưởng tới request nhỏ. Một response 3 đoạn và một mẩu lẻ cuối cùng: delayed ACK của bên nhận ACK ngay sau mỗi <em>hai</em> đoạn đầy. Nếu số đoạn đầy là lẻ, đoạn đầy cuối cùng chờ ACK 40 ms, và mẩu lẻ phía sau bị Nagle giữ theo. Lab có đúng trường hợp này.</p>
+<h3>d. Nhận diện</h3>
+<p>Dấu hiệu: độ trễ có dạng “bậc” ở bội số của 40 ms (Linux) hoặc 200 ms (một số hệ điều hành khác), không phụ thuộc tải, biến mất khi gửi request trong một lần ghi. <code>tcpdump</code> thấy đúng khoảng trống trước gói ACK.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Quy tắc Nagle (RFC 896)</h3>
+<pre><span class="kw">if</span> đoạn_sắp_gửi &gt;= MSS:              gửi ngay
+<span class="kw">elif</span> không còn dữ liệu chưa được ACK:  gửi ngay
+<span class="kw">else</span>:                                giữ lại, gom với dữ liệu ghi sau, chờ ACK</pre>
+<h3>Quy tắc delayed ACK (đơn giản hóa)</h3>
+<pre><span class="kw">if</span> có dữ liệu để trả lời:            ACK đi kèm gói trả lời (không tốn gì)
+<span class="kw">elif</span> đã nhận 2 đoạn đầy chưa ACK:     ACK ngay
+<span class="kw">else</span>:                                đặt hẹn giờ (Linux: 40 ms tối thiểu), hết giờ thì ACK</pre>
+<p>Mỗi quy tắc riêng đều tiết kiệm gói. Kết hợp với kiểu ghi “ghi, ghi, đọc” (write-write-read), chúng tạo ra một vòng chờ: bên gửi chờ ACK để gửi nốt, bên nhận chờ đủ request (hoặc hết giờ) để ACK.</p>
+
+<h2><span class="no">⑤</span>Lab: hai quy tắc, và đo độ trễ</h2>
+<p>Viết hai hàm quyết định; bộ kiểm tra sẽ chạy mô phỏng TCP dùng chính hai hàm này và đo độ trễ của request.</p>
+<table class="api">
+<tr><th>Hàm</th><th>Trả về</th></tr>
+<tr><td><code>canSend(segBytes, mss, unackedBytes, nagle)</code></td><td><code>true</code> nếu được gửi đoạn này ngay: không bật Nagle, hoặc đoạn đầy (<code>segBytes ≥ mss</code>), hoặc không còn byte nào chưa được ACK</td></tr>
+<tr><td><code>ackNow(unackedSegs, delayedAck)</code></td><td><code>true</code> nếu ACK ngay: không bật delayed ACK, hoặc đã có từ 2 đoạn chưa ACK trở lên</td></tr>
+</table>
+<p>Mô phỏng: RTT 20 ms, MSS 1460, hẹn giờ delayed ACK 40 ms. Bên gửi ghi các lần ghi lúc t = 0; bên nhận trả lời ngay khi đủ request (trả lời đi kèm ACK). Độ trễ là lúc bên gửi nhận được trả lời.</p>
+
+<div id="ide"></div>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<ol>
+<li>Server Python: nhận đủ 216 byte rồi trả 48 byte. Client: <code>sendall(16 byte)</code>, <code>sendall(200 byte)</code>, <code>recv</code>, lặp 100 lần, đo thời gian mỗi lần (chạy hai máy khác nhau hoặc qua loopback).</li>
+<li>Đo lại khi: ghép thành một <code>sendall</code>; bật <code>sock.setsockopt(IPPROTO_TCP, TCP_NODELAY, 1)</code>.</li>
+<li><code>tcpdump -ttt -ni lo port 9000</code> trong lúc chạy để thấy khoảng 40 ms trước ACK.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">client.py · một lần ghi, và tắt Nagle</div>
+<pre><span class="kw">import</span> socket, struct
+
+s = socket.create_connection((<span class="s">"pricing.internal"</span>, <span class="s">9000</span>))
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, <span class="s">1</span>)    <span class="c"># giao thức request/response: tắt Nagle</span>
+
+<span class="kw">def</span> <span class="f">call</span>(body: bytes) -&gt; bytes:
+    header = struct.pack(<span class="s">"!IIQ"</span>, <span class="s">0xCAFE</span>, len(body), next_id())
+    s.sendall(header + body)                                  <span class="c"># MỘT lần ghi: header và body chung gói</span>
+    <span class="kw">return</span> read_response(s)</pre>
+<div class="file">writer.go · Go đã bật TCP_NODELAY; vẫn nên gom bằng bufio</div>
+<pre>w := bufio.<span class="f">NewWriter</span>(conn)
+w.<span class="f">Write</span>(header)
+w.<span class="f">Write</span>(body)
+w.<span class="f">Flush</span>()                  <span class="c">// một system call, một (hoặc vài) gói đầy</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.pdf" data-page="400" data-vi="Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.vi.mono.pdf">TCP/IP Illustrated Vol 1 · 19.3 Delayed Acknowledgments và 19.4 Nagle Algorithm</a><span class="why">Hai cơ chế, từng gói một, với ví dụ tương tác.</span></li>
+<li><a class="book" data-file="HTTP The Definitive Guide (Gourley, Totty).pdf" data-page="103" data-vi="HTTP The Definitive Guide (Gourley, Totty).vi.mono.pdf">HTTP: The Definitive Guide · Delayed Acknowledgments, Nagle và TCP_NODELAY</a><span class="why">Vì sao server HTTP nên bật TCP_NODELAY.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: sơ đồ tuần tự ---------- */
+const CX = 240, SX = 760, Y0 = 74, DY = 40, T = (t, c) => [t, c];
+function draw(g, S) {
+  g.box(CX - 100, 12, 200, 44, { title: "client", sub: "", ts: 14, state: S.cSt || "", key: "c" + S.cSt });
+  g.box(SX - 100, 12, 200, 44, { title: "server", ts: 14, state: S.sSt || "", key: "s" + S.sSt });
+  g.line([CX, 56], [CX, 300], { dash: "4 4" }); g.line([SX, 56], [SX, 300], { dash: "4 4" });
+  (S.msgs || []).forEach(([lab, dir, st, time], i) => {
+    const y = Y0 + i * DY, a = dir > 0 ? [CX, y] : [SX, y], b = dir > 0 ? [SX, y + 18] : [CX, y + 18];
+    g.arrow(a, b, lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(CX - 16, y + 22, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.hold) g.box(16, S.hold[1], 130, 40, { title: S.hold[0], ts: 13, state: "warn", key: "h" + S.hold.join() });
+  if (S.wait) g.box(770, S.wait[1], 114, 40, { title: S.wait[0], ts: 13, state: "warn", key: "w" + S.wait.join() });
+  if (S.verdict) g.text(500, 330, S.verdict, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+TC.stepper({
+  el: "#demo", vb: [900, 348], aria: "Nagle và delayed ACK chờ nhau 40 ms, và cách sửa",
+  legend: [["hl", "gói"], ["warn", "đang chờ"], ["ok", "trả lời"], ["fail", "bị trễ"]],
+  term: true,
+  modes: [
+    { name: "Ghi hai lần", sub: "write-write-read", steps: [
+      { msgs: [["header 16 B", 1, "", "0 ms"]], hold: ["body: giữ", 104],
+        term: [T("send(header) → gửi ngay: chưa có gì chờ ACK", "p"), T("send(body) → Nagle giữ lại: header chưa được ACK", "warn")],
+        n: "Client ghi header 16 byte. Không có dữ liệu nào đang chờ ACK nên Nagle cho gửi ngay. Ngay sau đó client ghi body 200 byte: giờ header đang chờ ACK, body là đoạn nhỏ, nên Nagle giữ body lại." },
+      { msgs: [["header 16 B", 1, "", "0 ms"]], hold: ["body: giữ", 104], wait: ["ACK: chờ", 64], sSt: "warn",
+        term: [T("server: nhận 16 B, request chưa đủ → chưa trả lời; hẹn ACK sau 40 ms", "warn")],
+        n: "Server nhận header nhưng request chưa đủ, chưa có gì để trả lời. Delayed ACK không ACK ngay một đoạn lẻ: nó đặt hẹn 40 ms, hy vọng ACK được đi kèm câu trả lời. Hai bên giờ chờ nhau." },
+      { msgs: [["header 16 B", 1, "", "0 ms"], ["ACK (hết 40 ms)", -1, "bad", "40 ms"], ["body 200 B", 1, "", ""], ["trả lời 48 B", -1, "ok", "40,2 ms"]], verdict: "0,2 ms mạng + 40 ms chờ nhau = 40,2 ms",
+        term: [T("t=40 ms: hết hẹn → ACK; Nagle thả body; server trả lời", "err")],
+        n: "Hết 40 ms, server gửi ACK. ACK về, Nagle thấy không còn gì chưa được ACK nên thả body. Server đủ request, trả lời ngay. Tổng 40,2 ms cho một lời gọi mà mạng và xử lý chỉ tốn 0,3 ms." },
+    ] },
+    { name: "Ghi một lần", sub: "header + body", steps: [
+      { msgs: [["header + body 216 B", 1, "ok", "0 ms"], ["trả lời 48 B (kèm ACK)", -1, "ok", "0,2 ms"]], good: 1, verdict: "Một lần ghi: không ai phải chờ ai",
+        term: [T("sendall(header + body) → một đoạn 216 B", "ok")],
+        n: "Ghép header và body thành một lần ghi. Không có đoạn thứ hai để Nagle giữ. Server nhận đủ request trong một gói, trả lời ngay, ACK đi kèm câu trả lời. Còn tiết kiệm được một system call." },
+    ] },
+    { name: "TCP_NODELAY", sub: "tắt Nagle", steps: [
+      { msgs: [["header 16 B", 1, "", "0 ms"], ["body 200 B", 1, "", "0 ms"], ["trả lời 48 B (kèm ACK)", -1, "ok", "0,2 ms"]], good: 1,
+        verdict: "Không Nagle: body đi ngay, không chờ ACK của header",
+        term: [T("setsockopt(TCP_NODELAY, 1)", "ok")],
+        n: "Bật TCP_NODELAY: mỗi lần ghi đi ngay thành một gói. Server nhận cả hai gói gần như cùng lúc và trả lời. Độ trễ hết, nhưng vẫn tốn hai gói và hai system call: nên gom dữ liệu và bật NODELAY, chứ không chỉ bật NODELAY." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: hai quy tắc, harness mô phỏng ---------- */
+const LAB_START = `// Nagle: được gửi đoạn này ngay không?
+function canSend(segBytes, mss, unackedBytes, nagle) {
+  return true;      // TODO
+}
+
+// Delayed ACK: ACK ngay không?
+function ackNow(unackedSegs, delayedAck) {
+  return true;      // TODO
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function canSend(segBytes, mss, unackedBytes, nagle) {
+  return !nagle || segBytes >= mss || unackedBytes === 0;
+}
+
+function ackNow(unackedSegs, delayedAck) {
+  return !delayedAck || unackedSegs >= 2;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-4-9", file: "nagle.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { return load(code, ["canSend", "ackNow"]); }
+    // Mô phỏng sự kiện. Mọi lần ghi xảy ra lúc t=0. Trả về thời điểm client nhận trả lời.
+    function simulate(e, writes, { nagle = true, delayedAck = true, rtt = 20, mss = 1460, ato = 40 } = {}) {
+      const h = rtt / 2, total = writes.reduce((a, b) => a + b, 0);
+      const ev = [];                                    // { t, kind, ... }
+      const push = x => { ev.push(x); ev.sort((a, b) => a.t - b.t || a.seq - b.seq); };
+      let seq = 0, buf = 0, unacked = 0, sentTotal = 0, recvTotal = 0, unackedSegs = 0, timer = null, ackedUpTo = 0, done = null, guard = 0;
+      const send = (t, n) => { unacked += n; sentTotal += n; push({ t: t + h, kind: "seg", n, end: sentTotal, seq: seq++ }); };
+      const flush = t => {
+        while (buf >= mss && e.canSend(mss, mss, unacked, nagle)) { send(t, mss); buf -= mss; }
+        if (buf > 0 && e.canSend(buf, mss, unacked, nagle)) { send(t, buf); buf = 0; }
+      };
+      for (const w of writes) { buf += w; flush(0); }
+      while (ev.length && done === null) {
+        if (++guard > 1000) throw new Error("mô phỏng không dừng");
+        const x = ev.shift();
+        if (x.kind === "seg") {
+          recvTotal = x.end;
+          if (recvTotal >= total) { done = x.t + h; break; }     // trả lời kèm ACK
+          unackedSegs++;
+          if (e.ackNow(unackedSegs, delayedAck)) { unackedSegs = 0; if (timer) timer.dead = true; timer = null; push({ t: x.t + h, kind: "ack", upTo: recvTotal, seq: seq++ }); }
+          else if (!timer) { timer = { t: x.t + ato, kind: "timer", seq: seq++ }; push(timer); }
+        } else if (x.kind === "timer") {
+          if (x.dead) continue;
+          timer = null; unackedSegs = 0; push({ t: x.t + h, kind: "ack", upTo: recvTotal, seq: seq++ });
+        } else if (x.kind === "ack") {
+          unacked = sentTotal - x.upTo; flush(x.t);
+        }
+      }
+      return done;
+    }
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const TESTS = [
+      { name: "Quy tắc Nagle", desc: "canSend: đoạn nhỏ khi còn dữ liệu chưa ACK → false; đoạn đầy → true; không còn gì chưa ACK → true; tắt Nagle → true.",
+        run(e) { eq([e.canSend(200, 1460, 16, true), e.canSend(1460, 1460, 16, true), e.canSend(200, 1460, 0, true), e.canSend(200, 1460, 16, false)], [false, true, true, true], "canSend"); } },
+      { name: "Quy tắc delayed ACK", desc: "ackNow: 1 đoạn → false; 2 đoạn → true; tắt delayed ACK → true.",
+        run(e) { eq([e.ackNow(1, true), e.ackNow(2, true), e.ackNow(1, false)], [false, true, true], "ackNow"); } },
+      { name: "Một lần ghi", desc: "[216] → 20 ms (1 RTT).", run(e) { eq(simulate(e, [216]), 20, "độ trễ"); } },
+      { name: "Ghi hai lần: chờ nhau", desc: "[16, 200], Nagle + delayed ACK → 80 ms (RTT 20 + 40 chờ ACK + RTT 20).", run(e) { eq(simulate(e, [16, 200]), 80, "độ trễ"); } },
+      { name: "Tắt một trong hai", desc: "[16, 200]: tắt Nagle → 20; tắt delayed ACK → 40.",
+        run(e) { eq(simulate(e, [16, 200], { nagle: false }), 20, "không Nagle"); eq(simulate(e, [16, 200], { delayedAck: false }), 40, "không delayed ACK"); } },
+      { name: "Ba lần ghi nhỏ", desc: "[50, 50, 50]: lần 2 và 3 được gom thành một đoạn sau khi ACK về → vẫn 80.", run(e) { eq(simulate(e, [50, 50, 50]), 80, "độ trễ"); } },
+      { name: "Số đoạn đầy lẻ", desc: "Một lần ghi 4460 byte = 3 đoạn đầy + 80: hai đoạn đầu được ACK ngay, đoạn thứ ba chờ 40 ms, mẩu 80 byte bị Nagle giữ → 80. 2 đoạn đầy + 80 (3000 byte) → 40.",
+        run(e) { eq(simulate(e, [4460]), 80, "4460 byte"); eq(simulate(e, [3000]), 40, "3000 byte"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

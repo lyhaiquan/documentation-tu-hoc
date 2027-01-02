@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>13.4 Cardinality · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="13.4">
+<main>
+<div class="crumb">Phần 13 · Quan sát hệ thống · Bài 4</div>
+<h1>Cardinality: vì sao thêm nhãn <code>user_id</code> làm cháy hóa đơn monitoring</h1>
+<p class="lede">Một dev thêm đúng một nhãn <code>user_id</code> vào một metric để tìm xem khách nào bị chậm. Vài giờ sau, Prometheus từ 33.600 series lên 2,8 triệu và bị <code>OOMKilled</code>. Số request không đổi. Số <b>series</b> đổi.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Dịch vụ <code>orders</code> chạy 20 pod. Nó có một histogram đo độ trễ, <code>http_request_duration_seconds</code>, với ba nhãn <code>method</code>, <code>route</code>, <code>status</code> (lớp mã: <code>2xx</code>, <code>4xx</code>, <code>5xx</code>). Một buổi sáng, có người thêm nhãn thứ tư:</p>
+<pre>httpDuration.<span class="f">observe</span>({ method, route, status, user_id: req.user.id }, seconds);  <span class="c">// dòng mới: user_id</span></pre>
+<p>Vài giờ sau Prometheus (giới hạn 8 GB) chết liên tục:</p>
+<pre>$ kubectl describe pod prometheus-0
+    Last State:     Terminated
+      Reason:       <b>OOMKilled</b>
+      Exit Code:    137</pre>
+<p>Team tăng tạm giới hạn lên 16 GB cho nó sống đủ lâu để hỏi. Các con số dưới đây là minh họa, dùng suốt bài; để dễ cộng, coi Prometheus này chỉ thu đúng histogram đó:</p>
+<pre>                                                                     trước          sau
+prometheus_tsdb_head_series                                         33.600    <b>2.800.000</b>
+count by (__name__) ({__name__=~"http_request_duration.*"})
+  http_request_duration_seconds_bucket                              28.800    2.400.000
+  http_request_duration_seconds_sum                                  2.400      200.000
+  http_request_duration_seconds_count                                2.400      200.000
+count(count by (user_id) (http_request_duration_seconds_count))          1       50.000
+count(count without (user_id) (http_request_duration_seconds_count)) 2.400        2.400</pre>
+<p>Đọc từng dòng:</p>
+<ul>
+<li><code>head_series</code> là số <b>series</b> (chuỗi thời gian) Prometheus đang giữ trong RAM. Nó tăng 83 lần trong khi lượng request không đổi.</li>
+<li><code>_bucket</code>, <code>_sum</code>, <code>_count</code>: một histogram thật ra là nhiều metric. <code>_bucket</code> chiếm phần lớn.</li>
+<li><code>count by (user_id)</code> đếm số giá trị khác nhau: 50.000 user đã xuất hiện. Cột “trước” là 1 vì series không có nhãn này rơi chung vào một nhóm.</li>
+<li>Dòng cuối là bằng chứng buộc tội: bỏ riêng <code>user_id</code> ra khỏi phép đếm thì 200.000 series <code>_count</code> co về đúng 2.400 như cũ.</li>
+</ul>
+<p>Sau khi gỡ nhãn và chờ series cũ rời khỏi RAM (mục ④), <code>head_series</code> trở về 33.600.</p>
+<p>Hóa đơn cũng đi theo số series nếu bạn dùng dịch vụ giám sát thuê ngoài. Giả định một bảng giá minh họa <b>5 USD cho mỗi 1.000 series mỗi tháng</b>: trước 168 USD, sau 14.000 USD. Đây không phải giá của nhà cung cấp nào. Có nơi tính theo số mẫu gửi lên, hoặc theo giờ series còn hoạt động. Hãy đọc bảng giá của mình.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: nhãn chỉ được nhận một tập giá trị nhỏ</h2>
+<p>Trước khi thêm một nhãn, hỏi: <b>nhãn này có bao nhiêu giá trị, và ai quyết định con số đó?</b> Nếu người dùng quyết định (id, email, đường dẫn, chuỗi tìm kiếm, thông báo lỗi), nó không được làm nhãn.</p>
+<p><b>Bỏ <code>user_id</code>.</b> Metric trả lời “dịch vụ có chậm không, chậm ở route nào”. Câu “user nào chậm” để cho log và trace.</p>
+<p><b>Dùng mẫu route, không dùng đường dẫn thô.</b> <code>/orders/123</code> và <code>/orders/124</code> là hai giá trị khác nhau, nên mỗi đơn hàng đẻ ra một bộ series. Request không khớp route nào phải gom về một giá trị cố định, nếu không một con bot quét <code>/wp-admin/…</code> cũng tạo được vô số series.</p>
+<pre><span class="kw">const</span> route = <span class="f">match</span>(req)?.pattern ?? <span class="s">"unmatched"</span>;      <span class="c">// "/orders/:id", KHÔNG phải req.url</span>
+<span class="kw">const</span> status = Math.<span class="f">floor</span>(res.statusCode / <span class="s">100</span>) + <span class="s">"xx"</span>; <span class="c">// 200, 201, 204 → "2xx"</span></pre>
+<p><b>Gom mã trạng thái theo lớp</b> khi không cần phân biệt từng mã. Trong bài, <code>status</code> đã được gom sẵn. Một route trả 200, 201, 400, 404, 500 thì gom thành 3 lớp bớt được 40% series của route đó. Mã nào cần cảnh báo riêng (ví dụ <code>429</code>) thì giữ riêng.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: chặn cả khi có người lỡ tay</h2>
+<p>Quy ước và review code không đủ. Cần một cái trần do máy giữ.</p>
+<h3>a. Trần ngay trong app</h3>
+<p>Registry metric chỉ cho mỗi metric tối đa N bộ giá trị nhãn. Bộ mới đến sau khi đầy được cộng vào một series <code>other</code>. Tổng số request vẫn đúng, RAM của app và của Prometheus đều có trần. Đặc tả OpenTelemetry mô tả sẵn cơ chế này (mặc định 2.000 bộ mỗi metric, phần vượt mang thuộc tính <code>otel.metric.overflow=true</code>); hãy kiểm SDK ngôn ngữ bạn dùng đã làm chưa. Lab ở mục ⑤ viết đúng thứ này.</p>
+<p>Cái giá: chỗ được chia theo kiểu <b>ai đến trước được trước</b>. <code>other</code> không cho biết trong đó ai lớn, nên đừng dùng nó để làm bảng xếp hạng.</p>
+<h3>b. Chặn ở lúc Prometheus thu</h3>
+<p>Khi chưa sửa được code, Prometheus có thể lọc sau khi tải <code>/metrics</code> về, trước khi ghi:</p>
+<pre><span class="kw">scrape_configs</span>:
+  - <span class="kw">job_name</span>: orders
+    <span class="kw">sample_limit</span>: <span class="s">20000</span>            <span class="c"># mỗi pod bình thường: 1.680 mẫu của histogram, cộng metric khác</span>
+    <span class="kw">static_configs</span>:
+      - <span class="kw">targets</span>: [<span class="s">"orders:8080"</span>]
+    <span class="kw">metric_relabel_configs</span>:        <span class="c"># bỏ mọi series của histogram này nếu có user_id</span>
+      - <span class="kw">source_labels</span>: [__name__, user_id]
+        <span class="kw">regex</span>: <span class="s">"http_request_duration_seconds.*;.+"</span>
+        <span class="kw">action</span>: drop</pre>
+<ul>
+<li><code>action: drop</code> bỏ cả series. Bạn mất biểu đồ độ trễ cho tới khi sửa code, nhưng không có số sai.</li>
+<li><code>action: labeldrop</code> chỉ xóa nhãn, <b>không cộng</b> các series lại. Hai series của hai user giờ trùng tên nhau trong cùng một lần thu, Prometheus chỉ nhận một, mẫu kia bị bỏ. Chỉ dùng <code>labeldrop</code> khi các nhãn còn lại vẫn phân biệt được mọi series. Muốn gộp thật thì cộng ở app, hoặc ở một collector đứng giữa có bước cộng theo nhãn.</li>
+<li><code>sample_limit</code> đếm số mẫu sau khi relabel. Vượt thì <b>cả lần thu của target đó bị tính là thất bại</b> (<code>up = 0</code>), không phải cắt bớt. Bạn mất luôn mọi metric khác của pod, kể cả đếm lỗi. Đặt trần cao hơn hẳn mức bình thường và cảnh báo khi <code>up == 0</code>.</li>
+<li>Không cách nào ở đây giảm RAM của app: app vẫn giữ 140.000 series mỗi pod và gửi chúng mỗi lần thu.</li>
+</ul>
+<h3>c. Recording rule: gộp sẵn cho truy vấn</h3>
+<pre><span class="kw">groups</span>:
+  - <span class="kw">name</span>: orders
+    <span class="kw">rules</span>:
+      - <span class="kw">record</span>: route:http_request_duration_seconds_bucket:rate5m
+        <span class="kw">expr</span>: sum by (route, le) (rate(http_request_duration_seconds_bucket[5m]))</pre>
+<p>Dashboard đọc metric đã gộp thì nhanh hơn nhiều. Nhưng series gốc <b>vẫn được thu và vẫn nằm trong RAM</b>; rule còn thêm series của riêng nó (số route × 12). Nó chữa truy vấn chậm, không chữa cardinality. Thứ tự luôn là <code>rate</code> trước, <code>sum</code> sau.</p>
+<h3>d. Vậy câu hỏi theo từng user thì trả lời bằng gì</h3>
+<ul>
+<li><b>Log có cấu trúc</b> có <code>user_id</code> và <code>correlation_id</code> (bài 13.2), hoặc <b>trace</b> (bài 13.3). Mỗi request là một bản ghi, user mới không tạo cấu trúc gì mới.</li>
+<li><b>Exemplar:</b> gắn kèm một <code>trace_id</code> vào mẫu của bucket. Nhìn biểu đồ thấy bucket chậm thì bấm sang trace đó. Cần thư viện client, định dạng phơi metric và server cùng hỗ trợ; trên Prometheus phải bật tính năng này.</li>
+<li><b>Top-K gần đúng:</b> nếu chỉ cần “10 khách gọi nhiều nhất”, giữ một bảng cỡ cố định trong app bằng thuật toán như Space-Saving, rồi đưa ra ở log hoặc một API riêng.</li>
+<li><b>Kho cột lưu sự kiện rộng</b> (ví dụ tự dựng trên ClickHouse): mỗi request một dòng, <code>user_id</code> chỉ là một cột. Chi phí tính theo <b>số byte ghi vào và số byte phải quét</b>, không theo số giá trị khác nhau. Đổi lại, lượng request tăng gấp đôi thì dữ liệu cũng gấp đôi, nên thường phải lấy mẫu và giới hạn thời gian giữ. Còn counter trong TSDB tăng 100 lần traffic vẫn là từng ấy series.</li>
+</ul>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Series là gì và đếm thế nào</h3>
+<p>Một series là <b>tên metric cộng toàn bộ cặp nhãn = giá trị</b>. Đổi một giá trị là thành series khác.</p>
+<pre>http_requests_total{method="GET",route="/orders/:id",status="2xx",pod="orders-a1"}</pre>
+<p>Số series tối đa là <b>tích</b> số giá trị của các nhãn. Số thật là số tổ hợp <b>đã từng xuất hiện</b>. Histogram nhân thêm số bucket cộng 2: ở đây 11 mốc cộng <code>+Inf</code> là 12 series <code>_bucket</code>, thêm <code>_sum</code> và <code>_count</code> là 14. Rồi nhân số pod, vì mỗi pod có bộ đếm riêng.</p>
+<table>
+<tr><th>Phần</th><th>Trước</th><th>Thêm <code>user_id</code>, tối đa</th><th>Thêm <code>user_id</code>, thực tế</th></tr>
+<tr><td>Tổ hợp (method, route, status) theo pod</td><td>120 × 20 = 2.400</td><td>2.400 × 50.000</td><td>200.000</td></tr>
+<tr><td>Series mỗi tổ hợp</td><td>14</td><td>14</td><td>14</td></tr>
+<tr><td>Tổng</td><td>33.600</td><td>1,68 tỉ</td><td>2,8 triệu</td></tr>
+</table>
+<p>Tích chỉ là trần: không user nào đi hết 120 tổ hợp trên cả 20 pod. 200.000 tổ hợp nghĩa là trung bình mỗi user chỉ chạm 4. Thế cũng đủ sập.</p>
+<p>Hai nhãn đi đôi một-một (<code>user_id</code> và <code>email</code> của user đó) không nhân nhau. Bỏ riêng một cái thì không tiết kiệm được series nào; phải bỏ cả hai.</p>
+<h3>Bên trong TSDB của Prometheus</h3>
+<ul>
+<li><b>Head</b> là phần dữ liệu mới nhất, giữ trong RAM (kèm một bản ghi nhật ký WAL trên đĩa để khôi phục). Cứ khoảng 2 giờ, phần cũ được ghi ra một block trên đĩa rồi bỏ khỏi head.</li>
+<li><b>Chỉ mục ngược:</b> với mỗi cặp <code>nhãn=giá trị</code>, một danh sách id series có cặp đó. Truy vấn <code>{route="/orders/:id", status="5xx"}</code> lấy hai danh sách rồi giao nhau.</li>
+<li><b>Chunk:</b> mỗi series gom mẫu của mình thành từng khối nén (khoảng 120 mẫu). Mốc thời gian lưu <b>độ lệch của độ lệch</b> (delta-of-delta): thu đều mỗi 15 giây thì hầu hết là 0. Lệch 0 chỉ tốn một bit, lệch nhỏ tốn cỡ vài byte trở xuống. Giá trị lưu phép <b>XOR</b> với giá trị trước: không đổi thì chỉ tốn một bit.</li>
+</ul>
+<pre>thời gian  1000000  1015000  1030000  1045001     (mili giây)
+delta                 15000    15000    15001
+delta-of-delta                     0        1      ← lệch rất nhỏ</pre>
+<p>Vì vậy <b>thêm một mẫu rất rẻ</b>: tài liệu Prometheus ước lượng trung bình 1–2 byte mỗi mẫu trên đĩa. <b>Thêm một series thì đắt</b>: phải lưu toàn bộ chuỗi nhãn, chèn vào các danh sách của chỉ mục, cấp chunk và cấu trúc theo dõi. Cỡ <b>vài KB RAM mỗi series đang hoạt động</b>, tùy độ dài nhãn và phiên bản.</p>
+<div class="callout">Bài dùng <b>4 KB mỗi series</b> làm ước lượng để tính: 33.600 series ≈ 134 MB, 2,8 triệu series ≈ 11,2 GB. Hãy đo trên hệ thống của bạn, đừng lấy con số này để định cỡ máy.</div>
+<h3>Churn: series chết vẫn chiếm chỗ</h3>
+<p>Deploy đổi tên pod, nên mọi series có nhãn <code>pod</code> được tạo lại từ đầu. Series của pod cũ không nhận mẫu nữa nhưng <b>vẫn nằm trong head</b> tới đợt cắt kế tiếp, thường 1–3 giờ. Deploy 5 lần trong khoảng đó thì head có thể giữ tới 6 đời series: đời đang có cộng 5 đời mới.</p>
+<p>Cùng lý do, gỡ <code>user_id</code> xong RAM <b>không tụt ngay</b>. Và khởi động lại Prometheus không giúp: nó đọc lại WAL, dựng lại đúng từng ấy series, có thể hết RAM lần nữa. Thường phải cho thêm RAM tạm thời và chờ. Xóa WAL thì lên được, nhưng mất dữ liệu mới nhất. Dữ liệu cũ đã ghi ra block vẫn còn <code>user_id</code> tới khi hết hạn lưu.</p>
+<h3>Bên phía app và bên phía truy vấn</h3>
+<ul>
+<li><b>App:</b> thư viện client giữ mỗi bộ nhãn đã thấy trong RAM cho tới khi process khởi động lại (trừ khi bạn chủ động xóa). Mỗi pod từ 1.680 lên 140.000 series, gửi lại <b>toàn bộ</b> mỗi lần thu. Nếu mỗi dòng cỡ 150 byte thì là khoảng 21 MB mỗi 15 giây.</li>
+<li><b>Truy vấn:</b> p99 theo route phải đọc mọi series <code>_bucket</code> khớp. Cửa sổ 5 phút, thu mỗi 15 giây là 20 mẫu mỗi series: trước 28.800 × 20 = 576.000 mẫu, sau 2.400.000 × 20 = 48 triệu mẫu, để vẽ ra cùng một biểu đồ.</li>
+</ul>
+<h3>Tìm thủ phạm</h3>
+<ol>
+<li>Trang <b>Status → TSDB status</b> (API <code>/api/v1/status/tsdb</code>): liệt kê metric nhiều series nhất, nhãn nhiều giá trị nhất. Rẻ, nên xem đầu tiên.</li>
+<li><code>topk(10, count by (__name__) ({__name__=~".+"}))</code>: metric nào to nhất. Truy vấn này quét mọi series, nặng khi server đang yếu.</li>
+<li>Với metric to nhất, thử từng nhãn: <code>count(count without (user_id) (ten_metric))</code>. Nhãn nào bỏ đi làm con số <b>tụt nhiều nhất</b> là thủ phạm. Với histogram, làm phép này trên <code>_count</code> chứ đừng trên <code>_bucket</code>: <code>_bucket</code> có thêm nhãn <code>le</code>, bỏ <code>le</code> cũng làm con số tụt rất mạnh dù nó vô tội. <code>pod</code> cũng có thể tiết kiệm nhiều, nhưng thường không phải nhãn bạn được bỏ.</li>
+<li><code>topk(5, scrape_samples_scraped)</code>: pod nào đang gửi nhiều nhất.</li>
+</ol>
+<p>Nhiều giá trị nhất chưa chắc là thủ phạm. Đo bằng <b>số series tiết kiệm được khi bỏ nhãn</b>, đúng như bước 3.</p>
+
+<h2><span class="no">⑤</span>Lab: registry có trần cardinality</h2>
+<p>Viết bốn hàm: phần lõi của một thư viện metric, và công cụ tìm thủ phạm.</p>
+<table class=api>
+<tr><th>Hàm</th><th>Phải làm gì</th></tr>
+<tr><td><code>seriesKey(name, labels)</code></td><td>Trả chuỗi <code>name{a="1",b="2"}</code>. Hai object cùng cặp nhãn cho cùng một chuỗi</td></tr>
+<tr><td><code>createCounter</code></td><td>Nhận <code>(name, labelNames, limit)</code>, trả <code>{ inc(labels, n = 1), series() }</code></td></tr>
+<tr><td><code>dropLabel(series, label)</code></td><td>Bỏ một nhãn và <b>cộng</b> các series bị trùng, trả <code>[{ labels, value }]</code></td></tr>
+<tr><td><code>culprit(series)</code></td><td>Trả <code>{ label, saved }</code> của nhãn đáng bỏ nhất, hoặc <code>null</code></td></tr>
+</table>
+<p><b>Luật của <code>seriesKey</code>:</b> nhãn sắp theo tên. Nhãn có giá trị rỗng coi như không có. Không còn nhãn nào thì chỉ trả <code>name</code>. Trong giá trị, thoát <code>\</code> thành <code>\\</code>, dấu <code>"</code> thành <code>\"</code>, ký tự xuống dòng thành <code>\n</code>.</p>
+<p><b>Luật của counter:</b></p>
+<ul>
+<li><code>series()</code> trả mảng <code>{ key, labels, value }</code>. <code>inc</code> luôn nhận đủ các nhãn trong <code>labelNames</code>.</li>
+<li><code>limit</code> là số series thường tối đa <b>của riêng counter này</b>. Series <code>other</code> không tính vào đó.</li>
+<li>Đầy rồi mà gặp bộ nhãn mới: cộng <code>n</code> vào series có <b>mọi</b> nhãn bằng <code>"other"</code>.</li>
+<li>Series đã có vẫn tăng bình thường.</li>
+<li>Người gọi có thể dùng lại và sửa object <code>labels</code> sau khi gọi <code>inc</code>.</li>
+</ul>
+<p><b>Luật của <code>culprit</code>:</b> <code>saved</code> = số series hiện có trừ số series còn lại sau khi bỏ nhãn đó. Chọn <code>saved</code> lớn nhất; bằng nhau thì chọn tên nhãn đứng trước theo bảng chữ cái. Không nhãn nào giảm được gì thì trả <code>null</code>.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: khóa series</summary>
+<p><code>Object.keys(labels).sort()</code>, lọc giá trị rỗng, rồi mới ghép. Thoát <code>\</code> <b>trước</b>: nếu thoát dấu nháy trước, dấu <code>\</code> vừa thêm vào lại bị thoát thêm lần nữa.</p></details>
+<details class="hint"><summary>Gợi ý: khi nào tính một chỗ</summary>
+<p>Chỉ khi khóa chưa có trong bảng <b>và</b> không phải khóa của <code>other</code>. Lúc đó hoặc còn chỗ (tăng biến đếm), hoặc hết chỗ (đổi khóa sang <code>other</code>).</p></details>
+<details class="hint"><summary>Gợi ý: culprit</summary>
+<p>Đã có <code>dropLabel</code> thì <code>saved = series.length - dropLabel(series, label).length</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<p>Một app giả phơi metric có <code>user_id</code>, và một Prometheus thu nó. Tạo ba file trong một thư mục trống:</p>
+<div class="file">app.js</div>
+<pre><span class="kw">const</span> http = <span class="f">require</span>(<span class="s">"node:http"</span>);
+<span class="kw">const</span> USERS = <span class="f">Number</span>(process.env.USERS || <span class="s">100</span>);
+<span class="kw">let</span> body = <span class="s">"# TYPE demo_requests_total counter\n"</span>;
+<span class="kw">for</span> (<span class="kw">let</span> i = <span class="s">0</span>; i &lt; USERS; i++) body += <span class="s">`demo_requests_total{route="/orders/:id",user_id="${i}"} 1\n`</span>;
+http.<span class="f">createServer</span>((req, res) =&gt; {
+  res.<span class="f">setHeader</span>(<span class="s">"Content-Type"</span>, <span class="s">"text/plain; version=0.0.4"</span>);
+  res.<span class="f">end</span>(body);
+}).<span class="f">listen</span>(<span class="s">8080</span>);</pre>
+<div class="file">compose.yaml</div>
+<pre><span class="kw">services</span>:
+  <span class="kw">app</span>:
+    <span class="kw">image</span>: node:<span class="s">22</span>-alpine
+    <span class="kw">command</span>: node /app.js
+    <span class="kw">environment</span>:
+      <span class="kw">USERS</span>: <span class="s">"${USERS:-100}"</span>
+    <span class="kw">volumes</span>: [<span class="s">"./app.js:/app.js:ro"</span>]
+  <span class="kw">prom</span>:
+    <span class="kw">image</span>: prom/prometheus
+    <span class="kw">ports</span>: [<span class="s">"9090:9090"</span>]
+    <span class="kw">volumes</span>: [<span class="s">"./prometheus.yml:/etc/prometheus/prometheus.yml:ro"</span>]</pre>
+<div class="file">prometheus.yml</div>
+<pre><span class="kw">global</span>:
+  <span class="kw">scrape_interval</span>: 5s
+<span class="kw">scrape_configs</span>:
+  - <span class="kw">job_name</span>: prometheus          <span class="c"># để có metric prometheus_tsdb_head_series</span>
+    <span class="kw">static_configs</span>:
+      - <span class="kw">targets</span>: [<span class="s">"localhost:9090"</span>]
+  - <span class="kw">job_name</span>: demo
+    <span class="kw">static_configs</span>:
+      - <span class="kw">targets</span>: [<span class="s">"app:8080"</span>]</pre>
+<div class="lab">
+<ol>
+<li>Chạy và chờ sẵn sàng (bash): <code>docker compose up -d</code>, rồi <code>until curl -sf localhost:9090/-/ready; do sleep 1; done; sleep 15</code>.</li>
+<li>Hỏi: <code>curl -s 'localhost:9090/api/v1/query?query=prometheus_tsdb_head_series'</code>. Ghi lại con số (gồm cả series Prometheus tự đo mình) và xem <code>docker stats --no-stream</code>.</li>
+<li>Nổ cardinality: <code>USERS=100000 docker compose up -d app</code>, chờ 30 giây, hỏi lại. Con số tăng thêm gần 100.000.</li>
+<li>Tìm thủ phạm: <code>curl -s localhost:9090/api/v1/status/tsdb</code>, xem <code>seriesCountByMetricName</code> và <code>labelValueCountByLabelName</code>.</li>
+<li>Thêm <code>sample_limit: 1000</code> vào job <code>demo</code>, chạy <code>docker compose restart prom</code>, chờ 20 giây rồi hỏi <code>query=up</code>. Job <code>demo</code> bằng 0. Đổi sang <code>metric_relabel_configs</code> có <code>action: drop</code> như mục ③ (sửa <code>regex</code> thành <code>demo_requests_total;.+</code>) và so sánh.</li>
+<li>Dọn: <code>docker compose down -v</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">metrics.js · gắn nhãn cho đúng</div>
+<pre><span class="kw">function</span> <span class="f">observeRequest</span>(req, res, seconds) {
+  httpDuration.<span class="f">observe</span>({
+    method: req.method,
+    route: <span class="f">match</span>(req)?.pattern ?? <span class="s">"unmatched"</span>,   <span class="c">// mẫu route do router của bạn trả về</span>
+    status: Math.<span class="f">floor</span>(res.statusCode / <span class="s">100</span>) + <span class="s">"xx"</span>,
+  }, seconds);
+  <span class="c">// user_id đi vào log, không đi vào nhãn</span>
+  log.<span class="f">info</span>({ user_id: req.user?.id, path: req.url, seconds });
+}</pre>
+<div class="file">alerts.yml · biết sớm, trước khi hết RAM</div>
+<pre><span class="kw">groups</span>:
+  - <span class="kw">name</span>: cardinality
+    <span class="kw">rules</span>:
+      - <span class="kw">alert</span>: SeriesTangNhanh
+        <span class="kw">expr</span>: prometheus_tsdb_head_series &gt; <span class="s">100000</span>   <span class="c"># đặt theo mức bình thường của BẠN</span>
+        <span class="kw">for</span>: 10m
+      - <span class="kw">alert</span>: TargetKhongThuDuoc
+        <span class="kw">expr</span>: up == <span class="s">0</span>                                <span class="c"># gồm cả trường hợp vượt sample_limit</span>
+        <span class="kw">for</span>: 5m</pre>
+<div class="file">tim-thu-pham.promql</div>
+<pre>topk(<span class="s">10</span>, count by (__name__) ({__name__=~<span class="s">".+"</span>}))
+count(count without (user_id) (http_request_duration_seconds_count))
+topk(<span class="s">5</span>, scrape_samples_scraped)</pre>
+<div class="callout">Cảnh báo <code>prometheus_tsdb_head_series</code> cần Prometheus thu chính nó. Và một Prometheus đã chết thì không tự báo được: cần một nơi khác canh nó.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).pdf" data-page="254" data-vi="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).vi.mono.pdf">Observability Engineering · Time-series database và cardinality</a><span class="why">Vì sao thêm series đắt còn thêm mẫu rẻ, và TSDB vỡ ở đâu khi mỗi sự kiện là một tổ hợp mới.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="392">Cloud Native Go · Cardinality</a><span class="why">Định nghĩa cardinality trong giám sát và vì sao người ta vẫn thèm dữ liệu cardinality cao.</span></li>
+<li><a class="book" data-file="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).pdf" data-page="270" data-vi="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).vi.mono.pdf">Observability Engineering · Dealing with High Cardinality</a><span class="why">Kho cột xử lý nhóm theo trường có rất nhiều giá trị ra sao, và giới hạn của nó.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="119" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Column Compression</a><span class="why">Lưu theo cột và nén cột: nền của cách trả lời còn lại.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const so = x => String(x).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+const bottom = (g, S) => S.v && g.text(450, 418, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+TC.stepper({
+  el: "#demo", vb: [900, 430], aria: "Một nhãn làm số series nhân lên trong Prometheus như thế nào",
+  legend: [["hl", "đang thêm"], ["ok", "ổn"], ["warn", "tốn RAM"], ["fail", "sai hoặc quá trần"]],
+  term: true,
+  modes: [
+    { name: "Nhân nhãn", sub: "33.600 → 2,8 triệu", steps: [
+      { f: 1, total: 120, v: "120 tổ hợp đã xuất hiện", good: 1,
+        n: "Bắt đầu từ ba nhãn method, route, status. Không phải route nào cũng nhận mọi method, nên con số đáng đếm là số tổ hợp thật sự xuất hiện: 120.",
+        term: [T("histogram {method, route, status}", "p")] },
+      { f: 2, total: 1680, v: "histogram: mỗi tổ hợp thành 14 series", good: 1,
+        n: "Histogram không phải một series. Mỗi tổ hợp có 12 bucket (tính cả +Inf), thêm _sum và _count. Vì vậy mọi nhãn thêm vào histogram đều bị nhân 14.",
+        term: [T("_bucket{le=…} × 12, _sum, _count", "p")] },
+      { f: 3, total: 33600, ram: 0.134, usd: "168", v: "33.600 series: thoải mái", good: 1,
+        n: "Mỗi pod có bộ đếm riêng nên nhân tiếp 20. Đây là mức bình thường: khoảng 134 MB trong head, theo ước lượng 4 KB mỗi series.",
+        term: [T("head_series = 33600", "ok")] },
+      { f: 4, total: 1680000000, ceil: 1, v: "1,68 tỉ là trần trên, không phải số thật",
+        n: "Thêm user_id với 50.000 user. Nhân thẳng ra 1,68 tỉ, nhưng con số đó đòi mỗi user đi qua mọi tổ hợp trên mọi pod. Tích chỉ cho biết trần, tức là xấu nhất có thể tới đâu.",
+        term: [T("+ label user_id (50000 giá trị)", "warn")] },
+      { f: 4, act: 1, total: 2800000, ram: 11.2, usd: "14.000", v: "2,8 triệu series: vượt 8 GB, OOMKilled",
+        n: "Thực tế xuất hiện 200.000 tổ hợp, trung bình mỗi user chỉ chạm 4. Nhân 14 vẫn ra 2,8 triệu. Prometheus chết khi vượt khoảng 2 triệu series, trước khi đạt con số này nếu không được cấp thêm RAM.",
+        term: [T("head_series = 2800000", "err"), T("Reason: OOMKilled", "err")] },
+      { f: 3, total: 33600, ram: 0.134, usd: "168", v: "Gỡ user_id: trở về 33.600", good: 1,
+        n: "Gỡ một nhãn là trở lại như cũ. Trong thực tế RAM không tụt ngay: series cũ còn nằm trong head một lúc, xem chế độ Deploy.",
+        term: [T("bỏ user_id → head_series = 33600", "ok")] },
+    ] },
+    { name: "Mẫu hay series", sub: "trong TSDB", steps: [
+      { ids: ["2", "1", "1, 2", "", ""], rows: [["id 1: route=/orders/:id · 2xx", "chunk: 3 mẫu"], ["id 2: route=/orders · 2xx", "chunk: 3 mẫu"]], v: "2 series, mỗi series một chunk", good: 1,
+        n: "Head giữ hai thứ: các series kèm chunk chứa mẫu, và chỉ mục ngược. Chỉ mục ghi với mỗi cặp nhãn = giá trị thì những series nào có cặp đó.",
+        term: [T("2 series đang hoạt động", "p")] },
+      { ids: ["2", "1", "1, 2", "", ""], rows: [["id 1: route=/orders/:id · 2xx", "chunk: 4 mẫu (+1)", "ok"], ["id 2: route=/orders · 2xx", "chunk: 4 mẫu (+1)", "ok"]], v: "Thêm mẫu: chỉ chunk dài thêm vài bit", good: 1,
+        n: "Lần thu tiếp theo, series đã có nên chỉ nối thêm mẫu vào cuối chunk. Thời gian cách đều và giá trị ít đổi nên nén rất tốt. Chỉ mục không bị đụng tới, dù vừa có một hay một triệu request.",
+        term: [T("dod = 0, XOR = 0 → vài bit", "ok")] },
+      { ids: ["2", "1, 3", "1, 2, 3", "3", ""], hl: [1, 2, 3], rows: [["id 1: route=/orders/:id · 2xx", "chunk: 4 mẫu"], ["id 2: route=/orders · 2xx", "chunk: 4 mẫu"], ["id 3: /orders/:id · 2xx · user 7", "series mới: vài KB", "warn"]], v: "User mới: series mới, chỉ mục phải sửa",
+        n: "Khi có nhãn user_id, request của user 7 là một tổ hợp chưa từng thấy. Phải lưu chuỗi nhãn, cấp chunk mới và chèn id 3 vào từng danh sách nó thuộc về.",
+        term: [T("series mới: user_id=7", "warn")] },
+      { ids: ["2", "1, 3, 4", "1, 2, 3, 4", "3", "4"], hl: [1, 2, 4], rows: [["id 1: route=/orders/:id · 2xx", "chunk: 4 mẫu"], ["id 2: route=/orders · 2xx", "chunk: 4 mẫu"], ["id 3: /orders/:id · 2xx · user 7", "chunk: 1 mẫu", "warn"], ["id 4: /orders/:id · 2xx · user 8", "series mới: vài KB", "warn"]], v: "50.000 user: chi phí không bao giờ được chia đều",
+        n: "Series của user 7 có thể chỉ nhận vài mẫu rồi im, nhưng vẫn chiếm chỗ. Chi phí tạo series chỉ rẻ khi một series được dùng lại rất nhiều lần.",
+        term: [T("series mới: user_id=8", "warn")] },
+      { ids: ["2", "1, 3, 4", "1, 2, 3, 4", "3", "4"], hl: [1, 2], rows: [["id 1: route=/orders/:id · 2xx", "phải đọc", "hl"], ["id 2: route=/orders · 2xx", "bỏ qua"], ["id 3: /orders/:id · 2xx · user 7", "phải đọc", "hl"], ["id 4: /orders/:id · 2xx · user 8", "phải đọc", "hl"]], v: "Truy vấn đọc mọi series khớp rồi mới cộng lại",
+        n: "Truy vấn route=/orders/:id và status=2xx: lấy giao của hai danh sách, ra id 1, 3, 4. Mỗi user thêm vào là thêm một series phải đọc, dù biểu đồ cuối cùng vẫn chỉ có một đường.",
+        term: [T("{route=\"/orders/:id\",status=\"2xx\"} → 1, 3, 4", "p")] },
+    ] },
+    { name: "Deploy", sub: "series chết còn đó", steps: [
+      { g: [["orders-a (20 pod, có user_id)", "2.800.000 series · đang nhận mẫu", "warn"]], head: 2800000, gb: "11,2 GB", v: "Một đời pod", good: 1,
+        n: "Mỗi series mang nhãn pod. Vì vậy bộ series gắn liền với đời pod đang chạy.",
+        term: [T("head_series = 2800000", "warn")] },
+      { g: [["orders-a (đã tắt)", "2.800.000 series · im lặng, vẫn trong RAM", "bad"], ["orders-b (20 pod, vẫn có user_id)", "đầy dần tới 2.800.000 series", "warn"]], head: 5600000, gb: "22,4 GB", v: "22,4 GB: vượt cả mức 16 GB đã nới, lại OOMKilled",
+        n: "Deploy đổi tên pod, nên mọi series được tạo lại dưới tên mới. Series cũ không nhận mẫu nhưng chưa bị bỏ. Nếu đời mới cũng đạt đủ số tổ hợp thì head phải giữ gấp đôi, cần khoảng 22,4 GB và Prometheus lại chết dù đã nới lên 16 GB.",
+        term: [T("head_series tới 5600000", "err")] },
+      { g: [["orders-b (đã tắt)", "2.800.000 series · im lặng, vẫn trong RAM", "bad"], ["orders-c (bản đã gỡ user_id)", "33.600 series · đang nhận mẫu", "ok"]], head: 2833600, gb: "11,3 GB", v: "Sửa rồi mà RAM chưa tụt",
+        n: "Giả sử đã cấp đủ RAM để qua được lúc trước, và đời a đã được cắt khỏi head. Bản sửa lên, nhưng series của đời b vẫn ở đó tới đợt cắt sau. Khởi động lại Prometheus cũng vô ích vì WAL dựng lại đúng từng ấy series.",
+        term: [T("head_series = 2833600", "warn")] },
+      { g: [["orders-c (bản đã gỡ user_id)", "33.600 series · đang nhận mẫu", "ok"]], head: 33600, gb: "134 MB", v: "Sau đợt cắt head: 33.600", good: 1,
+        n: "Khi phần dữ liệu cũ được ghi ra block, series không còn mẫu mới rời khỏi RAM. Thường mất 1 đến 3 giờ, nên phải tính khoảng này khi xử lý sự cố.",
+        term: [T("head truncated", "p"), T("head_series = 33600", "ok")] },
+    ] },
+    { name: "Bỏ nhãn", sub: "gộp cho đúng", steps: [
+      { a: [["{route, user_id=7}", "30", ""], ["{route, user_id=8}", "12", ""]], out: [], v: "Tổng thật: 42 request", good: 1,
+        n: "Một lần thu trả về hai series, khác nhau đúng ở user_id. Mục tiêu là bỏ user_id mà tổng vẫn là 42.",
+        term: [T("/metrics: user 7 = 30, user 8 = 12", "p")] },
+      { a: [["{route, user_id=7}", "30", ""], ["{route, user_id=8}", "12", ""]], arrow: "xóa", out: [["{route}", "30", "ok"], ["{route}", "12 · bị bỏ", "bad"]], v: "labeldrop không cộng: còn 30 thay vì 42",
+        n: "labeldrop chỉ xóa chữ user_id. Hai series giờ trùng hệt tên trong cùng một lần thu, Prometheus nhận một và bỏ mẫu kia. Số sai mà biểu đồ vẫn vẽ bình thường.",
+        term: [T("action: labeldrop", "p"), T("duplicate sample → bị bỏ", "err")] },
+      { a: [["{route, user_id=7}", "30", "ghost"], ["{route, user_id=8}", "12", "ghost"]], out: [], v: "drop cả series: mất biểu đồ nhưng không sai", good: 1,
+        n: "action: drop bỏ hẳn các series có user_id. Bạn mù về metric này cho tới khi sửa code, nhưng không ai đọc phải số sai. Đây là phanh khẩn cấp.",
+        term: [T("action: drop (user_id khác rỗng)", "warn")] },
+      { a: [["{route, user_id=7}", "30", ""], ["{route, user_id=8}", "12", ""]], arrow: "cộng", out: [["{route}", "42", "ok"]], v: "Cộng ở app hoặc collector: 42, một series", good: 1,
+        n: "Gộp đúng là cộng các giá trị có cùng bộ nhãn còn lại, và làm việc đó trước khi Prometheus ghi. Cách gọn nhất là app không gắn user_id từ đầu.",
+        term: [T("sum theo nhãn còn lại = 42", "ok")] },
+      { a: [["{route, user_id=7}", "30", "warn"], ["{route, user_id=8}", "12", "warn"]], arrow: "rule", out: [["route:…:rate5m", "thêm 1 series", "ok"]], v: "Recording rule: truy vấn nhanh, RAM không giảm",
+        n: "Recording rule tính sum(rate()) sau khi dữ liệu đã nằm trong TSDB. Dashboard đọc series gộp nên nhanh, còn series gốc theo user vẫn được thu và vẫn chiếm RAM.",
+        term: [T("record: sum by (route) (rate(…[5m]))", "warn")] },
+    ] },
+    { name: "Trần other", sub: "giữ tổng đúng", steps: [
+      { req: "user 7, 8, 9 gọi (mỗi người một lần)", s: [["user 7", 1], ["user 8", 1], ["user 9", 1]], o: 0, hl: [0, 1, 2], v: "Tổng 3 · còn 0 chỗ", good: 1,
+        n: "Đặt trần 3 series cho counter này. Ba bộ nhãn đầu tiên được cấp series riêng.",
+        term: [T("limit = 3", "p")] },
+      { req: "user 10 gọi", s: [["user 7", 1], ["user 8", 1], ["user 9", 1]], o: 1, ov: 1, v: "Tổng 4 · vẫn 3 series + other", good: 1,
+        n: "Hết chỗ, bộ nhãn mới không được tạo series. Số đếm của nó cộng vào other, nên tổng request vẫn đúng.",
+        term: [T("user_id=10 → other", "warn")] },
+      { req: "user 7 gọi thêm", s: [["user 7", 2], ["user 8", 1], ["user 9", 1]], o: 1, hl: [0], v: "Tổng 5 · series cũ vẫn tăng", good: 1,
+        n: "Trần chỉ chặn việc tạo series mới. Series đã có vẫn tăng như thường.",
+        term: [T("user_id=7 → series cũ", "ok")] },
+      { req: "user 11 gọi 500 lần", s: [["user 7", 2], ["user 8", 1], ["user 9", 1]], o: 501, ov: 1, v: "Tổng 505 đúng, nhưng khách lớn nhất bị giấu",
+        n: "user 11 gọi nhiều nhất nhưng đến sau nên nằm trong other. Trần bảo vệ bộ nhớ, không trả lời được ai gọi nhiều nhất. Câu đó cần log hoặc thuật toán top-K.",
+        term: [T("user_id=11 × 500 → other", "err")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m === 0) {
+      g.text(20, 32, "series của một histogram = tích bốn thừa số", { size: 15, weight: 700 });
+      const F = [["120", "method·route·mã"], ["14", "12 bucket + 2"], ["20", "pod"], [S.act ? "thật" : "50.000", "user_id"]];
+      F.forEach(([t, s], k) => g.box(20 + k * 220, 50, 200, 60, { title: k < S.f ? t : "·", sub: s, center: true, state: k >= S.f ? "ghost" : k === 3 ? "warn" : k === S.f - 1 ? "hl" : "", key: "f" + k + (k < S.f ? t : "") }));
+      g.box(150, 140, 600, 62, { title: (S.ceil ? "tối đa " : "") + so(S.total) + " series", sub: S.act ? "200.000 tổ hợp có thật × 14" : S.ceil ? "33.600 × 50.000" : "tích của các thừa số bên trên", center: true, state: S.ram > 8 ? "bad" : S.ceil ? "warn" : "ok", key: "t" + S.total });
+      g.text(20, 244, "RAM của head, ước lượng 4 KB mỗi series", { size: 15, weight: 700 });
+      g.box(20, 290, 860, 30, { r: 4, fill: "none" });
+      if (S.ram) g.box(20, 290, Math.max(10, 860 * S.ram / 16), 30, { r: 4, state: S.ram > 8 ? "bad" : "ok", fill: S.ram > 8 ? "bad" : "ok" });
+      g.line([450, 278], [450, 332], { color: "bad", width: 3 });
+      g.text(458, 276, "giới hạn 8 GB", { size: 14, color: "bad" });
+      g.text(20, 360, S.ram ? (S.ram > 8 ? "cần khoảng 11,2 GB" : "khoảng 134 MB") : "chưa tính", { size: 15 });
+      g.text(880, 360, S.usd ? "giá giả định: " + S.usd + " USD/tháng" : "giá giả định: 5 USD / 1.000 series", { anchor: "end", size: 15 });
+    } else if (m === 1) {
+      g.text(20, 30, "chỉ mục ngược: nhãn → id", { size: 15, weight: 700 });
+      g.text(470, 30, "head: series và chunk (RAM)", { size: 15, weight: 700 });
+      ["route=/orders", "route=/orders/:id", "status=2xx", "user_id=7", "user_id=8"].forEach((t, k) => {
+        const id = S.ids[k];
+        g.box(20, 44 + k * 66, 410, 56, { title: t + (id ? "  →  " + id : ""), state: !id ? "ghost" : (S.hl || []).includes(k) ? "hl" : "", key: "p" + k + id });
+      });
+      S.rows.forEach(([t, s, st], k) => g.box(470, 44 + k * 66, 410, 56, { title: t, sub: s, state: st, key: "s" + k + s }));
+      bottom(g, S);
+    } else if (m === 2) {
+      g.text(20, 32, "series đang nằm trong head, theo đời pod", { size: 15, weight: 700 });
+      S.g.forEach(([t, s, st], k) => g.box(20, 52 + k * 82, 860, 68, { title: t, sub: s, state: st, key: "g" + t + s }));
+      g.box(150, 262, 600, 62, { title: "head_series = " + so(S.head), sub: "ước lượng RAM: " + S.gb, center: true, state: S.head > 2000000 ? "bad" : "ok", key: "h" + S.head });
+      bottom(g, S);
+    } else if (m === 3) {
+      g.text(20, 32, "một lần thu trả về", { size: 15, weight: 700 });
+      if (S.out.length) g.text(540, 32, S.arrow === "rule" ? "Prometheus lưu thêm" : "Prometheus lưu", { size: 15, weight: 700 });
+      S.a.forEach(([t, s, st], k) => g.box(20, 52 + k * 90, 340, 62, { title: t, sub: "giá trị " + s, state: st, key: "a" + k + st }));
+      if (S.arrow) g.arrow([364, 128], [534, 128], S.arrow, { bad: S.arrow === "xóa", key: "ar" + S.arrow });
+      S.out.forEach(([t, s, st], k) => g.box(540, S.out.length === 1 ? 97 : 52 + k * 90, 340, 62, { title: t, sub: s, state: st, key: "o" + k + t + s }));
+      bottom(g, S);
+    } else {
+      g.text(450, 40, S.req, { anchor: "middle", size: 17, weight: 700, color: "acc", key: "r" + S.req });
+      g.text(20, 108, "registry của một counter, trần 3 series", { size: 15, weight: 700 });
+      S.s.forEach(([t, c], k) => g.box(20 + k * 220, 128, 200, 64, { title: t, sub: "đếm " + c, center: true, state: (S.hl || []).includes(k) ? "ok" : "", key: "u" + k + c }));
+      g.box(680, 128, 200, 64, { title: "other", sub: "đếm " + S.o, center: true, state: S.ov ? "warn" : S.o ? "" : "ghost", key: "ov" + S.o });
+      const sum = S.s.reduce((a, [, c]) => a + c, S.o);
+      g.box(150, 260, 600, 62, { title: "tổng các series = " + sum, sub: "bằng đúng số request đã nhận", center: true, state: "ok", key: "sum" + sum });
+      bottom(g, S);
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Bản ngây thơ: chạy được, nhưng sai ở đúng những chỗ làm cháy hóa đơn.
+function seriesKey(name, labels) {
+  return name + "{" + Object.entries(labels).map(([k, v]) => k + '="' + v + '"').join(",") + "}";
+}
+
+function createCounter(name, labelNames, limit) {
+  const table = new Map();
+  return {
+    inc(labels, n = 1) {                       // chưa có trần
+      const key = seriesKey(name, labels);
+      if (!table.has(key)) table.set(key, { key, labels, value: 0 });
+      table.get(key).value += n;
+    },
+    series: () => [...table.values()],
+  };
+}
+
+function dropLabel(series, label) {            // chỉ xóa nhãn, không cộng
+  return series.map(s => {
+    const labels = { ...s.labels };
+    delete labels[label];
+    return { labels, value: s.value };
+  });
+}
+
+function culprit(series) {                     // “nhãn nhiều giá trị nhất là thủ phạm”
+  const values = {};
+  for (const s of series)
+    for (const [k, v] of Object.entries(s.labels)) (values[k] ??= new Set()).add(v);
+  const top = Object.entries(values).sort((a, b) => b[1].size - a[1].size)[0];
+  return top ? { label: top[0], saved: top[1].size } : null;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const escapeValue = v => String(v).replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"').replace(/\\n/g, "\\\\n");
+
+function seriesKey(name, labels) {
+  const body = Object.keys(labels).sort()
+    .filter(k => String(labels[k]) !== "")
+    .map(k => k + '="' + escapeValue(labels[k]) + '"')
+    .join(",");
+  return body ? name + "{" + body + "}" : name;
+}
+
+function createCounter(name, labelNames, limit) {
+  const table = new Map();
+  const otherLabels = Object.fromEntries(labelNames.map(l => [l, "other"]));
+  const otherKey = seriesKey(name, otherLabels);
+  let used = 0;                                   // số series thường đã cấp
+  return {
+    inc(labels, n = 1) {
+      let key = seriesKey(name, labels), own = labels;
+      if (!table.has(key) && key !== otherKey) {
+        if (used >= limit) { key = otherKey; own = otherLabels; }
+        else used++;
+      }
+      if (!table.has(key)) table.set(key, { key, labels: { ...own }, value: 0 });
+      table.get(key).value += n;
+    },
+    series: () => [...table.values()].map(s => ({ key: s.key, labels: { ...s.labels }, value: s.value })),
+  };
+}
+
+function dropLabel(series, label) {
+  const merged = new Map();
+  for (const s of series) {
+    const labels = { ...s.labels };
+    delete labels[label];
+    const key = seriesKey("", labels);
+    if (!merged.has(key)) merged.set(key, { labels, value: 0 });
+    merged.get(key).value += s.value;
+  }
+  return [...merged.values()];
+}
+
+function culprit(series) {
+  const names = [...new Set(series.flatMap(s => Object.keys(s.labels)))].sort();
+  let best = null;
+  for (const label of names) {
+    const saved = series.length - dropLabel(series, label).length;
+    if (saved > 0 && (!best || saved > best.saved)) best = { label, saved };
+  }
+  return best;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-13-4", file: "metrics.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) {
+      const f = load(code, ["seriesKey", "createCounter", "dropLabel", "culprit"]);
+      return { key: f.seriesKey, drop: f.dropLabel, culprit: f.culprit,
+        counter(name, names, limit) { const c = f.createCounter(name, names, limit); last = c; return c; } };
+    }
+    const eq = (got, want, what) => ok(got === want, what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want));
+    // ảnh chụp của một danh sách series, không phụ thuộc thứ tự
+    const shot = list => { ok(Array.isArray(list), "phải trả về một mảng series"); return list.map(s => Object.keys(s.labels).sort().map(k => k + "\u0001" + s.labels[k]).join("\u0002") + "\u0003" + s.value).sort().join("\u0004"); };
+    const show = list => list.map(s => JSON.stringify(s.labels) + "=" + s.value).join(" ");
+    const same = (got, want, what) => { const w = want.map(([labels, value]) => ({ labels, value })); ok(shot(got) === shot(w), what + ": nhận " + show(got) + " · phải là " + show(w)); };
+    const S = (labels, value = 1) => ({ labels, value });
+    const pick = (got, want, what) => eq(got === null ? "null" : got && got.label + " / " + got.saved, want, what);
+    const TESTS = [
+      { name: "Thứ tự nhãn không đổi series", desc: "Nhãn sắp theo tên, giá trị rỗng coi như không có, không nhãn thì chỉ còn tên.",
+        run(e) { eq(e.key("req", { status: "200", method: "GET" }), 'req{method="GET",status="200"}', "seriesKey"); eq(e.key("req", {}), "req", "không nhãn"); eq(e.key("req", { b: "", a: "1" }), 'req{a="1"}', "nhãn rỗng"); eq(e.key("req", { n: 0 }), 'req{n="0"}', "giá trị 0 không phải rỗng");
+          const c = e.counter("req", ["method", "status"], 10); c.inc({ method: "GET", status: "200" }); c.inc({ status: "200", method: "GET" }, 2); eq(c.series().length, 1, "số series"); eq(c.series()[0].value, 3, "giá trị"); eq(c.series()[0].key, 'req{method="GET",status="200"}', "key"); } },
+      { name: "Thoát ký tự", desc: "Dấu \\, dấu nháy kép và xuống dòng được thoát đúng thứ tự, nên hai bộ nhãn khác nhau không bao giờ ra cùng một khóa.",
+        run(e) { eq(e.key("m", { a: 'x"y' }), 'm{a="x\\"y"}', "dấu nháy"); eq(e.key("m", { a: "x\\y" }), 'm{a="x\\\\y"}', "dấu \\"); eq(e.key("m", { a: "x\ny" }), 'm{a="x\\ny"}', "xuống dòng"); eq(e.key("m", { a: '\\"\\"' }), 'm{a="\\\\\\"\\\\\\""}', "\\ đứng trước dấu nháy, hai lần");
+          ok(e.key("m", { a: '1",b="2' }) !== e.key("m", { a: "1", b: "2" }), "một giá trị chứa dấu nháy bị trộn thành hai nhãn");
+          const c = e.counter("m", ["a", "b"], 10); c.inc({ a: "1,b=2", b: "" }); c.inc({ a: "1", b: "2" }); eq(c.series().length, 2, "số series"); } },
+      { name: "Dưới trần thì riêng", desc: "Mỗi bộ nhãn một series, n mặc định là 1.",
+        run(e) { const c = e.counter("req", ["u"], 3); c.inc({ u: "a" }); c.inc({ u: "b" }, 5); c.inc({ u: "c" }, 0.5); c.inc({ u: "a" }); same(c.series(), [[{ u: "a" }, 2], [{ u: "b" }, 5], [{ u: "c" }, 0.5]], "series"); } },
+      { name: "Vượt trần dồn vào other", desc: "Đúng limit series thường, phần sau cộng đủ n vào một series có mọi nhãn bằng other.",
+        run(e) { const c = e.counter("req", ["route", "u"], 2); c.inc({ route: "/a", u: "1" }); c.inc({ route: "/a", u: "2" }); c.inc({ u: "3", route: "/a" }, 7); c.inc({ route: "/b", u: "1" }, 4);
+          same(c.series(), [[{ route: "/a", u: "1" }, 1], [{ route: "/a", u: "2" }, 1], [{ route: "other", u: "other" }, 11]], "series");
+          ok(c.series().some(s => s.key === 'req{route="other",u="other"}'), "series other phải có key req{route=\"other\",u=\"other\"}"); } },
+      { name: "Series cũ vẫn tăng khi đã đầy", desc: "Trần chỉ chặn series mới.",
+        run(e) { const c = e.counter("req", ["u"], 2); c.inc({ u: "a" }); c.inc({ u: "b" }); c.inc({ u: "c" }); c.inc({ u: "a" }, 10); c.inc({ u: "b" }); same(c.series(), [[{ u: "a" }, 11], [{ u: "b" }, 2], [{ u: "other" }, 1]], "series"); } },
+      { name: "Tổng vẫn đúng", desc: "1.000 lần inc với 300 user, trần 50: tổng không mất, không quá 51 series.",
+        run(e) { const c = e.counter("req", ["u"], 50); let total = 0; for (let i = 0; i < 1000; i++) { const n = 1 + i % 3; total += n; c.inc({ u: "u" + (i * 7) % 300 }, n); }
+          eq(c.series().length, 51, "số series"); eq(c.series().reduce((a, s) => a + s.value, 0), total, "tổng"); } },
+      { name: "Trần riêng từng counter, other không chiếm chỗ", desc: "Hai counter không chia nhau chỗ; bộ nhãn other đến sớm không ăn mất một chỗ; trần 0 thì mọi thứ vào other.",
+        run(e) { const a = e.counter("a", ["u"], 1), b = e.counter("b", ["u"], 1); a.inc({ u: "x" }); b.inc({ u: "y" }); same(a.series(), [[{ u: "x" }, 1]], "counter a"); same(b.series(), [[{ u: "y" }, 1]], "counter b");
+          const c = e.counter("c", ["u"], 2); c.inc({ u: "other" }); c.inc({ u: "p" }); c.inc({ u: "q" }); c.inc({ u: "r" }); same(c.series(), [[{ u: "other" }, 2], [{ u: "p" }, 1], [{ u: "q" }, 1]], "other đến trước");
+          const z = e.counter("z", ["u"], 0); z.inc({ u: "p" }, 3); z.inc({ u: "q" }); same(z.series(), [[{ u: "other" }, 4]], "trần 0"); } },
+      { name: "Người gọi sửa object sau đó", desc: "Dùng lại một object nhãn cho nhiều lần inc không làm đổi series đã lưu.",
+        run(e) { const c = e.counter("req", ["u"], 5), labels = { u: "a" }; c.inc(labels); labels.u = "b"; c.inc(labels); labels.u = "z"; same(c.series(), [[{ u: "a" }, 1], [{ u: "b" }, 1]], "series"); } },
+      { name: "Bỏ nhãn thì phải cộng", desc: "Series trùng sau khi bỏ nhãn được cộng lại, không phụ thuộc thứ tự nhãn, không sửa dữ liệu đầu vào.",
+        run(e) { const input = [S({ route: "/a", u: "7" }, 30), S({ u: "8", route: "/a" }, 12), S({ route: "/b", u: "7" }, 5)]; const before = shot(input);
+          same(e.drop(input, "u"), [[{ route: "/a" }, 42], [{ route: "/b" }, 5]], "bỏ u"); eq(shot(input), before, "đầu vào bị sửa"); same(e.drop(input, "khong_co"), input.map(s => [s.labels, s.value]), "nhãn không tồn tại");
+          same(e.drop([S({ a: "1,b=2", u: "1" }), S({ a: "1", b: "2", u: "2" })], "u"), [[{ a: "1,b=2" }, 1], [{ a: "1", b: "2" }, 1]], "giá trị chứa dấu phẩy"); same(e.drop([], "u"), [], "rỗng"); same(e.drop([S({ a: "1", b: "2", u: "1" }, 2), S({ u: "2", b: "2", a: "1" }, 3)], "u"), [[{ a: "1", b: "2" }, 5]], "hai series viết nhãn khác thứ tự"); } },
+      { name: "Thủ phạm không phải nhãn nhiều giá trị nhất", desc: "user_id và email đi đôi một-một: bỏ riêng cái nào cũng không tiết kiệm được gì, còn status thì được.",
+        run(e) { const list = []; for (const i of [1, 2, 3, 4]) for (const st of ["2xx", "5xx"]) list.push(S({ user_id: "" + i, email: i + "@x.vn", status: st }, 9)); pick(e.culprit(list), "status / 4", "culprit"); } },
+      { name: "Đo bằng số series tiết kiệm được", desc: "Nhãn có mặt ở một phần series vẫn tính; bằng nhau thì theo bảng chữ cái; không giảm được gì thì null.",
+        run(e) { const list = []; for (let u = 0; u < 5; u++) for (const r of ["/a", "/b"]) list.push(S({ route: r, user_id: "u" + u })); pick(e.culprit(list), "user_id / 8", "user_id");
+          pick(e.culprit([S({ a: "1" }), S({ a: "1", x: "q" })]), "x / 1", "nhãn chỉ có ở một series"); pick(e.culprit([S({ z: "1", b: "1" }), S({ z: "1", b: "2" }), S({ z: "2", b: "1" }), S({ z: "2", b: "2" })]), "b / 2", "hai nhãn bằng nhau");
+          pick(e.culprit([]), "null", "không có series"); pick(e.culprit([S({ a: "1", b: "1" }), S({ a: "2", b: "2" })]), "null", "hai nhãn đi đôi"); } },
+    ];
+    function metaOf() { return last ? last.series().slice(0, 4).map(s => s.key + " " + s.value).join(" · ").slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

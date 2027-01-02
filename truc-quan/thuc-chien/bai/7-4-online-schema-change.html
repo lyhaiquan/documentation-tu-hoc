@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.4 Online schema change · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="7.4">
+<main>
+<div class="crumb">Phần 7 · Tiến hóa dữ liệu và migration · Bài 4</div>
+<h1>Online schema change: gh-ost và pt-osc làm bảng bóng như thế nào</h1>
+<p class="lede">Cột <code>orders.id</code> kiểu <code>INT</code> sắp hết số. Đổi sang <code>BIGINT</code> bằng <code>ALTER TABLE</code> thì bảng 200 triệu dòng không ghi được suốt nhiều giờ. gh-ost và pt-osc làm việc đó trong lúc ứng dụng vẫn ghi: dựng một bảng mới bên cạnh, chép dần, bắt kịp thay đổi, rồi đổi tên.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>MySQL 8.0, InnoDB. Bảng <code>orders</code> có 200 triệu dòng, khoảng 60 GB cả index, nhận 220 thay đổi mỗi giây, trong đó 25 là đơn mới (số minh họa, dùng suốt bài). <code>id</code> là <code>INT</code>, tối đa 2.147.483.647, và bộ đếm <code>AUTO_INCREMENT</code> đã tới 1,9 tỷ. Còn 247 triệu số, mỗi ngày dùng khoảng 2,16 triệu: chưa đầy 4 tháng nữa là <code>INSERT</code> bắt đầu lỗi.</p>
+<p>Thử đổi kiểu mà không chặn ghi, MySQL từ chối ngay:</p>
+<pre>mysql&gt; ALTER TABLE orders MODIFY id BIGINT NOT NULL AUTO_INCREMENT,
+    -&gt;   ALGORITHM=INPLACE, LOCK=NONE;
+ERROR 1846 (0A000): ALGORITHM=INPLACE is not supported. Reason: Cannot change
+column type INPLACE. Try ALGORITHM=COPY.</pre>
+<p>Bỏ hai tùy chọn đó đi thì lệnh chạy, bằng cách <code>COPY</code>. <code>SHOW PROCESSLIST</code> sau 20 phút (minh họa):</p>
+<pre>Id  Time  State                            Info
+41  1200  copy to tmp table                ALTER TABLE orders MODIFY id BIGINT …
+57  1198  Waiting for table metadata lock  INSERT INTO orders …        <b>← đơn mới không vào được</b>
+58  1197  Waiting for table metadata lock  UPDATE orders SET status …  <b>← đã chờ 20 phút</b></pre>
+<p><code>SELECT</code> vẫn chạy, còn mọi lệnh ghi đứng chờ cho tới khi chép xong. Giả sử chép hết 3 giờ thì khoảng 2,4 triệu lần ghi bị treo hoặc timeout.</p>
+<p>Cùng thay đổi đó chạy bằng gh-ost, sau 2 giờ 24 phút log của nó in (minh họa):</p>
+<pre>Copy: 86400000/200000000 43.2%; Applied: 1900800; Backlog: 0/1000; Time: 2h24m0s(total),
+2h24m0s(copy); streamer: mysql-bin.000217:81120334; Lag: 0.40s, HeartbeatLag: 0.10s,
+State: migrating; ETA: 3h9m20s</pre>
+<table>
+<tr><th>Con số</th><th>Nghĩa</th></tr>
+<tr><td><code>Copy: 86400000/200000000</code></td><td>Đã chép 86,4 triệu trong khoảng 200 triệu dòng, tức 10.000 dòng mỗi giây. Tổng số dòng là ước lượng</td></tr>
+<tr><td><code>Applied: 1900800</code></td><td>Số thay đổi của ứng dụng đã được áp sang bảng mới: 220 mỗi giây × 8.640 giây</td></tr>
+<tr><td><code>Backlog: 0/1000</code></td><td>Hàng đợi sự kiện chờ áp đang rỗng, sức chứa 1000</td></tr>
+<tr><td><code>Lag: 0.40s</code></td><td>Độ trễ mà gh-ost đo được, dùng để tự giảm tốc</td></tr>
+<tr><td><code>ETA: 3h9m20s</code></td><td>113,6 triệu dòng còn lại ở tốc độ hiện tại</td></tr>
+</table>
+<p>Tổng thời gian dài hơn cách <code>COPY</code> (khoảng 5 giờ rưỡi), nhưng ứng dụng vẫn ghi bình thường. Chỉ khoảnh khắc đổi tên cuối cùng là phải chờ.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: dùng ALTER có sẵn khi nó đủ</h2>
+<p>Đừng cài công cụ khi chưa cần. MySQL có ba cách chạy <code>ALTER TABLE</code>:</p>
+<table>
+<tr><th>Thay đổi (MySQL 8.0)</th><th>Cách rẻ nhất</th><th>Ghi trong lúc chạy</th></tr>
+<tr><td>Thêm cột thường</td><td><code>INSTANT</code> (từ 8.0.12; chèn ở vị trí bất kỳ từ 8.0.29)</td><td>Được</td></tr>
+<tr><td>Xóa cột</td><td><code>INSTANT</code> (từ 8.0.29)</td><td>Được</td></tr>
+<tr><td>Thêm index phụ</td><td><code>INPLACE</code>, không dựng lại bảng</td><td>Được</td></tr>
+<tr><td>Nới <code>VARCHAR</code> mà số byte ghi độ dài không đổi</td><td><code>INPLACE</code>, chỉ sửa metadata</td><td>Được</td></tr>
+<tr><td>Đổi kiểu cột (<code>INT</code> → <code>BIGINT</code>)</td><td><code>COPY</code></td><td><b>Không</b></td></tr>
+</table>
+<p><code>INSTANT</code> chỉ sửa metadata nên xong gần như tức thì. <code>INPLACE</code> làm trong InnoDB, có thể phải dựng lại cả bảng nhưng vẫn cho ghi. <code>COPY</code> chép sang bảng tạm và chặn ghi. Luôn viết rõ điều bạn mong đợi, để MySQL <b>báo lỗi</b> thay vì âm thầm chọn cách đắt hơn:</p>
+<pre><span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> <span class="kw">COLUMN</span> note VARCHAR(<span class="s">200</span>), ALGORITHM=INSTANT;
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> <span class="kw">INDEX</span> idx_status (status), ALGORITHM=INPLACE, LOCK=NONE;</pre>
+<p>Hai lưu ý. Mỗi lần thêm hay xóa cột kiểu <code>INSTANT</code> tạo một phiên bản dòng, MySQL 8.0 cho tối đa 64 trước khi phải dựng lại bảng. Và lệnh nào cũng cần khóa metadata độc quyền trong chốc lát: một transaction đang mở trên bảng sẽ bắt <code>ALTER</code> chờ, và mọi câu đến sau xếp hàng theo (bài 7.2 nói về hàng đợi khóa trên PostgreSQL, MySQL cũng có cảnh tương tự).</p>
+<h3>Khi nào <code>INPLACE</code> được phép mà vẫn chưa đủ</h3>
+<ul>
+<li><b>Replica trễ.</b> Replica chỉ bắt đầu chạy <code>ALTER</code> sau khi primary chạy xong. Lệnh mất 2 giờ thì replica có thể trễ cỡ 2 giờ.</li>
+<li><b>Không tạm dừng, không giảm tốc được.</b> Đĩa nghẽn giữa giờ cao điểm thì chỉ còn cách hủy, và làm lại từ đầu.</li>
+<li><b>Log thay đổi có trần.</b> Ghi xen vào lúc dựng được gom trong một log tạm, giới hạn bởi <code>innodb_online_alter_log_max_size</code> (mặc định 128 MB). Tràn thì cả lệnh thất bại.</li>
+</ul>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: bảng bóng</h2>
+<p>Cả hai công cụ làm cùng một khung việc:</p>
+<ol>
+<li>Tạo <b>bảng bóng</b> rỗng giống bảng gốc, rồi chạy <code>ALTER</code> trên nó. Bảng rỗng nên tức thì.</li>
+<li><b>Chép</b> dữ liệu cũ sang theo lô nhỏ, đi theo khóa chính.</li>
+<li>Cùng lúc, <b>bắt kịp</b> thay đổi mới của ứng dụng sang bảng bóng.</li>
+<li><b>Cut-over:</b> đổi tên để bảng bóng thành <code>orders</code>.</li>
+</ol>
+<p>Chúng khác nhau ở bước 3:</p>
+<table>
+<tr><th></th><th>pt-online-schema-change</th><th>gh-ost</th></tr>
+<tr><td>Bắt thay đổi bằng</td><td>3 trigger trên bảng gốc</td><td>Đọc binlog <code>ROW</code>, như một replica</td></tr>
+<tr><td>Lúc ghi vào bảng bóng</td><td>Ngay trong transaction của ứng dụng</td><td>Sau đó, bởi gh-ost</td></tr>
+<tr><td>Giá ứng dụng trả</td><td>Mỗi lần ghi thành hai lần ghi, thêm tranh chấp khóa</td><td>Gần như không, chỉ có tải của một client ghi thêm</td></tr>
+<tr><td>Điều tốc thì dừng được</td><td>Phần chép; trigger vẫn chạy</td><td>Cả chép lẫn áp thay đổi</td></tr>
+<tr><td>Bảng đã có trigger</td><td>Cần <code>--preserve-triggers</code></td><td>Mặc định từ chối, bản mới có <code>--include-triggers</code></td></tr>
+<tr><td>Khóa ngoại</td><td>Có <code>--alter-foreign-keys-method</code>, mỗi cách một cái giá</td><td>Không hỗ trợ</td></tr>
+</table>
+<p>PostgreSQL có <code>pg_repack</code> (bài 6.4) theo cùng khung: bảng mới, bắt thay đổi bằng trigger, đổi chỗ lúc cuối. Nó dùng để gom bloat chứ không đổi schema.</p>
+<p>Khác biệt ở hàng “điều tốc” là lý do chính người ta chọn gh-ost cho bảng ghi nhiều. Khi database đã quá tải, pt-osc ngừng chép nhưng trigger vẫn nhân đôi mọi lệnh ghi. gh-ost ngừng ghi vào bảng bóng, sự kiện nằm chờ trong binlog. Đổi lại, gh-ost phải đuổi kịp: ứng dụng ghi nhanh hơn tốc độ áp thì không bao giờ tới được cut-over.</p>
+<p><b>Điều tốc.</b> Cách chia lô và tự giảm tốc theo độ trễ là ý của bài 7.3. Ở đây nó là vài cờ: gh-ost có <code>--chunk-size</code> (mặc định 1000), <code>--max-lag-millis</code> (1500) kèm <code>--throttle-control-replicas</code>, <code>--max-load</code>, <code>--critical-load</code>. pt-osc có <code>--chunk-time</code> (0,5 giây, tự chỉnh cỡ lô), <code>--max-lag</code> (1 giây), <code>--max-load</code> (<code>Threads_running=25</code>) và <code>--critical-load</code> (<code>Threads_running=50</code>, vượt thì dừng hẳn). Ngưỡng hợp lý phụ thuộc máy của bạn: lấy <code>Threads_running</code> lúc cao điểm bình thường rồi đặt cao hơn một khoảng.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Chép theo lô</h3>
+<p>Mỗi lô là <b>một</b> câu lệnh, đi theo khóa chính. gh-ost và pt-osc đều phát ra dạng này:</p>
+<pre><span class="kw">INSERT</span> IGNORE <span class="kw">INTO</span> _orders_gho (id, customer_id, total)
+<span class="kw">SELECT</span> id, customer_id, total <span class="kw">FROM</span> orders FORCE <span class="kw">INDEX</span> (<span class="kw">PRIMARY</span>)
+<span class="kw">WHERE</span> id &gt; <span class="s">41000</span> <span class="kw">AND</span> id &lt;= <span class="s">42000</span>
+LOCK <span class="kw">IN</span> SHARE MODE;</pre>
+<p><code>LOCK IN SHARE MODE</code> giữ khóa chia sẻ trên các dòng đang đọc tới khi lô được commit. Ai muốn sửa hay xóa chúng phải chờ vài mili giây.</p>
+<h3>Áp thay đổi</h3>
+<table>
+<tr><th>Sự kiện trên <code>orders</code></th><th>Làm trên bảng bóng</th></tr>
+<tr><td><code>INSERT</code></td><td>Ghi dòng mới (trigger của pt-osc dùng <code>REPLACE</code>; mã gh-ost mới nhất dùng <code>INSERT IGNORE</code>)</td></tr>
+<tr><td><code>UPDATE</code></td><td>Ghi đè theo khóa (pt-osc <code>REPLACE</code>, gh-ost <code>UPDATE</code>)</td></tr>
+<tr><td><code>UPDATE</code> đổi khóa</td><td>Xóa dòng ở khóa cũ, ghi dòng ở khóa mới</td></tr>
+<tr><td><code>DELETE</code></td><td>Xóa theo khóa; không thấy thì thôi</td></tr>
+</table>
+<p>gh-ost dùng <code>UPDATE</code>, nên nếu dòng chưa được chép thì lệnh chạm 0 dòng. Không sao: lô chép sau sẽ đọc giá trị mới. Trường hợp đổi khóa thì phải xóa rồi ghi, vì khóa mới có thể nằm ở đoạn đã chép qua.</p>
+<p>Với gh-ost, điểm bắt đầu đọc binlog phải được ghi <b>trước</b> lô chép đầu tiên, và sự kiện được áp đúng thứ tự commit. DDIA gọi đây là ảnh chụp ban đầu gắn với một vị trí trong log. Khác một điểm: ở đây bản chép không phải ảnh chụp tại một thời điểm, mỗi lô đọc một lúc.</p>
+<h3>Vì sao thứ tự giữa chép và áp quan trọng</h3>
+<p>Quy tắc cần giữ: <b>lần ghi cuối cùng vào mỗi dòng của bảng bóng phải mang trạng thái mới nhất</b>. Sự kiện đến từ lệnh đã commit nên nó biết nhiều hơn một dòng được đọc ra từ trước. Công cụ tự viết thường đọc lô vào bộ nhớ rồi mới ghi. Ở khe giữa hai bước đó:</p>
+<p>Giả sử sự kiện được áp bằng <code>REPLACE</code>:</p>
+<table>
+<tr><th>Xảy ra giữa lúc đọc và lúc ghi</th><th>Chép bằng <code>REPLACE</code></th><th>Chép bằng <code>INSERT IGNORE</code></th></tr>
+<tr><td><code>UPDATE</code>, sự kiện đã áp</td><td><b>Sai:</b> bản cũ đè bản mới</td><td>Đúng: dòng đã có nên bỏ qua</td></tr>
+<tr><td><code>INSERT</code> vào đoạn đang chép</td><td>Đúng</td><td>Đúng</td></tr>
+<tr><td><code>DELETE</code>, sự kiện đã áp</td><td><b>Sai:</b> dòng sống lại</td><td><b>Sai:</b> dòng sống lại</td></tr>
+</table>
+<p><code>INSERT IGNORE</code> thể hiện đúng thứ bậc: bản chép chỉ <b>lấp chỗ trống</b>, không bao giờ cãi lại sự kiện. Nhưng nó không cứu được <code>DELETE</code>, vì sau khi xóa thì chỗ đó trống. Nó cũng không cứu được <code>UPDATE</code> nếu sự kiện áp bằng <code>UPDATE</code> như gh-ost: lệnh chạm 0 dòng, rồi bản chép cũ lấp vào chỗ trống. Hai lỗ này chỉ bịt được bằng cách không cho sự kiện nào chen vào giữa đọc và ghi: khóa dòng tới khi ghi xong (câu <code>INSERT … SELECT … LOCK IN SHARE MODE</code> ở trên). Khi đã khóa như vậy, chép bằng <code>REPLACE</code> cũng ra dữ liệu đúng; <code>IGNORE</code> lúc đó tránh việc ghi lại vô ích những dòng đã có và tránh lỗi trùng khóa.</p>
+<div class="callout"><code>IGNORE</code> cũng <b>lặng lẽ bỏ</b> dòng vi phạm khóa duy nhất. Nếu <code>ALTER</code> của bạn thêm <code>UNIQUE</code> lên cột đang có giá trị trùng, bảng mới sẽ thiếu dòng mà không báo lỗi. pt-osc mặc định từ chối trường hợp này (<code>--check-unique-key-change</code>). Dù dùng công cụ nào, hãy đếm trùng trước.</div>
+<h3>Cut-over</h3>
+<p><b>pt-osc</b> đổi tên trong một câu, nên không có lúc nào thiếu bảng <code>orders</code>:</p>
+<pre>RENAME <span class="kw">TABLE</span> orders TO _orders_old, _orders_new TO orders;</pre>
+<p>Trigger đã ghi mọi thứ cùng transaction nên không còn gì tồn đọng. <b>gh-ost</b> thì còn sự kiện chưa áp. Nó phải chặn ghi, áp nốt, rồi mới đổi tên, bằng hai kết nối:</p>
+<ol>
+<li>Kết nối A tạo một bảng “lính gác” mang đúng tên bảng cũ sẽ đổi thành (<code>_orders_del</code>), rồi khóa ghi cả <code>orders</code> và bảng đó.</li>
+<li>Kết nối A áp nốt binlog tới đúng thời điểm khóa.</li>
+<li>Kết nối B gửi <code>RENAME TABLE orders TO _orders_del, _orders_gho TO orders</code>. Lệnh phải chờ. gh-ost xem processlist để chắc rằng nó <b>đã đứng chờ</b> khóa: mở khóa trước lúc đó thì lệnh ghi có thể lọt vào bảng cũ.</li>
+<li>A xóa lính gác và mở khóa. <code>RENAME</code> đang chờ được ưu tiên hơn các lệnh ghi, nên chạy trước; sau đó lệnh ghi đi vào bảng mới.</li>
+</ol>
+<p>Nếu A chết giữa chừng, khóa tự nhả nhưng lính gác vẫn còn, nên <code>RENAME</code> lỗi vì tên đã tồn tại và <code>orders</code> giữ nguyên. Mỗi lần thử bị giới hạn bởi <code>--cut-over-lock-timeout-seconds</code> (mặc định 3). <code>--postpone-cut-over-flag-file</code> cho bạn hoãn bước này tới giờ mình chọn.</p>
+<p>Cả hai cách đều cần khóa metadata độc quyền (pt-osc cần thêm một lần lúc tạo trigger). Một báo cáo đang giữ transaction 10 phút trên <code>orders</code> sẽ làm cut-over đứng chờ, và lệnh mới xếp hàng sau nó. Tìm và xử lý transaction dài trước khi đổi.</p>
+<h3>Giới hạn cần kiểm trước</h3>
+<ul>
+<li><b>Khóa duy nhất.</b> Bảng gốc và bảng bóng phải chung một <code>PRIMARY KEY</code> hoặc <code>UNIQUE</code> (cột không <code>NULL</code>), để chia lô và để biết sự kiện thuộc dòng nào.</li>
+<li><b>Khóa ngoại.</b> Bảng khác trỏ vào <code>orders</code> thì sau <code>RENAME</code> khóa ngoại đi theo bảng cũ. gh-ost từ chối, pt-osc phải dựng lại ràng buộc.</li>
+<li><b>Đĩa.</b> Cần chỗ cho một bản nữa của bảng và index (ở đây hơn 60 GB), cộng phần binlog phình ra vì mọi dòng được ghi lại. Kiểm cả trên replica.</li>
+<li><b>Binlog.</b> gh-ost cần <code>binlog_format=ROW</code> và <code>binlog_row_image=FULL</code>, ít nhất trên máy nó đọc.</li>
+<li><b>Cột tham chiếu.</b> <code>order_items.order_id</code> cũng là <code>INT</code>. Đổi nó trước, bằng một lần migration riêng (bài này giả sử không khai khóa ngoại).</li>
+<li><b>Code.</b> Mọi nơi đọc <code>id</code> phải chứa được số 64 bit.</li>
+</ul>
+
+<h2><span class="no">⑤</span>Lab: viết phần chép, phần áp và cut-over</h2>
+<p>Lab chạy theo mô hình khắt khe hơn gh-ost: luồng áp binlog chạy <b>song song</b> với phần chép, có thể chen vào giữa hai lời gọi <code>db</code> bất kỳ. Bộ kiểm nhét lệnh <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, đổi khóa của ứng dụng vào <b>từng</b> lời gọi, rồi so bảng mới với những gì ứng dụng đã ghi. Mỗi dòng là <code>{ id, total }</code>.</p>
+<p>Bạn viết ba hàm:</p>
+<ul>
+<li><code>applyEvent(db, ev)</code>: áp một sự kiện binlog. <code>ev</code> là <code>{type:"insert", after}</code>, <code>{type:"update", before, after}</code> hoặc <code>{type:"delete", before}</code>.</li>
+<li><code>copyChunk(db, after, size)</code>: chép tối đa <code>size</code> dòng có <code>id &gt; after</code>. Trả về id cuối đã chép, hoặc <code>null</code> khi hết.</li>
+<li><code>cutOver(db)</code>: đưa bảng mới vào dùng mà không mất thay đổi nào.</li>
+</ul>
+<table class=api>
+<tr><th>Lệnh</th><th>Tác dụng</th></tr>
+<tr><td><code>db.readChunk(after, limit, {lock})</code></td><td>Đọc dòng từ bảng gốc theo thứ tự id. <code>lock: true</code> khóa đoạn đã đọc: lệnh ghi vào đó phải chờ</td></tr>
+<tr><td><code>db.commit()</code></td><td>Nhả khóa dòng</td></tr>
+<tr><td><code>db.insert / insertIgnore / replace / update(rows)</code></td><td>Ghi vào bảng bóng, nhận một dòng hoặc một mảng. <code>insert</code> lỗi khi trùng khóa</td></tr>
+<tr><td><code>db.remove(id)</code></td><td>Xóa khỏi bảng bóng</td></tr>
+<tr><td><code>db.nextEvent()</code></td><td>Sự kiện binlog kế tiếp, hoặc <code>null</code></td></tr>
+<tr><td><code>db.lockTable()</code></td><td>Chặn mọi lệnh ghi vào bảng gốc</td></tr>
+<tr><td><code>db.swap()</code></td><td>Đổi tên nguyên tử và mở khóa. Lệnh ghi đang chờ đi vào bảng mới</td></tr>
+</table>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: phần chép</summary>
+<p>Đọc có khóa, ghi theo cách không đè dòng đã có, rồi mới commit. Thử nghĩ: nếu commit trước khi ghi, một <code>DELETE</code> chen vào đâu được?</p></details>
+<details class="hint"><summary>Gợi ý: cut-over</summary>
+<p>Sự kiện nào còn có thể sinh thêm sau khi bạn đã đọc hết binlog? Làm sao để chắc là không còn?</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<p>Bạn tự làm pt-osc bằng tay, chỉ cần Docker và một shell kiểu bash.</p>
+<div class="lab">
+<ol>
+<li>Chạy MySQL và chờ tới khi nhận kết nối TCP: <code>docker network create osc; docker run -d --name mysql-osc --network osc -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=shop mysql:8.0 --default-authentication-plugin=mysql_native_password</code> rồi <code>until docker exec mysql-osc mysql -h127.0.0.1 -uroot -ppw -e "SELECT 1" &gt;/dev/null 2&gt;&amp;1; do sleep 2; done</code></li>
+<li>Lưu các file ở mục ⑥, rồi nạp 1 triệu dòng: <code>docker exec -i mysql-osc mysql -uroot -ppw shop &lt; setup.sql</code></li>
+<li>Thử <code>ALTER … ALGORITHM=INPLACE, LOCK=NONE</code> như ở mục ① và đọc lỗi 1846.</li>
+<li>Mở một terminal thứ hai, chạy <code>bash writer.sh</code> để ghi liên tục.</li>
+<li>Tạo bảng bóng và trigger: <code>docker exec -i mysql-osc mysql -uroot -ppw shop &lt; shadow.sql</code>, rồi <code>bash copy.sh</code>. Writer thỉnh thoảng in <code>ERROR 1213</code> (deadlock) là bình thường; ứng dụng thật phải chạy lại transaction.</li>
+<li>So hai bảng trong lúc writer vẫn chạy: <code>docker exec -i mysql-osc mysql -uroot -ppw shop &lt; check.sql</code>. Cả ba số lệch phải là 0.</li>
+<li>Đổi tên: <code>docker exec mysql-osc mysql -uroot -ppw shop -e "RENAME TABLE orders TO _orders_old, _orders_new TO orders"</code>. Writer không báo lỗi.</li>
+<li>Dọn: dừng writer bằng Ctrl+C, rồi <code>docker rm -f mysql-osc; docker network rm osc</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">setup.sql · bảng thử</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> orders (id INT AUTO_INCREMENT <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, total INT <span class="kw">NOT</span> <span class="kw">NULL</span>);
+<span class="kw">SET</span> SESSION cte_max_recursion_depth = <span class="s">1000000</span>;
+<span class="kw">INSERT</span> <span class="kw">INTO</span> orders (total)
+<span class="kw">WITH</span> RECURSIVE s(n) <span class="kw">AS</span> (<span class="kw">SELECT</span> <span class="s">1</span> UNION ALL <span class="kw">SELECT</span> n + <span class="s">1</span> <span class="kw">FROM</span> s <span class="kw">WHERE</span> n &lt; <span class="s">1000000</span>)
+<span class="kw">SELECT</span> n % <span class="s">1000</span> <span class="kw">FROM</span> s;</pre>
+<div class="file">writer.sh · ứng dụng giả</div>
+<pre>while true; do
+  docker exec mysql-osc mysql -uroot -ppw shop -e "
+    INSERT INTO orders (total) VALUES (<span class="s">1</span>);
+    SET @sua = FLOOR(<span class="s">1</span> + RAND() * <span class="s">1000000</span>), @xoa = FLOOR(<span class="s">1</span> + RAND() * <span class="s">1000000</span>);
+    UPDATE orders SET total = total + <span class="s">1</span> WHERE id = @sua;
+    DELETE FROM orders WHERE id = @xoa;" <span class="s">2</span>&gt;&amp;<span class="s">1</span> | grep -v Warning
+  sleep <span class="s">0.2</span>
+done</pre>
+<div class="file">shadow.sql · bảng bóng và ba trigger kiểu pt-osc</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> _orders_new LIKE orders;
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> _orders_new MODIFY id BIGINT <span class="kw">NOT</span> <span class="kw">NULL</span> AUTO_INCREMENT;
+
+DELIMITER //
+<span class="kw">CREATE</span> TRIGGER osc_ins AFTER <span class="kw">INSERT</span> <span class="kw">ON</span> orders <span class="kw">FOR</span> EACH ROW
+  REPLACE <span class="kw">INTO</span> _orders_new (id, total) <span class="kw">VALUES</span> (NEW.id, NEW.total)//
+<span class="kw">CREATE</span> TRIGGER osc_upd AFTER <span class="kw">UPDATE</span> <span class="kw">ON</span> orders <span class="kw">FOR</span> EACH ROW
+<span class="kw">BEGIN</span>
+  <span class="kw">DELETE</span> IGNORE <span class="kw">FROM</span> _orders_new <span class="kw">WHERE</span> <span class="kw">NOT</span> (OLD.id &lt;=&gt; NEW.id) <span class="kw">AND</span> id = OLD.id;
+  REPLACE <span class="kw">INTO</span> _orders_new (id, total) <span class="kw">VALUES</span> (NEW.id, NEW.total);
+END//
+<span class="kw">CREATE</span> TRIGGER osc_del AFTER <span class="kw">DELETE</span> <span class="kw">ON</span> orders <span class="kw">FOR</span> EACH ROW
+  <span class="kw">DELETE</span> IGNORE <span class="kw">FROM</span> _orders_new <span class="kw">WHERE</span> id = OLD.id//
+DELIMITER ;</pre>
+<div class="file">copy.sh · chép theo lô 10.000, trigger đã bật từ trước</div>
+<pre>for ((lo = <span class="s">0</span>; lo &lt; <span class="s">2000000</span>; lo += <span class="s">10000</span>)); do      <span class="c"># chừa chỗ cho id mới và lỗ hổng</span>
+  until docker exec mysql-osc mysql -uroot -ppw shop -e "
+    INSERT IGNORE INTO _orders_new (id, total)
+    SELECT id, total FROM orders FORCE INDEX (PRIMARY)
+    WHERE id &gt; $lo AND id &lt;= $((lo + <span class="s">10000</span>)) LOCK IN SHARE MODE" <span class="s">2</span>&gt;/dev/null
+  do sleep <span class="s">0.2</span>; done                               <span class="c"># deadlock với writer thì chạy lại lô</span>
+  sleep <span class="s">0.05</span>                                       <span class="c"># điều tốc thô</span>
+done</pre>
+<div class="file">check.sql · một câu lệnh nên nhìn cùng một snapshot</div>
+<pre><span class="kw">SELECT</span>
+  (<span class="kw">SELECT</span> COUNT(*) <span class="kw">FROM</span> orders) - (<span class="kw">SELECT</span> COUNT(*) <span class="kw">FROM</span> _orders_new) <span class="kw">AS</span> lech_so_dong,
+  (<span class="kw">SELECT</span> COUNT(*) <span class="kw">FROM</span> orders o <span class="kw">LEFT</span> <span class="kw">JOIN</span> _orders_new n
+     <span class="kw">ON</span> n.id = o.id <span class="kw">AND</span> n.total = o.total <span class="kw">WHERE</span> n.id <span class="kw">IS</span> <span class="kw">NULL</span>) <span class="kw">AS</span> thieu_hoac_cu,
+  (<span class="kw">SELECT</span> COUNT(*) <span class="kw">FROM</span> _orders_new n <span class="kw">LEFT</span> <span class="kw">JOIN</span> orders o <span class="kw">ON</span> o.id = n.id
+     <span class="kw">WHERE</span> o.id <span class="kw">IS</span> <span class="kw">NULL</span>) <span class="kw">AS</span> thua;</pre>
+<p>Trên production dùng công cụ, đừng tự viết. Hai lệnh cho đúng thay đổi của bài (đã đổi <code>order_items</code> trước):</p>
+<div class="file">gh-ost.sh · chạy thử trước, thêm --execute mới làm thật</div>
+<pre>gh-ost --host=DB_REPLICA --user=ghost --password=<span class="s">"$PW"</span> --database=shop --table=orders \
+  --alter=<span class="s">"MODIFY id BIGINT NOT NULL AUTO_INCREMENT"</span> \
+  --chunk-size=<span class="s">1000</span> --max-lag-millis=<span class="s">1500</span> --max-load=Threads_running=<span class="s">40</span> \
+  --critical-load=Threads_running=<span class="s">200</span> \
+  --postpone-cut-over-flag-file=/tmp/hoan-cutover
+<span class="c"># xóa file cờ khi muốn đổi tên. Ngưỡng Threads_running là minh họa.</span></pre>
+<div class="file">pt-osc.sh</div>
+<pre>pt-online-schema-change --alter <span class="s">"MODIFY id BIGINT NOT NULL AUTO_INCREMENT"</span> \
+  h=DB_PRIMARY,D=shop,t=orders,u=ptosc --ask-pass --dry-run     <span class="c"># đổi thành --execute</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="182" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Logical (row-based) log replication</a><span class="why">Binlog ROW ghi gì cho mỗi dòng, thứ gh-ost đọc.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="183" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Trigger-based replication</a><span class="why">Cái giá của việc bắt thay đổi bằng trigger, như pt-osc.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="476" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Change Data Capture</a><span class="why">Chép ban đầu cộng với áp log theo đúng thứ tự: cùng bài toán với bảng bóng.</span></li>
+<li><a class="book" data-file="Continuous Delivery (Humble, Farley).pdf" data-page="361" data-vi="Continuous Delivery (Humble, Farley).vi.mono.pdf">Continuous Delivery · Incremental Change</a><span class="why">Đổi schema của database đang chạy theo từng bước có script, có phiên bản.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const COL = i => 14 + i * 226, W = 194, ROW = k => 54 + k * 58;
+const H = ["orders (gốc)", "lô đang chép", "bảng bóng", "binlog chờ áp"];
+const c = (t, s) => [t, s || ""];
+const OLD = [c("1: 100"), c("2: 200"), c("3: 300"), c("4: 400")];
+const NEW = [c("1: 150", "hl"), c("2: 200"), c("3: 300"), c("5: 500", "hl")];
+const G1 = [c("1: 100"), c("2: 200")];
+const G2 = [c("1: 150", "hl"), c("2: 200"), c("5: 500", "hl")];
+const G3 = [c("1: 150", "ok"), c("2: 200", "ok"), c("3: 300", "ok"), c("5: 500", "ok")];
+TC.stepper({
+  el: "#demo", vb: [900, 356], aria: "Chép bảng bóng, áp thay đổi và đổi tên",
+  legend: [["hl", "vừa thay đổi"], ["ok", "đúng"], ["warn", "đang khóa hoặc chờ"], ["fail", "sai"]],
+  term: true,
+  modes: [
+    { name: "Cả quá trình", sub: "gh-ost, lô 2 dòng", steps: [
+      { h: ["orders (gốc)", "ứng dụng", "bảng tạm", "binlog chờ áp"], c: [OLD.map(x => c(x[0], "warn")), [c("ghi: chờ", "warn"), c("ghi: chờ", "warn")], [c("1: 100"), c("2: 200")], []],
+        n: "Vấn đề: ALTER kiểu COPY tự chép sang bảng tạm, và suốt lúc đó mọi lệnh ghi vào orders phải đứng chờ. Bảng càng lớn thì chờ càng lâu.",
+        term: [T("ALTER TABLE orders … copy to tmp table", "err")], v: "đọc được, ghi không được" },
+      { c: [OLD, [], [], []], n: "Bắt đầu: tạo bảng bóng rỗng giống orders rồi ALTER nó. Bảng rỗng nên đổi kiểu cột xong ngay, không ai phải chờ.",
+        term: [T("CREATE TABLE _orders_gho LIKE orders", "p"), T("ALTER TABLE _orders_gho MODIFY id BIGINT …", "p")] },
+      { c: [OLD, [], [], [c("bắt đầu đọc", "hl")]], n: "Trước khi chép dòng nào, gh-ost đã đọc binlog. Nhờ vậy mọi thay đổi xảy ra từ đây về sau đều có mặt trong luồng sự kiện, không lọt khe nào.",
+        term: [T("streamer: mysql-bin.000217", "p")] },
+      { c: [[c("1: 100", "warn"), c("2: 200", "warn"), c("3: 300"), c("4: 400")], [c("1: 100", "hl"), c("2: 200", "hl")], [], []], a: [[0, 0]],
+        n: "Lô đầu đọc hai dòng theo khóa chính và khóa chia sẻ chúng. Đọc và ghi nằm trong một câu lệnh, nên không ai sửa được hai dòng này ở giữa.",
+        term: [T("SELECT … WHERE id <= 2 LOCK IN SHARE MODE", "p")] },
+      { c: [OLD, [c("1: 100", "ghost"), c("2: 200", "ghost")], G1, []], a: [[1, 0]], n: "Ghi vào bảng bóng rồi commit, khóa nhả ra. Ứng dụng chỉ chờ trong thời gian một lô, cỡ mili giây.",
+        term: [T("INSERT IGNORE: 2 dòng", "ok")] },
+      { c: [[c("1: 150", "hl"), c("2: 200"), c("3: 300"), c("5: 500", "hl")], [], G1, [c("sửa 1 → 150", "hl"), c("xóa 4", "hl"), c("thêm 5", "hl")]],
+        n: "Ứng dụng vẫn ghi vào bảng gốc: sửa dòng đã chép, xóa dòng chưa chép, thêm dòng mới. Cả ba nằm trong binlog theo thứ tự commit.",
+        term: [T("UPDATE 1, DELETE 4, INSERT 5", "warn")] },
+      { c: [NEW, [], G2, [c("đã áp", "ghost")]], a: [[3, 0]], n: "Áp theo đúng thứ tự. Dòng 1 bị ghi đè bằng giá trị mới, lệnh xóa dòng 4 không tìm thấy gì và thế là đúng, dòng 5 vào bảng bóng trước cả khi phần chép đi tới đó.",
+        term: [T("Applied: 3; Backlog: 0/1000", "ok")] },
+      { c: [[c("1: 150"), c("2: 200"), c("3: 300", "warn"), c("5: 500", "warn")], [null, null, c("3: 300", "hl"), c("5: 500", "hl")], G2, []], a: [[0, 2]],
+        n: "Lô sau đọc các dòng có id lớn hơn 2. Dòng 4 đã bị xóa nên không còn để đọc. Dòng 5 được đọc ra dù bảng bóng đã có.",
+        term: [T("SELECT … WHERE id > 2 …", "p")] },
+      { c: [NEW.map(x => c(x[0])), [null, null, c("3: 300", "ghost"), c("5: 500", "ghost")], G3, []], a: [[1, 2]], n: "INSERT IGNORE thêm dòng 3 và bỏ qua dòng 5 vì đã có. Phần chép đã tới cuối, hai bảng giống nhau và được giữ giống nhau nhờ luồng binlog.",
+        term: [T("Copy: 100%", "ok")], v: "Sẵn sàng cut-over", good: 1 },
+      { h: ["_orders_del", "lô đang chép", "orders (mới)", "binlog chờ áp"], c: [NEW.map(x => c(x[0], "ghost")), [], G3, []],
+        n: "Cut-over đổi tên hai bảng trong một câu RENAME. Ứng dụng vẫn gọi tên orders, nhưng giờ đó là bảng có id BIGINT. Bảng cũ xóa sau, khi đã yên tâm.",
+        term: [T("RENAME TABLE orders TO _orders_del, _orders_gho TO orders", "ok")], v: "orders giờ là bảng mới", good: 1 },
+    ] },
+    { name: "Ai đè ai", sub: "IGNORE hay REPLACE", steps: [
+      { c: [[c("1: 100"), c("2: 200")], [c("1: 100", "hl")], [], []], a: [[0, 0]], n: "Một công cụ tự viết: đọc lô vào bộ nhớ, không khóa, rồi mới ghi. Giữa hai bước đó có một khe.",
+        term: [T("đọc dòng 1, total = 100", "p")] },
+      { c: [[c("1: 150", "hl"), c("2: 200")], [c("1: 100", "warn")], [c("1: 150", "hl")], [c("đã áp", "ghost")]], a: [[3, 0]], n: "Trong khe đó ứng dụng sửa dòng 1, và sự kiện được áp luôn bằng REPLACE. Bảng bóng đã có bản mới, còn lô trong bộ nhớ giữ bản cũ.",
+        term: [T("áp UPDATE bằng REPLACE: total = 150", "p")] },
+      { c: [[c("1: 150"), c("2: 200")], [c("1: 100", "ghost")], [c("1: 100", "bad")], []], a: [[1, 0, "bad"]], n: "Chép bằng REPLACE: bản cũ đè bản mới. Sự kiện đã tiêu thụ rồi nên không còn gì sửa lại. Sai này im lặng và ở lại mãi.",
+        term: [T("REPLACE total = 100 → mất lần sửa", "err")], v: "REPLACE: bản đọc từ trước thắng sự kiện mới hơn" },
+      { c: [[c("1: 150"), c("2: 200")], [], [c("1: 150", "ok")], []], n: "Chép bằng INSERT IGNORE: dòng 1 đã có nên bỏ qua. Điều này đúng vì sự kiện đã tạo ra dòng. Nếu áp bằng UPDATE thì lúc đó chạm 0 dòng, chỗ vẫn trống và bản cũ lọt vào: chỉ khóa mới chặn được.",
+        term: [T("INSERT IGNORE: bỏ qua dòng 1", "ok")], v: "INSERT IGNORE: giữ bản mới", good: 1 },
+    ] },
+    { name: "Xóa mà sống lại", sub: "vì sao phải khóa", steps: [
+      { c: [[c("1: 100"), c("2: 200")], [null, c("2: 200", "hl")], [c("1: 100")], []], a: [[0, 1]], n: "Vẫn công cụ đọc rồi ghi không khóa. Dòng 1 đã chép xong, dòng 2 vừa được đọc vào bộ nhớ.",
+        term: [T("đọc dòng 2, không khóa", "p")] },
+      { c: [[c("1: 100")], [null, c("2: 200", "warn")], [c("1: 100")], [c("đã áp: xóa 2", "ghost")]], n: "Ứng dụng xóa dòng 2. Sự kiện được áp khi bảng bóng chưa có dòng này, nên lệnh xóa không chạm dòng nào.",
+        term: [T("áp DELETE 2: 0 dòng", "warn")] },
+      { c: [[c("1: 100")], [null, c("2: 200", "ghost")], [c("1: 100"), c("2: 200", "bad")], []], a: [[1, 1, "bad"]], n: "Giờ lô mới ghi xuống. INSERT IGNORE thấy chỗ trống nên chèn: đơn đã xóa sống lại. IGNORE không cứu được trường hợp này.",
+        term: [T("INSERT IGNORE dòng 2 → sống lại", "err")], v: "bảng bóng thừa một dòng mà ứng dụng đã xóa" },
+      { c: [[c("1: 100"), c("2: 200", "warn")], [null, c("2: 200", "hl")], [c("1: 100")], []], a: [[0, 1]], n: "Làm lại với khóa dòng: đọc dòng 2 bằng LOCK IN SHARE MODE và giữ khóa tới khi ghi xong.",
+        term: [T("đọc dòng 2, khóa chia sẻ", "p")] },
+      { c: [[c("1: 100"), c("2: chờ xóa", "warn")], [null, c("2: 200", "ghost")], [c("1: 100"), c("2: 200", "hl")], []], a: [[1, 1]], n: "Lệnh DELETE của ứng dụng phải chờ khóa. Lô ghi xong dòng 2 rồi mới commit, nên lệnh xóa chắc chắn đứng sau bản chép.",
+        term: [T("DELETE đợi khóa", "warn")] },
+      { c: [[c("1: 100", "ok")], [], [c("1: 100", "ok")], [c("đã áp: xóa 2", "ghost")]], n: "Khóa nhả, DELETE chạy và sinh sự kiện. Sự kiện đến sau lần ghi của lô nên xóa được dòng vừa chép. Lần ghi cuối mang trạng thái mới nhất.",
+        term: [T("áp DELETE 2: 1 dòng", "ok")], v: "hai bảng khớp nhau", good: 1 },
+    ] },
+    { name: "Trigger hay binlog", sub: "khi phải giảm tốc", steps: [
+      { h: ["ứng dụng", "orders", "bảng bóng", "binlog chờ áp"], c: [[c("sửa 1 → 150", "hl")], [c("1: 150", "hl")], [c("1: 150", "hl")], []], a: [[0, 0], [1, 0]],
+        n: "pt-osc: trigger chạy ngay trong transaction của ứng dụng. Bảng bóng không bao giờ tụt lại, nhưng ứng dụng trả giá cho lần ghi thứ hai.",
+        term: [T("pt-osc: trigger REPLACE, cùng commit", "p")] },
+      { h: ["ứng dụng", "orders", "bảng bóng", "binlog chờ áp"], c: [[null, c("sửa 2 → 250", "hl")], [c("1: 150"), c("2: 250", "hl")], [c("1: 150"), c("2: 250", "warn")], []], a: [[0, 1], [1, 1, "bad"]],
+        n: "Database quá tải, pt-osc ngừng chép. Trigger thì không ngừng được: nó là một phần của bảng. Muốn hết tải phụ phải bỏ trigger, tức là hủy cả migration.",
+        term: [T("pause: hết chép, trigger vẫn chạy", "warn")], v: "điều tốc pt-osc chỉ dừng được phần chép" },
+      { h: ["ứng dụng", "orders", "bảng bóng", "binlog chờ áp"], c: [[c("sửa 1 → 150", "hl")], [c("1: 150", "hl")], [c("1: 100")], [c("sửa 1 → 150", "hl")]], a: [[0, 0]],
+        n: "gh-ost: bảng gốc không có trigger. Transaction chỉ ghi một bảng như thường ngày, thay đổi đi vào binlog mà đằng nào MySQL cũng ghi.",
+        term: [T("gh-ost: chỉ ghi orders, binlog giữ sự kiện", "p")] },
+      { h: ["ứng dụng", "orders", "bảng bóng", "binlog chờ áp"], c: [[], [c("1: 150")], [c("1: 150", "ok")], [c("đã áp", "ghost")]], a: [[3, 0]],
+        n: "Một lúc sau gh-ost đọc sự kiện và ghi vào bảng bóng. Bảng bóng trễ hơn một chút, không sao vì chưa ai đọc nó.",
+        term: [T("Applied: 1; Backlog: 0/1000", "ok")] },
+      { h: ["ứng dụng", "orders", "bảng bóng", "binlog chờ áp"], c: [[c("sửa tiếp", "hl")], [c("1: 170", "hl"), c("2: 250", "hl")], [c("1: 150"), c("2: 200")], [c("sửa 1 → 170", "warn"), c("sửa 2 → 250", "warn")]], a: [[0, 0]],
+        n: "Khi quá tải, gh-ost ngừng cả chép lẫn áp. Sự kiện dồn trong binlog và được áp bù sau. Cái giá: cut-over chỉ làm được khi đã đuổi kịp.",
+        term: [T("State: throttled", "warn")], v: "tải phụ lên bảng gần như bằng 0", good: 1 },
+    ] },
+    { name: "Cut-over", sub: "gh-ost đổi tên", steps: [
+      { h: ["gh-ost · A", "gh-ost · B", "ứng dụng", "tên bảng"], c: [[c("tạo lính gác", "hl"), c("khóa 2 bảng", "hl")], [], [c("ghi: chờ", "warn")], [c("orders", "warn"), c("_orders_gho"), c("_orders_del", "warn")]],
+        n: "Kết nối A tạo bảng lính gác tên _orders_del rồi khóa nó cùng orders. Từ lúc này không có thay đổi mới nào trên orders.",
+        term: [T("A: LOCK TABLES orders WRITE, _orders_del WRITE", "p")] },
+      { h: ["gh-ost · A", "gh-ost · B", "ứng dụng", "tên bảng"], c: [[c("áp nốt binlog", "hl")], [], [c("ghi: chờ", "warn")], [c("orders", "warn"), c("_orders_gho", "ok"), c("_orders_del", "warn")]],
+        n: "Không còn ghi mới nên binlog có điểm cuối. A áp tới hết, bảng bóng bằng đúng bảng gốc. Bước này phải ngắn, vì ứng dụng đang chờ.",
+        term: [T("Backlog: 0", "ok")] },
+      { h: ["gh-ost · A", "gh-ost · B", "ứng dụng", "tên bảng"], c: [[c("giữ khóa", "warn")], [c("RENAME: chờ", "warn")], [c("ghi: chờ", "warn")], [c("orders", "warn"), c("_orders_gho", "ok"), c("_orders_del", "warn")]],
+        n: "Giờ kết nối B mới gửi RENAME, và nó phải chờ khóa. gh-ost kiểm trong processlist rằng lệnh đã thật sự đứng chờ. Mở khóa sớm hơn thì lệnh ghi có thể chạy trước và lọt vào bảng cũ.",
+        term: [T("B: RENAME TABLE … (đợi khóa)", "warn")] },
+      { h: ["gh-ost · A", "gh-ost · B", "ứng dụng", "tên bảng"], c: [[c("xóa lính gác", "hl"), c("mở khóa", "hl")], [c("RENAME: xong", "ok")], [c("ghi: chờ", "warn")], [c("_orders_del"), c("orders", "ok")]],
+        n: "A xóa lính gác để nhường tên, rồi mở khóa. RENAME đang chờ được ưu tiên hơn lệnh ghi nên chạy trước: bảng bóng thành orders.",
+        term: [T("A: DROP TABLE _orders_del; UNLOCK TABLES", "p")] },
+      { h: ["gh-ost · A", "gh-ost · B", "ứng dụng", "tên bảng"], c: [[], [], [null, c("ghi: xong", "ok")], [c("_orders_del"), c("orders", "ok")]], a: [[2, 1]],
+        n: "Lệnh ghi đang chờ chạy tiếp vào bảng mới. Ứng dụng chỉ thấy một lần chậm, không thấy lỗi bảng không tồn tại.",
+        term: [T("ghi vào orders mới", "ok")], v: "không mất thay đổi, không có lúc thiếu bảng", good: 1 },
+      { h: ["gh-ost · A", "gh-ost · B", "ứng dụng", "tên bảng"], c: [[c("A chết", "bad")], [c("RENAME: lỗi", "bad")], [c("ghi: xong", "ok")], [c("orders", "ok"), c("_orders_gho"), c("_orders_del")]],
+        n: "Nhánh hỏng: A chết khi RENAME đang chờ. Khóa tự nhả nhưng lính gác vẫn còn, nên RENAME lỗi vì tên đã có. orders nguyên vẹn, gh-ost thử lại sau.",
+        term: [T("Table '_orders_del' already exists", "err")], v: "hỏng giữa chừng thì quay về như cũ", good: 1 },
+    ] },
+  ],
+  draw(g, S) {
+    (S.h || H).forEach((t, i) => {
+      g.text(COL(i) + W / 2, 34, t, { anchor: "middle", size: 15, weight: 700, key: "h" + i + t });
+      (S.c[i] || []).forEach((x, k) => x && g.box(COL(i), ROW(k), W, 48, { title: x[0], state: x[1], center: true, ts: 15, key: "c" + i + k + x[0] }));
+    });
+    /* mũi tên [cột nguồn, hàng]: cột 3 (binlog) chảy sang trái, còn lại chảy sang phải */
+    (S.a || []).forEach(([i, k, st]) => {
+      const left = i === 3, y = ROW(k) + 24;
+      g.arrow(left ? [COL(i) - 3, y] : [COL(i) + W + 3, y], left ? [COL(i - 1) + W + 3, y] : [COL(i + 1) - 3, y], "", { bad: st === "bad", key: "a" + i + k + (st || "") });
+    });
+    if (S.v) g.text(450, 340, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad", key: "v" + S.v });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Bản nháp: chạy được, nhưng hai bảng lệch nhau khi có ghi xen vào.
+
+async function applyEvent(db, ev) {
+  if (ev.type !== "delete") await db.replace(ev.after);
+}
+
+async function copyChunk(db, after, size) {
+  const rows = await db.readChunk(after, size);
+  await db.replace(rows);
+  return rows.length ? rows[rows.length - 1].id : null;
+}
+
+async function cutOver(db) {
+  let ev;
+  while ((ev = await db.nextEvent())) await applyEvent(db, ev);
+  await db.swap();
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+
+async function applyEvent(db, ev) {
+  if (ev.type === "delete") return db.remove(ev.before.id);
+  // đổi khóa chính = dòng cũ biến mất, dòng mới xuất hiện
+  if (ev.type === "update" && ev.before.id !== ev.after.id) await db.remove(ev.before.id);
+  await db.replace(ev.after);                    // binlog mới hơn: được đè
+}
+
+async function copyChunk(db, after, size) {
+  const rows = await db.readChunk(after, size, { lock: true });
+  await db.insertIgnore(rows);                   // chép: không bao giờ đè
+  await db.commit();                             // ghi xong mới thả khóa
+  return rows.length ? rows[rows.length - 1].id : null;
+}
+
+async function cutOver(db) {
+  await db.lockTable();                          // 1. chặn ghi mới
+  let ev;
+  while ((ev = await db.nextEvent())) await applyEvent(db, ev);   // 2. áp nốt
+  await db.swap();                               // 3. đổi tên, mở khóa
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-7-4", file: "ghost.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const CAP = 600;
+    const copy = r => ({ ...r });
+    function world(fns, ids, script, eager, size) {
+      const src = new Map(ids.map(i => [i, { id: i, total: i * 10 }])), ghost = new Map(), model = new Map([...src].map(([k, v]) => [k, copy(v)]));
+      const binlog = [], waiting = [], ranges = [], log = [];
+      let tableLock = false, swapped = false, inApply = false, calls = 0, ops = 0, phase = "copy", hit = null;
+      const keys = w => w.op === "insert" ? [w.id] : w.to != null ? [w.id, w.to] : [w.id];
+      const blocked = w => tableLock || keys(w).some(k => ranges.some(([a, b]) => k > a && k <= b));
+      function exec(w) {
+        for (const [t, isModel] of [[swapped ? ghost : src, false], [model, true]]) {
+          const old = t.get(w.id);
+          if (w.op === "insert") { if (old) continue; const r = { id: w.id, total: w.total }; t.set(w.id, r); if (!isModel && !swapped) binlog.push({ type: "insert", after: copy(r) }); }
+          else if (!old) continue;
+          else if (w.op === "delete") { t.delete(w.id); if (!isModel && !swapped) binlog.push({ type: "delete", before: copy(old) }); }
+          else { const r = { id: w.to ?? w.id, total: w.total ?? old.total }; t.delete(w.id); t.set(r.id, r); if (!isModel && !swapped) binlog.push({ type: "update", before: copy(old), after: copy(r) }); }
+        }
+      }
+      const submit = w => { if (waiting.length || blocked(w)) waiting.push(w); else exec(w); };
+      const flush = () => { while (waiting.length && !blocked(waiting[0])) exec(waiting.shift()); };
+      const next = () => binlog.length ? binlog.shift() : null;
+      async function applyAll() {                     // luồng áp binlog chạy song song với phần chép
+        inApply = true;
+        let e; while ((e = next())) { ok(++ops < CAP, "Quá nhiều lệnh: có vòng lặp không dừng?"); await fns.applyEvent(db, e); }
+        inApply = false;
+      }
+      async function step(name) {
+        ok(++ops < CAP, "Quá nhiều lệnh: có vòng lặp không dừng?");
+        if (inApply) return;
+        for (const s of script) if (s.at === calls && s.phase === phase) { hit = hit || name; for (const w of s.w) submit(w); }
+        calls++;
+        if (eager && phase === "copy") await applyAll();
+      }
+      const list = x => { const a = Array.isArray(x) ? x : [x]; a.forEach(r => ok(r && typeof r.id === "number", "Lệnh ghi vào bảng bóng cần một dòng {id, total}, nhận " + JSON.stringify(r))); return a; };
+      const db = {
+        async readChunk(after, limit, opt) {
+          await step("readChunk");
+          ok(typeof after === "number" && limit > 0 && limit <= size, "readChunk(after, limit): after là số, limit không được quá size = " + size + " (nhận after = " + after + ", limit = " + limit + ")");
+          const rows = [...src.values()].filter(r => r.id > after).sort((a, b) => a.id - b.id).slice(0, limit).map(copy);
+          if (opt && opt.lock) ranges.push([after, rows.length === limit ? rows[rows.length - 1].id : Infinity]);
+          return rows;
+        },
+        async insert(x) { await step("insert"); for (const r of list(x)) { ok(!ghost.has(r.id), "Duplicate entry '" + r.id + "': bảng bóng đã có dòng này, INSERT thường sẽ làm hỏng cả lô"); ghost.set(r.id, copy(r)); } },
+        async insertIgnore(x) { await step("insertIgnore"); for (const r of list(x)) if (!ghost.has(r.id)) ghost.set(r.id, copy(r)); },
+        async replace(x) { await step("replace"); for (const r of list(x)) ghost.set(r.id, copy(r)); },
+        async update(x) { await step("update"); for (const r of list(x)) if (ghost.has(r.id)) ghost.set(r.id, copy(r)); },
+        async remove(id) { await step("remove"); ghost.delete(id); },
+        async commit() { await step("commit"); ranges.length = 0; flush(); },
+        async nextEvent() { await step("nextEvent"); return next(); },
+        async lockTable() { await step("lockTable"); ok(!ranges.length, "lockTable() khi phần chép còn giữ khóa dòng: thiếu db.commit()"); tableLock = true; },
+        async swap() { await step("swap"); ok(!swapped, "swap() chỉ gọi một lần"); swapped = true; tableLock = false; flush(); },
+      };
+      async function run() {
+        let cur = 0, n = 0;
+        while (cur !== null) {
+          ok(++n <= ids.length + 8, "copyChunk() không báo hết: hết dòng phải trả về null");
+          const nx = await fns.copyChunk(db, cur, size);
+          ok(nx === null || (typeof nx === "number" && nx > cur), "copyChunk() phải trả id cuối đã chép, hoặc null khi hết. Nhận " + nx + " sau " + cur);
+          ok(!ranges.length, "copyChunk() trả về mà còn giữ khóa dòng (thiếu db.commit()): ứng dụng ghi vào các dòng đó sẽ treo");
+          cur = nx;
+          if (eager) await applyAll();
+        }
+        phase = "cut"; calls = 0;
+        await fns.cutOver(db);
+        ok(swapped, "cutOver() chưa gọi db.swap()");
+        for (const id of [...new Set([...model.keys(), ...ghost.keys()])].sort((a, b) => a - b)) {
+          const m = model.get(id), g = ghost.get(id);
+          ok(m, "bảng mới thừa dòng id=" + id + " (total=" + (g && g.total) + ") mà ứng dụng đã xóa hoặc đổi khóa");
+          ok(g, "bảng mới mất dòng id=" + id);
+          ok(g.total === m.total, "dòng id=" + id + " cũ: bảng mới có total=" + g.total + ", đúng phải là " + m.total);
+        }
+        return hit;
+      }
+      return run();
+    }
+    function makeEnv(code) {
+      const fns = load(code, ["applyEvent", "copyChunk", "cutOver"]);
+      return { fns };
+    }
+    const IDS = [10, 20, 30, 40, 50];
+    const U = (id, total) => ({ op: "update", id, total }), D = id => ({ op: "delete", id }), I = (id, total) => ({ op: "insert", id, total }), K = (id, to) => ({ op: "update", id, to });
+    const say = w => w.op === "insert" ? "INSERT id=" + w.id : w.op === "delete" ? "DELETE id=" + w.id : w.to != null ? "đổi khóa " + w.id + " → " + w.to : "UPDATE id=" + w.id;
+    async function once(e, ids, script, eager, size, label) {
+      try { return await world(e.fns, ids, script, eager, size); }
+      catch (x) { if (x && x.fail) x.fail = label + ": " + x.fail; throw x; }
+    }
+    /* nhét các lệnh ghi vào trước MỌI lời gọi db của một giai đoạn, khi binlog được áp ngay và khi áp dồn */
+    async function everywhere(e, cases, phase = "copy") {
+      for (const eager of [true, false]) for (const ws of cases) for (let at = 0; at < 60; at++) {
+        const label = ws.map(say).join(", ") + " ở lời gọi db thứ " + (at + 1) + (phase === "cut" ? " của cutOver" : " lúc chép") + (eager ? "" : " (binlog áp dồn)");
+        if (await once(e, IDS, [{ at, phase, w: ws }], eager, 2, label) === null) break;
+      }
+    }
+    async function pairs(e, cases) {
+      for (const eager of [true, false]) for (const [a, b] of cases) for (let i = 0; i < 16; i++) for (let j = i; j < 16; j++)
+        await once(e, IDS, [{ at: i, phase: "copy", w: [a] }, { at: j, phase: "copy", w: [b] }], eager, 2, say(a) + " (lời gọi " + (i + 1) + ") rồi " + say(b) + " (lời gọi " + (j + 1) + ")" + (eager ? "" : ", binlog áp dồn"));
+    }
+    const TESTS = [
+      { name: "Bảng đứng yên", desc: "Không ai ghi: chép đủ cả khi bảng rỗng, số dòng chia hết cho size, id liền nhau hay có lỗ lớn.",
+        async run(e) { for (const [ids, size] of [[[], 2], [[1], 3], [[1, 2, 3, 4, 5, 6, 7], 2], [[1, 2, 3, 4], 2], [[5, 900, 901, 100000], 3], [IDS, 1]]) await once(e, ids, [], true, size, "bảng [" + ids + "], size " + size); } },
+      { name: "UPDATE trong lúc chép", desc: "Sửa dòng đầu, giữa, cuối ở mọi thời điểm: bảng mới luôn có giá trị mới nhất.",
+        async run(e) { await everywhere(e, [[U(10, 1)], [U(30, 2)], [U(50, 3)]]); } },
+      { name: "INSERT trong lúc chép", desc: "Dòng mới nằm trước, giữa hoặc sau con trỏ chép đều có mặt, và lô chép không vấp khóa trùng.",
+        async run(e) { await everywhere(e, [[I(5, 1)], [I(25, 2)], [I(70, 3)], [I(25, 2), U(25, 4)]]); } },
+      { name: "DELETE trong lúc chép", desc: "Dòng đã xóa không được sống lại, kể cả khi xóa đúng lúc nó đang nằm trong lô chép.",
+        async run(e) { await everywhere(e, [[D(10)], [D(30)], [D(50)], [D(30), D(40)]]); } },
+      { name: "Đổi khóa chính", desc: "UPDATE đổi id: dòng ở khóa cũ phải biến mất, dòng ở khóa mới phải có, dù khóa mới nằm sau lưng con trỏ.",
+        async run(e) { await everywhere(e, [[K(40, 15)], [K(20, 65)], [K(30, 35)]]); } },
+      { name: "Hai thay đổi cách nhau", desc: "Mọi cặp thời điểm: sửa hai lần, chèn rồi xóa, xóa rồi chèn lại cùng id, sửa rồi xóa.",
+        async run(e) { await pairs(e, [[U(30, 1), U(30, 2)], [I(25, 1), D(25)], [D(30), I(30, 9)], [U(30, 1), D(30)]]); } },
+      { name: "Cut-over không rơi thay đổi", desc: "Ghi xen ở mọi thời điểm của cutOver: thay đổi trước khi khóa được áp nốt, thay đổi sau đó chờ rồi vào bảng mới.",
+        async run(e) { await everywhere(e, [[U(10, 1)], [D(30)], [I(70, 3)], [U(20, 5), U(50, 6)]], "cut");
+          for (let at = 0; at < 12; at++) await once(e, IDS, [{ at: 1, phase: "copy", w: [U(10, 1), D(20)] }, { at, phase: "cut", w: [U(10, 2), I(20, 7)] }], false, 2, "còn sự kiện tồn khi vào cutOver, ghi tiếp ở lời gọi " + (at + 1)); } },
+    ];
+  },
+});
+</script>
+</body>
+</html>

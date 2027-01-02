@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12.6 Migration trong pipeline · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="12.6">
+<main>
+<div class="crumb">Phần 12 · Triển khai và vận hành · Bài 6</div>
+<h1>Migration trong pipeline: chạy trước, chạy sau hay chạy song song với deploy</h1>
+<p class="lede">Một bản phát hành thêm cột <code>coupon_code</code> và xóa cột <code>legacy_note</code>, cả hai trong một file migration. Chạy file đó trước deploy thì bản cũ lỗi. Chạy sau deploy thì bản mới lỗi. Trong lúc rolling, hai bản code dùng chung một schema, nên thứ tự các bước quyết định bản nào gặp schema nào.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Dịch vụ đơn hàng chạy 6 pod, mỗi giây tạo 100 đơn. Bản đang chạy (V1) nhét mã giảm giá lẫn trong cột ghi chú <code>legacy_note</code>. Bản mới (V2) ghi mã vào cột riêng <code>coupon_code</code> và bỏ cột cũ. Người viết gom cả hai thay đổi vào một file:</p>
+<div class="file">0042_coupon.sql</div>
+<pre><span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> <span class="kw">COLUMN</span> coupon_code text;   <span class="c">-- V2 cần</span>
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders DROP <span class="kw">COLUMN</span> legacy_note;       <span class="c">-- V2 đã bỏ</span></pre>
+<p>Deploy là rolling update của bài 12.1 (<code>maxSurge</code> và <code>maxUnavailable</code> 25%, pod khởi động 30 giây, <code>minReadySeconds: 30</code>), kéo dài 120 giây. Lần đầu pipeline chạy file này <b>trước</b> deploy. Log của V1 (minh họa):</p>
+<pre>POST /orders 500  pod=api-v1  ERROR: column "legacy_note" of relation "orders" does not exist (SQLSTATE 42703)</pre>
+<p>Đội đảo thứ tự, chạy file <b>sau</b> khi rollout xong. Lần này đến lượt V2:</p>
+<pre>POST /orders 500  pod=api-v2  ERROR: column "coupon_code" of relation "orders" does not exist (SQLSTATE 42703)</pre>
+<p>Trong 120 giây rollout có 12.000 request tạo đơn. Giả sử chúng chia đều cho các pod đang Ready, và file chạy xong tức thì:</p>
+<table>
+<tr><th>Cách đặt</th><th>Ai lỗi</th><th>Request lỗi</th></tr>
+<tr><td>Cả file trước deploy</td><td>mọi request rơi vào V1</td><td>6.825</td></tr>
+<tr><td>Cả file sau rollout</td><td>mọi request rơi vào V2</td><td>5.175</td></tr>
+<tr><td>Tách file: thêm cột trước, xóa cột ở lần phát hành sau</td><td>không ai</td><td>0</td></tr>
+</table>
+<p>Hai con số đó cộng từ lịch rollout, mỗi 30 giây có 3.000 request:</p>
+<table>
+<tr><th>Giây</th><th>Pod Ready V1 / V2</th><th>V1 nhận</th><th>V2 nhận</th></tr>
+<tr><td>0–30</td><td>5 / 0</td><td>3.000</td><td>0</td></tr>
+<tr><td>30–60</td><td>5 / 3</td><td>1.875</td><td>1.125</td></tr>
+<tr><td>60–90</td><td>2 / 3</td><td>1.200</td><td>1.800</td></tr>
+<tr><td>90–120</td><td>2 / 6</td><td>750</td><td>2.250</td></tr>
+<tr><td>Cộng</td><td></td><td>6.825</td><td>5.175</td></tr>
+</table>
+<p>6.825 cộng 5.175 đúng bằng 12.000: mỗi request chỉ chạy được trên một trong hai thứ tự. Đây là số tính từ lịch rollout ở trên, không phải số đo. Readiness không cứu được, vì <code>/ready</code> thường không chạy câu <code>INSERT</code> thật, nên V2 thiếu cột vẫn được coi là Ready.</p>
+<p>Câu hỏi của bài: trong quy trình phát hành, mỗi loại thay đổi schema phải nằm ở đâu. Cách đổi một cột qua nhiều bước đã có ở bài 7.1, lệnh nào khóa bảng ở bài 7.2.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: app tự migrate lúc khởi động</h2>
+<p>Cách hay gặp nhất: trong <code>main()</code>, trước khi mở cổng HTTP, gọi thư viện migration. Không cần sửa pipeline, máy dev và production chạy như nhau. Với một instance và bảng nhỏ, cách này ổn. Với Deployment nhiều pod thì có năm chỗ hỏng.</p>
+<ul>
+<li><b>Nhiều pod cùng chạy.</b> Rolling ở trên tạo 3 pod V2 một lúc. Không có khóa thì cả ba cùng thấy file 0042 chưa chạy, một pod thêm được cột, hai pod kia lỗi <code>column "coupon_code" of relation "orders" already exists</code> và thoát. Advisory lock sửa được chỗ này: một pod chạy, hai pod đứng chờ rồi thấy đã xong. Khóa không sửa bốn chỗ còn lại.</li>
+<li><b>Probe giết pod đang migrate.</b> Cổng chưa mở thì liveness trượt. Với <code>initialDelaySeconds: 10</code>, <code>periodSeconds: 10</code>, <code>failureThreshold: 3</code>, container bị khởi động lại quanh giây 30 (bài 11.7). Migration cần 90 giây thì không bao giờ xong: bị giết, làm lại từ đầu, bị giết. <code>startupProbe</code> đủ rộng tránh được, nhưng phải đoán trước migration lâu bao nhiêu.</li>
+<li><b>Chỉ có một vị trí.</b> Code trong <code>main()</code> chạy khi pod V2 đầu tiên lên, lúc V1 còn phục vụ. Nghĩa là mọi migration đều thành “chạy trước”, kể cả lệnh xóa cột.</li>
+<li><b>Quyền DDL nằm trong app.</b> <code>ALTER TABLE</code> đòi quyền chủ sở hữu bảng. App phải giữ quyền đó suốt đời, nên một lỗ SQL injection có thể <code>DROP TABLE</code>.</li>
+<li><b>Rollback khó đoán.</b> Pod V1 khởi động lại trên schema đã đi trước nó. Tùy thư viện, nó bỏ qua phiên bản lạ hoặc từ chối khởi động. Bạn chỉ biết khi đang cần rollback.</li>
+</ul>
+<p>Chuyển sang init container không khá hơn: nó vẫn chạy một lần cho <b>mỗi pod</b>, mỗi lần pod được tạo lại.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: migration là một bước riêng, đặt theo loại thay đổi</h2>
+<h3>a. Một bước trong pipeline, chạy trước deploy</h3>
+<p>Tách migration thành một Job chạy đúng image của bản mới, bằng tài khoản riêng. Pipeline đợi Job xong rồi mới đổi image của Deployment. Job lỗi thì dừng: V1 vẫn chạy nguyên, chưa pod nào bị đụng.</p>
+<pre>$ ./deploy.sh shop/api:v2                    ← minh họa
+migrate   job/migrate-v2: 0042_coupon_expand.sql  ok (0,02 s)
+deploy    deployment "api" successfully rolled out (120 s)
+POST /orders: 0 lỗi 42703 ở cả V1 lẫn V2</pre>
+<h3>b. Phân loại bằng hai câu hỏi</h3>
+<ol>
+<li>Code <b>cũ</b> có chạy đúng trên schema mới không? Có thì chạy <b>trước</b> deploy.</li>
+<li>Nếu không: code mới có chạy đúng trên schema cũ không? Có thì deploy trước, đổi schema <b>sau</b>, khi code cũ không còn và không còn định quay lại nó.</li>
+<li>Cả hai đều không (đổi tên cột, đổi kiểu): không có chỗ đặt. Phải chẻ thành nhiều bước (bài 7.1).</li>
+</ol>
+<table>
+<tr><th>Thay đổi</th><th>Loại</th><th>Đặt ở đâu</th></tr>
+<tr><td>Thêm bảng, thêm cột cho phép <code>NULL</code></td><td>mở rộng</td><td>trước deploy</td></tr>
+<tr><td>Thêm index thường (không <code>UNIQUE</code>)</td><td>mở rộng</td><td>trước deploy, dùng <code>CONCURRENTLY</code></td></tr>
+<tr><td>Thêm cột <code>NOT NULL</code> có default</td><td>mở rộng</td><td>trước deploy</td></tr>
+<tr><td>Bỏ <code>NOT NULL</code></td><td>mở rộng</td><td>trước deploy bản thôi ghi cột đó</td></tr>
+<tr><td>Thêm <code>UNIQUE</code>, <code>CHECK</code>, khóa ngoại, <code>SET NOT NULL</code></td><td>thu hẹp</td><td>sau, khi mọi bản còn chạy được đều ghi đúng</td></tr>
+<tr><td>Xóa cột, xóa bảng</td><td>thu hẹp</td><td>sau, khi không bản nào còn nhắc tên nó</td></tr>
+<tr><td>Backfill</td><td>chuyển dữ liệu</td><td>job nền, ngoài đường găng của pipeline</td></tr>
+</table>
+<p><code>UNIQUE INDEX</code> trông như thêm index nhưng là một ràng buộc: V1 đang ghi trùng sẽ bắt đầu lỗi.</p>
+<h3>c. “Chạy sau” thường là “chạy trước” của bản kế tiếp</h3>
+<p>Đừng xóa cột ngay khi rollout V2 xong. Lúc đó bạn vẫn có thể <code>rollout undo</code>, và V1 cần cột ấy. Cách gọn nhất: file xóa cột không nằm trong bản phát hành V2. Nó đi cùng một bản <b>sau</b>, khi V2 đã chạy ổn đủ lâu. Lúc đó bước migrate của bản ấy chạy trước deploy như thường lệ, và mọi pod đang chạy đã không đụng tới cột. Pipeline chỉ cần một vị trí cho migration.</p>
+<p>“Không còn V1” gồm cả worker, cron, consumer và pod đang <code>Terminating</code>. Nếu V2 còn đường code đọc cột cũ sau một feature flag (bài 12.2) thì cũng chưa được xóa.</p>
+<h3>d. Backfill chạy song song nghĩa là gì</h3>
+<p>Song song ở đây là: backfill không phải một bước mà pipeline đứng đợi. Nó là job riêng, chạy hàng giờ trong khi dịch vụ phục vụ và các bản khác vẫn deploy. Nó <b>không</b> có nghĩa là chạy trong lúc rolling. Nó chỉ bắt đầu khi mọi pod đang chạy đã ghi giá trị mới, nếu không V1 lại sinh thêm dòng rỗng phía sau nó (bài 7.1, bài 7.3). Ở đây job tách mã của các đơn cũ từ <code>legacy_note</code> sang <code>coupon_code</code>, nên xóa cột trước khi job xong là mất dữ liệu. Bước thu hẹp phụ thuộc vào nó, nên pipeline của bản sau phải kiểm job đã xong.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Bảng lịch sử, checksum, và không sửa file đã chạy</h3>
+<p>Bộ chạy migration giữ một bảng <code>schema_migrations(version, checksum, done, applied_at)</code>. Mỗi lần chạy, nó so tập file trong image với tập dòng trong bảng.</p>
+<ul>
+<li>File chưa có dòng: chạy, theo thứ tự phiên bản.</li>
+<li>File đã có dòng nhưng checksum khác: có người sửa file đã chạy. Dừng và báo lỗi. Database cũ và database dựng mới sẽ không còn giống nhau. Muốn đổi thì viết file mới.</li>
+<li>Dòng có <code>done = false</code>: lần trước chết giữa chừng. Dừng, chờ người xem.</li>
+</ul>
+<p>Hai đội merge cùng lúc thì số phiên bản lệch thứ tự: đội A merge file <code>20261201_1500</code> hôm nay, đội B merge file <code>20261130_0900</code> hôm sau. Bộ chạy chỉ xét “lớn hơn phiên bản cao nhất đã chạy” sẽ <b>bỏ qua im lặng</b> file của B. Phải lấy hiệu của hai tập. Trên CI, từ chối file mới có số nhỏ hơn file mới nhất trên nhánh chính, buộc đổi số trước khi merge.</p>
+<h3>Một lần chạy, có khóa</h3>
+<p>Job không bảo đảm chạy đúng một lần: Kubernetes có thể khởi động pod của Job thêm lần nữa, và hai pipeline có thể chạy chồng nhau. Vì vậy khóa nằm trong database.</p>
+<ul>
+<li>PostgreSQL: advisory lock cấp phiên. Phiên đứt thì khóa tự nhả.</li>
+<li>Nối thẳng vào database. PgBouncer ở chế độ transaction đổi kết nối sau mỗi transaction, khóa cấp phiên mất ý nghĩa.</li>
+<li>Lấy khóa bằng <code>pg_try_advisory_lock</code> rồi ngủ và thử lại, đừng đứng chờ trong <code>pg_advisory_lock</code>. Câu đang đứng chờ giữ một snapshot. <code>CREATE INDEX CONCURRENTLY</code> của phiên giữ khóa lại chờ các snapshot cũ kết thúc, và hai bên deadlock.</li>
+<li>Đặt <code>lock_timeout</code> cho mỗi lệnh DDL và thử lại (bài 7.2), trừ <code>CONCURRENTLY</code>. Nếu không, một báo cáo dài làm bước migrate đứng và kéo cả bảng đứng theo.</li>
+</ul>
+<h3>Chết giữa chừng thì còn lại gì</h3>
+<p>Trên PostgreSQL, hầu hết DDL nằm được trong transaction. Đặt cả file và dòng lịch sử trong <b>một</b> transaction thì chết lúc nào cũng chỉ có hai kết cục: xong hết hoặc chưa gì. Chạy lại là được.</p>
+<p>“Một nửa” xuất hiện khi:</p>
+<ul>
+<li><code>CREATE INDEX CONCURRENTLY</code>: không chạy được trong transaction. Thất bại thì để lại index <code>INVALID</code>. Chạy lại với <code>IF NOT EXISTS</code> sẽ thấy tên đã có và bỏ qua, index vẫn hỏng. Phải <code>DROP INDEX CONCURRENTLY</code> rồi tạo lại (bài 7.2).</li>
+<li>File tự <code>COMMIT</code> nhiều lần.</li>
+<li>MySQL: phần lớn DDL tự commit ngầm, nên không gom được nhiều lệnh thành một transaction.</li>
+</ul>
+<p>Với file loại này: một file một lệnh, ghi dòng <code>done = false</code> <b>trước</b> khi chạy, sửa thành <code>true</code> sau. Job bị giết không có nghĩa là câu lệnh trên server dừng ngay: index có thể vẫn dựng xong. Vì vậy dọn theo thứ tự:</p>
+<ol>
+<li>Xem <code>pg_stat_activity</code> câu lệnh còn chạy không. Còn thì đợi.</li>
+<li>Xem <code>indisvalid</code> của index.</li>
+<li>Index hợp lệ: chỉ sửa dòng lịch sử thành <code>done = true</code>. <code>INVALID</code>: xóa index, xóa dòng, chạy lại Job.</li>
+</ol>
+<h3>Rollback code, không rollback schema</h3>
+<p><code>kubectl rollout undo</code> đổi image về V1. Nó không đụng tới schema, và bạn cũng không nên chạy script “down” lúc đó: xóa <code>coupon_code</code> là xóa luôn dữ liệu V2 đã ghi, trong khi một số pod V2 có thể còn đang chạy. Bước mở rộng được thiết kế để V1 sống chung với nó, nên cứ để yên. Schema sai thì viết migration mới đi tới (bài 7.6).</p>
+<h3>Kiểm trước khi merge</h3>
+<ul>
+<li><b>Chạy test của V1 trên schema mới.</b> Lấy migration của nhánh, áp lên database test, rồi chạy bộ test của bản đang production. Đây là câu hỏi 1 ở mục ③, được trả lời bằng máy.</li>
+<li><b>Linter cho file SQL.</b> Bắt <code>DROP</code>, <code>RENAME</code>, <code>SET NOT NULL</code>, đổi kiểu, <code>CREATE INDEX</code> thiếu <code>CONCURRENTLY</code>. Lệnh thu hẹp vẫn được phép, nhưng phải có dòng ghi chú lý do và người duyệt. Có công cụ sẵn như squawk cho PostgreSQL.</li>
+<li><b>Chạy từ database trống</b> và từ bản sao schema production.</li>
+</ul>
+<p>Test V1 chỉ bắt được cái nó có test. Xóa một cột chỉ job cuối tháng đọc thì CI vẫn xanh.</p>
+<h3>Hai tài khoản</h3>
+<table>
+<tr><th>Tài khoản</th><th>Được làm</th><th>Dùng ở</th></tr>
+<tr><td><code>migrator</code></td><td>sở hữu bảng, DDL</td><td>chỉ Job migrate</td></tr>
+<tr><td><code>app</code></td><td><code>SELECT</code>, <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code></td><td>pod API, worker</td></tr>
+</table>
+<p>Bảng mới do <code>migrator</code> tạo thì <code>app</code> chưa đọc được. Đặt <code>ALTER DEFAULT PRIVILEGES</code> một lần để quyền tự cấp. Lệnh này chỉ áp cho bảng tạo <b>sau</b> đó. Hệ thống đang chạy còn phải <code>ALTER TABLE … OWNER TO migrator</code> và <code>GRANT</code> cho <code>app</code> trên bảng, sequence đã có.</p>
+
+<h2><span class="no">⑤</span>Lab: viết bộ kiểm kế hoạch phát hành</h2>
+<p>Viết <code>firstBreak(plan)</code>: đi qua từng bước của một kế hoạch phát hành và trả về chỗ <b>đầu tiên</b> có thứ bị hỏng, hoặc <code>null</code>.</p>
+<pre>plan = {
+  columns: { id: {notNull: <span class="kw">true</span>, def: <span class="kw">true</span>}, total: {notNull: <span class="kw">true</span>}, legacy_note: {} },
+  versions: {
+    v1: { reads: [<span class="s">"id"</span>, <span class="s">"total"</span>, <span class="s">"legacy_note"</span>], writes: [<span class="s">"total"</span>, <span class="s">"legacy_note"</span>] },   <span class="c">// writes: cột có trong INSERT</span>
+    v2: { reads: [<span class="s">"id"</span>, <span class="s">"total"</span>, <span class="s">"coupon_code"</span>], writes: [<span class="s">"total"</span>, <span class="s">"coupon_code"</span>] },
+  },
+  running: <span class="s">"v1"</span>,
+  steps: [
+    { type: <span class="s">"migrate"</span>, ops: [{ op: <span class="s">"add"</span>, col: <span class="s">"coupon_code"</span> }] },
+    { type: <span class="s">"rollout"</span>, to: <span class="s">"v2"</span> },   <span class="c">// bắt đầu rolling: bản cũ và v2 cùng chạy</span>
+    { type: <span class="s">"done"</span> },                <span class="c">// hết pod bản cũ, nhưng còn có thể rollback về nó</span>
+    { type: <span class="s">"close"</span> },               <span class="c">// thôi ý định rollback</span>
+  ],
+}</pre>
+<p><code>op</code> là <code>add</code> (kèm <code>notNull</code>, <code>def</code> nếu có), <code>drop</code>, <code>setNotNull</code>, <code>dropNotNull</code>, <code>backfill</code>. Rollback chỉ là một <code>rollout</code> về bản cũ. Bảng đã có sẵn dữ liệu. Lúc đầu coi như không cột nào chứa <code>NULL</code>.</p>
+<p><b>Trạng thái phải giữ:</b></p>
+<ul>
+<li>Các bản đang chạy, cũ đứng trước. <code>rollout</code> thêm <code>to</code> vào cuối; các bản đang có pod vẫn còn, kể cả khi rollout trước chưa <code>done</code>. <code>done</code> thì chỉ còn bản cuối.</li>
+<li>Đích rollback: bản ngay trước bản cuối, từ lúc <code>done</code> tới <code>close</code> hoặc tới <code>rollout</code> kế tiếp.</li>
+<li>Với mỗi cột: có đang chứa dòng <code>NULL</code> không.</li>
+</ul>
+<p><b>Luật:</b></p>
+<ul>
+<li><code>add</code> cột <code>notNull</code> không có <code>def</code> lên bảng có dữ liệu: lệnh lỗi (<code>has_null</code>). Cột <code>add</code> không có <code>def</code> thì dòng cũ là <code>NULL</code>.</li>
+<li><code>setNotNull</code> khi cột còn dòng <code>NULL</code>: lỗi (<code>has_null</code>). <code>backfill</code> lấp hết <code>NULL</code> tại thời điểm đó.</li>
+<li>Sau mỗi bước, bản đang chạy nào có <code>INSERT</code> mà bỏ một cột không <code>def</code> thì cột đó lại có <code>NULL</code>.</li>
+<li>Sau mỗi bước, kiểm các bản đang chạy (bản cũ trước), rồi đích rollback. Bản hỏng nếu nhắc tên cột không tồn tại (<code>missing</code>, xét <code>reads</code> rồi <code>writes</code>), hoặc nó có <code>INSERT</code> mà bỏ một cột <code>notNull</code> không <code>def</code> (<code>required</code>).</li>
+</ul>
+<p><b>Trả về</b> <code>{ step, why, col, version, role }</code>. <code>step</code> là chỉ số bước, <code>role</code> là <code>live</code> hoặc <code>rollback</code>. Lỗi <code>has_null</code> thì <code>version</code> là <code>null</code>, <code>role</code> là <code>migration</code>. Không sửa <code>plan</code>.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: rollout và done chỉ là đổi hai biến</summary>
+<p>Giữ <code>live</code> là mảng bản đang chạy và <code>standby</code> là đích rollback. <code>rollout</code>: bỏ <code>to</code> khỏi <code>live</code> nếu đã có, thêm vào cuối, <code>standby = null</code>. <code>done</code>: <code>standby</code> là bản áp chót, <code>live</code> chỉ giữ bản cuối. <code>close</code>: <code>standby = null</code>.</p></details>
+<details class="hint"><summary>Gợi ý: thứ tự trong một bước</summary>
+<p>Áp bước vào trạng thái, rồi kiểm từng bản, rồi mới đánh dấu cột bị các bản đang chạy để <code>NULL</code>. Đích rollback không chạy nên không sinh <code>NULL</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 15 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy PostgreSQL và đợi nó sẵn sàng (lệnh cho bash): <code>docker run -d --name pgmig -e POSTGRES_PASSWORD=pg postgres:17</code> rồi <code>until docker exec pgmig pg_isready -h localhost; do sleep 1; done</code></li>
+<li>Chạy <code>roles.sql</code> ở mục ⑥: <code>docker exec -i pgmig psql -U postgres -v ON_ERROR_STOP=1 &lt; roles.sql</code></li>
+<li>Tạo bảng bằng <code>migrator</code>: <code>docker exec pgmig psql -U migrator -d postgres -c "CREATE TABLE orders (id bigserial PRIMARY KEY, total int NOT NULL, legacy_note text)"</code></li>
+<li>Thử DDL bằng <code>app</code>: <code>docker exec pgmig psql -U app -d postgres -c "ALTER TABLE orders DROP COLUMN legacy_note"</code>. Bị từ chối vì không phải chủ bảng.</li>
+<li>Đóng vai V2 trước khi thêm cột: <code>docker exec pgmig psql -U app -d postgres -c "INSERT INTO orders (total, coupon_code) VALUES (1, 'A')"</code>. Lỗi thiếu cột.</li>
+<li>Thêm cột bằng <code>migrator</code>: <code>docker exec pgmig psql -U migrator -d postgres -c "ALTER TABLE orders ADD COLUMN coupon_code text"</code>. Chạy lại bước 5, rồi chèn kiểu V1 <code>(total, legacy_note)</code>: cả hai đều được.</li>
+<li>Khóa: mở hai cửa sổ <code>docker exec -it pgmig psql -U migrator -d postgres</code>. Cả hai chạy <code>SELECT pg_try_advisory_lock(727001);</code>, một bên ra <code>t</code>, bên kia ra <code>f</code>. Gõ <code>\q</code> ở bên <code>t</code>, chạy lại ở bên kia.</li>
+<li>Dọn: <code>docker rm -f pgmig</code></li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">roles.sql · tách quyền</div>
+<pre><span class="kw">CREATE</span> ROLE migrator LOGIN PASSWORD <span class="s">'doi-mat-khau-1'</span>;
+<span class="kw">CREATE</span> ROLE app      LOGIN PASSWORD <span class="s">'doi-mat-khau-2'</span>;
+GRANT USAGE, <span class="kw">CREATE</span> <span class="kw">ON</span> SCHEMA public TO migrator;
+GRANT USAGE <span class="kw">ON</span> SCHEMA public TO app;
+<span class="kw">ALTER</span> <span class="kw">DEFAULT</span> PRIVILEGES <span class="kw">FOR</span> ROLE migrator <span class="kw">IN</span> SCHEMA public
+  GRANT <span class="kw">SELECT</span>, <span class="kw">INSERT</span>, <span class="kw">UPDATE</span>, <span class="kw">DELETE</span> <span class="kw">ON</span> TABLES TO app;
+<span class="kw">ALTER</span> <span class="kw">DEFAULT</span> PRIVILEGES <span class="kw">FOR</span> ROLE migrator <span class="kw">IN</span> SCHEMA public
+  GRANT USAGE, <span class="kw">SELECT</span> <span class="kw">ON</span> SEQUENCES TO app;</pre>
+<div class="file">migrate.js · khóa, checksum, dở dang (node-postgres)</div>
+<pre><span class="kw">const</span> crypto = <span class="f">require</span>(<span class="s">"node:crypto"</span>);
+<span class="kw">const</span> sha = s =&gt; crypto.<span class="f">createHash</span>(<span class="s">"sha256"</span>).<span class="f">update</span>(s).<span class="f">digest</span>(<span class="s">"hex"</span>);
+<span class="kw">const</span> sleep = ms =&gt; <span class="kw">new</span> <span class="f">Promise</span>(r =&gt; <span class="f">setTimeout</span>(r, ms));
+
+<span class="c">// files: [{ version, sql, noTx }] đã sắp theo version. client: MỘT kết nối, nối thẳng.</span>
+<span class="kw">async</span> <span class="kw">function</span> <span class="f">migrate</span>(client, files) {
+  <span class="kw">while</span> (!(<span class="kw">await</span> client.<span class="f">query</span>(<span class="s">"SELECT pg_try_advisory_lock(727001) AS got"</span>)).rows[<span class="s">0</span>].got) <span class="kw">await</span> <span class="f">sleep</span>(<span class="s">1000</span>);
+  <span class="kw">try</span> {
+    <span class="kw">await</span> client.<span class="f">query</span>(<span class="s">`CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY,
+      checksum text NOT NULL, done boolean NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`</span>);
+    <span class="kw">const</span> { rows } = <span class="kw">await</span> client.<span class="f">query</span>(<span class="s">"SELECT * FROM schema_migrations"</span>);
+    <span class="kw">const</span> seen = <span class="kw">new</span> <span class="f">Map</span>(rows.<span class="f">map</span>(r =&gt; [r.version, r]));
+    <span class="kw">for</span> (<span class="kw">const</span> r <span class="kw">of</span> rows) <span class="kw">if</span> (!r.done) <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"dở dang: "</span> + r.version);
+    <span class="kw">for</span> (<span class="kw">const</span> f <span class="kw">of</span> files)
+      <span class="kw">if</span> (seen.<span class="f">has</span>(f.version) &amp;&amp; seen.<span class="f">get</span>(f.version).checksum !== <span class="f">sha</span>(f.sql))
+        <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"file đã chạy bị sửa: "</span> + f.version);
+
+    <span class="kw">const</span> add = <span class="s">"INSERT INTO schema_migrations (version, checksum, done) VALUES ($1, $2, $3)"</span>;
+    <span class="kw">for</span> (<span class="kw">const</span> f <span class="kw">of</span> files.<span class="f">filter</span>(f =&gt; !seen.<span class="f">has</span>(f.version))) {     <span class="c">// hiệu hai tập, không so "lớn hơn max"</span>
+      <span class="kw">if</span> (f.noTx) {                                                <span class="c">// đúng một lệnh, ví dụ CREATE INDEX CONCURRENTLY</span>
+        <span class="kw">await</span> client.<span class="f">query</span>(add, [f.version, <span class="f">sha</span>(f.sql), <span class="kw">false</span>]);
+        <span class="kw">await</span> client.<span class="f">query</span>(f.sql);
+        <span class="kw">await</span> client.<span class="f">query</span>(<span class="s">"UPDATE schema_migrations SET done = true WHERE version = $1"</span>, [f.version]);
+        continue;
+      }
+      <span class="kw">for</span> (<span class="kw">let</span> attempt = <span class="s">1</span>; ; attempt++) {
+        <span class="kw">try</span> {
+          <span class="kw">await</span> client.<span class="f">query</span>(<span class="s">"BEGIN"</span>);
+          <span class="kw">await</span> client.<span class="f">query</span>(<span class="s">"SET LOCAL lock_timeout = '2s'"</span>);     <span class="c">// bài 7.2</span>
+          <span class="kw">await</span> client.<span class="f">query</span>(f.sql);
+          <span class="kw">await</span> client.<span class="f">query</span>(add, [f.version, <span class="f">sha</span>(f.sql), <span class="kw">true</span>]);
+          <span class="kw">await</span> client.<span class="f">query</span>(<span class="s">"COMMIT"</span>);
+          break;
+        } <span class="kw">catch</span> (e) {
+          <span class="kw">await</span> client.<span class="f">query</span>(<span class="s">"ROLLBACK"</span>);
+          <span class="kw">if</span> (e.code !== <span class="s">"55P03"</span> || attempt === <span class="s">5</span>) <span class="kw">throw</span> e;        <span class="c">// dừng, không chạy file sau</span>
+          <span class="kw">await</span> <span class="f">sleep</span>(Math.<span class="f">random</span>() * <span class="s">1000</span> * <span class="s">2</span> ** attempt);        <span class="c">// hết giờ chờ khóa: lùi rồi thử lại</span>
+        }
+      }
+    }
+  } finally {
+    <span class="kw">await</span> client.<span class="f">query</span>(<span class="s">"SELECT pg_advisory_unlock(727001)"</span>);
+  }
+}</pre>
+<div class="file">run-migrations.js · đọc thư mục rồi gọi migrate() (đặt chung file hoặc require)</div>
+<pre><span class="kw">const</span> fs = <span class="f">require</span>(<span class="s">"node:fs"</span>);
+<span class="kw">const</span> { Client } = <span class="f">require</span>(<span class="s">"pg"</span>);
+
+<span class="kw">const</span> files = fs.<span class="f">readdirSync</span>(<span class="s">"migrations"</span>).<span class="f">filter</span>(n =&gt; n.<span class="f">endsWith</span>(<span class="s">".sql"</span>)).<span class="f">sort</span>().<span class="f">map</span>(n =&gt; {
+  <span class="kw">const</span> sql = fs.<span class="f">readFileSync</span>(<span class="s">"migrations/"</span> + n, <span class="s">"utf8"</span>);
+  <span class="kw">return</span> { version: n, sql, noTx: sql.<span class="f">startsWith</span>(<span class="s">"-- no-transaction"</span>) };   <span class="c">// dòng đầu file</span>
+});
+<span class="kw">const</span> client = <span class="kw">new</span> <span class="f">Client</span>({ connectionString: process.env.DATABASE_URL });
+client.<span class="f">connect</span>()
+  .<span class="f">then</span>(() =&gt; <span class="f">migrate</span>(client, files))
+  .<span class="f">then</span>(() =&gt; client.<span class="f">end</span>())
+  .<span class="kw">catch</span>(e =&gt; { console.<span class="f">error</span>(e.message); process.<span class="f">exit</span>(<span class="s">1</span>); });</pre>
+<div class="file">migrate-job.yaml</div>
+<pre><span class="kw">apiVersion</span>: batch/v1
+<span class="kw">kind</span>: Job
+<span class="kw">metadata</span>:
+  <span class="kw">name</span>: migrate-TAG              <span class="c"># pod template của Job không sửa được: mỗi bản một tên</span>
+<span class="kw">spec</span>:
+  <span class="kw">backoffLimit</span>: <span class="s">0</span>                <span class="c"># lỗi thì dừng, để người xem</span>
+  <span class="kw">activeDeadlineSeconds</span>: <span class="s">600</span>     <span class="c"># minh họa: đặt theo migration lâu nhất bạn chấp nhận</span>
+  <span class="kw">template</span>:
+    <span class="kw">spec</span>:
+      <span class="kw">restartPolicy</span>: Never
+      <span class="kw">containers</span>:
+        - <span class="kw">name</span>: migrate
+          <span class="kw">image</span>: IMAGE
+          <span class="kw">command</span>: [<span class="s">"node"</span>, <span class="s">"run-migrations.js"</span>]
+          <span class="kw">env</span>:
+            - <span class="kw">name</span>: DATABASE_URL
+              <span class="kw">valueFrom</span>: { secretKeyRef: { name: db-migrator, key: url } }   <span class="c"># tài khoản migrator</span></pre>
+<div class="file">deploy.sh · migrate, đợi, rồi mới deploy</div>
+<pre>set -eu
+IMAGE=$<span class="s">1</span>                                   <span class="c"># ví dụ shop/api:v2</span>
+TAG=${IMAGE##*:}                           <span class="c"># tag phải hợp lệ làm tên Job</span>
+<span class="c"># Job cũ cùng tên đã hỏng thì phải kubectl delete job trước khi chạy lại</span>
+sed -e <span class="s">"s|TAG|$TAG|"</span> -e <span class="s">"s|IMAGE|$IMAGE|"</span> migrate-job.yaml | kubectl apply -f -
+
+<span class="c"># kubectl wait chỉ đợi một điều kiện, nên tự hỏi cả hai để thấy Job hỏng ngay</span>
+while :; do
+  s=$(kubectl get job <span class="s">"migrate-$TAG"</span> -o jsonpath=<span class="s">'{.status.conditions[?(@.status=="True")].type}'</span>)
+  case $s in
+    *Failed*)   kubectl logs <span class="s">"job/migrate-$TAG"</span>; exit <span class="s">1</span> ;;
+    *Complete*) break ;;
+  esac
+  sleep <span class="s">3</span>
+done
+
+kubectl set image deployment/api api=<span class="s">"$IMAGE"</span>
+kubectl rollout status deployment/api --timeout=5m</pre>
+<div class="file">lint-migrations.sh · chạy trên CI</div>
+<pre><span class="c"># lệnh thu hẹp phải kèm dòng "-- contract: &lt;lý do&gt;" trong cùng file</span>
+bad=<span class="s">0</span>
+for f in <span class="s">"$@"</span>; do
+  if grep -qiE <span class="s">'drop +(table|column)|rename |set +not +null|alter +column .+ type |add +constraint|create +unique'</span> <span class="s">"$f"</span> \
+     &amp;&amp; ! grep -q -- <span class="s">'-- contract:'</span> <span class="s">"$f"</span>; then
+    echo <span class="s">"$f: lệnh thu hẹp chưa ghi lý do"</span>; bad=<span class="s">1</span>
+  fi
+  if grep -iE <span class="s">'create +(unique +)?index'</span> <span class="s">"$f"</span> | grep -qiv concurrently; then
+    echo <span class="s">"$f: CREATE INDEX thiếu CONCURRENTLY"</span>; bad=<span class="s">1</span>
+  fi
+done
+exit $bad</pre>
+<p>Linter dùng <code>grep</code> này bỏ sót lệnh viết xuống nhiều dòng, <code>DROP</code> không kèm chữ <code>COLUMN</code>, và không biết index nằm trên bảng vừa tạo. Nó là lưới đầu tiên, không thay người duyệt.</p>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Continuous Delivery (Humble, Farley).pdf" data-page="367" data-vi="Continuous Delivery (Humble, Farley).vi.mono.pdf">Continuous Delivery · Decoupling Application Deployment from Database Migration</a><span class="why">Tách việc đổi database khỏi việc deploy ứng dụng.</span></li>
+<li><a class="book" data-file="Continuous Delivery (Humble, Farley).pdf" data-page="362" data-vi="Continuous Delivery (Humble, Farley).vi.mono.pdf">Continuous Delivery · Versioning Your Database</a><span class="why">Bảng phiên bản và các script đi tới, đi lùi.</span></li>
+<li><a class="book" data-file="Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf" data-page="270" data-vi="Cloud Native DevOps with Kubernetes (Arundel, Domingus).vi.mono.pdf">Cloud Native DevOps with Kubernetes · Handling Migrations with Helm</a><span class="why">Chạy migration bằng Job trước khi đổi pod, và chuyện gì xảy ra khi Job lỗi.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="151" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Dataflow Through Databases</a><span class="why">Vì sao code cũ và code mới cùng đọc ghi một database.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const P = (a, sa, b, sb, c, sc) => [...Array(a).fill(["V1", sa]), ...Array(b).fill(["V2", sb]), ...Array(c || 0).fill(["V2", sc || "start"])];
+const OLD = P(6, "ok", 0), T0 = P(5, "ok", 0, "", 3), NEW = P(0, "", 6, "ok");
+const before = { id: "", total: "", legacy_note: "", coupon_code: "ghost" };
+const both = { id: "", total: "", legacy_note: "", coupon_code: "ok" };
+const swapped = { id: "", total: "", legacy_note: "ghost", coupon_code: "ok" };
+const FIRST = ["1 · cả file", "2 · rolling"], LAST = ["1 · rolling", "2 · cả file"], SPLIT = ["mở rộng", "rolling", "backfill", "còn rollback", "thu hẹp"];
+TC.stepper({
+  el: "#demo", vb: [900, 420], aria: "Đặt migration ở đâu trong quy trình phát hành",
+  legend: [["hl", "bước đang làm"], ["ok", "chạy được"], ["fail", "lỗi"], ["warn", "đang chờ"]],
+  term: true,
+  modes: [
+    { name: "Chạy trước", sub: "cả file", steps: [
+      { bar: FIRST, at: 0, sch: swapped, pods: P(6, "bad", 0), e1: "0", e2: "0", v: "V1 vẫn ghi legacy_note, cột không còn",
+        n: "Migration chạy trước deploy, cả thêm lẫn xóa. Cột mới không làm phiền V1, nhưng cột cũ biến mất trong khi cả 6 pod V1 còn ghi vào nó. Mọi request tạo đơn lỗi ngay.",
+        term: [T("migrate: DROP COLUMN legacy_note", "warn"), T("api-v1: 42703 column \"legacy_note\" does not exist", "err")] },
+      { bar: FIRST, at: 1, sch: swapped, pods: P(5, "bad", 0, "", 3), e1: "0", e2: "0", v: "Đợt đầu: 3 pod V2 đang khởi động",
+        n: "Rolling bắt đầu. Kubernetes xóa một pod V1 và tạo ba pod V2. Trong 30 giây pod V2 khởi động, chỉ có năm pod V1 nhận request, và cả năm đều lỗi.",
+        term: [T("t = 0 s · rollout bắt đầu", "p")] },
+      { bar: FIRST, at: 1, sch: swapped, pods: P(5, "bad", 3, "ok"), e1: "3.000", e2: "0", v: "V2 chạy tốt, V1 vẫn lỗi",
+        n: "Ba pod V2 đã Ready và phục vụ đúng. Traffic chia cho tám pod, năm trong số đó là V1, nên hơn nửa số request vẫn lỗi.",
+        term: [T("t = 30 s · 3.000 đơn đã hỏng", "err")] },
+      { bar: FIRST, at: 1, sch: swapped, pods: P(2, "bad", 3, "ok", 3), e1: "4.875", e2: "0", v: "Còn 2 pod V1, chúng vẫn nhận request",
+        n: "V2 đã đủ tuổi để được tính là xong đợt đầu, nên Kubernetes xóa thêm ba pod V1 và tạo nốt ba pod V2. Hai pod V1 còn lại vẫn nhận 2 trên 5 phần request.",
+        term: [T("t = 60 s · đợt hai", "p")] },
+      { bar: FIRST, at: 1, sch: swapped, pods: NEW, e1: "6.825", e2: "0", v: "Hết lỗi khi pod V1 cuối cùng tắt: 6.825 đơn hỏng",
+        n: "Lỗi chỉ hết khi không còn pod V1. Và bây giờ rollback là không thể: V1 cần một cột đã mất, cùng với dữ liệu trong đó.",
+        term: [T("t = 120 s · rollout xong", "ok"), T("rollout undo sẽ đưa lỗi trở lại", "err")] },
+    ] },
+    { name: "Chạy sau", sub: "cả file", steps: [
+      { bar: LAST, at: 0, sch: before, pods: T0, e1: "0", e2: "0", v: "Deploy trước, schema chưa đổi",
+        n: "Lần này đổi thứ tự. V1 đang chạy trên schema cũ nên không sao. Ba pod V2 đang khởi động, readiness của chúng không chạy câu INSERT thật.",
+        term: [T("t = 0 s · rollout bắt đầu", "p")] },
+      { bar: LAST, at: 0, sch: before, pods: P(5, "ok", 3, "bad"), e1: "0", e2: "0", v: "V2 Ready nhưng cột nó cần chưa có",
+        n: "V2 báo Ready và được nhận traffic ngay. Câu INSERT của nó nhắc tới coupon_code, cột chưa tồn tại, nên mọi request rơi vào V2 đều lỗi.",
+        term: [T("api-v2: 42703 column \"coupon_code\" does not exist", "err")] },
+      { bar: LAST, at: 0, sch: before, pods: P(2, "ok", 3, "bad", 3), e1: "0", e2: "1.125", v: "Đợt hai vẫn chạy tiếp dù V2 đang lỗi",
+        n: "Readiness xanh nên rollout không dừng. Kubernetes xóa thêm ba pod V1, tức là xóa bớt đúng những pod còn tạo được đơn.",
+        term: [T("t = 60 s · đợt hai", "p")] },
+      { bar: LAST, at: 0, sch: before, pods: NEW.map(() => ["V2", "bad"]), e1: "0", e2: "5.175", v: "Sáu pod V2, sáu pod lỗi: 5.175 đơn hỏng",
+        n: "Rollout xong và kubectl báo thành công, vì pod nào cũng Ready. Trong khi đó không đơn nào tạo được. Migration chỉ mới sắp chạy.",
+        term: [T("t = 120 s · \"successfully rolled out\"", "warn")] },
+      { bar: LAST, at: 1, sch: swapped, pods: NEW, e1: "0", e2: "5.175", v: "Migration xong thì V2 mới hết lỗi",
+        n: "Chạy file xong, V2 bình thường. Cộng hai lần thử: 6.825 và 5.175 đúng bằng 12.000 request của một lần rollout. Không thứ tự nào đúng cho cả file, nên lỗi nằm ở việc gộp hai loại thay đổi.",
+        term: [T("migrate: ADD coupon_code, DROP legacy_note", "ok")] },
+    ] },
+    { name: "Đặt đúng chỗ", sub: "tách hai loại", steps: [
+      { bar: SPLIT, at: 0, sch: both, pods: OLD, e1: "0", e2: "0", v: "V1 không biết cột mới, vẫn chạy như cũ",
+        n: "Chỉ thêm cột, chạy trước deploy bằng một Job riêng. V1 liệt kê cột trong câu lệnh của nó nên cột thừa không ảnh hưởng. Job lỗi thì dừng ở đây, chưa pod nào bị đụng.",
+        term: [T("job/migrate-v2: ADD COLUMN coupon_code ok", "ok")] },
+      { bar: SPLIT, at: 1, sch: both, pods: P(5, "ok", 3, "ok"), e1: "0", e2: "0", v: "V1 và V2 cùng chạy trên một schema",
+        n: "Schema lúc này đủ cho cả hai bản: còn legacy_note cho V1, có coupon_code cho V2. Rolling đi qua mà không bản nào gặp cột thiếu.",
+        term: [T("t = 0…120 s · 12.000 đơn, 0 lỗi", "ok")] },
+      { bar: SPLIT, at: 2, sch: both, pods: NEW, e1: "0", e2: "0", job: "backfill: job nền, pipeline không đứng đợi",
+        n: "Mọi pod đã là V2 nên backfill không bị dòng mới rỗng đuổi theo. Nó chạy riêng, có thể mất hàng giờ, trong lúc đó đội vẫn deploy việc khác.",
+        term: [T("job/backfill-coupon: đang chạy nền", "p")] },
+      { bar: SPLIT, at: 3, sch: both, pods: NEW, e1: "0", e2: "0", v: "Cột cũ còn đó, rollout undo vẫn an toàn", job: "chờ: V2 chạy ổn đủ lâu",
+        n: "Đây là khoảng để phát hiện V2 sai. Muốn quay lại V1 thì chỉ đổi image, không đụng schema. Cột cũ còn nguyên, còn các đơn V2 tạo để trống legacy_note, V1 phải chịu được điều đó.",
+        term: [T("kubectl rollout undo vẫn dùng được", "p")] },
+      { bar: SPLIT, at: 4, sch: swapped, pods: NEW, e1: "0", e2: "0", v: "Bản phát hành sau mang theo lệnh xóa cột",
+        n: "Vài ngày sau, file xóa cột đi cùng một bản khác và chạy ở bước migrate như thường lệ. Mọi pod đang chạy đã không nhắc tới cột này từ lâu, nên không ai thấy gì.",
+        term: [T("job/migrate-v3: DROP COLUMN legacy_note ok", "ok")] },
+    ] },
+    { name: "App tự migrate", sub: "lúc khởi động", steps: [
+      { pod: [["đang chạy file", "hl"], ["chờ khóa", "warn"], ["chờ khóa", "warn"]], db: ["khóa: pod 1 giữ", "hl"], from: 0, v: "Advisory lock: ba pod, một người chạy",
+        n: "Ba pod V2 khởi động cùng lúc và đều gọi migrate trước khi mở cổng. Khóa để một pod chạy, hai pod kia chờ. Giả sử migration này cần 90 giây.",
+        term: [T("t = 0 s · api-v2 ×3: chạy migration", "p")] },
+      { pod: [["liveness trượt 2", "warn"], ["liveness trượt 2", "warn"], ["liveness trượt 2", "warn"]], db: ["đã chạy 20 giây", "warn"], from: 0, v: "Cổng chưa mở: probe nào cũng trượt",
+        n: "Kubelet không biết pod đang bận việc có ích. Nó chỉ thấy không ai trả lời ở cổng HTTP. Pod đứng chờ khóa cũng bị tính y như pod đang migrate.",
+        term: [T("Liveness probe failed: connection refused", "warn")] },
+      { pod: [["bị giết", "bad"], ["bị giết", "bad"], ["bị giết", "bad"]], db: ["transaction bị hủy", "bad"], v: "Giây 30: mất 30 giây công việc, làm lại từ đầu",
+        n: "Đủ ba lần trượt, container bị khởi động lại. Server có thể còn chạy tiếp câu đang dở, tới khi nhận ra mất kết nối mới hủy transaction và nhả khóa. Migration cần 90 giây không bao giờ có đủ thời gian, pod vào CrashLoopBackOff.",
+        term: [T("Container api failed liveness probe, will be restarted", "err")] },
+      { pod: [["chạy lại từ đầu", "hl"], ["chờ khóa", "warn"], ["chờ khóa", "warn"]], db: ["khóa: pod 1 giữ", "hl"], from: 0, v: "Rollout kẹt. V1 vẫn phục vụ, nhờ file này chỉ thêm",
+        n: "Vòng lặp lặp lại. Nếu file có lệnh xóa cột và nó kịp chạy xong, V1 đã lỗi trong khi V2 còn chưa lên. Job riêng không có probe nào và chạy đúng ở vị trí bạn chọn.",
+        term: [T("Waiting for deployment rollout to finish…", "warn")] },
+    ] },
+    { name: "Chết giữa chừng", sub: "còn lại gì", steps: [
+      { tx: [["BEGIN", "hl"], ["ADD COLUMN coupon_code", ""], ["CREATE TABLE coupons", ""], ["ghi dòng 0042, COMMIT", ""]], ci: [["ghi dòng 0043, done = false", "hl"], ["CREATE INDEX CONCURRENTLY", ""], ["sửa done = true", ""]],
+        n: "Hai loại file. Bên trái gom mọi lệnh và dòng lịch sử vào một transaction. Bên phải là lệnh không được phép nằm trong transaction, nên phải ghi trước rằng mình sắp làm.",
+        term: [T("0042: transaction · 0043: ngoài transaction", "p")] },
+      { tx: [["BEGIN", "ok"], ["ADD COLUMN coupon_code", "ok"], ["CREATE TABLE coupons", "bad"], ["ghi dòng 0042, COMMIT", "ghost"]], ci: [["ghi dòng 0043, done = false", "ok"], ["CREATE INDEX CONCURRENTLY", "bad"], ["sửa done = true", "ghost"]], v: "Cả hai Job bị giết giữa lệnh thứ hai",
+        n: "Node chết hoặc Job quá hạn. Hai bên đều chưa tới dòng cuối. Khác nhau ở chỗ database giữ lại gì.",
+        term: [T("Job bị giết", "err")] },
+      { tx: [["BEGIN", "ghost"], ["ADD COLUMN: đã hoàn tác", "ghost"], ["CREATE TABLE: đã hoàn tác", "ghost"], ["chưa có dòng 0042", "ghost"]], ci: [["dòng 0043: done = false", "warn"], ["index INVALID còn lại", "bad"], ["chưa sửa được", "ghost"]], v: "Trái: sạch. Phải: còn rác và một dòng dở dang",
+        n: "Transaction chưa commit bị hủy, không còn dấu vết, chạy lại Job là xong. Index dựng dở thì ở lại với trạng thái INVALID, truy vấn không dùng được nó.",
+        term: [T("SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;", "p")] },
+      { tx: [["BEGIN", "ok"], ["ADD COLUMN coupon_code", "ok"], ["CREATE TABLE coupons", "ok"], ["ghi dòng 0042, COMMIT", "ok"]], ci: [["DROP INDEX CONCURRENTLY", "hl"], ["xóa dòng 0043", "hl"], ["chạy lại Job", "ok"]], v: "Bên phải cần người dọn trước khi chạy lại",
+        n: "Bộ chạy thấy done = false thì dừng, không tự đoán. Người trực xem câu lệnh còn chạy không, rồi xem index. Index INVALID như ở đây thì xóa nó cùng dòng dở dang rồi chạy lại. Vì vậy mỗi file loại này chỉ chứa một lệnh.",
+        term: [T("dở dang: 0043 → dừng, chờ người xem", "warn")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    const verdict = bad => S.v && g.text(450, 404, S.v, { anchor: "middle", size: 15, weight: 700, color: bad ? "bad" : "ok", key: "v" + S.v });
+    if (m < 3) {
+      const w = S.bar.length > 2 ? 165 : 420, dx = S.bar.length > 2 ? 173 : 440;
+      S.bar.forEach((t, k) => g.box(20 + k * dx, 8, w, 46, { title: t, center: true, ts: 14, state: k === S.at ? "hl" : "", key: "s" + t }));
+      g.text(20, 90, "cột của bảng orders", { size: 15, weight: 700 });
+      Object.entries(S.sch).forEach(([c, st], k) => g.box(20 + k * 218, 104, 206, 46, { title: c, center: true, mono: true, ts: 14, state: st, key: "c" + c }));
+      g.text(20, 186, "pod của Deployment api", { size: 15, weight: 700 });
+      S.pods.forEach(([ver, st], k) => g.box(19 + k * 108, 200, 104, 58, { title: ver, sub: st === "start" ? "đang lên" : st === "bad" ? "lỗi 500" : "chạy tốt", center: true, state: st === "start" ? "ghost" : st, key: "p" + k + ver }));
+      g.text(20, 296, "đơn hỏng cộng dồn", { size: 15, weight: 700 });
+      g.box(20, 308, 420, 46, { title: "do V1: " + S.e1, center: true, state: S.e1 === "0" ? "" : "bad", key: "e1" + S.e1 });
+      g.box(460, 308, 420, 46, { title: "do V2: " + S.e2, center: true, state: S.e2 === "0" ? "" : "bad", key: "e2" + S.e2 });
+      if (S.job) g.text(450, 374, S.job, { anchor: "middle", size: 15, weight: 700, color: "acc", key: "j" + S.job });
+      verdict(m < 2);
+    } else if (m === 3) {
+      S.pod.forEach(([t, st], k) => g.box(20 + k * 300, 40, 260, 66, { title: "pod V2 số " + (k + 1), sub: t, center: true, state: st, key: "a" + k + t }));
+      g.box(250, 230, 400, 70, { title: "database", sub: S.db[0], center: true, state: S.db[1], key: "db" + S.db[0] });
+      if (S.from !== undefined) g.arrow([150 + S.from * 300, 108], [320, 228], "", { key: "ar" });
+      g.text(450, 340, "liveness: chờ 10 s, hỏi mỗi 10 s, trượt 3 lần", { anchor: "middle", size: 14, color: "mu" });
+      verdict(true);
+    } else {
+      g.text(230, 30, "0042: một transaction", { anchor: "middle", size: 15, weight: 700 });
+      g.text(670, 30, "0043: ngoài transaction", { anchor: "middle", size: 15, weight: 700 });
+      S.tx.forEach(([t, st], k) => g.box(20, 48 + k * 70, 420, 52, { title: t, center: true, ts: 14, state: st, key: "x" + k + t }));
+      S.ci.forEach(([t, st], k) => g.box(460, 48 + k * 70, 420, 52, { title: t, center: true, ts: 14, state: st, key: "y" + k + t }));
+      verdict(i === 1 || i === 2);
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// “Migration luôn chạy trước deploy, xong rollout mà bản mới chạy được là ổn.”
+// Bộ kiểm này chỉ nhìn bản mới ở lúc kết thúc. Hãy viết lại.
+function firstBreak(plan) {
+  const cols = new Set(Object.keys(plan.columns));
+  let current = plan.running;
+  for (const s of plan.steps) {
+    if (s.type === "migrate") for (const o of s.ops) o.op === "drop" ? cols.delete(o.col) : cols.add(o.col);
+    if (s.type === "rollout") current = s.to;
+  }
+  const col = plan.versions[current].reads.find(c => !cols.has(c));
+  return col ? { step: plan.steps.length - 1, why: "missing", col, version: current, role: "live" } : null;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function firstBreak(plan) {
+  // bản sao riêng: cột nào NOT NULL, có default, đang chứa NULL
+  const cols = new Map(Object.entries(plan.columns).map(([name, c]) =>
+    [name, { notNull: !!c.notNull, def: !!c.def, nulls: false }]));
+  let live = [plan.running];   // bản đang có pod
+  let standby = null;          // đích rollback
+
+  for (let step = 0; step < plan.steps.length; step++) {
+    const s = plan.steps[step];
+    if (s.type === "migrate") {
+      for (const o of s.ops) {
+        const c = cols.get(o.col);
+        const failed = { step, why: "has_null", col: o.col, version: null, role: "migration" };
+        if (o.op === "add") {
+          if (o.notNull && !o.def) return failed;
+          cols.set(o.col, { notNull: !!o.notNull, def: !!o.def, nulls: !o.def });
+        } else if (o.op === "drop") cols.delete(o.col);
+        else if (o.op === "setNotNull") { if (c.nulls) return failed; c.notNull = true; }
+        else if (o.op === "dropNotNull") c.notNull = false;
+        else if (o.op === "backfill") c.nulls = false;
+      }
+    } else if (s.type === "rollout") {
+      live = [...live.filter(v => v !== s.to), s.to];       // rollout dở thì bản cũ hơn vẫn còn pod
+      standby = null;
+    } else if (s.type === "done") {
+      if (live.length > 1) { standby = live[live.length - 2]; live = [live[live.length - 1]]; }
+    } else if (s.type === "close") standby = null;
+
+    const checks = live.map(v => [v, "live"]);
+    if (standby) checks.push([standby, "rollback"]);
+    for (const [version, role] of checks) {
+      const { reads, writes } = plan.versions[version];
+      const gone = [...reads, ...writes].find(c => !cols.has(c));
+      if (gone) return { step, why: "missing", col: gone, version, role };
+      if (!writes.length) continue;                         // không INSERT
+      for (const [col, c] of cols)
+        if (c.notNull && !c.def && !writes.includes(col)) return { step, why: "required", col, version, role };
+    }
+
+    // chỉ bản đang chạy mới ghi thêm dòng
+    for (const v of live) {
+      const { writes } = plan.versions[v];
+      if (!writes.length) continue;
+      for (const [col, c] of cols) if (!c.def && !writes.includes(col)) c.nulls = true;
+    }
+  }
+  return null;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-12-6", file: "release-check.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const COLS = () => ({ id: { notNull: true, def: true }, total: { notNull: true }, legacy_note: {} });
+    const VERS = () => ({
+      v1: { reads: ["id", "total", "legacy_note"], writes: ["total", "legacy_note"] },
+      v2: { reads: ["id", "total", "coupon_code"], writes: ["total", "coupon_code"] },
+      v3: { reads: ["id", "total", "coupon_code"], writes: ["total", "coupon_code"] },
+      report: { reads: ["id", "total"], writes: [] },
+    });
+    const add = (col, extra) => ({ op: "add", col, ...extra });
+    const M = (...ops) => ({ type: "migrate", ops });
+    const op = (name, col) => ({ op: name, col });
+    const GO = to => ({ type: "rollout", to }), DONE = { type: "done" }, CLOSE = { type: "close" };
+    const ADD = M(add("coupon_code")), DROP = M(op("drop", "legacy_note"));
+    function makeEnv(code) {
+      const { firstBreak } = load(code, ["firstBreak"]);
+      return { check(label, steps, want, opt = {}) {
+        const plan = { columns: opt.columns || COLS(), versions: opt.versions || VERS(), running: opt.running || "v1", steps: JSON.parse(JSON.stringify(steps)) };
+        const before = JSON.stringify(plan);
+        const got = firstBreak(plan);
+        last = got;
+        ok(JSON.stringify(plan) === before, label + ": firstBreak đã sửa plan truyền vào");
+        if (want === null) { ok(got === null, label + ": phải trả null, nhận " + JSON.stringify(got)); return; }
+        ok(got && typeof got === "object", label + ": phải tìm ra chỗ hỏng, nhận " + JSON.stringify(got));
+        for (const k of ["step", "why", "col", "version", "role"]) ok(got[k] === want[k], label + ": " + k + " phải là " + JSON.stringify(want[k]) + ", nhận " + JSON.stringify(got[k]));
+      } };
+    }
+    const hit = (step, why, col, version, role = "live") => ({ step, why, col, version, role });
+    const nul = (step, col) => hit(step, "has_null", col, null, "migration");
+    const TESTS = [
+      { name: "Mở rộng trước deploy", desc: "Thêm cột, rolling, xong, đóng cửa sổ rollback: không ai hỏng. Kế hoạch rỗng cũng vậy.",
+        run(e) { e.check("thêm cột trước", [ADD, GO("v2"), DONE, CLOSE], null); e.check("kế hoạch rỗng", [], null); } },
+      { name: "Thêm cột muộn", desc: "Bản mới hỏng ngay lúc bắt đầu rolling, không đợi tới khi rollout xong hay migration chạy.",
+        run(e) { e.check("thêm sau rollout", [GO("v2"), DONE, ADD], hit(0, "missing", "coupon_code", "v2")); e.check("thêm giữa rolling", [GO("v2"), ADD, DONE], hit(0, "missing", "coupon_code", "v2")); } },
+      { name: "Xóa cột khi còn pod cũ", desc: "Xóa trước deploy hoặc giữa rolling đều làm bản cũ hỏng tại đúng bước migrate.",
+        run(e) { e.check("xóa trước deploy", [M(add("coupon_code"), op("drop", "legacy_note")), GO("v2"), DONE], hit(0, "missing", "legacy_note", "v1")); e.check("xóa giữa rolling", [ADD, GO("v2"), DROP, DONE], hit(2, "missing", "legacy_note", "v1")); } },
+      { name: "Cửa sổ rollback", desc: "Hết pod V1 chưa đủ: V1 còn là đích rollback cho tới khi đóng cửa sổ.",
+        run(e) { e.check("xóa khi còn cửa sổ", [ADD, GO("v2"), DONE, DROP, CLOSE], hit(3, "missing", "legacy_note", "v1", "rollback")); e.check("xóa sau khi đóng", [ADD, GO("v2"), DONE, CLOSE, DROP], null); } },
+      { name: "Rollback thật", desc: "Rollback là một rollout về bản cũ: lúc đó nó phải chạy được trên schema hiện tại, và bản mới thành đích quay lại.",
+        run(e) { e.check("rollback sau khi đã xóa cột", [ADD, GO("v2"), DONE, CLOSE, DROP, GO("v1")], hit(5, "missing", "legacy_note", "v1")); e.check("rollback giữa rolling", [ADD, GO("v2"), GO("v1"), DONE, CLOSE], null); e.check("rollback rồi xóa cột của V2", [ADD, GO("v2"), GO("v1"), DONE, M(op("drop", "coupon_code"))], hit(4, "missing", "coupon_code", "v2", "rollback")); } },
+      { name: "Deploy chồng lên deploy", desc: "Rollout v3 bắt đầu khi rollout v2 chưa xong thì pod v1 vẫn còn. Chỉ done mới dọn hết bản cũ.",
+        run(e) { e.check("v1 còn sống", [ADD, GO("v2"), GO("v3"), DROP], hit(3, "missing", "legacy_note", "v1")); e.check("đã done", [ADD, GO("v2"), GO("v3"), DONE, DROP], null); e.check("đích rollback là bản áp chót", [ADD, GO("v2"), GO("v3"), DONE, M(op("drop", "coupon_code"))], hit(4, "missing", "coupon_code", "v3")); } },
+      { name: "NOT NULL khi thêm cột", desc: "Không default thì lệnh lỗi ngay trên bảng có dữ liệu. Có default thì V1 không ghi cột đó vẫn được.",
+        run(e) { e.check("không default", [M(add("coupon_code", { notNull: true })), GO("v2")], nul(0, "coupon_code")); e.check("có default", [M(add("coupon_code", { notNull: true, def: true })), GO("v2"), DONE, CLOSE], null); } },
+      { name: "Bản mới thôi ghi cột bắt buộc", desc: "legacy_note là NOT NULL thì V2 không INSERT được cho tới khi bỏ NOT NULL. Bản chỉ đọc thì không bị.",
+        run(e) { const c = () => ({ id: { notNull: true, def: true }, total: { notNull: true }, legacy_note: { notNull: true } });
+          e.check("chưa bỏ NOT NULL", [ADD, GO("v2")], hit(1, "required", "legacy_note", "v2"), { columns: c() });
+          e.check("bỏ NOT NULL trước", [M(add("coupon_code"), op("dropNotNull", "legacy_note")), GO("v2"), DONE, CLOSE, DROP], null, { columns: c() });
+          e.check("bản chỉ đọc", [GO("report"), DONE, CLOSE], null, { columns: c() }); } },
+      { name: "Siết sau backfill", desc: "setNotNull chỉ được khi không còn dòng NULL và mọi bản còn chạy được đều ghi cột đó.",
+        run(e) { const fill = M(op("backfill", "coupon_code")), tight = M(op("setNotNull", "coupon_code"));
+          e.check("chưa backfill", [ADD, GO("v2"), DONE, CLOSE, tight], nul(4, "coupon_code"));
+          e.check("đúng thứ tự", [ADD, GO("v2"), DONE, CLOSE, fill, tight], null);
+          e.check("thêm rồi siết ngay trong một lần", [M(add("coupon_code"), op("setNotNull", "coupon_code"))], nul(0, "coupon_code"));
+          e.check("backfill cột khác", [M(add("coupon_code"), add("channel")), M(op("backfill", "channel"), op("setNotNull", "coupon_code"))], nul(1, "coupon_code"));
+          e.check("siết khi còn cửa sổ", [ADD, GO("v2"), DONE, fill, tight, CLOSE], hit(4, "required", "coupon_code", "v1", "rollback")); } },
+      { name: "Backfill quá sớm", desc: "Backfill giữa lúc rolling hoặc trước deploy vô ích: V1 vẫn chèn thêm dòng NULL.",
+        run(e) { const fill = M(op("backfill", "coupon_code")), tight = M(op("setNotNull", "coupon_code"));
+          e.check("giữa rolling", [ADD, GO("v2"), fill, DONE, CLOSE, tight], nul(5, "coupon_code"));
+          e.check("trước deploy", [ADD, fill, GO("v2"), DONE, CLOSE, tight], nul(5, "coupon_code"));
+          e.check("đích rollback không sinh NULL", [ADD, GO("v2"), DONE, fill, CLOSE, tight], null); } },
+      { name: "Trả về chỗ hỏng đầu tiên", desc: "Hai bản cùng hỏng thì báo bản cũ. Nhiều bước hỏng thì báo bước sớm nhất. Cột chỉ được ghi mà không đọc cũng tính.",
+        run(e) { e.check("hai bản cùng hỏng", [GO("v2"), DONE], hit(0, "missing", "total", "v1"), { columns: { id: { notNull: true, def: true }, legacy_note: {} } });
+          e.check("hai bước hỏng", [DROP, M(op("drop", "total")), GO("v2")], hit(0, "missing", "legacy_note", "v1"));
+          const v = { v1: { reads: ["id"], writes: ["legacy_note"] } };
+          e.check("cột chỉ ghi", [DROP], hit(0, "missing", "legacy_note", "v1"), { versions: v, columns: { id: { notNull: true, def: true }, legacy_note: {} } }); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

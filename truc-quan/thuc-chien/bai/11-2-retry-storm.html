@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11.2 Retry storm · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="11.2">
+<main>
+<div class="crumb">Phần 11 · Độ tin cậy khi chạy thật · Bài 2</div>
+<h1>Retry storm: exponential backoff, jitter, retry budget</h1>
+<p class="lede">Dịch vụ tồn kho chậm đúng 5 giây rồi khỏe lại. Ba mươi giây sau nó vẫn không trả lời kịp một request nào. Nguyên nhân ban đầu đã hết từ lâu. Thứ giữ nó nằm dưới đất là những lần thử lại của chính bạn.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Dịch vụ <code>inventory</code> xử lý được <b>1.000 request/giây</b>. Bình thường nó nhận 800. Bên gọi chờ tối đa 1 giây, lỗi thì thử lại, tổng cộng <b>3 lần thử</b> (1 lần gốc và 2 lần thử lại). Code thử lại trông đã cẩn thận: có backoff và full jitter (<code>base</code> 100 ms, <code>cap</code> 2 s, giải thích ở mục ③). Từ giây 10 đến giây 15, <code>inventory</code> chậm đi, chỉ còn làm được 200 request/giây. Sau giây 15 nó khỏe hoàn toàn.</p>
+<p>Metric phía <code>inventory</code> (số minh họa, lấy từ mô phỏng ở mục ④):</p>
+<pre>giây   request đến/s   trả lời kịp/s   chờ lâu nhất trong hàng
+  9         800             800              0,0 s
+ 14       2.399               0              7,9 s       ← đang trục trặc
+ 30       2.391               0             <b>30,3 s</b>      ← đã khỏe được 15 giây</pre>
+<ul>
+<li><b>Request đến/s nhảy từ 800 lên gần 2.400:</b> người dùng không đông hơn. Mỗi request gốc giờ biến thành 3 lần gọi.</li>
+<li><b>Trả lời kịp = 0:</b> server vẫn chạy hết công suất, 1.000 request mỗi giây. Nhưng request nào cũng nằm trong hàng lâu hơn 1 giây, nên lúc server làm xong thì bên gọi đã bỏ đi.</li>
+<li><b>Hàng chờ tăng 1,4 giây mỗi giây:</b> vào 2.400, ra 1.000, mỗi giây dư 1.400 request.</li>
+</ul>
+<p>Thêm một thứ duy nhất, <b>retry budget 10%</b> (mục ③), giữ nguyên trục trặc:</p>
+<pre>giây   request đến/s   trả lời kịp/s   chờ lâu nhất trong hàng
+  9         800             800              0,0 s
+ 14         877               0              3,4 s       ← vẫn hỏng, vì đang trục trặc
+ 30         878               0              1,5 s       ← hàng đang vơi
+ 38         800           <b>1.000</b>              0,3 s       ← tự hồi phục</pre>
+<p>Request đến giảm còn khoảng 880, thấp hơn sức 1.000. Phần dư 120 request/giây dùng để trả nợ hàng chờ. Đến khoảng giây 35, chờ xuống dưới 1 giây và câu trả lời lại có người nhận.</p>
+<div id="demo"></div>
+<div class="callout">Vòng xoáy này cần hai điều kiện cùng lúc: server <b>vẫn làm</b> request mà bên gọi đã bỏ (không biết deadline, bài 5.8), và <code>tải gốc &lt; sức server &lt; tải gốc × số lần thử</code> (ở đây 800 &lt; 1.000 &lt; 2.400). Nếu server khỏe tới mức chịu được cả 2.400, thử lại vô hại. Nếu tải gốc đã vượt sức server, không kiểu thử lại nào cứu được.</div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: thử lại ngay, hoặc chờ cố định</h2>
+<p>Thử lại là phản xạ đúng với lỗi thoáng qua: một pod vừa bị thay, một gói tin mất, một lần GC dài. Code đầu tiên thường là:</p>
+<pre><span class="kw">for</span> i := <span class="s">0</span>; i &lt; <span class="s">3</span>; i++ {
+    <span class="kw">if</span> <span class="kw">err</span> = <span class="f">callInventory</span>(ctx, sku); <span class="kw">err</span> == <span class="kw">nil</span> {
+        <span class="kw">break</span>
+    }
+    <span class="c">// thử lại ngay, hoặc time.Sleep(time.Second)</span>
+}</pre>
+<ul>
+<li><b>Thử ngay:</b> lỗi do quá tải thì vài mili giây sau server vẫn quá tải. Bạn chỉ gửi thêm việc.</li>
+<li><b>Chờ cố định 1 giây:</b> những lời gọi cùng hỏng một lúc sẽ quay lại cùng một lúc.</li>
+<li><b>Cả hai:</b> server càng hỏng, bạn gửi càng nhiều. Đây là vòng phản hồi ngược chiều với thứ bạn cần: đúng lúc nó cần ít việc hơn thì nó nhận gấp ba.</li>
+</ul>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: ba thứ, mỗi thứ chặn một việc</h2>
+<h3>a. Exponential backoff có trần: giãn các lần thử</h3>
+<p>Lần thử lại thứ <code>n</code> chờ tối đa <code>min(cap, base × 2^(n−1))</code>. Với <code>base</code> 100 ms và <code>cap</code> 2 s: 100, 200, 400, 800, 1.600, rồi 2.000 mãi. Lỗi ngắn được che ở lần đầu. Lỗi dài thì mỗi client gõ cửa thưa dần. Không có trần thì tới lần thứ 10 đã chờ hơn 50 giây.</p>
+<div class="callout">Backoff <b>không</b> giảm tổng tải khi request mới vẫn đổ về đều. Mỗi request gốc vẫn sinh đủ 3 lần gọi, chỉ là muộn hơn. Ví dụ ở mục ① đã có backoff và jitter, tải vẫn lên 2.400 và ở đó.</div>
+<h3>b. Jitter: phá thế đồng loạt</h3>
+<p>1.000 lời gọi hỏng cùng một khoảnh khắc, cùng công thức backoff, sẽ quay lại thành 1.000 ở mốc 100 ms, 1.000 ở mốc 300 ms, 1.000 ở mốc 700 ms. Backoff làm các đợt thưa ra nhưng không làm chúng thấp xuống. Jitter là thêm ngẫu nhiên vào thời gian chờ. Gọi <code>exp = min(cap, base × 2^(n−1))</code>:</p>
+<table>
+<tr><th>Kiểu</th><th>Thời gian chờ</th><th>1.000 client: đỉnh trong 50 ms</th><th>Tổng lần gọi lại trong 4 s</th></tr>
+<tr><td>Không jitter</td><td><code>exp</code></td><td>1.000</td><td>5.000</td></tr>
+<tr><td>Equal</td><td><code>exp/2 + random(0, exp/2)</code></td><td>247</td><td>5.108</td></tr>
+<tr><td>Full</td><td><code>random(0, exp)</code></td><td>132</td><td>5.963</td></tr>
+<tr><td>Decorrelated</td><td><code>min(cap, random(base, chờ_trước × 3))</code></td><td>141</td><td>6.250</td></tr>
+</table>
+<p>Số trong bảng là một lần mô phỏng (server hỏng suốt 4 giây, <code>base</code> 100 ms, <code>cap</code> 10 s, không giới hạn số lần, đỉnh tính từ sau giây 0,5). Full jitter trải đều nhất nhưng chờ trung bình ngắn hơn, nên gọi nhiều lần hơn. Equal giữ được khoảng chờ tối thiểu, đổi lấy đỉnh cao hơn. Không có kiểu nào thắng mọi mặt. <b>Mặc định nên dùng full jitter</b>: một dòng, không phải nhớ trạng thái.</p>
+<h3>c. Retry budget: chặn hệ số nhân</h3>
+<p>“Tối đa 3 lần thử” là trần cho <b>một</b> request. Khi mọi request đều hỏng, mọi request đều dùng hết trần đó. Retry budget là trần cho <b>tất cả</b> request của một client: số lần thử lại không vượt một tỉ lệ số request gốc. Cách làm quen dùng là một thùng token:</p>
+<ol>
+<li>Mỗi client (mỗi process) có một thùng, đầy tối đa <code>maxTokens</code>, ví dụ 10.</li>
+<li>Mỗi request <b>gốc</b> bỏ vào <code>ratio</code> token, ví dụ 0,1.</li>
+<li>Mỗi lần <b>thử lại</b> lấy ra 1 token. Không đủ 1 token thì trả lỗi ngay.</li>
+</ol>
+<p>Bình thường lỗi hiếm, thùng luôn đầy, mọi lỗi đều được thử lại. Khi phía sau hỏng hẳn, thùng cạn sau khoảng chục lỗi, và từ đó cứ 10 request gốc mới được thử lại 1 lần. Tải nhân tối đa <code>1 + ratio</code> = 1,1 thay vì 3.</p>
+<div class="callout">10% chỉ đủ khi <code>tải × 1,1 &lt; sức server</code>. Ở 950 request/giây, 950 × 1,1 = 1.045 vẫn vượt 1.000 và hàng không vơi. Thêm nữa, mỗi thùng được tiêu sẵn <code>maxTokens</code>: 200 pod × 10 là 2.000 lần thử lại dồn ra ngay đầu sự cố (một lần). Client chỉ gọi vài lần trong suốt sự cố thì không bao giờ tiêu hết 10 token đầu, nên hàng nghìn client nhỏ như vậy cộng lại vẫn có thể nhân tải gần 3 lần.</div>
+<h3>d. Chỉ thử lại ở một tầng</h3>
+<p>Chuỗi gateway → orders → inventory → database, mỗi tầng 3 lần thử, là <code>3 × 3 × 3 = 27</code> câu truy vấn cho một lần bấm (bài 5.8). Chọn <b>một</b> tầng được thử lại, các tầng còn lại chuyển lỗi lên, kèm một mã nói rõ “đừng thử lại”. Nếu không kiểm soát được hết các tầng, budget ở mỗi tầng vẫn giữ tích ở mức nhỏ: <code>1,1 × 1,1 × 1,1 ≈ 1,33</code>.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Vì sao hệ không tự hồi phục</h3>
+<p>Thứ khởi động sự cố là 5 giây chậm. Thứ duy trì nó là vòng lặp: chậm → hết giờ → thử lại → tải gấp ba → hàng dài hơn → càng chậm. Gỡ nguyên nhân đầu không gỡ được vòng. Kiểu trạng thái tự nuôi này gọi là <b>metastable failure</b>. Thoát ra phải giảm tải: tắt thử lại, chặn bớt ở cửa vào (bài 11.5), hoặc khởi động lại cho sạch hàng.</p>
+<p>Mô phỏng tạo ra các con số ở mục ① gồm: request gốc đến đều mỗi 1,25 ms; server xử lý lần lượt theo thứ tự đến, hàng không giới hạn, mỗi request tốn 1 ms (5 ms lúc trục trặc); bên gọi hết giờ sau 1 giây nhưng việc vẫn nằm trong hàng; thử lại 2 lần với full jitter. Không thử lại thì sao? Lúc giây 15 hàng có 3.000 request, khỏe lại dư 200 request/giây để trả, giây 25 câu trả lời kịp trở lại, giây 30 hàng rỗng. Budget 10% chỉ dư 120/giây nên chậm hơn khoảng 10 giây. Thử 3 lần không budget: không bao giờ.</p>
+<p>Hàng đợi có giới hạn không tự sửa được chuyện này nếu nó đủ sâu để chờ quá timeout. Hàng phải <b>ngắn hơn timeout</b>, hoặc server phải vứt request đã quá hạn (bài 11.5).</p>
+<h3>Lỗi nào được thử lại</h3>
+<table>
+<tr><th>Kết quả</th><th>Thử lại?</th><th>Ghi chú</th></tr>
+<tr><td>Không nối được (connection refused, hết giờ lúc connect)</td><td>Có</td><td>Request chưa đi, an toàn</td></tr>
+<tr><td>Hết giờ sau khi đã gửi, đứt giữa chừng</td><td>Chỉ khi idempotent</td><td>Không biết bên kia đã làm chưa (bài 11.1). Ghi thì cần idempotency key (bài 5.5)</td></tr>
+<tr><td><code>429</code>, <code>503</code></td><td>Có, theo <code>Retry-After</code></td><td>Server đang nói “chậm lại”</td></tr>
+<tr><td><code>502</code>, <code>504</code></td><td>Chỉ khi idempotent</td><td>Gateway không biết phía sau đã làm chưa</td></tr>
+<tr><td><code>500</code></td><td>Tùy</td><td>Lỗi do dữ liệu thì thử bao nhiêu lần cũng thế</td></tr>
+<tr><td><code>400</code>, <code>401</code>, <code>403</code>, <code>404</code>, <code>422</code></td><td>Không</td><td>Request sai, gửi lại vẫn sai</td></tr>
+</table>
+<p>Với gRPC: <code>UNAVAILABLE</code> là mã thử lại được. <code>INVALID_ARGUMENT</code>, <code>NOT_FOUND</code>, <code>PERMISSION_DENIED</code> thì không.</p>
+<h3>Retry-After</h3>
+<p>Header này đi kèm <code>503</code> hoặc <code>429</code>, là <b>số giây</b> (<code>Retry-After: 2</code>) hoặc <b>một mốc ngày giờ</b>. Xử lý ba điểm:</p>
+<ul>
+<li>Đó là thời gian chờ <b>tối thiểu</b>. Chờ <code>Retry-After + jitter</code>, không chờ đúng <code>Retry-After</code>. Server trả <code>Retry-After: 2</code> cho 10.000 client thì 2 giây sau có 10.000 request cùng lúc.</li>
+<li>Vẫn tính vào budget và số lần thử.</li>
+<li>Nếu nó dài hơn deadline còn lại thì trả lỗi ngay (bài 5.8).</li>
+</ul>
+<h3>Budget không thay thế các thứ khác</h3>
+<p>Budget vẫn gửi request tới dịch vụ đang chết, chỉ là không nhân lên. Muốn <b>ngừng gọi hẳn</b> một lúc thì đó là circuit breaker (bài 11.3). Khi hàng nghìn client mất kết nối rồi nối lại cùng lúc, cũng dùng backoff và jitter, nhưng phần tốn là bắt tay kết nối (bài 11.8).</p>
+
+<h2><span class="no">⑤</span>Lab: bộ thử lại có budget dùng chung</h2>
+<p>Đồng hồ là đồng hồ ảo, số ngẫu nhiên do bài kiểm đưa vào. Viết <code>makeRetrier(opt)</code> trả về <code>{ call(fn) }</code>. Một retrier dùng chung cho <b>mọi</b> lời gọi của process.</p>
+<table class=api>
+<tr><th>Tham số</th><th>Ý nghĩa</th></tr>
+<tr><td><code>opt.clock.sleep(ms)</code></td><td>Chờ. Chỉ dùng cái này</td></tr>
+<tr><td><code>opt.random()</code></td><td>Số trong [0, 1). Gọi đúng một lần cho mỗi lần chờ</td></tr>
+<tr><td><code>opt.base</code>, <code>opt.cap</code></td><td>Backoff tính bằng ms</td></tr>
+<tr><td><code>opt.maxAttempts</code></td><td>Tổng số lần gọi cho một <code>call</code>, tính cả lần gốc</td></tr>
+<tr><td><code>opt.ratio</code></td><td>Token mỗi lời gọi gốc bỏ vào thùng</td></tr>
+<tr><td><code>opt.maxTokens</code></td><td>Sức chứa của thùng. Lúc đầu thùng <b>đầy</b></td></tr>
+<tr><td><code>call(fn)</code></td><td>Gọi <code>fn(lần)</code> với lần = 1, 2, 3… Trả về Promise kết quả</td></tr>
+</table>
+<p><b>Quy tắc:</b></p>
+<ol>
+<li>Mỗi <code>call</code> bỏ <code>ratio</code> token vào thùng (không vượt <code>maxTokens</code>) trước lần gọi đầu. Lần thử lại không bỏ thêm.</li>
+<li><code>fn</code> lỗi: <code>code</code> là <code>UNAVAILABLE</code>, <code>TIMEOUT</code> hoặc <code>RATE_LIMITED</code> mới được thử lại. Mã khác ném ngay.</li>
+<li>Đã đủ <code>maxAttempts</code> thì ném lỗi cuối cùng. Thùng không đủ 1 token cũng ném lỗi đó. Muốn thử lại thì lấy 1 token <b>trước</b> khi chờ.</li>
+<li>Lần chờ sau lần gọi thứ <code>n</code>: <code>random() × min(cap, base × 2^(n−1))</code> (full jitter).</li>
+<li>Lỗi có <code>retryAfter</code> (ms) thì chờ <code>retryAfter</code> <b>cộng</b> khoảng ở quy tắc 4.</li>
+</ol>
+<p>Không có deadline ở đây: phần đó đã làm ở lab bài 5.8.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: thùng token để ở đâu?</summary>
+<p>Trong <code>makeRetrier</code>, ngoài <code>call</code>. Đặt trong <code>call</code> thì mỗi request có một thùng đầy riêng, và budget không chặn được gì.</p></details>
+<details class="hint"><summary>Gợi ý: mười lần cộng 0,1</summary>
+<p>Trong JavaScript, mười lần cộng <code>0.1</code> ra <code>0.9999999999999999</code>. So <code>tokens &lt; 1 - 1e-9</code>, hoặc đếm bằng số nguyên.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 15 phút)</h3>
+<div class="lab">
+<p>Cần Go 1.22 trở lên. Lưu <code>retry.go</code> và <code>storm.go</code> ở mục ⑥ vào một thư mục trống. Chương trình chạy một server HTTP làm được 125 request/giây và một client gửi 100 request/giây, server chậm còn 25/giây từ giây 10 đến giây 15. Mỗi lần chạy 45 giây.</p>
+<ol>
+<li>Không thử lại: <code>go run retry.go storm.go -attempts 1</code></li>
+<li>Thử 3 lần, không budget: <code>go run retry.go storm.go -attempts 3 -ratio -1</code>. Xem cột chờ trong hàng ở các giây cuối.</li>
+<li>Thêm budget: <code>go run retry.go storm.go -attempts 3 -ratio 0.1</code></li>
+<li>Đổi <code>-load 120</code> rồi chạy lại lệnh 3. 120 × 1,1 = 132 > 125: budget 10% không còn đủ.</li>
+</ol>
+<p>Kết quả đo trên một máy Windows, Go 1.26: lệnh 1 trả lời kịp trở lại trong khoảng giây 26–30; lệnh 2 tới giây 45 vẫn 0, chờ gần 50 giây; lệnh 3 hồi phục trong khoảng giây 36–40; lệnh 4 đến khoảng 132/giây và hàng chờ dài dần. Không cần dọn: chương trình tự thoát.</p>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">retry.go · backoff có trần, full jitter, budget dùng chung, Retry-After</div>
+<pre><span class="kw">package</span> main
+
+<span class="kw">import</span> (
+    <span class="s">"context"</span>
+    <span class="s">"errors"</span>
+    <span class="s">"math/rand/v2"</span>
+    <span class="s">"sync"</span>
+    <span class="s">"time"</span>
+)
+
+<span class="c">// RetryableError: op bọc lỗi trong kiểu này nếu được phép thử lại.</span>
+<span class="kw">type</span> RetryableError <span class="kw">struct</span> {
+    Err   <span class="kw">error</span>
+    After time.Duration <span class="c">// Retry-After, 0 nếu không có</span>
+}
+
+<span class="kw">func</span> (e *RetryableError) <span class="f">Error</span>() <span class="kw">string</span> { <span class="kw">return</span> e.Err.<span class="f">Error</span>() }
+<span class="kw">func</span> (e *RetryableError) <span class="f">Unwrap</span>() <span class="kw">error</span> { <span class="kw">return</span> e.Err }
+
+<span class="kw">const</span> token = <span class="s">1000</span> <span class="c">// đếm bằng số nguyên: 1 token = 1000 đơn vị</span>
+
+<span class="kw">type</span> Retrier <span class="kw">struct</span> {
+    Base, Cap time.Duration
+    Attempts  <span class="kw">int</span> <span class="c">// tính cả lần gốc</span>
+
+    mu          sync.Mutex
+    have, limit <span class="kw">int</span>
+    deposit     <span class="kw">int</span> <span class="c">// âm: không dùng budget</span>
+}
+
+<span class="kw">func</span> <span class="f">NewRetrier</span>(attempts <span class="kw">int</span>, ratio float64, maxTokens <span class="kw">int</span>) *Retrier {
+    <span class="kw">return</span> &amp;Retrier{Base: <span class="s">100</span> * time.Millisecond, Cap: <span class="s">2</span> * time.Second, Attempts: attempts,
+        have: maxTokens * token, limit: maxTokens * token, deposit: <span class="kw">int</span>(ratio * token)}
+}
+
+<span class="kw">func</span> (r *Retrier) <span class="f">add</span>() {
+    r.mu.<span class="f">Lock</span>()
+    <span class="kw">defer</span> r.mu.<span class="f">Unlock</span>()
+    r.have = <span class="f">min</span>(r.limit, r.have+<span class="f">max</span>(<span class="s">0</span>, r.deposit))
+}
+
+<span class="kw">func</span> (r *Retrier) <span class="f">take</span>() <span class="kw">bool</span> {
+    <span class="kw">if</span> r.deposit &lt; <span class="s">0</span> {
+        <span class="kw">return</span> <span class="kw">true</span>
+    }
+    r.mu.<span class="f">Lock</span>()
+    <span class="kw">defer</span> r.mu.<span class="f">Unlock</span>()
+    <span class="kw">if</span> r.have &lt; token {
+        <span class="kw">return</span> <span class="kw">false</span>
+    }
+    r.have -= token
+    <span class="kw">return</span> <span class="kw">true</span>
+}
+
+<span class="kw">func</span> (r *Retrier) <span class="f">Do</span>(ctx context.Context, op <span class="kw">func</span>(context.Context) <span class="kw">error</span>) <span class="kw">error</span> {
+    r.<span class="f">add</span>()
+    <span class="kw">for</span> n := <span class="s">1</span>; ; n++ {
+        <span class="kw">err</span> := <span class="f">op</span>(ctx)
+        <span class="kw">var</span> re *RetryableError
+        <span class="kw">if</span> <span class="kw">err</span> == <span class="kw">nil</span> || !errors.<span class="f">As</span>(<span class="kw">err</span>, &amp;re) || n &gt;= r.Attempts {
+            <span class="kw">return</span> <span class="kw">err</span>
+        }
+        ceil := r.Base &lt;&lt; <span class="f">min</span>(n-<span class="s">1</span>, <span class="s">20</span>)
+        wait := re.After + rand.<span class="f">N</span>(<span class="f">min</span>(r.Cap, ceil))
+        <span class="kw">if</span> d, ok := ctx.<span class="f">Deadline</span>(); ok &amp;&amp; time.<span class="f">Until</span>(d) &lt;= wait {
+            <span class="kw">return</span> <span class="kw">err</span> <span class="c">// ngủ dậy cũng quá hạn</span>
+        }
+        <span class="kw">if</span> !r.<span class="f">take</span>() { <span class="c">// lấy token sau cùng: chỉ tốn khi thử lại thật</span>
+            <span class="kw">return</span> <span class="kw">err</span>
+        }
+        <span class="kw">select</span> {
+        <span class="kw">case</span> &lt;-time.<span class="f">After</span>(wait):
+        <span class="kw">case</span> &lt;-ctx.<span class="f">Done</span>():
+            <span class="kw">return</span> <span class="kw">err</span>
+        }
+    }
+}</pre>
+<div class="file">storm.go · server có hàng đợi và client tạo tải, để thấy bão bằng mắt</div>
+<pre><span class="kw">package</span> main
+
+<span class="kw">import</span> (
+    <span class="s">"context"</span>
+    <span class="s">"errors"</span>
+    <span class="s">"flag"</span>
+    <span class="s">"fmt"</span>
+    <span class="s">"io"</span>
+    <span class="s">"net"</span>
+    <span class="s">"net/http"</span>
+    <span class="s">"sync"</span>
+    <span class="s">"sync/atomic"</span>
+    <span class="s">"time"</span>
+)
+
+<span class="kw">func</span> <span class="f">main</span>() {
+    attempts := flag.<span class="f">Int</span>(<span class="s">"attempts"</span>, <span class="s">3</span>, <span class="s">"tổng số lần thử"</span>)
+    ratio := flag.<span class="f">Float64</span>(<span class="s">"ratio"</span>, <span class="s">0.1</span>, <span class="s">"token mỗi request; số âm = không budget"</span>)
+    load := flag.<span class="f">Int</span>(<span class="s">"load"</span>, <span class="s">100</span>, <span class="s">"request gốc mỗi giây"</span>)
+    flag.<span class="f">Parse</span>()
+
+    <span class="kw">var</span> mu sync.Mutex
+    <span class="kw">var</span> free time.Time <span class="c">// lúc server rảnh tay: chính là hàng đợi</span>
+    <span class="kw">var</span> got, okay atomic.Int64
+    start := time.<span class="f">Now</span>()
+
+    handler := <span class="kw">func</span>(w http.ResponseWriter, r *http.Request) {
+        got.<span class="f">Add</span>(<span class="s">1</span>)
+        mu.<span class="f">Lock</span>()
+        now := time.<span class="f">Now</span>()
+        <span class="kw">if</span> free.<span class="f">Before</span>(now) {
+            free = now
+        }
+        svc := time.Second / <span class="s">125</span>
+        <span class="kw">if</span> s := free.<span class="f">Sub</span>(start); s &gt;= <span class="s">10</span>*time.Second &amp;&amp; s &lt; <span class="s">15</span>*time.Second {
+            svc = time.Second / <span class="s">25</span> <span class="c">// trục trặc 5 giây</span>
+        }
+        free = free.<span class="f">Add</span>(svc)
+        done := free
+        mu.<span class="f">Unlock</span>()
+        time.<span class="f">Sleep</span>(time.<span class="f">Until</span>(done)) <span class="c">// cố ý không nhìn r.Context(): vẫn làm việc đã bị bỏ</span>
+    }
+    ln, <span class="kw">err</span> := net.<span class="f">Listen</span>(<span class="s">"tcp"</span>, <span class="s">"127.0.0.1:0"</span>)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+        <span class="f">panic</span>(<span class="kw">err</span>)
+    }
+    <span class="kw">go</span> http.<span class="f">Serve</span>(ln, http.<span class="f">HandlerFunc</span>(handler))
+
+    url := <span class="s">"http://"</span> + ln.<span class="f">Addr</span>().<span class="f">String</span>()
+    client := &amp;http.Client{Timeout: time.Second, Transport: &amp;http.Transport{MaxIdleConnsPerHost: <span class="s">500</span>}}
+    r := <span class="f">NewRetrier</span>(*attempts, *ratio, <span class="s">10</span>)
+    call := <span class="kw">func</span>(ctx context.Context) <span class="kw">error</span> {
+        req, _ := http.<span class="f">NewRequestWithContext</span>(ctx, <span class="s">"GET"</span>, url, <span class="kw">nil</span>)
+        resp, <span class="kw">err</span> := client.<span class="f">Do</span>(req)
+        <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+            <span class="kw">return</span> &amp;RetryableError{Err: <span class="kw">err</span>} <span class="c">// GET: thử lại an toàn</span>
+        }
+        <span class="kw">defer</span> resp.Body.<span class="f">Close</span>()
+        io.<span class="f">Copy</span>(io.Discard, resp.Body)
+        <span class="kw">if</span> resp.StatusCode != <span class="s">200</span> {
+            <span class="kw">return</span> errors.<span class="f">New</span>(resp.Status)
+        }
+        okay.<span class="f">Add</span>(<span class="s">1</span>)
+        <span class="kw">return</span> <span class="kw">nil</span>
+    }
+
+    tick := time.<span class="f">NewTicker</span>(time.Second / time.<span class="f">Duration</span>(*load))
+    report := time.<span class="f">NewTicker</span>(time.Second)
+    fmt.<span class="f">Println</span>(<span class="s">"giây  đến/s  kịp/s  chờ trong hàng"</span>)
+    <span class="kw">for</span> sec := <span class="s">0</span>; sec &lt; <span class="s">45</span>; {
+        <span class="kw">select</span> {
+        <span class="kw">case</span> &lt;-tick.C:
+            <span class="kw">go</span> r.<span class="f">Do</span>(context.<span class="f">Background</span>(), call)
+        <span class="kw">case</span> &lt;-report.C:
+            sec++
+            mu.<span class="f">Lock</span>()
+            wait := <span class="f">max</span>(<span class="s">0</span>, time.<span class="f">Until</span>(free))
+            mu.<span class="f">Unlock</span>()
+            fmt.<span class="f">Printf</span>(<span class="s">"%4d  %5d  %5d  %.1f s\n"</span>, sec, got.<span class="f">Swap</span>(<span class="s">0</span>), okay.<span class="f">Swap</span>(<span class="s">0</span>), wait.<span class="f">Seconds</span>())
+        }
+    }
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="297">Cloud Native Go · Play It Again: Retrying Requests</a><span class="why">Một vòng lặp thử lại ngây thơ làm sập cả hệ thống thế nào.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="298">Cloud Native Go · Backoff Algorithms</a><span class="why">Từ chờ cố định tới backoff lũy thừa có jitter, kèm biểu đồ số request.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="291">Cloud Native Go · Cascading Failures</a><span class="why">Vì sao quá tải ở một chỗ lan thành sập nhiều chỗ.</span></li>
+<li><a class="book" data-file="HTTP The Definitive Guide (Gourley, Totty).pdf" data-page="545" data-vi="HTTP The Definitive Guide (Gourley, Totty).vi.mono.pdf">HTTP The Definitive Guide · Retry-After</a><span class="why">Hai dạng giá trị của header và khi nào server gửi nó.</span></li>
+<li><a class="book" data-file="HTTP The Definitive Guide (Gourley, Totty).pdf" data-page="121" data-vi="HTTP The Definitive Guide (Gourley, Totty).vi.mono.pdf">HTTP The Definitive Guide · Retries and Idempotency</a><span class="why">Request nào gửi lại được khi kết nối đứt giữa chừng.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* mô phỏng theo giây của mục ④: trả về mảng { sent, ok, wait } */
+function simulate(tries, ratio) {
+  let s = 1, free = 0, tok = 10;
+  const rnd = () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t ^= t + Math.imul(t ^ t >>> 7, 61 | t); return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  const heap = [], S = Array.from({ length: 45 }, () => ({ sent: 0, ok: 0, wait: 0 }));
+  const push = e => { heap.push(e); let i = heap.length - 1; while (i) { const p = (i - 1) >> 1; if (heap[p].t <= heap[i].t) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; } };
+  const pop = () => { const top = heap[0], l = heap.pop(); if (heap.length) { heap[0] = l; let i = 0; for (;;) { let c = 2 * i + 1; if (c >= heap.length) break; if (c + 1 < heap.length && heap[c + 1].t < heap[c].t) c++; if (heap[i].t <= heap[c].t) break; [heap[i], heap[c]] = [heap[c], heap[i]]; i = c; } } return top; };
+  for (let i = 0; i < 45 * 800; i++) push({ t: i * 1.25, n: 1, first: true });
+  while (heap.length) {
+    const e = pop(); if (e.t >= 45000) break;
+    if (e.fail) {
+      if (e.n >= tries) continue;
+      if (ratio) { if (tok < 1 - 1e-9) continue; tok -= 1; }
+      push({ t: e.t + rnd() * Math.min(2000, 100 * 2 ** (e.n - 1)), n: e.n + 1 }); continue;
+    }
+    if (e.first && ratio) tok = Math.min(10, tok + ratio);
+    const row = S[Math.floor(e.t / 1000)], start = Math.max(e.t, free);       // sức server tính theo lúc bắt đầu làm
+    row.sent++; free = start + 1000 / (start >= 10000 && start < 15000 ? 200 : 1000); row.wait = Math.max(row.wait, (free - e.t) / 1000);
+    if (free - e.t <= 1000) { const k = Math.floor(free / 1000); if (k < 45) S[k].ok++; }
+    else push({ t: e.t + 1000, n: e.n, fail: true });
+  }
+  return S;
+}
+const RUNS = [simulate(1, 0), simulate(3, 0), simulate(3, 0.1)];
+const vn = n => Math.round(n).toLocaleString("vi-VN");
+/* thời điểm gọi lại của 1.000 client cùng hỏng ở mốc 0, đếm theo ô 50 ms */
+function waves(kind) {
+  let s = 7;
+  const R = () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t ^= t + Math.imul(t ^ t >>> 7, 61 | t); return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  const h = Array(80).fill(0);                 // 4 giây, cảnh vẽ 2 giây đầu
+  for (let c = 0; c < 1000; c++) {
+    let t = 0, prev = 100;
+    for (let n = 1; ; n++) {
+      const exp = Math.min(10000, 100 * 2 ** (n - 1));
+      const w = kind === "none" ? exp : kind === "full" ? R() * exp : kind === "equal" ? exp / 2 + R() * exp / 2 : Math.min(10000, 100 + R() * (prev * 3 - 100));
+      prev = w; t += w; if (t >= 4000) break; h[Math.floor(t / 50)]++;
+    }
+  }
+  return h;
+}
+const run = (k, list) => list.map(([t, n, term]) => ({ k, t, n, term }));
+const card = (g, x, y, w, title, sub, state, key) => g.box(x, y, w, 60, { title, sub, state, center: true, key: key + title + sub });
+TC.stepper({
+  el: "#demo", vb: [900, 450], aria: "Retry storm theo thời gian, jitter, thùng token và thử lại nhiều tầng",
+  legend: [["ok", "trả lời kịp"], ["fail", "đến nhưng không được trả lời kịp"], ["warn", "đang trục trặc"], ["hl", "đang xét"]],
+  term: true,
+  modes: [
+    { name: "Thử 3 lần", sub: "bão tự nuôi", steps: run(1, [
+      [9, "800 request/giây vào, server làm được 1.000. Mọi câu trả lời về trong vài mili giây nên chưa ai thử lại. Mỗi cột là một giây.", [["giây 9: đến 800, kịp 800", "ok"]]],
+      [11, "Server chậm còn 200/giây. Hàng chờ vượt 1 giây, bên gọi hết giờ và gọi lại. Request cũ vẫn nằm trong hàng, request gọi lại xếp thêm phía sau.", [["giây 11: đến 1.296, kịp 67", "warn"]]],
+      [14, "Mỗi request gốc giờ thành 3 lần gọi, nên tải lên gần 2.400. Không câu trả lời nào kịp. Đến đây vẫn có thể đổ cho trục trặc.", [["giây 14: đến 2.399, kịp 0, chờ 7,9 s", "err"]]],
+      [16, "Server đã khỏe lại, làm đủ 1.000/giây. Nhưng 1.000 cái nó đang làm là request cũ, bên gọi đã bỏ từ lâu. Đầu vào vẫn 2.400.", [["giây 16: server khỏe, kịp vẫn 0", "err"]]],
+      [30, "15 giây sau khi hết trục trặc. Vào 2.400, ra 1.000, hàng dài thêm 1,4 giây mỗi giây. Chờ đã hơn 30 giây.", [["giây 30: chờ 30,3 s", "err"]]],
+      [44, "Nó sẽ không bao giờ tự hồi phục. Nguyên nhân gốc đã hết, vòng lặp thì còn. Phải có người chặn tải từ bên ngoài.", [["giây 44: metastable", "err"]]],
+    ]) },
+    { name: "Không thử lại", sub: "để so sánh", steps: run(0, [
+      [14, "Cùng trục trặc, mỗi request chỉ gọi một lần. Người dùng vẫn thấy lỗi trong lúc server chậm, nhưng đầu vào giữ nguyên 800.", [["giây 14: đến 800, kịp 0", "warn"]]],
+      [20, "Server khỏe lại, dư 200/giây để trả nợ hàng chờ. Hàng còn 2 giây, câu trả lời vẫn chưa kịp.", [["giây 20: chờ 2,0 s", "warn"]]],
+      [28, "Chờ xuống dưới 1 giây từ khoảng giây 25. Câu trả lời lại có người nhận, đang chạy hết 1.000/giây để dọn nốt.", [["giây 28: kịp 1.000", "ok"]]],
+      [44, "Bình thường trở lại, không ai phải can thiệp. Bù lại, mọi lỗi thoáng qua đều tới tay người dùng. Thử lại có ích, chỉ cần có trần chung.", [["giây 44: đến 800, kịp 800", "ok"]]],
+    ]) },
+    { name: "Budget 10%", sub: "vẫn thử 3 lần", steps: run(2, [
+      [11, "Vẫn tối đa 3 lần thử, thêm thùng token. Vài lỗi đầu tiên tiêu hết 10 token, từ đó cứ 10 request gốc mới được thử lại 1 lần.", [["giây 11: đến 856", "warn"]]],
+      [14, "Đầu vào chỉ khoảng 880. Trong lúc server chậm, budget không giúp request nào thành công. Nó chỉ không làm mọi thứ tệ thêm.", [["giây 14: đến 877, chờ 3,4 s", "warn"]]],
+      [30, "880 thấp hơn 1.000, nên mỗi giây hàng chờ vơi 120 request. Còn 1,5 giây, sắp xuống dưới timeout.", [["giây 30: chờ 1,5 s", "warn"]]],
+      [38, "Tự hồi phục, muộn hơn khoảng 10 giây so với không thử lại. Đó là giá của 10% tải thêm, đổi lại lỗi thoáng qua được che.", [["giây 38: kịp 1.000, chờ 0,3 s", "ok"]]],
+      [44, "Hàng rỗng, thùng token đầy lại trong chưa tới một giây. Lần lỗi lẻ tiếp theo lại được thử lại như thường.", [["giây 44: đến 800, kịp 800", "ok"]]],
+    ]) },
+    { name: "Đợt đồng loạt", sub: "jitter", steps: [
+      { w: "none", v: "Mọi người quay lại cùng lúc", n: "1.000 lời gọi hỏng ở mốc 0, chờ 100 ms, rồi 200, 400, 800. Backoff làm các đợt thưa ra nhưng đợt nào cũng đủ 1.000. Server phải chịu đỉnh, không phải trung bình.", term: [["chờ = exp", "err"]] },
+      { w: "equal", v: "Equal: giữ một nửa, rải một nửa", n: "Mỗi client chờ ít nhất một nửa exp, nửa còn lại ngẫu nhiên. Đợt đầu vẫn dồn trong khoảng 50–100 ms, về sau thấp hơn hẳn.", term: [["chờ = exp/2 + random(0, exp/2)", "p"]] },
+      { w: "full", v: "Full: rải đều từ 0 tới exp", n: "Chờ ngẫu nhiên trong cả khoảng. Đoạn đầu còn cao vì các khoảng ngắn chồng lên nhau, sau đó thấp và phẳng. Đổi lại chờ trung bình ngắn hơn nên tổng số lần gọi nhiều hơn.", term: [["chờ = random(0, exp)", "ok"]] },
+      { w: "deco", v: "Decorrelated: dựa vào lần chờ trước", n: "Khoảng chờ rút ngẫu nhiên giữa base và ba lần khoảng vừa chờ. Đỉnh thấp gần như full, nhưng mỗi request phải nhớ khoảng trước.", term: [["chờ = min(cap, random(base, trước × 3))", "p"]] },
+    ] },
+    { name: "Thùng token", sub: "budget", steps: [
+      { tk: 10, req: "100 gốc", re: "0 thử lại", v: "Bình thường: thùng đầy", good: 1, n: "Mỗi request gốc bỏ vào 0,1 token, nhưng thùng chỉ chứa 10. Không có lỗi nên không ai lấy ra. Token thừa bị bỏ, không để dành thành một đợt bão sau này.", term: [["tokens = 10 / 10", "ok"]] },
+      { tk: 9, req: "lỗi lẻ", re: "1 thử lại", v: "Một lỗi thoáng qua: thử lại được ngay", good: 1, n: "Lấy 1 token, thử lại, thành công. Mười request sau đó bù lại đúng token đã tiêu.", term: [["tokens = 9 → thử lại", "ok"]] },
+      { tk: 0, req: "11 lỗi", re: "11 thử lại", v: "Phía sau hỏng hẳn: thùng cạn rất nhanh", n: "Mỗi request hỏng bỏ vào 0,1 và lấy ra 1. Sau khoảng chục lỗi là hết. Ở 800 request/giây, chừng ấy lỗi tới trong hơn chục mili giây.", term: [["tokens = 0", "err"]] },
+      { tk: 0, req: "800 gốc/s", re: "80 thử lại/s", v: "Cạn: đúng 1 thử lại cho 10 request gốc", n: "Thùng chỉ nhận thêm từ request gốc, nên số lần thử lại không thể vượt 10% số đó. Request không lấy được token trả lỗi ngay, không ngủ.", term: [["đến = 880/s thay vì 2.400/s", "warn"]] },
+      { tk: 10, req: "100 gốc", re: "0 thử lại", v: "Hết lỗi: 100 request là đầy lại", good: 1, n: "Không cần đồng hồ hay ai bật lại. Lỗi hết thì không ai lấy token, 100 request gốc nạp đủ 10.", term: [["tokens = 10 / 10", "ok"]] },
+    ] },
+    { name: "Nhiều tầng", sub: "nhân lên", steps: [
+      { x: [1, 3, 9, 27], v: "Mỗi tầng thử 3 lần: 27", n: "Mỗi tầng chỉ thấy lỗi của tầng ngay dưới và thử lại cho chắc. Ở đáy, một lần bấm thành 27 câu truy vấn, đúng lúc database đang yếu nhất.", term: [["3 × 3 × 3 = 27", "err"]] },
+      { x: [1, 1, 1, 3], v: "Chỉ tầng sát database thử lại: 3", good: 1, n: "Chỉ inventory thử lại. Các tầng trên chuyển lỗi lên kèm mã nói rõ đừng thử lại. Tổng nhân tối đa 3.", term: [["1 × 1 × 3 = 3", "ok"]] },
+      { x: [1, 1.1, 1.21, 1.33], v: "Tầng nào cũng có budget 10%: 1,33", good: 1, n: "Khi không ép được các đội bỏ thử lại, mỗi tầng giữ budget riêng. Hệ số vẫn nhân qua các tầng nhưng nhân những số gần 1.", term: [["1,1 × 1,1 × 1,1 ≈ 1,33", "ok"]] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m < 3) {
+      const R = RUNS[S.k], X = t => 62 + t * 18.4, Y = v => 300 - v * 0.09;
+      g.text(10, 30, "request đến server mỗi giây", { size: 15, weight: 700 });
+      g.text(890, 30, "giây " + S.t, { anchor: "end", size: 17, weight: 700, color: "acc", key: "s" + S.t });
+      g.line([X(10) - 9, 52], [X(15) - 9, 52], { color: "warn", width: 8 });
+      g.text(X(15), 57, "trục trặc", { size: 13, color: "warn" });
+      [[1000, "1k"], [2000, "2k"]].forEach(([v, t]) => { g.line([52, Y(v)], [884, Y(v)], { dash: "3 6" }); g.text(8, Y(v) + 5, t, { size: 14, color: "mu" }); });
+      g.line([52, 300], [884, 300]);
+      for (let t = 0; t <= S.t; t++) {
+        const r = R[t], ok = Math.min(r.ok, r.sent);
+        if (ok) g.line([X(t), 300], [X(t), Y(ok)], { color: "ok", width: 14 });
+        if (r.sent > ok) g.line([X(t), Y(ok)], [X(t), Y(r.sent)], { color: "bad", width: 14 });
+      }
+      [0, 10, 15, 25, 35, 44].forEach(t => g.text(X(t), 322, String(t), { anchor: "middle", size: 14, color: "mu" }));
+      const r = R[S.t];
+      card(g, 10, 350, 280, "đến", vn(r.sent) + " /giây", r.sent > 1000 ? "bad" : "", "a");
+      card(g, 310, 350, 280, "trả lời kịp", vn(r.ok) + " /giây", r.ok ? "ok" : "bad", "b");
+      card(g, 610, 350, 280, "chờ lâu nhất", r.wait.toFixed(1).replace(".", ",") + " giây", r.wait > 1 ? "bad" : "ok", "c");
+      g.text(450, 440, "đường 1k: sức server lúc khỏe", { anchor: "middle", size: 14, color: "mu" });
+    } else if (m === 3) {
+      const h = waves(S.w), top = Math.max(...h.slice(10));
+      g.text(10, 30, "1.000 client gọi lại, mỗi cột 50 ms", { size: 15, weight: 700 });
+      g.line([30, 330], [890, 330]);
+      h.slice(0, 40).forEach((v, k) => { if (v) g.line([42 + k * 21.4, 330], [42 + k * 21.4, 330 - v * 0.26], { color: v > 500 ? "bad" : "acc", width: 16 }); });
+      [0, 500, 1000, 1500].forEach(t => g.text(42 + t / 50 * 21.4, 354, t + " ms", { anchor: "middle", size: 14, color: "mu" }));
+      card(g, 250, 370, 400, "đỉnh sau 500 ms", vn(top) + " request trong 50 ms", top > 500 ? "bad" : "ok", "p");
+      g.text(450, 60, S.v, { anchor: "middle", size: 16, weight: 700, color: S.w === "none" ? "bad" : "acc", key: "v" + S.v });
+    } else if (m === 4) {
+      g.text(450, 40, "thùng của một client: tối đa 10 token", { anchor: "middle", size: 16, weight: 700 });
+      for (let k = 0; k < 10; k++) g.box(14 + k * 88, 70, 80, 70, { state: k < S.tk ? "ok" : "ghost", fill: k < S.tk ? "panel2" : "none", key: "k" + k + (k < S.tk) });
+      card(g, 60, 220, 350, "vào: +0,1 mỗi gốc", S.req, "hl", "in");
+      card(g, 490, 220, 350, "ra: −1 mỗi thử lại", S.re, S.tk ? "" : "warn", "out");
+      g.arrow([235, 218], [235, 144], "", { ok: true, key: "ai" });
+      g.arrow([665, 144], [665, 218], "", { key: "ao" });
+      g.text(450, 340, "còn " + S.tk + " token", { anchor: "middle", size: 19, weight: 700, color: S.tk ? "ok" : "bad", key: "n" + S.tk });
+      g.text(450, 400, S.v, { anchor: "middle", size: 16, weight: 700, color: S.good ? "ok" : "bad" });
+    } else {
+      ["gateway", "orders", "inventory", "database"].forEach((t, k) => {
+        card(g, 200, 20 + k * 100, 260, t, k === 3 ? "nhận truy vấn" : "gọi xuống dưới", k === 3 && S.x[3] > 3 ? "bad" : "", "l" + k);
+        g.text(500, 58 + k * 100, "× " + String(S.x[k]).replace(".", ","), { size: 22, weight: 700, color: S.x[k] > 3 ? "bad" : "acc", key: "x" + k + S.x[k] });
+        if (k < 3) g.arrow([330, 82 + k * 100], [330, 118 + k * 100], "", { key: "a" + k });
+      });
+      g.text(450, 430, S.v, { anchor: "middle", size: 16, weight: 700, color: S.good ? "ok" : "bad" });
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Thử lại “cho chắc”: không chờ, không phân biệt lỗi, không budget. Viết lại.
+function makeRetrier({ clock, random, base, cap, maxAttempts, ratio, maxTokens }) {
+  return {
+    async call(fn) {
+      let err;
+      for (let n = 1; n <= maxAttempts; n++) {
+        try { return await fn(n); }
+        catch (e) { err = e; }
+      }
+      throw err;
+    },
+  };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const RETRYABLE = ["UNAVAILABLE", "TIMEOUT", "RATE_LIMITED"];
+
+function makeRetrier({ clock, random, base, cap, maxAttempts, ratio, maxTokens }) {
+  let tokens = maxTokens;                                  // dùng chung cho mọi call
+
+  return {
+    async call(fn) {
+      tokens = Math.min(maxTokens, tokens + ratio);        // chỉ request gốc mới nạp
+      for (let n = 1; ; n++) {
+        try {
+          return await fn(n);
+        } catch (e) {
+          if (!RETRYABLE.includes(e.code) || n >= maxAttempts) throw e;
+          if (tokens < 1 - 1e-9) throw e;                  // hết budget: trả lỗi, không ngủ
+          tokens -= 1;                                     // lấy trước khi ngủ
+          const backoff = random() * Math.min(cap, base * 2 ** (n - 1));
+          await clock.sleep((e.retryAfter || 0) + backoff);
+        }
+      }
+    },
+  };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-11-2", file: "retrier.js", ntests: 13, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const clock = { now: () => now(), sleep: ms => sleep(ms) };
+    function seeded(s) { return () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t ^= t + Math.imul(t ^ t >>> 7, 61 | t); return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+    function makeEnv(code) {
+      const { makeRetrier } = load(code, ["makeRetrier"]);
+      return { make(o = {}) { const r = makeRetrier(Object.assign({ clock, random: () => 0.5, base: 100, cap: 10000, maxAttempts: 3, ratio: 0.1, maxTokens: 10 }, o)); ok(r && typeof r.call === "function", "makeRetrier phải trả về { call(fn) }"); return r; } };
+    }
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const err = (code, more) => Object.assign(new Error(code), { code }, more);
+    // một lời gọi: fail lần đầu theo danh sách lỗi (hết danh sách thì thành công)
+    async function one(r, fails) {
+      const at = [], seen = [], thrown = []; const t0 = now();
+      const fn = async n => { at.push(Math.round(now() - t0)); seen.push(n); const f = fails[seen.length - 1]; if (f) { const e = typeof f === "string" ? err(f) : err(f.code, f); thrown.push(e); throw e; } return "ok"; };
+      let value, error;
+      try { value = await r.call(fn); } catch (e) { error = e; }
+      return { value, error, code: error && error.code, at, seen, thrown, took: Math.round(now() - t0) };
+    }
+    const bad = n => Array(n).fill("UNAVAILABLE");
+    const tries = async (r, k) => { const out = []; for (let i = 0; i < k; i++) out.push((await one(r, bad(20))).at.length); return out; };
+    const TESTS = [
+      { name: "Thành công ngay", desc: "Một lần gọi, trả đúng giá trị, không chờ, không rút số ngẫu nhiên.",
+        run: async e => { let rolls = 0; const a = await one(e.make({ random: () => { rolls++; return 0.5; } }), []); eq([a.value, a.at.length, a.took, rolls], ["ok", 1, 0, 0], "[giá trị, số lần gọi, mất ms, số lần random]"); } },
+      { name: "Backoff lũy thừa", desc: "random = 0,5, base 100: chờ 50, 100, 200, 400 → gọi ở các mốc 0, 50, 150, 350, 750. fn nhận 1, 2, 3, 4, 5.",
+        run: async e => { const a = await one(e.make({ maxAttempts: 5 }), bad(4)); eq(a.at, [0, 50, 150, 350, 750], "mốc gọi"); eq(a.seen, [1, 2, 3, 4, 5], "số thứ tự"); eq(a.value, "ok", "kết quả"); } },
+      { name: "Trần cap", desc: "cap 300: khoảng chờ tối đa 100, 200, 300, 300, 300.",
+        run: async e => { const a = await one(e.make({ maxAttempts: 6, cap: 300 }), bad(5)); eq(a.at, [0, 50, 150, 300, 450, 600], "mốc gọi"); } },
+      { name: "Full jitter", desc: "Mỗi lần chờ rút một số mới: random ra 0,1 rồi 0,9 → chờ 10 rồi 180.",
+        run: async e => { const q = [0.1, 0.9]; let rolls = 0; const a = await one(e.make({ random: () => q[rolls++] }), bad(2)); eq(a.at, [0, 10, 190], "mốc gọi"); eq(rolls, 2, "số lần random"); } },
+      { name: "1.000 lời gọi không quay lại cùng lúc", desc: "Hỏng cùng lúc, budget rộng: không ô 10 ms nào có quá 150 lần gọi lại.",
+        run: async e => { const r = e.make({ random: seeded(3), maxAttempts: 2, maxTokens: 1000 }); const h = {}; await Promise.all(Array.from({ length: 1000 }, () => r.call(async n => { if (n === 1) throw err("UNAVAILABLE"); const k = Math.floor(now() / 10); h[k] = (h[k] || 0) + 1; }))); const n = Object.values(h).reduce((a, b) => a + b, 0), peak = Math.max(...Object.values(h)); eq(n, 1000, "số lần gọi lại"); ok(peak <= 150, "đỉnh trong 10 ms: " + peak + " lần gọi lại, phải rải ra"); } },
+      { name: "Lỗi nào được thử", desc: "TIMEOUT và RATE_LIMITED được thử lại; INVALID_ARGUMENT, NOT_FOUND ném đúng lỗi đó ngay.",
+        run: async e => { const r = e.make(); eq((await one(r, ["TIMEOUT"])).at.length, 2, "TIMEOUT: số lần gọi"); eq((await one(r, ["RATE_LIMITED"])).at.length, 2, "RATE_LIMITED: số lần gọi"); for (const c of ["INVALID_ARGUMENT", "NOT_FOUND"]) { const a = await one(r, [c]); eq([a.code, a.at.length, a.took], [c, 1, 0], c + ": [lỗi, số lần gọi, mất ms]"); } const b = await one(r, ["UNAVAILABLE", "INVALID_ARGUMENT"]); eq([b.code, b.at.length], ["INVALID_ARGUMENT", 2], "lỗi vĩnh viễn ở lần 2"); } },
+      { name: "Hết số lần thử", desc: "Đúng 3 lần gọi, ném chính lỗi cuối cùng, không chờ thêm sau lần cuối.",
+        run: async e => { const a = await one(e.make(), ["TIMEOUT", "UNAVAILABLE", "RATE_LIMITED", "TIMEOUT"]); eq([a.code, a.at.length, a.took], ["RATE_LIMITED", 3, 150], "[lỗi, số lần gọi, mất ms]"); ok(a.error === a.thrown[2], "phải ném lại đúng object lỗi của lần cuối"); } },
+      { name: "Token chỉ tiêu khi thử lại thật", desc: "Lần cuối không tiêu token, lỗi vĩnh viễn cũng không.",
+        run: async e => { eq(await tries(e.make({ maxAttempts: 2, maxTokens: 3, ratio: 0 }), 4), [2, 2, 2, 1], "số lần gọi của 4 call"); const r = e.make({ maxTokens: 1, ratio: 0 }); await one(r, ["INVALID_ARGUMENT"]); await one(r, ["NOT_FOUND"]); eq(await tries(r, 1), [2], "sau hai lỗi vĩnh viễn"); } },
+      { name: "Budget dùng chung", desc: "Thùng 3 token, không nạp: 10 call hỏng chỉ thêm được 3 lần thử lại, chạy lần lượt hay đồng thời.",
+        run: async e => { eq(await tries(e.make({ ratio: 0, maxTokens: 3 }), 6), [3, 2, 1, 1, 1, 1], "lần lượt"); const r = e.make({ ratio: 0, maxTokens: 3 }); let n = 0; const res = await Promise.all(Array.from({ length: 10 }, () => one(r, bad(20)))); res.forEach(a => n += a.at.length); eq(n, 13, "đồng thời: tổng số lần gọi"); const t = e.make({ ratio: 0, maxTokens: 0 }); const a = await one(t, bad(1)); eq([a.code, a.at.length, a.took], ["UNAVAILABLE", 1, 0], "thùng rỗng: [lỗi, số lần gọi, mất ms]"); } },
+      { name: "Nạp theo tỉ lệ", desc: "ratio 0,5: cứ hai call được thêm một lần thử lại. ratio 0,1: đủ mười call thì được, chín thì chưa.",
+        run: async e => { eq(await tries(e.make({ maxTokens: 1, ratio: 0.5 }), 5), [2, 1, 2, 1, 2], "ratio 0,5"); for (const [k, want] of [[8, 1], [9, 2]]) { const r = e.make({ maxTokens: 1, ratio: 0.1, maxAttempts: 2 }); await one(r, bad(1)); for (let i = 0; i < k; i++) await one(r, []); eq(await tries(r, 1), [want], "sau " + (k + 1) + " call kể từ lúc cạn: số lần gọi"); } const r = e.make({ maxTokens: 1, ratio: 0.5, maxAttempts: 2 }); await one(r, bad(1)); const slow = r.call(async () => { await sleep(1000); }); eq(await tries(r, 1), [2], "call trước chưa xong vẫn đã nạp: số lần gọi"); await slow; } },
+      { name: "Thùng có trần", desc: "1.000 call thành công không để dành được quá maxTokens.",
+        run: async e => { const r = e.make({ maxTokens: 2, ratio: 0.5, maxAttempts: 10 }); for (let i = 0; i < 1000; i++) await one(r, []); eq(await tries(r, 1), [3], "số lần gọi"); } },
+      { name: "Retry-After", desc: "Chờ retryAfter cộng jitter: 2.000 + 50; 20 + 50. Vẫn tốn token và số lần thử.",
+        run: async e => { const r = e.make({ ratio: 0, maxTokens: 2 }); const a = await one(r, [{ code: "RATE_LIMITED", retryAfter: 2000 }]); eq(a.at, [0, 2050], "retryAfter 2000"); const b = await one(r, [{ code: "UNAVAILABLE", retryAfter: 20 }]); eq(b.at, [0, 70], "retryAfter ngắn hơn backoff"); eq((await one(r, [{ code: "RATE_LIMITED", retryAfter: 5 }])).at.length, 1, "hết token: số lần gọi"); } },
+      { name: "Bão rồi hồi phục", desc: "80 call/giây, server 100/giây, chậm còn 20/giây từ giây 5 đến 10. Sau giây 42 mọi call phải thành công.",
+        run: async e => { const r = e.make({ random: seeded(11), ratio: 0.1, maxTokens: 10 }); let free = 0, calls = 0, sent = 0, lateBad = 0, late = 0;
+          const server = async () => { sent++; const t = now(), start = Math.max(t, free); free = start + 1000 / (start >= 5000 && start < 10000 ? 20 : 100); const w = free - t; if (w <= 1000) { await sleep(w); return "ok"; } await sleep(1000); throw err("TIMEOUT"); };
+          const all = [];
+          while (now() < 50000 && sent < 9000) { const born = now(); calls++; all.push(r.call(server).then(() => { if (born >= 42000) late++; }, () => { if (born >= 42000) { late++; lateBad++; } })); await sleep(12.5); }
+          ok(sent < 9000, "server đã nhận hơn 9.000 lần gọi cho " + calls + " call: bão không được chặn");
+          await Promise.all(all);
+          last = { calls, sent, "lỗi sau giây 42": lateBad };
+          ok(sent <= calls * 1.1 + 10, "tải nhân quá 1,1: " + sent + " lần gọi cho " + calls + " call");
+          ok(sent >= calls * 1.05, "budget 10% mà gần như không thử lại: " + sent + " lần gọi cho " + calls + " call");
+          ok(late > 0 && lateBad === 0, "sau giây 42 vẫn còn " + lateBad + "/" + late + " call lỗi"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

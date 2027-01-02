@@ -1,0 +1,906 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.4 Dentry cache · Lập trình hệ thống và kernel</title>
+<link rel="stylesheet" href="../../thuc-chien/assets/tc.css">
+<link rel="stylesheet" href="../assets/ht.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="6.4" data-course="Lập trình hệ thống và kernel" data-seen="he-thong-da-doc" data-ten-sang="Nền bơ" data-ten-toi="Nền sô cô la">
+<main>
+<div class="crumb">Phần 6 · File và đĩa · Bài 4</div>
+<h1>Dentry cache: đi từ <code>/</code> tới file mà không đọc đĩa</h1>
+<p class="lede">Một chương trình bình thường hỏi hàng nghìn tên file không tồn tại rồi chạy tiếp như không. Mỗi đường dẫn được đi từng bậc, và gần như mọi bậc được trả lời từ RAM.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo, ext4 trên đĩa ảo. Thêm 40 thư mục trống vào <code>LD_LIBRARY_PATH</code> rồi chạy <code>git --version</code> và <code>curl --version</code> dưới <code>strace</code>:</p>
+<pre>$ strace -e trace=openat git --version            (không có LD_LIBRARY_PATH)
+15 lời gọi openat, 4 lời gọi ENOENT
+$ LD_LIBRARY_PATH=~/tv/lib1:…:~/tv/lib40 strace -e trace=openat git --version
+openat(AT_FDCWD, "~/tv/lib1/glibc-hwcaps/x86-64-v3/libpcre2-8.so.0", …) = -1 <b>ENOENT</b>
+openat(AT_FDCWD, "~/tv/lib1/glibc-hwcaps/x86-64-v2/libpcre2-8.so.0", …) = -1 ENOENT
+openat(AT_FDCWD, "~/tv/lib1/libpcre2-8.so.0", …) = -1 ENOENT
+…
+224 lời gọi openat, <b>213</b> lời gọi ENOENT
+$ (cùng LD_LIBRARY_PATH) strace -e trace=openat curl --version
+1542 lời gọi openat, <b>1476</b> lời gọi ENOENT</pre>
+<p>Không strace, <code>curl --version</code> mất 6,0–6,8 ms khi không có đường dẫn dài và 8,0–8,9 ms khi có (3 lượt, mỗi lượt 100 lần): cỡ 1–1,5 µs mỗi lần hụt (suy ra). <code>python3 -c pass</code> cũng có 38 lỗi ENOENT.</p>
+<p>Mỗi lần hụt phải đi qua nhiều thư mục, vì sao rẻ thế? <code>openat2</code> có cờ <code>RESOLVE_CACHED</code>: "chỉ trả lời nếu không phải hỏi hệ file, không thì <code>EAGAIN</code>". <code>do.c</code> thử nó trên một tên chưa ai nhắc tới:</p>
+<pre>$ ./do cached
+1. tên chưa ai hỏi, chỉ-từ-cache: <b>Resource temporarily unavailable</b>
+2. stat thường: No such file or directory
+3. lại chỉ-từ-cache: <b>No such file or directory</b>
+4. vừa tạo file, chỉ-từ-cache: được
+5. vừa xóa, chỉ-từ-cache: <b>No such file or directory</b></pre>
+<p>Dòng 1: kernel chưa biết gì. Dòng 3: nó đã nhớ cả câu trả lời <b>"không có"</b>. Dòng 5: xóa file xong nó cũng biết ngay.</p>
+<div id="demo"></div>
+<h3>Lần đầu và lần sau</h3>
+<p>Không có root nên không <code>drop_caches</code> được. Thay vào đó: liệt kê tên trong vài cây ít ai đụng bằng <code>readdir</code> (không tạo dentry cho từng con), rồi <code>lstat</code> từng tên ba lượt.</p>
+<table>
+<tr><th>Cây thư mục</th><th>Số tên</th><th>Lượt 1</th><th>Lượt 2</th><th>Lượt 3</th></tr>
+<tr><td><code>/usr/share/zoneinfo</code></td><td>521</td><td>6,8 µs</td><td>1,1 µs</td><td>0,7 µs</td></tr>
+<tr><td><code>/usr/share/man</code></td><td>7031</td><td>5,3 µs</td><td>1,1 µs</td><td>1,5 µs</td></tr>
+<tr><td><code>/usr/lib/python3/dist-packages</code></td><td>8606</td><td>4,6 µs</td><td>1,4 µs</td><td>1,9 µs</td></tr>
+</table>
+<p>Giới hạn: lượt 1 chỉ đo được một lần, và <code>readdir</code> đã kéo khối thư mục vào RAM; bảng inode thì không biết. Số này là "dentry chưa có", không phải "đĩa lạnh".</p>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: nhớ cả đường dẫn</h2>
+<p>Muốn tra nhanh, cách nghĩ đầu tiên là một bảng <code>"/usr/lib/libc.so.6" → inode</code>. Một lần băm là xong. Nhưng:</p>
+<table>
+<tr><th>Chuyện xảy ra</th><th>Bảng theo đường dẫn</th><th>Kernel cần</th></tr>
+<tr><td><code>rename</code> thư mục <code>/usr/lib</code></td><td>mọi khóa bắt đầu bằng nó đều sai, phải quét cả bảng</td><td>sửa một chỗ</td></tr>
+<tr><td><code>chmod -x /usr</code></td><td>kết quả đã nhớ vẫn cho đi qua</td><td>kiểm quyền từng thư mục, mỗi lần</td></tr>
+<tr><td><code>lib</code> là symlink, hoặc có hệ file khác mount lên</td><td>một chuỗi, nhiều nghĩa</td><td>xử lý ngay tại bậc đó</td></tr>
+</table>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: nhớ từng cạnh (cha, tên)</h2>
+<p>Kernel nhớ từng <b>cạnh</b> của cây. Mỗi cạnh là một <code>dentry</code>, tra theo cặp (dentry cha, tên). Đổi tên thư mục chỉ chuyển dentry của nó sang khóa mới; con cháu đi theo vì chúng trỏ vào <b>dentry</b> cha.</p>
+<p>Với người viết chương trình:</p>
+<ul>
+<li>Mỗi bậc đã có trong cache chỉ thêm khoảng 36 ns: <code>stat</code> qua 1, 5, 10, 20 thành phần mất 396, 534, 736, 1077 ns (lượt nhanh nhất trong 5).</li>
+<li>Làm nhiều việc trong một thư mục sâu thì mở nó một lần rồi dùng <code>fstatat</code>/<code>openat</code> với <code>dirfd</code>: cùng file sâu 20 bậc còn <b>416 ns</b>.</li>
+<li>Danh sách tìm kiếm dài (<code>PATH</code>, <code>LD_LIBRARY_PATH</code>, <code>PYTHONPATH</code>): cache làm ENOENT rẻ, không làm chúng miễn phí.</li>
+<li>Đừng kiểm một đường dẫn rồi mở lại đường dẫn đó (cuối mục ④).</li>
+</ul>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>struct dentry</h3>
+<p>Trên x86-64 một dentry chiếm 192 byte (chú thích trong <code>include/linux/dcache.h</code>, bản 6.6). Bài 4.5 đã cho thấy chúng nằm trong slab. Các trường đáng biết:</p>
+<table>
+<tr><th>Trường</th><th>Là gì</th></tr>
+<tr><td><code>d_parent</code>, <code>d_name</code></td><td>cạnh này nối từ đâu, mang tên gì (kèm sẵn mã băm)</td></tr>
+<tr><td><code>d_inode</code></td><td>inode đích; <code>NULL</code> là dentry <b>âm</b></td></tr>
+<tr><td><code>d_iname[32]</code></td><td>tên tới 31 byte nằm ngay trong dentry; dài hơn thì xin chỗ riêng</td></tr>
+<tr><td><code>d_hash</code></td><td>móc vào bảng băm</td></tr>
+<tr><td><code>d_lockref</code></td><td>spinlock và số người đang giữ, gộp trong 8 byte</td></tr>
+<tr><td><code>d_seq</code></td><td>số thứ tự, đổi mỗi khi tên, cha hay inode đổi</td></tr>
+<tr><td><code>d_lru</code></td><td>chỗ trong danh sách chờ thu hồi</td></tr>
+</table>
+<p>Nhiều dentry có thể trỏ cùng một inode: đó là hard link (bài 6.3). Dentry chỉ sống trong RAM.</p>
+<p>Mã băm trộn cả <b>địa chỉ dentry cha</b> vào tên, nên <code>lib</code> dưới <code>/usr</code> và <code>lib</code> dưới <code>/</code> rơi vào hai chỗ khác nhau. Trên máy đo (7,6 GiB RAM) <code>dmesg</code> báo bảng có 1.048.576 ô.</p>
+<h3>Đi từng thành phần</h3>
+<p><code>link_path_walk</code> (<code>fs/namei.c</code>) lặp qua từng khúc giữa hai dấu <code>/</code>:</p>
+<ol>
+<li><code>may_lookup</code>: tiến trình có quyền <b>x</b> trên thư mục đang đứng không. Kiểm ở mọi bậc, mọi lần, kể cả khi con đã nằm trong cache.</li>
+<li>Băm khúc tên cùng với dentry đang đứng.</li>
+<li><code>walk_component</code> gọi <code>lookup_fast</code>: tra bảng băm.</li>
+<li>Trượt thì <code>lookup_slow</code>: khóa thư mục cha ở chế độ chia sẻ (<code>i_rwsem</code>), tạo dentry mới, gọi <code>-&gt;lookup</code> của hệ file. Nhiều luồng cùng hụt một tên thì chỉ một luồng hỏi, số còn lại đợi (<code>d_alloc_parallel</code>).</li>
+<li><code>step_into</code>: nếu chỗ vừa tới là điểm mount thì nhảy sang gốc hệ file kia; là symlink thì đi tiếp theo nội dung của nó (tối đa 40 lần); còn không thì đứng vào đó.</li>
+</ol>
+<p><code>..</code> đi ngược theo <code>d_parent</code>, ở gốc một mount thì trèo ra mount bên dưới trước.</p>
+<h3>RCU-walk: đi mà không ghi gì</h3>
+<p><code>filename_lookup</code> luôn thử đi với cờ <code>LOOKUP_RCU</code> trước (bài 5.7). Ở chế độ này, qua mỗi bậc kernel <b>không</b> tăng số giữ, không khóa dentry nào. Nó chỉ đọc, dựa vào RCU để object không biến mất giữa chừng, và dựa vào số thứ tự để biết mình có đọc phải thứ đang đổi không:</p>
+<ul>
+<li>lấy <code>d_seq</code> của con <b>trước</b> khi đọc tên, cha, inode của nó;</li>
+<li>sau khi tìm được con, kiểm <code>d_seq</code> của <b>cha</b> chưa đổi;</li>
+<li>cây mount có khóa thứ tự riêng (<code>mount_lock</code>), cũng được ghi lại lúc xuất phát.</li>
+</ul>
+<p>Có gì không ổn thì có hai mức lùi. Còn cứu được (ví dụ tên chưa có trong cache) thì <code>try_to_unlazy</code> lấy refcount cho chỗ đang đứng, kiểm lại số thứ tự, rồi đi tiếp kiểu <b>ref-walk</b>. Không cứu được thì trả <code>-ECHILD</code> và đi lại cả đường dẫn từ đầu bằng ref-walk. <code>-ESTALE</code> (thông tin của hệ file mạng đã cũ) thì đi lại nữa với <code>LOOKUP_REVAL</code>.</p>
+<div class="callout">"Không ghi gì" chỉ đúng cho thư mục <b>ở giữa</b>: tới đích, <code>complete_walk</code> vẫn lấy refcount trên dentry cuối (và mount).</div>
+<h3>lockref, và điểm nghẽn</h3>
+<p>Nếu mỗi bậc đều tăng rồi giảm số giữ, mọi CPU trong máy sẽ cùng ghi vào dentry của <code>/</code> và <code>/usr</code>, và dòng cache chứa chúng bị giành qua giành lại (bài 5.1). Sách LKD (2.6.34) còn mô tả khóa chung <code>dcache_lock</code>, đã bỏ ở 2.6.38 khi đưa RCU-walk vào. Từ 3.12, <code>lockref</code> cho phép tăng số giữ bằng một lệnh <code>cmpxchg</code> 8 byte trên cả cặp (khóa, số đếm), miễn là khóa đang mở.</p>
+<p>Một lệnh nguyên tử vẫn phải giành dòng cache. <code>nhieu.c</code> cho N tiến trình, mỗi tiến trình ghim một CPU, cùng làm việc trên <b>một</b> file hoặc mỗi tiến trình một file trong cùng thư mục sâu (đơn vị: triệu lần mỗi giây, lấy lượt giữa trong 3 lượt):</p>
+<table>
+<tr><th>Việc</th><th>1</th><th>2</th><th>4</th><th>8 tiến trình</th></tr>
+<tr><td><code>stat</code> mỗi người một file</td><td>1,80</td><td>3,74</td><td>6,57</td><td>9,52</td></tr>
+<tr><td><code>stat</code> cùng một file</td><td>1,72</td><td>3,31</td><td>5,81</td><td>7,71</td></tr>
+<tr><td><code>open</code>+<code>close</code> mỗi người một file</td><td>0,85</td><td>1,71</td><td>3,05</td><td>4,70</td></tr>
+<tr><td><code>open</code>+<code>close</code> cùng một file</td><td>0,86</td><td>1,57</td><td>2,60</td><td>3,12</td></tr>
+</table>
+<p>Thư mục cha là của chung trong mọi hàng. Chênh lệch giữa hai kiểu là giá của việc cùng ghi vào <b>một</b> đích. Đây là máy ảo, và phép đo không tách được từng nguyên nhân.</p>
+<h3>Dentry âm</h3>
+<p><code>-&gt;lookup</code> không thấy tên thì dentry vẫn được giữ, với <code>d_inode = NULL</code>. Lần sau trả <code>ENOENT</code> ngay. Xóa một file không ai đang giữ cũng biến dentry của nó thành âm (<code>d_delete</code>); còn nếu có người đang giữ thì dentry bị <b>rút khỏi bảng băm</b>, người giữ vẫn thấy inode cũ. Tạo file trùng tên thì dentry âm được gắn inode và thành dương (<code>d_instantiate</code>).</p>
+<p><code>./do am 200000</code> hỏi 200.000 tên không tồn tại:</p>
+<pre>đầu            dentry    9071  unused    4989  âm    2540 | SReclaimable  23944 kB  MemAvailable 7506240 kB
+lượt 1: <b>1268 ns</b> mỗi stat tên không có
+sau lượt 1     dentry  209072  unused  204990  âm  <b>202540</b> | SReclaimable  61888 kB  MemAvailable 7486296 kB
+lượt 2: 735 ns mỗi stat tên không có
+lượt 3: 745 ns mỗi stat tên không có</pre>
+<p>Đúng 200.000 dentry âm mới, khoảng 38 MB, chừng 194 byte mỗi cái. Lượt 2 còn chậm vì 200.000 dentry không vừa cache của CPU. Hỏi lặp <b>một</b> tên không có chỉ 276 ns, rẻ hơn <code>stat</code> file có thật (404 ns).</p>
+<p>Trong <code>/proc/sys/fs/dentry-state</code>, số thứ 1 là tổng dentry, số 2 nằm trên danh sách thu hồi, số 5 là số âm trong đó.</p>
+<h3>Thu hồi: LRU và shrinker</h3>
+<p>Số giữ về 0 thì dentry <b>không</b> bị giải phóng mà vào danh sách LRU của superblock (<code>retain_dentry</code>). Dùng lại chỉ đánh dấu <code>DCACHE_REFERENCED</code>, không bị dời chỗ. Khi thiếu RAM (bài 4.7), shrinker duyệt danh sách từ đầu cũ:</p>
+<ul>
+<li>đang có người giữ: rút khỏi danh sách;</li>
+<li>có cờ <code>REFERENCED</code>: xóa cờ, cho quay thêm một vòng;</li>
+<li>còn lại: bỏ.</li>
+</ul>
+<p>Mỗi dentry con giữ một refcount của cha, nên thư mục còn con trong cache thì không bao giờ bị bỏ trước con. <code>vm.vfs_cache_pressure</code> (mặc định 100) chỉnh mức hăng thu hồi dentry và inode; đặt 0 dễ dẫn tới hết bộ nhớ.</p>
+<h3>Khi cache không được tin</h3>
+<p>Với ext4, mọi thay đổi đi qua chính kernel này. Hệ file mạng thì máy khác có thể đổi sau lưng, nên dentry có móc <code>d_revalidate</code> hỏi "cạnh này còn đúng không" (NFS: <code>nfs_lookup_revalidate</code>). <code>d_invalidate</code> rút một dentry cùng cả cây con khỏi cache.</p>
+<p><code>/mnt/d</code> của WSL là ổ Windows nối qua giao thức 9p. Đo trên cùng máy, chỉ <code>stat</code>:</p>
+<table>
+<tr><th><code>stat</code></th><th>ext4</th><th>/mnt/d (9p)</th></tr>
+<tr><td>file có thật</td><td>404 ns</td><td>[[881 µs]]</td></tr>
+<tr><td>tên không có</td><td>276 ns</td><td>220 µs</td></tr>
+</table>
+<p><code>con.c</code> gọi <code>stat</code> rồi hỏi ngay bằng <code>RESOLVE_CACHED</code>:</p>
+<pre>d/ten           stat: được                       | chỉ-từ-cache: được
+khong-co-gi     stat: No such file or directory  | chỉ-từ-cache: No such file or directory
+/mnt/d/…/do.c   stat: được                       | chỉ-từ-cache: <b>Resource temporarily unavailable</b>
+/mnt/d/…/khong-co  stat: No such file or directory | chỉ-từ-cache: Resource temporarily unavailable</pre>
+<p>Vừa hỏi xong đã quên. Ổ này mount với <code>cache=5</code>, không có bit <code>CACHE_META</code> hay <code>CACHE_LOOSE</code>, nên 9p (6.6) gắn <code>always_delete_dentry</code>: nhả ra là bỏ, lần nào cũng hỏi lại Windows. Bật hai bit đó thì 9p giữ dentry và kiểm bằng <code>d_revalidate</code> (trả <code>-ECHILD</code> nếu đang RCU-walk). Đó là một phần lý do build hay <code>git status</code> trên <code>/mnt/…</code> chậm (suy ra).</p>
+<h3>Khi trượt: ext4 tìm tên thế nào</h3>
+<p>Hụt dentry chưa chắc đọc đĩa (khối thư mục có thể còn trong page cache, bài 3.3 khóa Bên dưới lớp vỏ), nhưng vẫn phải <b>tìm</b> tên trong thư mục. <code>lon.c</code> so thư mục 10 file với thư mục 100.000 file (cỡ 2.088 kB):</p>
+<table>
+<tr><th>20.000 tên không có</th><th>thư mục 10 file</th><th>thư mục 100.000 file</th></tr>
+<tr><td>lần đầu (hỏi ext4)</td><td>1,3 µs</td><td>[[2,8 µs]]</td></tr>
+<tr><td>lần hai (trúng dentry âm)</td><td>0,6 µs</td><td>0,6 µs</td></tr>
+</table>
+<p>Thư mục to gấp vạn lần mà chỉ chậm hơn hai lần nhờ <b>htree</b> (<code>dir_index</code>): ext4 băm tên rồi xếp mục thư mục vào các khối lá. Xem được trên file ảnh 20.000 file, không cần root (<code>htree.sh</code>; mã băm đổi theo từng hệ file):</p>
+<pre>/to: Size: 405504        (99 khối)        Indirect levels: 0
+Number of entries (count): <b>98</b>           ← khối gốc trỏ tới 98 khối lá
+Entry #50: …
+Entry #51: Hash <b>0x86f3c278</b>, block 52
+Entry #52: Hash 0x8977b848, block 53
+dx_hash f012345  → <b>0x88857220</b>           (đúng hạt giống băm của hệ file này)
+trong Reading directory block 52: … f012345</pre>
+<p>Mã băm rơi giữa <code>#51</code> và <code>#52</code>: đọc khối gốc rồi khối 52, <b>hai</b> khối thay vì dò tới 99 (suy ra).</p>
+<h3>openat2: giữ đường đi trong một thư mục</h3>
+<p>Lọc chuỗi không đủ chặn <code>..</code> và symlink trỏ ra ngoài. <code>openat2</code> (từ 5.6) đưa luật vào chính phép phân giải. <code>giu.c</code> mở thư mục <code>kho</code>, trong đó <code>lach</code> là symlink tới <code>../ngoai.txt</code>:</p>
+<pre>anh/../anh/a.txt RESOLVE_BENEATH        -&gt; mở được
+../ngoai.txt     (không cờ)             -&gt; mở được
+../ngoai.txt     RESOLVE_BENEATH        -&gt; <b>Invalid cross-device link</b>
+lach             (không cờ)             -&gt; mở được
+lach             RESOLVE_BENEATH        -&gt; Invalid cross-device link
+lach             RESOLVE_NO_SYMLINKS    -&gt; Too many levels of symbolic links</pre>
+<p><code>..</code> vẫn được dùng, miễn là không bước ra khỏi gốc đã cho. Lỗi trả về là <code>EXDEV</code>.</p>
+<h3>Kiểm rồi mới mở: một cuộc đua</h3>
+<p><code>access()</code>, <code>lstat()</code> trả lời về một <b>tên</b> tại <b>một lúc</b>; <code>open()</code> phân giải lại từ đầu, và ở giữa người khác có thể <code>rename</code> thứ khác đè lên. Đó là TOCTOU (time of check, time of use), nguy hiểm khi chương trình có quyền cao hơn người điều khiển thư mục.</p>
+<p><code>dua.c</code> dựng lại trong thư mục riêng của mình, với dữ liệu giả: một tiến trình liên tục đổi <code>ten</code> giữa file thường và symlink tới <code>bi-mat</code>; tiến trình kia định "chỉ đọc nếu không phải symlink". Ba lượt, mỗi lượt 100.000 vòng:</p>
+<pre>lstat rồi open     mở   2101  từ chối  97899  đọc nhầm bí mật     <b>54</b>
+open(O_NOFOLLOW)   mở   7151  từ chối  92849  đọc nhầm bí mật      0
+lstat rồi open     mở   3005  từ chối  96995  đọc nhầm bí mật     <b>48</b>
+open(O_NOFOLLOW)   mở   8037  từ chối  91963  đọc nhầm bí mật      0
+lstat rồi open     mở   3584  từ chối  96416  đọc nhầm bí mật      <b>0</b>
+open(O_NOFOLLOW)   mở   8888  từ chối  91112  đọc nhầm bí mật      0</pre>
+<p>Lượt thứ ba không lọt: thử mà không thấy lỗi không có nghĩa là code đúng. Cách sửa:</p>
+<ul>
+<li>Kiểm và mở trong <b>một</b> lần phân giải: <code>O_NOFOLLOW</code>, <code>O_EXCL</code>, <code>openat2</code> với cờ <code>RESOLVE_*</code>.</li>
+<li>Cần kiểm thêm (chủ sở hữu, loại file) thì <code>open</code> trước rồi <code>fstat</code> trên <b>fd</b>.</li>
+<li><code>O_NOFOLLOW</code> chỉ xét thành phần <b>cuối</b>. Thư mục ở giữa cũng không tin được thì dùng <code>RESOLVE_NO_SYMLINKS</code> hoặc đi từng bậc bằng <code>dirfd</code>.</li>
+</ul>
+
+<h2><span class="no">⑤</span>Lab: viết dcache</h2>
+<p>Đĩa giả đếm số lần bị hỏi. Bạn viết cache đứng trước nó.</p>
+<table class=api>
+<tr><th>Có sẵn</th><th>Ý nghĩa</th></tr>
+<tr><td><code>c.hash</code></td><td><code>Map</code> từ khóa của bạn tới dentry</td></tr>
+<tr><td><code>c.root</code></td><td>dentry gốc, không nằm trong <code>hash</code></td></tr>
+<tr><td><code>c.max</code>, <code>c.tick</code></td><td>trần của <code>hash</code>; đồng hồ LRU</td></tr>
+<tr><td><code>c.moi</code></td><td><code>(cha, ten, tt)</code>: dentry mới; <code>tt</code> là <code>null</code> thì âm</td></tr>
+<tr><td><code>d.id</code></td><td>số riêng của dentry</td></tr>
+<tr><td><code>d.parent</code>, <code>d.name</code></td><td>cha, tên</td></tr>
+<tr><td><code>d.ino</code></td><td>inode, <code>null</code> là âm</td></tr>
+<tr><td><code>d.dir</code>, <code>d.x</code></td><td>là thư mục; được đi qua</td></tr>
+<tr><td><code>d.seq</code>, <code>d.used</code></td><td>số thứ tự; lần dùng cuối</td></tr>
+<tr><td><code>d.count</code></td><td>số người đang giữ</td></tr>
+<tr><td><code>d.nchild</code></td><td>số con trong <code>hash</code></td></tr>
+<tr><td><code>c.disk.lookup</code></td><td><code>(ino, ten)</code>, trả <code>{ino, dir, x}</code> hoặc <code>null</code></td></tr>
+<tr><td><code>c.disk.create</code></td><td><code>(ino, ten, dir)</code>, trả <code>{ino, dir, x}</code></td></tr>
+<tr><td><code>c.disk.unlink</code></td><td><code>(ino, ten)</code></td></tr>
+<tr><td><code>c.disk.rename</code></td><td><code>(ino1, ten1, ino2, ten2)</code></td></tr>
+</table>
+<ol>
+<li><code>khoa(cha, ten)</code>: chuỗi khóa trong <code>hash</code>.</li>
+<li><code>lookup(c, cha, ten)</code>: trả dentry (dương hoặc âm). Chỉ hỏi đĩa khi trượt. Mỗi lần gọi ghi <code>d.used = ++c.tick</code>. Giữ đúng <code>nchild</code> của cha.</li>
+<li><code>walk(c, duong)</code>: đường dẫn tuyệt đối kiểu <code>"/usr/lib/x"</code>. Trả <code>ino</code>, hoặc <code>"ENOENT"</code>, <code>"ENOTDIR"</code>, <code>"EACCES"</code> (thư mục đang đứng có <code>x</code> sai). Xong thì gọi <code>shrink(c)</code>.</li>
+<li><code>create(c, duong, laThuMuc)</code> trả <code>ino</code> hoặc <code>"EEXIST"</code>. <code>unlink(c, duong)</code> (chỉ file) trả <code>"ok"</code>: dentry không ai giữ thì thành âm; đang có người giữ thì rút khỏi <code>hash</code>, giữ nguyên <code>ino</code>. Hai hàm trả lại lỗi của đường dẫn cha nếu có.</li>
+<li><code>rename(c, tu, den)</code> trả <code>"ok"</code> hoặc <code>"ENOENT"</code>; đích (nếu có) là file và bị thay. Chuyển chính dentry nguồn sang chỗ mới, tăng <code>seq</code> thêm 2. <code>unlink</code> và <code>create</code> cũng tăng <code>seq</code> của dentry đổi inode.</li>
+<li><code>shrink(c)</code>: khi <code>hash.size &gt; max</code>, bỏ dần dentry <b>cũ nhất</b> trong số không ai giữ và không có con.</li>
+<li><code>walkRcu(c, duong)</code>: chỉ đọc cache, không sửa gì, không hỏi đĩa. Trả <code>ino</code>, <code>"ENOENT"</code> (gặp dentry âm) hoặc <code>"ECHILD"</code> (hụt, hoặc có thứ đổi giữa chừng). Sau mỗi <code>hash.get</code>: lấy <code>seq</code> của con, kiểm nó còn đúng cha và tên, rồi kiểm <code>seq</code> của cha chưa đổi.</li>
+</ol>
+<p>Mô hình bỏ qua symlink, mount, <code>..</code>, và quyền trong <code>walkRcu</code>.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: hai hàm phụ</summary>
+<p>Viết <code>bo(c, d)</code> (xóa khóa, giảm <code>nchild</code> của cha) và <code>gan(c, d)</code> (thêm khóa, tăng). <code>unlink</code>, <code>rename</code>, <code>shrink</code> chỉ ghép hai hàm này.</p></details>
+<details class="hint"><summary>Gợi ý: create trên dentry âm</summary>
+<p><code>lookup</code> trước; nhận dentry âm thì điền <code>ino</code>, <code>dir</code>, <code>x</code> vào chính nó.</p></details>
+<h3>Làm lại trên Linux thật (tùy chọn, 20 phút)</h3>
+<p>Cần <code>gcc</code>, <code>strace</code>, kernel từ 5.12, không cần root. Dùng một thư mục mới.</p>
+<div class="lab">
+<ol>
+<li><code>gcc -O1 -Wall do.c -o do &amp;&amp; ./do cached &amp;&amp; ./do sau &amp;&amp; ./do am 100000</code></li>
+<li><code>./do lan-dau /usr/share/man</code> (chọn cây chưa đụng).</li>
+<li><code>gcc -O1 -Wall nhieu.c -o nhieu &amp;&amp; ./nhieu</code> (ghim CPU 0, 2, … 14; ít CPU hơn thì sửa <code>k * 2</code>).</li>
+<li><code>gcc -O1 -Wall con.c -o con &amp;&amp; ./con . khong-co</code></li>
+<li><code>gcc -O1 -Wall lon.c -o lon &amp;&amp; ./lon</code> rồi xóa <code>to</code>, <code>nho</code>.</li>
+<li><code>gcc -O1 -Wall giu.c -o giu &amp;&amp; ./giu; gcc -O1 -Wall dua.c -o dua &amp;&amp; ./dua</code></li>
+<li><code>sh htree.sh</code></li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">do.c · RESOLVE_CACHED, độ sâu, dentry âm, lần đầu</div>
+<pre><span class="c">// do.c: đo giá stat/openat qua dentry cache</span>
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;dirent.h&gt;
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;linux/openat2.h&gt;
+#<span class="kw">include</span> &lt;pthread.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/stat.h&gt;
+#<span class="kw">include</span> &lt;sys/syscall.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> double <span class="f">ns</span>(<span class="kw">void</span>) { <span class="kw">struct</span> timespec t; <span class="f">clock_gettime</span>(CLOCK_MONOTONIC, &amp;t); <span class="kw">return</span> t.tv_sec * 1e9 + t.tv_nsec; }
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">trang_thai</span>(<span class="kw">const</span> <span class="kw">char</span> *luc) {
+  <span class="kw">long</span> d[<span class="s">6</span>] = {<span class="s">0</span>}, v; <span class="kw">char</span> k[<span class="s">64</span>], dong[<span class="s">256</span>]; <span class="kw">long</span> av = <span class="s">0</span>, sr = <span class="s">0</span>;
+  FILE *f = <span class="f">fopen</span>(<span class="s">"/proc/sys/fs/dentry-state"</span>, <span class="s">"r"</span>);
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">6</span>; i++) <span class="kw">if</span> (<span class="f">fscanf</span>(f, <span class="s">"%ld"</span>, &amp;d[i]) != <span class="s">1</span>) <span class="kw">break</span>;
+  <span class="f">fclose</span>(f);
+  f = <span class="f">fopen</span>(<span class="s">"/proc/meminfo"</span>, <span class="s">"r"</span>);
+  <span class="kw">while</span> (<span class="f">fgets</span>(dong, <span class="kw">sizeof</span> dong, f)) <span class="kw">if</span> (<span class="f">sscanf</span>(dong, <span class="s">"%63s %ld"</span>, k, &amp;v) == <span class="s">2</span>) { <span class="kw">if</span> (!<span class="f">strcmp</span>(k, <span class="s">"MemAvailable:"</span>)) av = v; <span class="kw">if</span> (!<span class="f">strcmp</span>(k, <span class="s">"SReclaimable:"</span>)) sr = v; }
+  <span class="f">fclose</span>(f);
+  <span class="f">printf</span>(<span class="s">"%-22s dentry %7ld  unused %7ld  âm %7ld | SReclaimable %6ld kB  MemAvailable %ld kB\n"</span>, luc, d[<span class="s">0</span>], d[<span class="s">1</span>], d[<span class="s">4</span>], sr, av);
+}
+<span class="kw">static</span> <span class="kw">int</span> <span class="f">thu2</span>(<span class="kw">const</span> <span class="kw">char</span> *p, <span class="kw">unsigned</span> <span class="kw">long</span> <span class="kw">long</span> resolve) {     /* openat2 */
+  <span class="kw">struct</span> open_how h = {.flags = O_PATH, .resolve = resolve};
+  <span class="kw">int</span> fd = <span class="f">syscall</span>(SYS_openat2, AT_FDCWD, p, &amp;h, <span class="kw">sizeof</span> h);
+  <span class="kw">int</span> e = fd &lt; <span class="s">0</span> ? errno : <span class="s">0</span>;
+  <span class="kw">if</span> (fd &gt;= <span class="s">0</span>) <span class="f">close</span>(fd);
+  <span class="kw">return</span> e;
+}
+<span class="kw">static</span> double <span class="f">do_stat</span>(<span class="kw">const</span> <span class="kw">char</span> *p, <span class="kw">int</span> n) {             /* ns mỗi lần, lấy lượt nhanh nhất trong <span class="s">5</span> */
+  <span class="kw">struct</span> stat st; double tot = 1e18;
+  <span class="kw">for</span> (<span class="kw">int</span> r = <span class="s">0</span>; r &lt; <span class="s">5</span>; r++) { double a = <span class="f">ns</span>(); <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; n; i++) <span class="f">stat</span>(p, &amp;st); double x = (<span class="f">ns</span>() - a) / n; <span class="kw">if</span> (x &lt; tot) tot = x; }
+  <span class="kw">return</span> tot;
+}
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">const</span> <span class="kw">char</span> *che = argc &gt; <span class="s">1</span> ? argv[<span class="s">1</span>] : <span class="s">""</span>;
+  <span class="kw">struct</span> stat st;
+  <span class="kw">if</span> (!<span class="f">strcmp</span>(che, <span class="s">"cached"</span>)) {                           /* RESOLVE_CACHED: chỉ trả lời từ cache */
+    <span class="kw">char</span> t[<span class="s">64</span>]; <span class="f">snprintf</span>(t, <span class="kw">sizeof</span> t, <span class="s">"ten-moi-%d"</span>, <span class="f">getpid</span>());
+    <span class="kw">const</span> <span class="kw">char</span> *a = <span class="f">thu2</span>(t, RESOLVE_CACHED) ? <span class="f">strerror</span>(<span class="f">thu2</span>(t, RESOLVE_CACHED)) : <span class="s">"được"</span>;
+    <span class="f">printf</span>(<span class="s">"1. tên chưa ai hỏi, chỉ-từ-cache: %s\n"</span>, a);
+    <span class="kw">int</span> r = <span class="f">stat</span>(t, &amp;st);
+    <span class="f">printf</span>(<span class="s">"2. stat thường: %s\n"</span>, r ? <span class="f">strerror</span>(errno) : <span class="s">"được"</span>);
+    <span class="f">printf</span>(<span class="s">"3. lại chỉ-từ-cache: %s\n"</span>, <span class="f">strerror</span>(<span class="f">thu2</span>(t, RESOLVE_CACHED)));
+    <span class="kw">int</span> fd = <span class="f">open</span>(t, O_CREAT | O_WRONLY, <span class="s">0600</span>); <span class="f">close</span>(fd);
+    <span class="f">printf</span>(<span class="s">"4. vừa tạo file, chỉ-từ-cache: %s\n"</span>, <span class="f">thu2</span>(t, RESOLVE_CACHED) ? <span class="s">"lỗi"</span> : <span class="s">"được"</span>);
+    <span class="f">unlink</span>(t);
+    <span class="f">printf</span>(<span class="s">"5. vừa xóa, chỉ-từ-cache: %s\n"</span>, <span class="f">strerror</span>(<span class="f">thu2</span>(t, RESOLVE_CACHED)));
+  } <span class="kw">else</span> <span class="kw">if</span> (!<span class="f">strcmp</span>(che, <span class="s">"sau"</span>)) {                       /* độ sâu */
+    <span class="kw">static</span> <span class="kw">const</span> <span class="kw">int</span> S[] = {<span class="s">1</span>, <span class="s">5</span>, <span class="s">10</span>, <span class="s">20</span>};
+    <span class="kw">char</span> p[<span class="s">512</span>] = <span class="s">""</span>;
+    <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">1</span>; i &lt;= <span class="s">19</span>; i++) { <span class="f">strcat</span>(p, <span class="s">"d/"</span>); <span class="f">mkdir</span>(p, <span class="s">0700</span>); }
+    <span class="kw">int</span> fd = <span class="f">open</span>(<span class="s">"f"</span>, O_CREAT, <span class="s">0600</span>); <span class="f">close</span>(fd);
+    <span class="kw">for</span> (<span class="kw">int</span> k = <span class="s">0</span>; k &lt; <span class="s">4</span>; k++) {
+      <span class="kw">char</span> q[<span class="s">512</span>] = <span class="s">""</span>; <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">1</span>; i &lt; S[k]; i++) <span class="f">strcat</span>(q, <span class="s">"d/"</span>); <span class="f">strcat</span>(q, <span class="s">"f"</span>);
+      fd = <span class="f">open</span>(q, O_CREAT, <span class="s">0600</span>); <span class="f">close</span>(fd);
+      <span class="f">printf</span>(<span class="s">"%2d thành phần: %6.0f ns\n"</span>, S[k], <span class="f">do_stat</span>(q, <span class="s">200000</span>));
+    }
+    <span class="kw">char</span> dai[<span class="s">512</span>] = <span class="s">""</span>; <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">1</span>; i &lt; <span class="s">20</span>; i++) <span class="f">strcat</span>(dai, <span class="s">"d/"</span>);
+    <span class="kw">int</span> dfd = <span class="f">open</span>(dai, O_PATH | O_DIRECTORY); double tot = 1e18;
+    <span class="kw">for</span> (<span class="kw">int</span> r = <span class="s">0</span>; r &lt; <span class="s">5</span>; r++) { double a = <span class="f">ns</span>(); <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">200000</span>; i++) <span class="f">fstatat</span>(dfd, <span class="s">"f"</span>, &amp;st, <span class="s">0</span>); double x = (<span class="f">ns</span>() - a) / <span class="s">200000</span>; <span class="kw">if</span> (x &lt; tot) tot = x; }
+    <span class="f">printf</span>(<span class="s">"fstatat(dirfd, \"f\") cùng file 20 bậc: %.0f ns\n"</span>, tot);
+  } <span class="kw">else</span> <span class="kw">if</span> (!<span class="f">strcmp</span>(che, <span class="s">"am"</span>)) {                        /* dentry âm */
+    <span class="kw">int</span> n = <span class="f">atoi</span>(argv[<span class="s">2</span>]); <span class="kw">char</span> t[<span class="s">64</span>];
+    <span class="f">trang_thai</span>(<span class="s">"đầu"</span>);
+    <span class="kw">for</span> (<span class="kw">int</span> lan = <span class="s">1</span>; lan &lt;= <span class="s">3</span>; lan++) {
+      double a = <span class="f">ns</span>();
+      <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; n; i++) { <span class="f">snprintf</span>(t, <span class="kw">sizeof</span> t, <span class="s">"khong-co-%d-%06d"</span>, <span class="f">getpid</span>(), i); <span class="f">stat</span>(t, &amp;st); }
+      <span class="f">printf</span>(<span class="s">"lượt %d: %.0f ns mỗi stat tên không có\n"</span>, lan, (<span class="f">ns</span>() - a) / n);
+      <span class="kw">if</span> (lan == <span class="s">1</span>) <span class="f">trang_thai</span>(<span class="s">"sau lượt 1"</span>);
+    }
+    <span class="f">trang_thai</span>(<span class="s">"sau lượt 3"</span>);
+  } <span class="kw">else</span> <span class="kw">if</span> (!<span class="f">strcmp</span>(che, <span class="s">"lan-dau"</span>)) {                   /* stat lần đầu và lần hai trên một cây có sẵn */
+    <span class="kw">static</span> <span class="kw">char</span> *ds[<span class="s">200000</span>]; <span class="kw">int</span> n = <span class="s">0</span>, dau = <span class="s">0</span>;
+    <span class="kw">static</span> <span class="kw">char</span> *hang[<span class="s">50000</span>]; <span class="kw">int</span> cuoi = <span class="s">0</span>; hang[cuoi++] = <span class="f">strdup</span>(argv[<span class="s">2</span>]);
+    <span class="kw">while</span> (dau &lt; cuoi &amp;&amp; n &lt; <span class="s">20000</span>) {                     /* chỉ readdir: không tạo dentry cho con */
+      DIR *d = <span class="f">opendir</span>(hang[dau]); <span class="kw">struct</span> dirent *e;
+      <span class="kw">while</span> (d &amp;&amp; (e = <span class="f">readdir</span>(d)) &amp;&amp; n &lt; <span class="s">20000</span>) {
+        <span class="kw">if</span> (!<span class="f">strcmp</span>(e-&gt;d_name, <span class="s">"."</span>) || !<span class="f">strcmp</span>(e-&gt;d_name, <span class="s">".."</span>)) <span class="kw">continue</span>;
+        <span class="kw">char</span> *p; <span class="kw">if</span> (<span class="f">asprintf</span>(&amp;p, <span class="s">"%s/%s"</span>, hang[dau], e-&gt;d_name) &lt; <span class="s">0</span>) <span class="kw">return</span> <span class="s">1</span>;
+        ds[n++] = p; <span class="kw">if</span> (e-&gt;d_type == DT_DIR &amp;&amp; cuoi &lt; <span class="s">50000</span>) hang[cuoi++] = p;
+      }
+      <span class="kw">if</span> (d) <span class="f">closedir</span>(d);
+      dau++;
+    }
+    <span class="f">trang_thai</span>(<span class="s">"trước"</span>);
+    <span class="kw">for</span> (<span class="kw">int</span> lan = <span class="s">1</span>; lan &lt;= <span class="s">3</span>; lan++) {
+      double a = <span class="f">ns</span>(); <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; n; i++) <span class="f">lstat</span>(ds[i], &amp;st);
+      <span class="f">printf</span>(<span class="s">"lượt %d: %d tên, %.0f ns mỗi lstat\n"</span>, lan, n, (<span class="f">ns</span>() - a) / n);
+      <span class="kw">if</span> (lan == <span class="s">1</span>) <span class="f">trang_thai</span>(<span class="s">"sau lượt 1"</span>);
+    }
+  }
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">nhieu.c · cùng một file hay mỗi người một file</div>
+<pre><span class="c">// nhieu.c: N tiến trình cùng stat / open một file, hoặc mỗi tiến trình một file</span>
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;sched.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/stat.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+#<span class="kw">define</span> VONG <span class="s">300000</span>
+<span class="kw">static</span> <span class="kw">int</span> rieng, mo;
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">viec</span>(<span class="kw">long</span> k, <span class="kw">int</span> cho) {
+  cpu_set_t s; <span class="f">CPU_ZERO</span>(&amp;s); <span class="f">CPU_SET</span>(k * <span class="s">2</span>, &amp;s); <span class="f">sched_setaffinity</span>(<span class="s">0</span>, <span class="kw">sizeof</span> s, &amp;s);
+  <span class="kw">char</span> p[<span class="s">64</span>]; <span class="f">snprintf</span>(p, <span class="kw">sizeof</span> p, <span class="s">"a/b/c/d/f%ld"</span>, rieng ? k : <span class="s">0</span>);
+  <span class="kw">struct</span> stat st; <span class="kw">char</span> c; <span class="kw">if</span> (<span class="f">read</span>(cho, &amp;c, <span class="s">1</span>) &lt; <span class="s">0</span>) <span class="f">_exit</span>(<span class="s">1</span>);      /* đợi hiệu lệnh */
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; VONG; i++)
+    <span class="kw">if</span> (mo) { <span class="kw">int</span> fd = <span class="f">open</span>(p, O_RDONLY); <span class="f">close</span>(fd); } <span class="kw">else</span> <span class="f">stat</span>(p, &amp;st);
+  <span class="f">_exit</span>(<span class="s">0</span>);
+}
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="f">mkdir</span>(<span class="s">"a"</span>, <span class="s">0700</span>); <span class="f">mkdir</span>(<span class="s">"a/b"</span>, <span class="s">0700</span>); <span class="f">mkdir</span>(<span class="s">"a/b/c"</span>, <span class="s">0700</span>); <span class="f">mkdir</span>(<span class="s">"a/b/c/d"</span>, <span class="s">0700</span>);
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">8</span>; i++) { <span class="kw">char</span> p[<span class="s">64</span>]; <span class="f">snprintf</span>(p, <span class="kw">sizeof</span> p, <span class="s">"a/b/c/d/f%d"</span>, i); <span class="f">close</span>(<span class="f">open</span>(p, O_CREAT | O_WRONLY, <span class="s">0600</span>)); }
+  <span class="kw">for</span> (mo = <span class="s">0</span>; mo &lt; <span class="s">2</span>; mo++) <span class="kw">for</span> (rieng = <span class="s">0</span>; rieng &lt; <span class="s">2</span>; rieng++) {
+    <span class="f">printf</span>(<span class="s">"%-10s %-14s"</span>, mo ? <span class="s">"open+close"</span> : <span class="s">"stat"</span>, rieng ? <span class="s">"file riêng"</span> : <span class="s">"cùng một file"</span>);
+    <span class="kw">for</span> (<span class="kw">int</span> n = <span class="s">1</span>; n &lt;= <span class="s">8</span>; n *= <span class="s">2</span>) {
+      double tot = <span class="s">0</span>;
+      <span class="kw">for</span> (<span class="kw">int</span> r = <span class="s">0</span>; r &lt; <span class="s">3</span>; r++) {
+        <span class="kw">int</span> ong[<span class="s">2</span>]; <span class="kw">struct</span> timespec x, y; <span class="kw">if</span> (<span class="f">pipe</span>(ong)) <span class="kw">return</span> <span class="s">1</span>;
+        <span class="kw">for</span> (<span class="kw">long</span> i = <span class="s">0</span>; i &lt; n; i++) <span class="kw">if</span> (!<span class="f">fork</span>()) { <span class="f">close</span>(ong[<span class="s">1</span>]); <span class="f">viec</span>(i, ong[<span class="s">0</span>]); }
+        <span class="f">usleep</span>(<span class="s">20000</span>); <span class="f">clock_gettime</span>(CLOCK_MONOTONIC, &amp;x);
+        <span class="f">close</span>(ong[<span class="s">1</span>]);                                    /* đóng đầu ghi: mọi con cùng chạy */
+        <span class="kw">while</span> (<span class="f">wait</span>(<span class="s">0</span>) &gt; <span class="s">0</span>) {}
+        <span class="f">clock_gettime</span>(CLOCK_MONOTONIC, &amp;y); <span class="f">close</span>(ong[<span class="s">0</span>]);
+        double v = n * (double)VONG / ((y.tv_sec - x.tv_sec) + (y.tv_nsec - x.tv_nsec) / 1e9) / 1e6;
+        <span class="kw">if</span> (v &gt; tot) tot = v;
+      }
+      <span class="f">printf</span>(<span class="s">"  %d: %5.2f"</span>, n, tot);
+    }
+    <span class="f">printf</span>(<span class="s">"  triệu/s\n"</span>);
+  }
+}</pre>
+<div class="file">con.c · hệ file nào giữ tên</div>
+<pre><span class="c">// con.c: sau stat thành công, cache còn giữ tên không?</span>
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;linux/openat2.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/stat.h&gt;
+#<span class="kw">include</span> &lt;sys/syscall.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> c, <span class="kw">char</span> **v) {
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">1</span>; i &lt; c; i++) {
+    <span class="kw">struct</span> stat st; <span class="kw">struct</span> open_how h = {.flags = O_PATH, .resolve = RESOLVE_CACHED};
+    <span class="kw">const</span> <span class="kw">char</span> *a = <span class="f">stat</span>(v[i], &amp;st) ? <span class="f">strerror</span>(errno) : <span class="s">"được"</span>;
+    <span class="kw">int</span> fd = <span class="f">syscall</span>(SYS_openat2, AT_FDCWD, v[i], &amp;h, <span class="kw">sizeof</span> h);
+    <span class="f">printf</span>(<span class="s">"%-44s stat: %s | chỉ-từ-cache: %s\n"</span>, v[i], a, fd &lt; <span class="s">0</span> ? <span class="f">strerror</span>(errno) : <span class="s">"được"</span>);
+    <span class="kw">if</span> (fd &gt;= <span class="s">0</span>) <span class="f">close</span>(fd);
+  }
+}</pre>
+<div class="file">lon.c · thư mục 100.000 file</div>
+<pre><span class="c">// lon.c: thư mục 100 nghìn file trên ext4: tạo, và hỏi tên không có (buộc phải hỏi ext4)</span>
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;sys/stat.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+<span class="kw">static</span> double <span class="f">ns</span>(<span class="kw">void</span>) { <span class="kw">struct</span> timespec t; <span class="f">clock_gettime</span>(CLOCK_MONOTONIC, &amp;t); <span class="kw">return</span> t.tv_sec * 1e9 + t.tv_nsec; }
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">hoi</span>(<span class="kw">const</span> <span class="kw">char</span> *tm, <span class="kw">int</span> dot) {
+  <span class="kw">char</span> p[<span class="s">64</span>]; <span class="kw">struct</span> stat st; double a = <span class="f">ns</span>();
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">20000</span>; i++) { <span class="f">snprintf</span>(p, <span class="kw">sizeof</span> p, <span class="s">"%s/vang-%d-%05d"</span>, tm, dot, i); <span class="f">stat</span>(p, &amp;st); }
+  double x = (<span class="f">ns</span>() - a) / <span class="s">20000</span>; a = <span class="f">ns</span>();
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">20000</span>; i++) { <span class="f">snprintf</span>(p, <span class="kw">sizeof</span> p, <span class="s">"%s/vang-%d-%05d"</span>, tm, dot, i); <span class="f">stat</span>(p, &amp;st); }
+  <span class="f">printf</span>(<span class="s">"%-4s tên không có: lần đầu %5.0f ns, lần hai %4.0f ns\n"</span>, tm, x, (<span class="f">ns</span>() - a) / <span class="s">20000</span>);
+}
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="f">mkdir</span>(<span class="s">"nho"</span>, <span class="s">0700</span>); <span class="f">mkdir</span>(<span class="s">"to"</span>, <span class="s">0700</span>); <span class="kw">char</span> p[<span class="s">64</span>];
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">10</span>; i++) { <span class="f">snprintf</span>(p, <span class="kw">sizeof</span> p, <span class="s">"nho/f%06d"</span>, i); <span class="f">close</span>(<span class="f">open</span>(p, O_CREAT | O_WRONLY, <span class="s">0600</span>)); }
+  double a = <span class="f">ns</span>();
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">100000</span>; i++) {
+    <span class="f">snprintf</span>(p, <span class="kw">sizeof</span> p, <span class="s">"to/f%06d"</span>, i); <span class="f">close</span>(<span class="f">open</span>(p, O_CREAT | O_WRONLY, <span class="s">0600</span>));
+    <span class="kw">if</span> (i % <span class="s">25000</span> == <span class="s">24999</span>) { <span class="f">printf</span>(<span class="s">"tạo tới %6d: %4.1f µs mỗi file\n"</span>, i + <span class="s">1</span>, (<span class="f">ns</span>() - a) / <span class="s">25000</span> / 1e3); a = <span class="f">ns</span>(); }
+  }
+  <span class="kw">struct</span> stat st; <span class="f">stat</span>(<span class="s">"to"</span>, &amp;st); <span class="f">printf</span>(<span class="s">"cỡ thư mục to: %ld kB, nho: "</span>, (<span class="kw">long</span>)st.st_size / <span class="s">1024</span>); <span class="f">stat</span>(<span class="s">"nho"</span>, &amp;st); <span class="f">printf</span>(<span class="s">"%ld kB\n"</span>, (<span class="kw">long</span>)st.st_size / <span class="s">1024</span>);
+  <span class="kw">for</span> (<span class="kw">int</span> d = <span class="s">0</span>; d &lt; <span class="s">3</span>; d++) { <span class="f">hoi</span>(<span class="s">"nho"</span>, d); <span class="f">hoi</span>(<span class="s">"to"</span>, d); }
+}</pre>
+<div class="file">giu.c · openat2</div>
+<pre><span class="c">// giu.c: openat2 giữ việc phân giải ở dưới một thư mục</span>
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;linux/openat2.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/stat.h&gt;
+#<span class="kw">include</span> &lt;sys/syscall.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">thu</span>(<span class="kw">int</span> goc, <span class="kw">const</span> <span class="kw">char</span> *p, <span class="kw">unsigned</span> <span class="kw">long</span> <span class="kw">long</span> resolve, <span class="kw">const</span> <span class="kw">char</span> *co) {
+  <span class="kw">struct</span> open_how h = {.flags = O_RDONLY, .resolve = resolve};
+  <span class="kw">int</span> fd = <span class="f">syscall</span>(SYS_openat2, goc, p, &amp;h, <span class="kw">sizeof</span> h);
+  <span class="f">printf</span>(<span class="s">"%-16s %-22s -&gt; %s\n"</span>, p, co, fd &lt; <span class="s">0</span> ? <span class="f">strerror</span>(errno) : <span class="s">"mở được"</span>);
+  <span class="kw">if</span> (fd &gt;= <span class="s">0</span>) <span class="f">close</span>(fd);
+}
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="f">mkdir</span>(<span class="s">"kho"</span>, <span class="s">0700</span>); <span class="f">mkdir</span>(<span class="s">"kho/anh"</span>, <span class="s">0700</span>);
+  <span class="f">close</span>(<span class="f">open</span>(<span class="s">"ngoai.txt"</span>, O_CREAT | O_WRONLY, <span class="s">0600</span>)); <span class="f">close</span>(<span class="f">open</span>(<span class="s">"kho/anh/a.txt"</span>, O_CREAT | O_WRONLY, <span class="s">0600</span>));
+  <span class="kw">if</span> (<span class="f">symlink</span>(<span class="s">"../ngoai.txt"</span>, <span class="s">"kho/lach"</span>) &amp;&amp; errno != EEXIST) <span class="f">perror</span>(<span class="s">"symlink"</span>);
+  <span class="kw">int</span> goc = <span class="f">open</span>(<span class="s">"kho"</span>, O_PATH | O_DIRECTORY);
+  <span class="f">thu</span>(goc, <span class="s">"anh/a.txt"</span>, RESOLVE_BENEATH, <span class="s">"RESOLVE_BENEATH"</span>);
+  <span class="f">thu</span>(goc, <span class="s">"anh/../anh/a.txt"</span>, RESOLVE_BENEATH, <span class="s">"RESOLVE_BENEATH"</span>);
+  <span class="f">thu</span>(goc, <span class="s">"../ngoai.txt"</span>, <span class="s">0</span>, <span class="s">"(không cờ)"</span>);
+  <span class="f">thu</span>(goc, <span class="s">"../ngoai.txt"</span>, RESOLVE_BENEATH, <span class="s">"RESOLVE_BENEATH"</span>);
+  <span class="f">thu</span>(goc, <span class="s">"lach"</span>, <span class="s">0</span>, <span class="s">"(không cờ)"</span>);
+  <span class="f">thu</span>(goc, <span class="s">"lach"</span>, RESOLVE_BENEATH, <span class="s">"RESOLVE_BENEATH"</span>);
+  <span class="f">thu</span>(goc, <span class="s">"lach"</span>, RESOLVE_NO_SYMLINKS, <span class="s">"RESOLVE_NO_SYMLINKS"</span>);
+}</pre>
+<div class="file">dua.c · kiểm rồi mới mở</div>
+<pre><span class="c">// dua.c: "kiểm rồi mới mở" bị đổi tên chen giữa, và cách sửa. Chỉ chạy trong thư mục riêng, dữ liệu giả.</span>
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;errno.h&gt;
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/prctl.h&gt;
+#<span class="kw">include</span> &lt;sys/stat.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">ghi</span>(<span class="kw">const</span> <span class="kw">char</span> *p, <span class="kw">const</span> <span class="kw">char</span> *s) { <span class="kw">int</span> fd = <span class="f">open</span>(p, O_CREAT | O_TRUNC | O_WRONLY, <span class="s">0600</span>); <span class="kw">if</span> (<span class="f">write</span>(fd, s, <span class="f">strlen</span>(s)) &lt; <span class="s">0</span>) <span class="f">perror</span>(p); <span class="f">close</span>(fd); }
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">doi_qua_lai</span>(<span class="kw">void</span>) {            /* tiến trình kia: <span class="s">"ten"</span> lúc là file thường, lúc là liên kết */
+  <span class="kw">for</span> (;;) {
+    <span class="f">ghi</span>(<span class="s">"tam"</span>, <span class="s">"ok"</span>); <span class="f">rename</span>(<span class="s">"tam"</span>, <span class="s">"ten"</span>);          /* đổi tên đè là nguyên tử */
+    <span class="kw">if</span> (!<span class="f">symlink</span>(<span class="s">"bi-mat"</span>, <span class="s">"tam"</span>)) <span class="f">rename</span>(<span class="s">"tam"</span>, <span class="s">"ten"</span>);
+  }
+}
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="f">ghi</span>(<span class="s">"bi-mat"</span>, <span class="s">"BI-MAT"</span>); <span class="f">ghi</span>(<span class="s">"ten"</span>, <span class="s">"ok"</span>); <span class="f">unlink</span>(<span class="s">"tam"</span>);
+  <span class="kw">pid_t</span> con = <span class="f">fork</span>();
+  <span class="kw">if</span> (!con) { <span class="f">prctl</span>(PR_SET_PDEATHSIG, SIGKILL); <span class="f">doi_qua_lai</span>(); }
+  <span class="f">usleep</span>(<span class="s">10000</span>);
+  <span class="kw">for</span> (<span class="kw">int</span> cach = <span class="s">0</span>; cach &lt; <span class="s">2</span>; cach++) {
+    <span class="kw">int</span> mo = <span class="s">0</span>, lot = <span class="s">0</span>, chan = <span class="s">0</span>; <span class="kw">char</span> b[<span class="s">16</span>];
+    <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">100000</span>; i++) {
+      <span class="kw">struct</span> stat st; <span class="kw">int</span> fd;
+      <span class="kw">if</span> (!cach) {                                        /* sai: hỏi theo TÊN, rồi mở theo TÊN */
+        <span class="kw">if</span> (<span class="f">lstat</span>(<span class="s">"ten"</span>, &amp;st) || <span class="f">S_ISLNK</span>(st.st_mode)) { chan++; <span class="kw">continue</span>; }
+        fd = <span class="f">open</span>(<span class="s">"ten"</span>, O_RDONLY);
+      } <span class="kw">else</span> fd = <span class="f">open</span>(<span class="s">"ten"</span>, O_RDONLY | O_NOFOLLOW);     /* đúng: kiểm và mở là một lần phân giải */
+      <span class="kw">if</span> (fd &lt; <span class="s">0</span>) { chan++; <span class="kw">continue</span>; }
+      <span class="kw">ssize_t</span> n = <span class="f">read</span>(fd, b, <span class="kw">sizeof</span> b); <span class="f">close</span>(fd); mo++;
+      <span class="kw">if</span> (n == <span class="s">6</span> &amp;&amp; !<span class="f">memcmp</span>(b, <span class="s">"BI-MAT"</span>, <span class="s">6</span>)) lot++;
+    }
+    <span class="f">printf</span>(<span class="s">"%-22s mở %6d  từ chối %6d  đọc nhầm bí mật %6d\n"</span>, cach ? <span class="s">"open(O_NOFOLLOW)"</span> : <span class="s">"lstat rồi open"</span>, mo, chan, lot);
+  }
+  <span class="f">kill</span>(con, SIGKILL); <span class="f">wait</span>(<span class="s">0</span>);
+}</pre>
+<div class="file">htree.sh · xem htree trên file ảnh</div>
+<pre>mkdir -p goc/to &amp;&amp; (cd goc/to &amp;&amp; seq -f <span class="s">'f%06g'</span> <span class="s">0</span> <span class="s">19999</span> | xargs touch)
+mkfs.ext4 -q -F -b <span class="s">4096</span> -N <span class="s">30000</span> -d goc anh.img 128M      <span class="c"># ảnh là một file thường</span>
+e2fsck -fyD anh.img &gt;/dev/null                             <span class="c"># dựng chỉ mục thư mục</span>
+debugfs -R <span class="s">'stat /to'</span> anh.img | grep -E <span class="s">'Size|Flags'</span>
+debugfs -R <span class="s">'htree_dump /to'</span> anh.img &gt; ht.txt; sed -n <span class="s">1</span>,30p ht.txt
+seed=$(dumpe2fs -h anh.img | awk <span class="s">'/Directory Hash Seed/{print $4}'</span>)
+debugfs -R <span class="s">"dx_hash -h half_md4 -s $seed f012345"</span> anh.img
+grep f012345 ht.txt</pre>
+<div class="callout">Khi một chương trình chậm ở bước khởi động, đếm lời gọi hụt trước: <code>strace -f -c -e trace=%file</code>. Nhiều ENOENT thì cắt danh sách tìm kiếm; rất chậm trên từng lời gọi thì xem file đang nằm trên hệ file nào.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Linux Kernel Development 3rd Ed (Robert Love).pdf" data-page="303" data-vi="Linux Kernel Development 3rd Ed (Robert Love).vi.mono.pdf">Linux Kernel Development · Dentry State</a><span class="why">Ba trạng thái đang dùng, không dùng, âm, và lý do giữ cả câu trả lời "không có". Sách viết cho 2.6.34.</span></li>
+<li><a class="book" data-file="Linux Kernel Development 3rd Ed (Robert Love).pdf" data-page="304" data-vi="Linux Kernel Development 3rd Ed (Robert Love).vi.mono.pdf">Linux Kernel Development · The Dentry Cache</a><span class="why">Danh sách LRU và bảng băm dentry_hashtable. Phần khóa trong sách (dcache_lock) không còn đúng.</span></li>
+<li><a class="book" data-file="Operating Systems - Three Easy Pieces.pdf" data-page="488" data-vi="Operating Systems - Three Easy Pieces.vi.mono.pdf">OSTEP · Access Paths</a><span class="why">Không có cache thì mở một file phải đọc inode và dữ liệu của từng thư mục trên đường.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="410" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · Operating Relative to a Directory File Descriptor</a><span class="why">openat và họ hàng: phân giải bắt đầu từ một dirfd.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="835" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · Writing Secure Privileged Programs</a><span class="why">Kiểm thuộc tính trên fd đã mở, đừng kiểm theo tên rồi mới mở.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../../thuc-chien/assets/tc-core.js"></script>
+<script src="../assets/ht-3d.js"></script>
+<script src="../../thuc-chien/assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* Sân khấu: mỗi dentry là một khối đứng trên bậc thang đi xuống từ "/". Bên phải là bảng băm (cha, tên). Đĩa ở đáy chỉ sáng khi cache trượt. */
+const VT = { root: [110, 200], usr: [245, 272], lib: [380, 344], libc: [515, 416], libz: [625, 325], log: [505, 188], moi: [505, 188] };
+const CHA = { usr: "root", lib: "usr", libc: "lib", libz: "lib", log: "usr", moi: "usr" };
+/* b: { khóa: [chữ, màu, dòng dưới, mờ] } */
+const R0 = ["/", "bo"], U = ["usr", "bo"], L = ["lib", "bo"], C = ["libc", "bo"];
+const DU = { root: R0, usr: U, lib: L, libc: C };
+const HA = ["h_usr", "(/, usr)"], HB = ["h_lib", "(usr, lib)"], HC = ["h_libc", "(lib, libc)"];
+const DUH = [HA, HB, HC];
+const S0 = (b, h, v, n, term, k) => ({ b, h, v, n, term: [T(term[0], term[1] || "p")], ...k });
+HT.scene({
+  el: "#demo", vb: [960, 620], aria: "Đường dẫn được đi từng bậc: mỗi dentry là một khối, bảng băm theo cha và tên ở bên phải, đĩa ở đáy chỉ được hỏi khi cache trượt",
+  legend: [["bo", "dentry trong cache"], ["coban", "CPU đang đứng ở đây"], ["kem", "dentry âm"], ["ok", "xong đúng"], ["loi", "lỗi hoặc đổi giữa chừng"]],
+  term: true,
+  modes: [
+    { name: "Trượt rồi trúng", sub: "stat hai lần", steps: [
+      S0({ root: ["/", "coban"] }, [], "Lúc đầu cache chỉ có gốc /", "Gốc của hệ file luôn được giữ sẵn. Mọi đường dẫn tuyệt đối bắt đầu từ đó. Những tên bên dưới kernel chưa biết.", ['stat("/usr/lib/libc")'], { q: 'stat("/usr/lib/libc")', doc: 0 }),
+      S0({ root: R0, usr: ["usr", "coban"] }, [HA], "Trượt (/, usr): phải hỏi ext4", "Băm cặp (dentry /, \"usr\") không thấy gì. Kernel tạo một dentry mới và nhờ ext4 tìm tên trong thư mục. Trả lời xong, cạnh này được giữ lại.", ["lookup_slow: (/, usr) → ext4"], { q: 'stat("/usr/lib/libc")', doc: 1, miss: "usr" }),
+      S0({ root: R0, usr: U, lib: ["lib", "coban"] }, [HA, HB], "Trượt tiếp ở bậc hai", "Mỗi bậc là một lần tra riêng, và trước mỗi lần tra kernel kiểm quyền x trên thư mục đang đứng.", ["lookup_slow: (usr, lib) → ext4"], { q: 'stat("/usr/lib/libc")', doc: 2, miss: "lib" }),
+      S0({ root: R0, usr: U, lib: L, libc: ["libc", "coban"] }, DUH, "Ba bậc, ba lần hỏi ext4", "Đây là giá của lần đầu. Khối thư mục có thể còn trong page cache, khi đó không phải đọc đĩa thật, nhưng kernel vẫn phải tìm trong khối đó.", ["3 lần trượt dcache"], { q: 'stat("/usr/lib/libc")', doc: 3, miss: "libc" }),
+      S0(DU, DUH, "Lần hai: ba bậc đều trúng", "Cùng đường dẫn, mỗi bậc chỉ là một phép băm và so tên. Không hỏi ext4, không tạo object. Ở giữa đường RCU-walk cũng không ghi gì vào dentry.", ["lookup_fast × 3: trúng", "ok"], { q: 'stat lần hai', doc: 3, di: ["root", "usr", "lib"] }),
+      S0({ ...DU, libc: ["libc", "ok", "giữ 1"] }, DUH, "Tới đích mới lấy một refcount", "complete_walk giữ dentry cuối để đọc inode an toàn, xong thì nhả. Vì thế nhiều CPU stat cùng một file vẫn phải giành một dòng cache.", ["complete_walk: lockref của libc +1", "ok"], { q: 'stat lần hai', doc: 3, good: 1, sh: "libc" }),
+    ] },
+    { name: "Tên không có", sub: "dentry âm", steps: [
+      S0({ root: R0, usr: U, lib: ["lib", "coban"], libc: C }, DUH, "Hỏi một tên chưa từng thấy: libz", "Trình nạp thư viện làm đúng việc này hàng trăm lần: thử từng thư mục cho tới khi trúng.", ['stat("/usr/lib/libz")'], { q: 'stat("/usr/lib/libz")', doc: 0 }),
+      S0({ root: R0, usr: U, lib: ["lib", "coban"], libc: C, libz: ["libz", "kem", "âm", 1] }, [...DUH, ["h_libz", "(lib, libz) âm", "kem"]], "ext4 nói không có: vẫn giữ dentry", "Dentry có d_inode = NULL ghi lại câu trả lời \"không có\". Nó tốn gần 200 byte như mọi dentry khác.", ["ext4_lookup: không thấy → ENOENT", "warn"], { q: 'stat("/usr/lib/libz")', doc: 1, miss: "libz" }),
+      S0({ root: R0, usr: U, lib: L, libc: C, libz: ["libz", "coban", "âm", 1] }, [...DUH, ["h_libz", "(lib, libz) âm", "coban"]], "Hỏi lại: ENOENT ngay từ cache", "Trúng một dentry âm cũng là trúng. Trên máy đo lần hỏi lại một tên không có còn rẻ hơn stat một file thật vì không phải đọc inode.", ["lookup_fast: trúng dentry âm"], { q: 'stat("/usr/lib/libz")', doc: 1, di: ["root", "usr", "lib"], sh: "libz", tsh: "bo" }),
+      S0({ root: R0, usr: U, lib: L, libc: C, libz: ["libz", "loi", "vẫn âm", 1] }, [...DUH, ["h_libz", "(lib, libz) âm", "loi"]], "Cách sai: tạo file mà quên sửa cache", "Đĩa đã có libz nhưng dentry vẫn nói không. Mọi lần hỏi sau đều nhận ENOENT dù file nằm đó. Lab bắt đúng lỗi này.", ["open(libz, O_CREAT) … stat → ENOENT", "err"], { q: 'sau khi tạo libz', doc: 2, bad: 1, ghi: "libz", sh: "libz" }),
+      S0({ root: R0, usr: U, lib: L, libc: C, libz: ["libz", "ok", "có inode"] }, [...DUH, ["h_libz", "(lib, libz)", "ok"]], "Đúng: dentry âm được gắn inode", "Tạo file đi qua chính dentry âm đó. d_instantiate gắn inode mới vào, không phải xóa rồi tạo dentry khác.", ["d_instantiate(libz, inode)", "ok"], { q: 'sau khi tạo libz', doc: 2, good: 1, sh: "libz", tsh: "ok" }),
+    ] },
+    { name: "Đổi tên chen giữa", sub: "d_seq và ref-walk", steps: [
+      S0({ root: ["/", "bo", "seq 2"], usr: ["usr", "bo", "seq 4"], lib: ["lib", "coban", "seq 6"], libc: C }, DUH, "RCU-walk: nhớ seq, không giữ gì", "Đứng ở lib, CPU chỉ nhớ con số seq 6 của nó trong biến cục bộ. Không khóa nào được lấy nên ai cũng có thể đổi tên ngay lúc này.", ["lookup_fast: lib, nhớ seq = 6"], { q: 'stat("/usr/lib/libc")', doc: 0, di: ["root", "usr"] }),
+      S0({ root: ["/", "bo", "seq 2"], usr: ["usr", "bo", "seq 4"], lib: ["old", "loi", "seq 8"], libc: C }, [HA, ["h_lib", "(usr, old)", "loi"], HC], "CPU khác: mv lib old", "d_move chuyển chính dentry đó sang khóa mới và tăng d_seq. Con của nó đi theo vì chúng trỏ vào dentry, không vào tên.", ["CPU 1: rename lib → old", "warn"], { q: 'stat("/usr/lib/libc")', doc: 0, sh: "lib" }),
+      S0({ root: ["/", "bo", "seq 2"], usr: ["usr", "bo", "seq 4"], lib: ["old", "loi", "6 ≠ 8"], libc: ["libc", "coban"] }, [HA, ["h_lib", "(usr, old)", "loi"], HC], "Tìm được con, nhưng cha đã đổi", "Sau khi tìm thấy libc, CPU kiểm lại seq của cha. Số khác nghĩa là kết quả có thể đến từ hai thời điểm khác nhau, nên bỏ: ECHILD.", ["read_seqcount_retry → -ECHILD", "err"], { q: 'stat("/usr/lib/libc")', doc: 0, bad: 1, sh: "lib", tsh: "loi" }),
+      S0({ root: ["/", "bo"], usr: ["usr", "coban", "giữ 1"], lib: ["old", "bo"], libc: C }, [HA, ["h_lib", "(usr, old)"], HC], "Đi lại từ đầu bằng ref-walk", "Lần này đứng ở đâu thì giữ refcount ở đó, bước tiếp mới nhả chỗ cũ. Chậm hơn vì phải ghi, nhưng thứ đang đứng không bị lấy mất. Chương trình gọi stat không hề biết có lần thử hỏng.", ["path_lookupat lần 2: không LOOKUP_RCU"], { q: 'làm lại stat', doc: 0, di: ["root"] }),
+      S0({ root: R0, usr: ["usr", "coban"], lib: ["old", "bo"], libc: C, moi: ["lib", "kem", "âm", 1] }, [HA, ["h_lib", "(usr, old)"], HC, ["h_moi", "(usr, lib) âm", "kem"]], "Tên lib giờ không còn: ENOENT", "Bảng băm không còn (usr, lib), ext4 cũng xác nhận. Câu trả lời đúng với cây thư mục lúc này.", ["stat: No such file or directory", "warn"], { q: 'làm lại stat', doc: 1, miss: "moi" }),
+    ] },
+    { name: "Thiếu RAM", sub: "LRU và shrinker", steps: [
+      S0({ root: R0, usr: U, lib: L, libc: ["libc", "bo", "fd mở"], libz: ["libz", "kem", "vừa dùng", 1], log: ["log", "bo", "cũ nhất"] }, [...DUH, ["h_libz", "(lib, libz) âm", "kem"], ["h_log", "(usr, log)"]], "Cache đầy dần, RAM bắt đầu thiếu", "Dentry không ai dùng không bị bỏ ngay, chúng nằm trên danh sách LRU. Shrinker chỉ chạy khi kernel cần lấy lại bộ nhớ.", ["kswapd → super_cache_scan"], { q: "shrinker quét LRU", doc: 0 }),
+      S0({ root: R0, usr: U, lib: L, libc: ["libc", "bo", "fd mở"], libz: ["libz", "coban", "xóa cờ REF", 1], log: ["log", "bo", "cũ nhất"] }, [...DUH, ["h_libz", "(lib, libz) âm", "coban"], ["h_log", "(usr, log)"]], "Vừa dùng: được thêm một vòng", "Lần dùng lại chỉ bật cờ DCACHE_REFERENCED, không dời chỗ trong danh sách. Shrinker gặp cờ thì xóa cờ và cho quay lại.", ["libz: LRU_ROTATE"], { q: "shrinker quét LRU", doc: 0, sh: "libz", tsh: "bo" }),
+      S0({ root: R0, usr: U, lib: L, libc: ["libc", "bo", "fd mở"], libz: ["libz", "kem", "âm", 1] }, [...DUH, ["h_libz", "(lib, libz) âm", "kem"]], "log: không ai giữ, không có con → bỏ", "Đây là ứng viên lý tưởng. Object trả về slab, lần sau hỏi log sẽ phải tìm lại trong ext4.", ["log: __dentry_kill", "warn"], { q: "shrinker quét LRU", doc: 0, sh: "usr", tsh: "bo" }),
+      S0({ root: R0, usr: U, lib: L, libc: ["libc", "ok", "giữ 1"], libz: ["libz", "kem", "âm", 1] }, [...DUH, ["h_libz", "(lib, libz) âm", "kem"]], "Đang được giữ: không đụng tới", "File đang mở giữ refcount trên dentry của nó. Shrinker thấy số giữ khác 0 thì chỉ rút nó khỏi danh sách LRU.", ["libc: count > 0 → LRU_REMOVED"], { q: "shrinker quét LRU", doc: 0, sh: "libc", tsh: "ok" }),
+      S0({ root: R0, usr: ["usr", "ok", "có con"], lib: ["lib", "ok", "có con"], libc: ["libc", "bo", "fd mở"] }, DUH, "Cha còn con thì ở lại", "Vòng sau libz bị bỏ. lib và usr vẫn còn vì mỗi dentry con giữ một refcount của cha: không bao giờ có con mồ côi.", ["libz: bỏ · lib, usr: còn con"], { q: "shrinker quét LRU", doc: 0, sh: "lib", tsh: "ok" }),
+      S0({ root: R0, usr: U, lib: ["lib", "coban", "hết con"] }, [HA, HB], "close(fd) rồi mới tới lượt lib", "Nhả file xong, libc bị bỏ được, lúc đó lib mới thành lá. Cây bị gọt từ ngọn vào.", ["close(fd); libc: bỏ"], { q: "shrinker quét LRU", doc: 0, sh: "lib", tsh: "bo" }),
+    ] },
+  ],
+  draw(g, S) {
+    g.pill("q", 385, 44, S.q, { tone: S.bad ? "loi" : S.good ? "ok" : "coban" });
+    g.text("ht", 825, 52, "bảng băm (cha, tên)", { size: 19, weight: 800, tone: "mo" });
+    S.h.forEach(([k, t, tn], i) => g.slab(k, 700, 78 + i * 62, 240, 46, { text: t, tone: tn || "socola" }));
+    Object.entries(S.b).forEach(([k, [chu, tn, duoi, mo]]) => {
+      const [x, y] = VT[k];
+      g.block("d_" + k, x, y, { r: 48, h: 44, text: chu, ts: 22, tone: tn, ghost: mo, name: duoi });
+    });
+    Object.keys(S.b).forEach(k => { const ben = k === "libz" || k === "log" || k === "moi"; if (CHA[k] && S.b[CHA[k]]) g.wire("c_" + k, "d_" + CHA[k] + (ben ? ":t" : ":r"), "d_" + k + (ben ? ":l" : ":t"), { tone: S.b[k][3] ? "kem" : "bo", dash: S.b[k][3], flow: 0 }); });
+    const hoi = S.miss || S.ghi;
+    g.disk("dia", 130, 515, { r: 56, h: 52, name: "ext4 trên đĩa", tone: hoi ? "bo" : "mo" });
+    g.pill("dem", 385, 548, "lần hỏi ext4: " + S.doc, { tone: hoi ? "bo" : "mo" });
+    if (hoi) { g.wire("hoi", "dia:r", "d_" + hoi + ":l", { tone: S.ghi ? "loi" : "coban", dash: 1 }); if (S.miss) { g.pulse("hoi", { text: "?", tone: "coban", at: [0, .35], rev: 1 }); g.pulse("hoi", { tone: "bo", at: [.4, .75] }); } else g.pulse("hoi", { text: "tạo", tone: "loi", at: [.05, .5], rev: 1 }); }
+    (S.di || []).forEach((k, i) => { const con = k === "root" ? "usr" : k === "usr" ? "lib" : S.b.libz && S.b.libz[1] === "coban" ? "libz" : "libc"; if (S.b[con]) g.pulse("c_" + con, { tone: "coban", at: [.1 + i * .22, .35 + i * .22] }); });
+    if (S.sh && S.b[S.sh]) g.shock("d_" + S.sh, { tone: S.tsh || (S.bad ? "loi" : "bo"), at: [.45, .9] });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Cách ngây thơ: khóa chỉ là tên, không nhớ "không có", sửa đĩa mà quên cache.
+function khoa(cha, ten) {
+  return ten;
+}
+
+function lookup(c, cha, ten) {
+  let d = c.hash.get(khoa(cha, ten));
+  if (d) return d;
+  const tt = c.disk.lookup(cha.ino, ten);
+  d = c.moi(cha, ten, tt);
+  if (tt) c.hash.set(khoa(cha, ten), d);
+  return d;
+}
+
+function walk(c, duong) {
+  let cur = c.root;
+  for (const ten of duong.split("/").filter(Boolean)) {
+    cur = lookup(c, cur, ten);
+    if (cur.ino === null) return "ENOENT";
+  }
+  return cur.ino;
+}
+
+function toiCha(c, duong) {                     // trả [dentry cha, tên cuối] hoặc chuỗi lỗi
+  const ds = duong.split("/").filter(Boolean);
+  let cur = c.root;
+  for (const ten of ds.slice(0, -1)) {
+    cur = lookup(c, cur, ten);
+    if (cur.ino === null) return "ENOENT";
+  }
+  return [cur, ds[ds.length - 1]];
+}
+
+function create(c, duong, laThuMuc) {
+  const r = toiCha(c, duong);
+  if (typeof r === "string") return r;
+  return c.disk.create(r[0].ino, r[1], laThuMuc).ino;
+}
+
+function unlink(c, duong) {
+  const r = toiCha(c, duong);
+  if (typeof r === "string") return r;
+  c.disk.unlink(r[0].ino, r[1]);
+  return "ok";
+}
+
+function rename(c, tu, den) {
+  const a = toiCha(c, tu), b = toiCha(c, den);
+  if (typeof a === "string" || typeof b === "string") return "ENOENT";
+  c.disk.rename(a[0].ino, a[1], b[0].ino, b[1]);
+  return "ok";
+}
+
+function shrink(c) {
+}
+
+function walkRcu(c, duong) {
+  return "ECHILD";
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function khoa(cha, ten) {
+  return cha.id + "/" + ten;                         // cùng tên, khác cha là khác cạnh
+}
+function gan(c, d) {
+  c.hash.set(khoa(d.parent, d.name), d);
+  d.parent.nchild++;
+}
+function bo(c, d) {
+  c.hash.delete(khoa(d.parent, d.name));
+  d.parent.nchild--;
+}
+
+function lookup(c, cha, ten) {
+  let d = c.hash.get(khoa(cha, ten));
+  if (!d) {
+    d = c.moi(cha, ten, c.disk.lookup(cha.ino, ten)); // không có cũng nhớ: dentry âm
+    gan(c, d);
+  }
+  d.used = ++c.tick;
+  return d;
+}
+
+function di(c, ds) {                                  // đi qua các tên, trả dentry hoặc chuỗi lỗi
+  let cur = c.root;
+  for (const ten of ds) {
+    if (!cur.dir) return "ENOTDIR";
+    if (!cur.x) return "EACCES";                      // kiểm mỗi lần, kể cả khi con đã có trong cache
+    cur = lookup(c, cur, ten);
+    if (cur.ino === null) return "ENOENT";
+  }
+  return cur;
+}
+const tach = duong => duong.split("/").filter(Boolean);
+
+function walk(c, duong) {
+  const d = di(c, tach(duong));
+  shrink(c);
+  return typeof d === "string" ? d : d.ino;
+}
+
+function toiCha(c, duong) {                           // [dentry cha, tên cuối] hoặc chuỗi lỗi
+  const ds = tach(duong), cha = di(c, ds.slice(0, -1));
+  if (typeof cha === "string") return cha;
+  if (!cha.dir) return "ENOTDIR";
+  if (!cha.x) return "EACCES";
+  return [cha, ds[ds.length - 1]];
+}
+
+function create(c, duong, laThuMuc) {
+  const r = toiCha(c, duong);
+  if (typeof r === "string") return r;
+  const [cha, ten] = r, d = lookup(c, cha, ten);
+  if (d.ino !== null) return "EEXIST";
+  const tt = c.disk.create(cha.ino, ten, laThuMuc);
+  d.ino = tt.ino;                                     // dentry âm thành dương
+  d.dir = tt.dir;
+  d.x = tt.x;
+  d.seq += 2;
+  shrink(c);
+  return d.ino;
+}
+
+function unlink(c, duong) {
+  const r = toiCha(c, duong);
+  if (typeof r === "string") return r;
+  const [cha, ten] = r, d = lookup(c, cha, ten);
+  if (d.ino === null) return "ENOENT";
+  c.disk.unlink(cha.ino, ten);
+  if (d.count > 0) bo(c, d);                          // đang có người giữ: chỉ rút khỏi bảng băm
+  else { d.ino = null; d.dir = false; }               // không ai giữ: thành dentry âm
+  d.seq += 2;
+  shrink(c);
+  return "ok";
+}
+
+function rename(c, tu, den) {
+  const a = toiCha(c, tu), b = toiCha(c, den);
+  if (typeof a === "string") return a;
+  if (typeof b === "string") return b;
+  const d = lookup(c, a[0], a[1]);
+  if (d.ino === null) return "ENOENT";
+  const dich = lookup(c, b[0], b[1]);
+  if (dich === d) return "ok";
+  c.disk.rename(a[0].ino, a[1], b[0].ino, b[1]);
+  bo(c, dich);                                        // đích cũ (dương hay âm) rời bảng băm
+  dich.seq += 2;
+  bo(c, d);                                           // chuyển CHÍNH dentry này: con cháu đi theo
+  d.parent = b[0];
+  d.name = b[1];
+  gan(c, d);
+  d.seq += 2;
+  shrink(c);
+  return "ok";
+}
+
+function shrink(c) {
+  while (c.hash.size > c.max) {
+    let cu = null;
+    for (const d of c.hash.values())
+      if (d.count === 0 && d.nchild === 0 && (!cu || d.used < cu.used)) cu = d;
+    if (!cu) return;                                  // ai cũng đang được giữ hoặc còn con
+    bo(c, cu);
+  }
+}
+
+function walkRcu(c, duong) {
+  let cur = c.root, seq = cur.seq;
+  for (const ten of tach(duong)) {
+    const d = c.hash.get(khoa(cur, ten));
+    if (!d) return "ECHILD";
+    const s = d.seq;                                  // lấy seq của con TRƯỚC khi đọc nó
+    if (d.parent !== cur || d.name !== ten) return "ECHILD";
+    const ino = d.ino;
+    if (cur.seq !== seq) return "ECHILD";             // cha đổi trong lúc mình tìm
+    if (ino === null) return "ENOENT";
+    cur = d;
+    seq = s;
+  }
+  return cur.ino;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "ht-lab-6-4", file: "dcache.js", ntests: 10, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const stat = { ops: 0, disk: 0 };
+    let last = null;
+    const TEN = ["khoa", "lookup", "walk", "create", "unlink", "rename", "shrink", "walkRcu"];
+    function makeEnv(code) {
+      const fns = load(code, TEN);
+      /* đĩa giả: cây thư mục theo số inode */
+      const taoDia = () => {
+        const nut = new Map([[2, { dir: true, x: true, con: new Map() }]]);
+        const dia = {
+          doc: 0, so: 10, nut,
+          them(cha, ten, dir, x) { const ino = ++dia.so; nut.set(ino, { dir: !!dir, x: x !== false, con: new Map() }); nut.get(cha).con.set(ten, ino); return ino; },
+          tt(ino) { const n = nut.get(ino); return { ino, dir: n.dir, x: n.x }; },
+          lookup(cha, ten) { dia.doc++; stat.disk++; ok(nut.has(cha), "disk.lookup với inode cha không tồn tại: " + cha); const i = nut.get(cha).con.get(ten); return i === undefined ? null : dia.tt(i); },
+          create(cha, ten, dir) { ok(nut.has(cha) && !nut.get(cha).con.has(ten), "disk.create lên tên đã có: " + ten); return dia.tt(dia.them(cha, ten, dir)); },
+          unlink(cha, ten) { ok(nut.has(cha) && nut.get(cha).con.has(ten), "disk.unlink tên không có: " + ten); nut.get(cha).con.delete(ten); },
+          rename(a, t, b, u) { ok(nut.has(a) && nut.get(a).con.has(t) && nut.has(b), "disk.rename nguồn không có: " + t); const i = nut.get(a).con.get(t); nut.get(a).con.delete(t); nut.get(b).con.set(u, i); },
+          /* đáp án đúng: đi thẳng trên đĩa */
+          dung(duong) { let cur = 2; for (const ten of duong.split("/").filter(Boolean)) { const n = nut.get(cur); if (!n.dir) return "ENOTDIR"; if (!n.x) return "EACCES"; const i = n.con.get(ten); if (i === undefined) return "ENOENT"; cur = i; } return cur; },
+        };
+        return dia;
+      };
+      const taoCache = (max, dia) => {
+        let id = 1;
+        const c = { hash: new Map(), tick: 0, max: max || 100, disk: dia || taoDia() };
+        c.root = { id: 1, parent: null, name: "/", ino: 2, dir: true, x: true, seq: 0, count: 0, nchild: 0, used: 0 };
+        c.moi = (cha, ten, tt) => ({ id: ++id, parent: cha, name: ten, ino: tt ? tt.ino : null, dir: tt ? tt.dir : false, x: tt ? tt.x : false, seq: 0, count: 0, nchild: 0, used: 0 });
+        return c;
+      };
+      const goi = (ten, ...a) => { stat.ops++; ok(typeof fns[ten] === "function", "chưa có hàm " + ten); return fns[ten](...a); };
+      const api = { taoDia, taoCache };
+      TEN.forEach(t => (api[t] = (...a) => goi(t, ...a)));
+      return api;
+    }
+    const bang = (r, v, khi) => ok(r === v, khi + " phải trả " + JSON.stringify(v) + ", nhận " + JSON.stringify(r));
+    /* cây mẫu: /usr/lib/{libc,libm}, /etc/{hosts}, /tmp */
+    const cay = d => { const usr = d.them(2, "usr", true), lib = d.them(usr, "lib", true), libc = d.them(lib, "libc"), libm = d.them(lib, "libm"), etc = d.them(2, "etc", true), hosts = d.them(etc, "hosts"), tmp = d.them(2, "tmp", true); return { usr, lib, libc, libm, etc, hosts, tmp }; };
+    const moiTruong = (e, max) => { const c = e.taoCache(max); return { c, d: c.disk, i: cay(c.disk) }; };
+    /* tìm dentry trong cache theo đường dẫn, không phụ thuộc hàm khoa của người học */
+    const tim = (c, duong) => { let cur = c.root; for (const ten of duong.split("/").filter(Boolean)) { cur = [...c.hash.values()].find(x => x.parent === cur && x.name === ten); if (!cur) return null; } return cur; };
+    const doc = (c, f) => { const t = c.disk.doc; const r = f(); return [r, c.disk.doc - t]; };
+    const batBien = (c, khi) => {
+      const ds = [...c.hash.values()], trong = new Set(ds);
+      for (const [k, x] of c.hash) {
+        ok(x.parent === c.root || trong.has(x.parent), khi + ": dentry '" + x.name + "' còn trong hash mà cha '" + x.parent.name + "' đã bị bỏ");
+      }
+      for (const x of [c.root, ...ds]) { const n = ds.filter(y => y.parent === x).length; ok(x.nchild === n, khi + ": nchild của '" + x.name + "' là " + x.nchild + ", trong hash có " + n + " con"); }
+      for (const x of ds) {
+        ok(ds.filter(y => y.parent === x.parent && y.name === x.name).length === 1, khi + ": hai dentry cùng cạnh '" + x.name + "' (khóa cũ chưa xóa?)");
+        const cha = x.parent.ino;
+        if (cha !== null && c.disk.nut.has(cha)) { const that = c.disk.nut.get(cha).con.get(x.name); ok((that === undefined ? null : that) === x.ino, khi + ": dentry '" + x.name + "' ghi ino " + x.ino + ", trên đĩa là " + (that === undefined ? null : that)); }
+      }
+    };
+    const rand = seed => () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8;
+    /* chạy một dãy thao tác ngẫu nhiên, trả lỗi đầu tiên (hoặc null) */
+    const chayDay = (e, max, ops) => {
+      const { c, d } = moiTruong(e, max);
+      try {
+        for (const [t, a, b] of ops) {
+          if (t === "walk") bang(e.walk(c, a), d.dung(a), "walk(\"" + a + "\")");
+          else {
+            const cha = x => d.dung(x.slice(0, x.lastIndexOf("/")) || "/");
+            if (typeof cha(a) !== "number") continue;
+            const la = d.dung(a), laThu = typeof la === "number" && d.nut.get(la).dir;
+            if (t === "create") { const r = e.create(c, a, false); if (typeof la === "number") bang(r, "EEXIST", "create(\"" + a + "\")"); else bang(r, d.dung(a), "create(\"" + a + "\")"); }
+            if (t === "unlink") { if (laThu) continue; bang(e.unlink(c, a), typeof la === "number" ? "ok" : "ENOENT", "unlink(\"" + a + "\")"); }
+            if (t === "rename") { if (laThu || typeof cha(b) !== "number") continue; const lb = d.dung(b); if (typeof lb === "number" && d.nut.get(lb).dir) continue; bang(e.rename(c, a, b), typeof la === "number" ? "ok" : "ENOENT", "rename(\"" + a + "\", \"" + b + "\")"); }
+          }
+          batBien(c, "sau " + t + " " + a);
+          if (t === "walk") ok(c.hash.size <= max, "sau walk hash còn " + c.hash.size + " dentry, trần là " + max);
+        }
+      } catch (x) { return x.fail || x.message; }
+      return null;
+    };
+    const TESTS = [
+      { name: "Lần hai không xuống đĩa", desc: "Lần đầu mỗi bậc hỏi đĩa một lần, lần sau không lần nào. Cùng tên dưới hai cha là hai dentry khác nhau.",
+        run(e) { const { c, d, i } = moiTruong(e); let [r, n] = doc(c, () => e.walk(c, "/usr/lib/libc")); bang(r, i.libc, "walk lần đầu"); bang(n, 3, "số lần hỏi đĩa lần đầu"); [r, n] = doc(c, () => e.walk(c, "/usr/lib/libc")); bang(r, i.libc, "walk lần hai"); bang(n, 0, "số lần hỏi đĩa lần hai");
+          const l2 = d.them(i.etc, "lib", true); bang(e.walk(c, "/etc/lib"), l2, "walk(\"/etc/lib\") sau khi đã đi /usr/lib"); ok(e.khoa(tim(c, "/usr"), "lib") !== e.khoa(tim(c, "/etc"), "lib"), "khoa phải khác nhau cho cùng tên dưới hai cha"); batBien(c, "sau các walk"); } },
+      { name: "Nhớ cả câu 'không có'", desc: "Tên không tồn tại chỉ hỏi đĩa một lần. File ở giữa đường dẫn là ENOTDIR.",
+        run(e) { const { c, i } = moiTruong(e); let [r, n] = doc(c, () => e.walk(c, "/usr/lib/libz")); bang(r, "ENOENT", "walk tên không có"); bang(n, 3, "số lần hỏi đĩa"); [r, n] = doc(c, () => e.walk(c, "/usr/lib/libz")); bang(r, "ENOENT", "lần hai"); bang(n, 0, "số lần hỏi đĩa lần hai");
+          [r, n] = doc(c, () => e.walk(c, "/usr/khong/a/b")); bang(r, "ENOENT", "hụt ở giữa"); bang(n, 1, "hụt ở giữa thì không hỏi tiếp"); bang(e.walk(c, "/etc/hosts/x"), "ENOTDIR", "walk(\"/etc/hosts/x\")"); } },
+      { name: "Quyền x ở mỗi bậc", desc: "Thư mục mất quyền đi qua thì chặn, dù mọi thứ bên dưới đã nằm trong cache.",
+        run(e) { const { c, i } = moiTruong(e); bang(e.walk(c, "/usr/lib/libc"), i.libc, "walk"); tim(c, "/usr").x = false; c.disk.nut.get(i.usr).x = false; bang(e.walk(c, "/usr/lib/libc"), "EACCES", "sau khi /usr mất x"); bang(e.walk(c, "/usr"), i.usr, "chính /usr vẫn stat được"); } },
+      { name: "create phải lật dentry âm", desc: "Hỏi trước, tạo sau: lần hỏi kế tiếp phải thấy file.",
+        run(e) { const { c, d, i } = moiTruong(e); bang(e.walk(c, "/tmp/a"), "ENOENT", "trước khi tạo"); const am = tim(c, "/tmp/a"); ok(am && am.ino === null, "phải có dentry âm cho /tmp/a"); const s = am.seq; const ino = e.create(c, "/tmp/a", false); bang(ino, d.dung("/tmp/a"), "create"); let [r, n] = doc(c, () => e.walk(c, "/tmp/a")); bang(r, ino, "walk sau create"); bang(n, 0, "walk sau create không cần hỏi đĩa"); ok(tim(c, "/tmp/a").seq > s, "dentry đổi inode thì seq phải tăng"); bang(e.create(c, "/tmp/a", false), "EEXIST", "create lần hai"); const t = e.create(c, "/tmp/thu", true); bang(e.create(c, "/tmp/thu/b", false), d.dung("/tmp/thu/b"), "create trong thư mục vừa tạo"); batBien(c, "sau create"); } },
+      { name: "unlink: âm, hoặc rút khỏi bảng băm", desc: "Không ai giữ thì dentry ở lại làm dentry âm. Đang được giữ thì người giữ vẫn thấy inode cũ.",
+        run(e) { const { c, i } = moiTruong(e); e.walk(c, "/etc/hosts"); bang(e.unlink(c, "/etc/hosts"), "ok", "unlink"); let [r, n] = doc(c, () => e.walk(c, "/etc/hosts")); bang(r, "ENOENT", "sau unlink"); bang(n, 0, "sau unlink phải trúng dentry âm"); bang(e.unlink(c, "/etc/hosts"), "ENOENT", "unlink lần hai");
+          e.walk(c, "/usr/lib/libc"); const giu = tim(c, "/usr/lib/libc"), s = giu.seq; giu.count = 1; bang(e.unlink(c, "/usr/lib/libc"), "ok", "unlink file đang được giữ"); bang(giu.ino, i.libc, "inode mà người giữ nhìn thấy"); ok(![...c.hash.values()].includes(giu), "dentry đang giữ phải bị rút khỏi hash"); ok(giu.seq > s, "seq phải tăng"); bang(e.walk(c, "/usr/lib/libc"), "ENOENT", "walk sau unlink"); batBien(c, "sau unlink"); } },
+      { name: "rename chuyển dentry, không xây lại", desc: "Đổi tên thư mục xong, mọi thứ bên dưới vẫn trúng cache ở đường dẫn mới.",
+        run(e) { const { c, i } = moiTruong(e); e.walk(c, "/usr/lib/libc"); e.walk(c, "/usr/lib/libm"); const lib = tim(c, "/usr/lib"), s = lib.seq; bang(e.rename(c, "/usr/lib", "/etc/lib64"), "ok", "rename thư mục"); ok(tim(c, "/etc/lib64") === lib, "phải chuyển chính dentry cũ sang cha mới"); ok(lib.seq > s, "seq của dentry bị chuyển phải tăng"); batBien(c, "sau rename thư mục");
+          let [r, n] = doc(c, () => [e.walk(c, "/etc/lib64/libc"), e.walk(c, "/etc/lib64/libm")]); ok(r[0] === i.libc && r[1] === i.libm, "đường mới phải ra đúng inode"); bang(n, 0, "đường mới không cần hỏi đĩa"); bang(e.walk(c, "/usr/lib/libc"), "ENOENT", "đường cũ");
+          bang(e.rename(c, "/etc/lib64/libc", "/etc/lib64/libm"), "ok", "rename đè lên file"); bang(e.walk(c, "/etc/lib64/libm"), i.libc, "đích sau khi đè"); bang(e.walk(c, "/etc/lib64/libc"), "ENOENT", "nguồn sau khi đè"); bang(e.rename(c, "/tmp/khong", "/tmp/x"), "ENOENT", "rename nguồn không có"); batBien(c, "sau rename đè"); } },
+      { name: "Thu hồi: cũ nhất, nhưng không đụng cha còn con và thứ đang giữ", desc: "walk gọi shrink. Dentry vừa dùng lại phải được xem là mới.",
+        run(e) { const { c, d, i } = moiTruong(e, 4); for (const t of ["a", "b", "c", "d", "e"]) d.them(i.tmp, t); e.walk(c, "/tmp/a"); e.walk(c, "/tmp/b"); e.walk(c, "/tmp/c"); e.walk(c, "/tmp/a"); e.walk(c, "/tmp/d"); ok(tim(c, "/tmp/a"), "/tmp/a vừa được dùng lại, không được bỏ trước /tmp/b"); ok(!tim(c, "/tmp/b"), "/tmp/b cũ nhất phải bị bỏ"); ok(tim(c, "/tmp"), "/tmp còn con thì không được bỏ"); bang(c.hash.size, 4, "số dentry"); batBien(c, "sau thu hồi");
+          tim(c, "/tmp/c").count = 1; e.walk(c, "/tmp/e"); e.walk(c, "/tmp/b"); ok(tim(c, "/tmp/c"), "dentry đang được giữ không được bỏ"); bang(c.hash.size, 4, "số dentry"); c.max = 1; e.shrink(c); batBien(c, "max = 1"); bang(c.hash.size, 2, "chỉ còn /tmp và dentry đang giữ (không bỏ được nữa)"); tim(c, "/tmp/c").count = 0; c.max = 0; e.shrink(c); bang(c.hash.size, 0, "nhả ra, max = 0: bỏ con trước rồi tới cha"); bang(c.root.nchild, 0, "nchild của gốc"); } },
+      { name: "walkRcu: chỉ đọc", desc: "Trúng hết thì trả kết quả mà không ghi gì, không hỏi đĩa. Hụt thì ECHILD.",
+        run(e) { const { c, i } = moiTruong(e); e.walk(c, "/usr/lib/libc"); e.walk(c, "/etc/khong"); const chup = () => JSON.stringify([c.tick, c.hash.size, [...c.hash.values()].map(x => [x.used, x.seq, x.count, x.nchild, x.ino])]); const t = chup(); let [r, n] = doc(c, () => [e.walkRcu(c, "/usr/lib/libc"), e.walkRcu(c, "/etc/khong"), e.walkRcu(c, "/usr/lib/libm"), e.walkRcu(c, "/tmp")]); bang(r[0], i.libc, "walkRcu trúng"); bang(r[1], "ENOENT", "walkRcu gặp dentry âm"); bang(r[2], "ECHILD", "walkRcu hụt lá"); bang(r[3], "ECHILD", "walkRcu hụt ngay bậc đầu"); bang(n, 0, "walkRcu không được hỏi đĩa"); ok(chup() === t, "walkRcu không được sửa gì (used, tick, seq, count, hash)"); } },
+      { name: "walkRcu: đổi giữa chừng", desc: "Đổi tên chen vào đúng lúc tra bảng băm, ở từng bậc. walkRcu phải nhận ra.",
+        run(e) {
+          const thu = (lanGet, pha, duong, khi, chapNhan) => { const { c, i } = moiTruong(e); e.walk(c, "/usr/lib/libc"); e.walk(c, "/usr/lib/libm"); const goc = c.hash.get.bind(c.hash); let n = 0; c.hash.get = k => { const v = goc(k); if (++n === lanGet) { c.hash.get = goc; pha(c, i); } return v; }; const r = e.walkRcu(c, duong); ok(n >= lanGet, "walkRcu phải tra bằng c.hash.get, mỗi bậc một lần"); ok(chapNhan(r, i), khi + ": walkRcu trả " + JSON.stringify(r)); };
+          const hong = r => r === "ECHILD";
+          thu(1, c => e.rename(c, "/usr", "/usr2"), "/usr/lib/libc", "/usr bị đổi tên lúc đang tìm nó", hong);
+          thu(2, c => e.rename(c, "/usr/lib", "/usr/lib2"), "/usr/lib/libc", "lib bị đổi tên lúc đang tìm nó", hong);
+          thu(3, c => e.rename(c, "/usr/lib", "/usr/lib2"), "/usr/lib/libc", "cha (lib) bị đổi tên lúc đang tìm con", hong);
+          thu(3, c => e.rename(c, "/usr/lib/libc", "/usr/lib/cu"), "/usr/lib/libc", "lá bị đổi tên lúc đang tìm nó", hong);
+          thu(3, c => { const p = tim(c, "/usr/lib"); p.seq += 2; }, "/usr/lib/libc", "seq của cha đổi (tên, cha giữ nguyên)", hong);
+          thu(3, c => e.unlink(c, "/usr/lib/libc"), "/usr/lib/libc", "lá bị xóa lúc đang tìm nó", r => r === "ECHILD" || r === "ENOENT");
+          thu(3, c => e.rename(c, "/etc", "/etc2"), "/usr/lib/libc", "đổi tên ở nhánh khác không được làm hỏng", (r, i) => r === i.libc);
+        } },
+      { name: "Trộn ngẫu nhiên, trần nhỏ", desc: "Tạo, xóa, đổi tên, hỏi xen nhau trên 8 hạt giống. Mọi câu trả lời phải giống đĩa, cache không được lệch.",
+        run(e) {
+          const P = ["/usr/lib/libc", "/usr/lib/libm", "/usr/lib/a", "/usr/a", "/etc/hosts", "/etc/a", "/etc/b", "/tmp/a", "/tmp/b", "/tmp/lib", "/usr/lib", "/tmp"];
+          for (let hat = 1; hat <= 8; hat++) {
+            const R = rand(hat * 101), max = 4 + hat % 4, ops = [];
+            for (let k = 0; k < 120; k++) { const t = ["walk", "walk", "walk", "create", "unlink", "rename"][R() % 6]; ops.push([t, P[R() % (t === "walk" ? P.length : 10)], P[R() % 10]]); }
+            let loi = chayDay(e, max, ops);
+            if (loi) {                                       // rút gọn: bỏ dần từng thao tác mà vẫn lỗi
+              let ng = ops.slice();
+              for (let k = ng.length - 1; k >= 0; k--) { const bot = ng.filter((_, j) => j !== k); const l = chayDay(e, max, bot); if (l) { ng = bot; loi = l; } }
+              ok(false, "max = " + max + ", chuỗi ngắn nhất: " + ng.map(o => o[0] + " " + o[1] + (o[0] === "rename" ? " → " + o[2] : "")).join("; ") + ". Lỗi: " + loi);
+            }
+          }
+          last = stat;
+        } },
+    ];
+    function metaOf() { return last ? last.ops + " lần gọi hàm, " + last.disk + " lần hỏi đĩa giả" : ""; }
+  },
+});
+</script>
+</body>
+</html>

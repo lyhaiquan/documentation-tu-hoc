@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>8.7 CDN · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="8.7">
+<main>
+<div class="crumb">Phần 8 · Cache · Bài 7</div>
+<h1>CDN: cache ở biên, purge toàn cầu trong vài giây</h1>
+<p class="lede">Server đặt ở miền đông nước Mỹ, khách ở TP.HCM. Trang sản phẩm mất 770 ms mới có byte đầu tiên, trong đó server chỉ làm việc 80 ms. Đặt cache ở gần khách thì còn 30 ms. Đổi lại, bạn phải trả lời hai câu: cái gì được phép cache, và xóa nó thế nào khi giá đổi.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Shop <code>shop.vn</code> chạy ở một region bên Mỹ. Đo trang sản phẩm từ một máy ở TP.HCM (số minh họa, DNS đã có sẵn trong cache):</p>
+<pre>$ curl -so /dev/null -w "connect %{time_connect}  tls %{time_appconnect}  ttfb %{time_starttransfer}\n" https://shop.vn/p/42
+connect 0.230  tls 0.460  ttfb 0.770                    <b>← trước khi có CDN</b>
+connect 0.010  tls 0.020  ttfb 0.030                    <b>← sau, khi trang đã nằm ở điểm biên gần</b></pre>
+<ul>
+<li><code>connect 0.230</code>: bắt tay TCP tốn đúng một vòng đi về (RTT), ở đây 230 ms.</li>
+<li><code>tls 0.460</code>: thêm một vòng nữa cho TLS 1.3 (bài 4.5).</li>
+<li><code>ttfb 0.770</code>: thêm một vòng cho request, cộng 80 ms server dựng trang. Tổng 3 × 230 + 80.</li>
+</ul>
+<p>Sửa code cho server dựng trang trong 0 ms thì vẫn còn 690 ms. Thứ tốn ở đây là <b>khoảng cách</b>. Ánh sáng trong cáp quang đi khoảng 200.000 km mỗi giây. TP.HCM tới miền đông nước Mỹ cỡ 14.500 km, nên một vòng đi về tối thiểu đã khoảng 145 ms, dù mạng hoàn hảo. Đường cáp thật đi vòng và qua nhiều thiết bị, nên 230 ms là chuyện bình thường.</p>
+<p><b>CDN</b> đặt hàng trăm cụm máy gần người dùng, mỗi cụm gọi là một <b>PoP</b> (point of presence). DNS hoặc anycast đưa người dùng tới PoP gần (bài 4.6). Người dùng bắt tay TCP và TLS với PoP chỉ cách 10 ms. Nếu PoP đã có sẵn trang thì trả ngay. Chưa có thì PoP đi lấy từ server của bạn, gọi là <b>origin</b>.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: bật CDN, cache mọi thứ</h2>
+<p>Cách làm nhanh nhất: trỏ tên miền vào CDN, thêm một quy tắc “cache mọi URL trong 1 giờ”, và để framework gắn <code>Cache-Control: public, max-age=3600</code> cho mọi response. Trang nhanh hẳn. Rồi hai phiếu lỗi tới.</p>
+<p><b>Phiếu 1: “Tôi đăng nhập mà thấy tên người khác.”</b></p>
+<pre>$ curl -si https://shop.vn/account -H "Cookie: session=cua-Binh"
+HTTP/2 200
+cache-control: public, max-age=3600
+x-cache: HIT                                            <b>← không hề hỏi origin</b>
+age: 41                                                 <b>← bản này được lấy về 41 giây trước</b>
+
+&lt;h1&gt;Xin chào, An&lt;/h1&gt;                                   <b>← trang của người khác</b></pre>
+<p>PoP nhận diện một trang bằng <b>khóa cache</b>, mặc định thường là tên miền, đường dẫn và query string. Cookie không nằm trong khóa. An mở <code>/account</code> trước, PoP cất lại. 41 giây sau Bình hỏi đúng URL đó và nhận đúng bản đã cất. Server của Bình không sai, code xác thực không sai: request của Bình không bao giờ tới đó.</p>
+<p><b>Phiếu 2: “Giá trên web là 250.000đ, lúc thanh toán lại là 199.000đ.”</b> Giá đã đổi trong database, nhưng PoP còn giữ trang cũ tới hết một giờ.</p>
+<p>Phản xạ tiếp theo, “tắt cache cho an toàn” hoặc “TTL 10 giây cho mọi thứ”, chỉ đổi lỗi lấy tải. Cần tách ra: <b>cái nào được dùng chung</b>, <b>giữ bao lâu</b>, và <b>xóa thế nào</b>.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: mỗi loại nội dung một chính sách</h2>
+<p>Origin nói cho CDN biết bằng header. Bảng dưới là điểm xuất phát hợp lý; con số cụ thể tùy bạn chịu được dữ liệu cũ bao lâu.</p>
+<table>
+<tr><th>Nội dung</th><th>Header từ origin</th><th>Ý nghĩa</th></tr>
+<tr><td>File JS, CSS, ảnh có mã băm trong tên</td><td><code>public, max-age=31536000, immutable</code></td><td>Giữ một năm, trình duyệt khỏi hỏi lại</td></tr>
+<tr><td>Trang sản phẩm công khai</td><td><code>public, max-age=0, s-maxage=300</code> và <code>Surrogate-Key: sp-42</code></td><td>Biên giữ 5 phút và xóa được theo nhãn; trình duyệt lần nào cũng hỏi biên</td></tr>
+<tr><td>Vỏ HTML của ứng dụng (<code>index.html</code>)</td><td><code>no-cache</code> và <code>ETag</code></td><td>Được cất, nhưng lần nào dùng cũng phải hỏi còn mới không</td></tr>
+<tr><td>Trang hoặc JSON cá nhân</td><td><code>private, no-store</code></td><td>Không cất ở đâu chung cả</td></tr>
+</table>
+<p><b>Mặc định phải là phía an toàn:</b> response nào cũng <code>private, no-store</code>, rồi mở cache cho <b>từng route công khai</b> đã kiểm tra. Làm ngược lại thì chỉ cần quên một route là rò dữ liệu. CDN không biết trang nào là trang cá nhân. Nó chỉ đọc header bạn gửi và quy tắc bạn đặt.</p>
+<h3>a. Tên file có mã băm: khỏi cần purge</h3>
+<p>Đừng phát hành <code>/app.js</code> rồi purge mỗi lần deploy. Phát hành <code>/app.3f9a1c.js</code>, với <code>3f9a1c</code> tính từ nội dung. Nội dung đổi thì tên đổi, nên bản cũ không bao giờ “sai”. HTML trỏ tới tên mới. Hai điều kiện để không vỡ:</p>
+<ul>
+<li>Đẩy file mới lên <b>trước</b>, rồi mới phát hành HTML trỏ tới nó.</li>
+<li><b>Giữ file cũ</b> một thời gian. Trình duyệt đang mở trang cũ, hoặc PoP còn giữ HTML cũ, vẫn sẽ hỏi file cũ.</li>
+</ul>
+<h3>b. Purge theo URL và theo nhãn</h3>
+<p>Trang HTML và JSON không đổi tên được, nên khi dữ liệu đổi phải <b>purge</b> (ra lệnh cho CDN bỏ bản đang giữ). Purge theo URL ổn khi bạn biết hết URL. Nhưng giá của sản phẩm 42 hiện ở trang sản phẩm, trang danh mục, kết quả tìm kiếm, API của app điện thoại, mỗi thứ còn thêm biến thể theo ngôn ngữ.</p>
+<p>Cách giải: origin gắn <b>nhãn</b> vào response. CDN ghi nhớ nhãn nào nằm trên bản cache nào.</p>
+<pre>GET /p/42          →  Surrogate-Key: sp-42 dm-ao
+GET /danh-muc/ao   →  Surrogate-Key: dm-ao sp-42 sp-77
+khi đổi giá        →  purge nhãn sp-42            <b>← một lệnh, bỏ cả hai trang trên</b></pre>
+<p>Tên header tùy hãng: Fastly dùng <code>Surrogate-Key</code>, Cloudflare dùng <code>Cache-Tag</code>. Không phải CDN hay gói dịch vụ nào cũng có tính năng này, nên đọc tài liệu trước khi thiết kế dựa vào nó.</p>
+<p><b>Purge mềm và purge cứng.</b> Purge cứng xóa hẳn: request kế tiếp phải chờ origin. Purge mềm chỉ đánh dấu là cũ: trong lúc bản mới đang được lấy, <b>mọi</b> request tới đều có thể nhận bản cũ (một số CDN chỉ làm vậy khi bạn có cấu hình khoảng cho phép trả bản cũ). Purge mềm nhẹ cho origin hơn. Đừng dùng nó khi bản cũ là thứ <b>không được phép</b> xuất hiện nữa (lộ dữ liệu, nội dung bị yêu cầu gỡ).</p>
+<h3>c. Tầng giữa và gộp request</h3>
+<p>Với vài trăm PoP, mỗi PoP tự đi lấy thì một trang vừa hết hạn có thể kéo vài trăm request về origin. <b>Tiered cache</b> (hay <b>origin shield</b>) chọn một cụm cache làm tầng giữa: PoP nào miss thì hỏi shield, chỉ shield hỏi origin. Ví dụ minh họa: 100 PoP cùng có khách xem <code>/p/42</code>, TTL 60 giây. Không có shield, origin nhận tới 100 request mỗi phút cho riêng URL này. Có một shield, còn 1.</p>
+<p>Đặt shield <b>gần origin</b> thì giảm tải origin nhiều, nhưng một request miss ở PoP vẫn phải đi đường dài: trúng ở shield mất 260 ms thay vì 340 ms. Chỉ khi trúng ngay ở PoP mới còn 30 ms.</p>
+<p><b>Gộp request</b> (request coalescing): 500 người cùng miss một URL ở một PoP thì PoP chỉ gửi một request đi, số còn lại đợi (chuyện dồn request khi hết hạn đã nói ở bài 8.3). Cái bẫy: nếu response về hóa ra là <code>private</code>, CDN <b>không được</b> chia nó cho những người đang đợi, mỗi người phải đi lấy bản của mình.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Đường đi của một request</h3>
+<ol>
+<li>Trình duyệt xem cache riêng của nó. Còn mới thì dùng luôn, không có request nào.</li>
+<li>Tới PoP. PoP tính khóa cache, tìm. Còn mới thì trả (<b>HIT</b>).</li>
+<li>Không có hoặc đã cũ: hỏi shield (nếu bật). Shield làm lại đúng bước 2.</li>
+<li>Shield cũng không có: hỏi origin. Response đi ngược lại, mỗi tầng <b>tự đọc header</b> và quyết định có cất không.</li>
+</ol>
+<p>Trình duyệt, PoP và shield đều là cache. Trình duyệt là <b>cache riêng</b> (một người dùng). PoP và shield là <b>cache dùng chung</b>, nên bị ràng buộc chặt hơn.</p>
+<h3>Cache-Control, từng chỉ thị</h3>
+<table>
+<tr><th>Chỉ thị</th><th>Nghĩa</th><th>Hay hiểu nhầm</th></tr>
+<tr><td><code>max-age=N</code></td><td>Còn mới trong N giây, cho mọi cache</td><td>Áp cho cả trình duyệt, mà bạn không purge được trình duyệt</td></tr>
+<tr><td><code>s-maxage=N</code></td><td>Thời hạn riêng cho cache dùng chung, đè <code>max-age</code></td><td>Trình duyệt bỏ qua nó</td></tr>
+<tr><td><code>private</code></td><td>Cache dùng chung không được cất</td><td>Trình duyệt vẫn cất</td></tr>
+<tr><td><code>no-store</code></td><td>Không cache nào được cất</td><td>Không tự xóa bản đã cất từ trước</td></tr>
+<tr><td><code>no-cache</code></td><td>Được cất, nhưng phải hỏi origin trước <b>mỗi lần</b> dùng</td><td>Không có nghĩa là “không cache”</td></tr>
+<tr><td><code>stale-while-revalidate=N</code></td><td>Hết hạn rồi vẫn được trả bản cũ thêm N giây, trong lúc lấy bản mới ở nền</td><td>Người đầu tiên sau khi hết hạn vẫn thấy bản cũ</td></tr>
+<tr><td><code>stale-if-error=N</code></td><td>Origin lỗi thì được trả bản cũ thêm N giây</td><td>Không giúp gì nếu chưa từng có bản nào</td></tr>
+</table>
+<div class="callout">Theo chuẩn HTTP (RFC 9111), <code>s-maxage</code> kéo theo nghĩa của <code>proxy-revalidate</code>: cache dùng chung không được trả bản đã cũ. Vậy <code>s-maxage</code> đi cùng <code>stale-while-revalidate</code> có CDN tôn trọng, có CDN không. Một số CDN đọc header riêng cho tầng biên (<code>CDN-Cache-Control</code>, RFC 9213) để tách hai chính sách. Hãy thử trên CDN của bạn.</div>
+<p>Hai chi tiết nữa. Response của request có header <code>Authorization</code> chỉ được cache dùng chung cất khi có <code>public</code>, <code>s-maxage</code> hoặc <code>must-revalidate</code>. Còn cookie thì chuẩn HTTP <b>không</b> coi là lý do để không cất; nhiều CDN tự bỏ qua response có <code>Set-Cookie</code>, nhưng đó là chính sách của từng CDN.</p>
+<p>Không có <code>max-age</code> hay <code>s-maxage</code> không có nghĩa là không cache: chuẩn cho phép cache tự đoán thời hạn, và CDN có thể có TTL mặc định. Muốn chắc thì ghi rõ.</p>
+<h3>Tuổi của một bản cache qua nhiều tầng</h3>
+<p>Bản ở shield đã nằm 50 giây, PoP lấy về với <code>max-age=60</code>. PoP chỉ được coi nó còn mới thêm <b>10 giây</b>, không phải 60. Shield gửi kèm <code>Age: 50</code>, PoP cộng vào. Cache nào bỏ qua <code>Age</code> thì qua hai tầng, dữ liệu cũ sống gần gấp đôi thời hạn bạn đặt.</p>
+<h3>ETag và 304: hết hạn chưa chắc phải tải lại</h3>
+<p>Origin gửi kèm <code>ETag</code>, một dấu vân tay của nội dung. Khi bản cache hết hạn, PoP không xóa mà hỏi kèm điều kiện:</p>
+<pre>GET /p/42                         HTTP/1.1 304 Not Modified
+If-None-Match: "a91f"             ETag: "a91f"
+                                  Cache-Control: public, max-age=0, s-maxage=300    <b>← không có thân</b></pre>
+<p><code>304</code> nghĩa là bản bạn đang giữ vẫn đúng: dùng tiếp, và tính thời hạn lại từ đầu. Tiết kiệm được băng thông, không tiết kiệm được lượt đi về. Origin cũng chỉ tiết kiệm được việc dựng trang nếu nó tính ra <code>ETag</code> mà không phải dựng cả trang, ví dụ từ số phiên bản của dòng dữ liệu.</p>
+<h3>Khóa cache: thiếu thì rò, thừa thì trượt</h3>
+<table>
+<tr><th>Thành phần</th><th>Nếu làm sai</th></tr>
+<tr><td>Query string</td><td>Bỏ cả query: <code>?page=2</code> trả trang 1. Giữ <code>utm_source</code>, <code>fbclid</code>: mỗi người bấm quảng cáo là một bản riêng, gần như miss hết</td></tr>
+<tr><td>Thứ tự tham số</td><td><code>?a=1&amp;b=2</code> và <code>?b=2&amp;a=1</code> thành hai bản</td></tr>
+<tr><td><code>Vary: Accept-Language</code></td><td>Không có: người Anh nhận trang tiếng Việt</td></tr>
+<tr><td><code>Vary: User-Agent</code></td><td>Hàng nghìn giá trị khác nhau, cache gần như vô dụng</td></tr>
+<tr><td><code>Vary: Cookie</code></td><td>Không rò, nhưng mỗi người một bản: thường nên dùng <code>private</code></td></tr>
+</table>
+<p><code>Vary</code> là response nói: “bản này phụ thuộc cả vào header này của request”. PoP chỉ biết điều đó <b>sau khi</b> nhận response đầu tiên, nên tra cứu có hai bước: tìm theo URL, rồi so từng biến thể theo danh sách <code>Vary</code> của nó. Một số CDN chỉ hỗ trợ <code>Vary</code> hạn chế, hãy kiểm.</p>
+<p>Còn một kiểu rò khác gọi là <b>web cache deception</b>: CDN có quy tắc “cache mọi URL kết thúc bằng <code>.css</code>”, còn ứng dụng coi <code>/account/x.css</code> giống <code>/account</code>. Kẻ xấu dụ người dùng bấm vào URL đó, rồi tự mở lại để đọc bản đã cache. Chặn bằng cách để ứng dụng trả 404 cho đường dẫn lạ, và để CDN tôn trọng <code>Cache-Control</code> thay vì đoán theo đuôi file.</p>
+<h3>Purge lan ra toàn cầu thế nào</h3>
+<p>Lệnh purge tới hệ thống điều khiển của CDN, được phát tán tới <b>mọi</b> PoP, và mỗi PoP tự đánh dấu hoặc xóa. Vì vậy “xong chưa” nghĩa là <b>PoP chậm nhất</b> đã xong chưa. Một PoP vừa đứt liên lạc phải nhận bù các lệnh purge đã lỡ (hoặc bỏ cache) trước khi phục vụ tiếp. Trong chế độ “Lan toàn cầu” (số minh họa): hai PoP xác nhận sau 0,2 và 0,3 giây, PoP thứ ba mất mạng nên tới 8,5 giây mới xong, và 8,5 giây đó mới là thời gian purge. “Vài giây” là mức nên kỳ vọng rồi kiểm lại, không phải lời hứa chung: tốc độ khác nhau theo hãng, loại purge và thời điểm. Muốn biết của mình thì đo: purge, rồi gọi từ nhiều vùng cho tới khi không còn bản cũ. Bài 17.4 mổ xẻ cách một hệ thống purge toàn cầu được xây.</p>
+<p><b>Bốn chỗ purge có thể không làm điều bạn tưởng:</b></p>
+<ol>
+<li><b>Sai thứ tự nguồn.</b> Ghi database, xóa cache trong ứng dụng (bài 8.2), <b>rồi mới</b> purge CDN. Làm ngược thì CDN lấy lại bản cũ từ cache của ứng dụng.</li>
+<li><b>Sai thứ tự tầng.</b> Xóa PoP trước shield: một request chen vào, PoP hỏi shield, nhận bản cũ và cất thêm trọn một thời hạn. Phải xóa shield xong rồi mới tới PoP. CDN có tầng giữa thường tự lo việc này; bạn tự ghép hai lớp cache (CDN trước Nginx hay Varnish) thì phải tự lo.</li>
+<li><b>Request đang bay.</b> Origin đã đọc giá cũ, purge chạy qua, response cũ mới về tới PoP và được cất. Cách chặn: nhớ request đó <b>bắt đầu</b> lúc nào, và không cất nếu sau mốc ấy đã có purge trúng nó.</li>
+<li><b>Trình duyệt.</b> Purge không chạm tới cache của trình duyệt. Vì vậy trang cần purge thì đặt <code>max-age=0</code> (hoặc rất ngắn) và thời hạn dài nằm ở <code>s-maxage</code>.</li>
+</ol>
+<p>Vì những kẽ hở này, hãy giữ TTL hữu hạn kể cả khi đã có purge. TTL là lưới đỡ khi một lệnh purge thất lạc, và lệnh gọi API purge của bạn cũng phải có retry.</p>
+
+<h2><span class="no">⑤</span>Lab: viết một điểm biên</h2>
+<p>Viết <code>makeEdge(origin, now)</code> trả về <code>{ handle(req), purgeTag(tag), purgeUrl(url) }</code>.</p>
+<ul>
+<li><code>req = { method, url, headers }</code>. <code>origin(req)</code> trả Promise của <code>{ status, headers, body }</code>. Tên header luôn viết thường. <code>now()</code> là giờ tính bằng giây.</li>
+<li><code>handle(req)</code> trả Promise của <code>{ status, headers, body, cache }</code>, <code>cache</code> là <code>"HIT"</code>, <code>"MISS"</code>, <code>"REVALIDATED"</code> hoặc <code>"BYPASS"</code>. <code>headers.age</code> là tuổi của bản đó (chuỗi, số giây).</li>
+</ul>
+<p><b>1. Phương thức.</b> Khác <code>GET</code> thì chuyển thẳng, <code>BYPASS</code>, không cất.</p>
+<p><b>2. Khóa.</b> Tên miền, đường dẫn, và query. Bỏ tham số có tên bắt đầu bằng <code>utm_</code>, hoặc đúng là <code>fbclid</code>, <code>gclid</code>. Tham số khác giữ lại, sắp theo <b>tên</b>; các giá trị trùng tên giữ nguyên thứ tự.</p>
+<p><b>3. Vary.</b> Một URL có nhiều biến thể. Biến thể khớp khi giá trị của <b>mọi</b> header trong <code>vary</code> của nó giống nhau (thiếu header coi là chuỗi rỗng). Tên trong <code>vary</code> không phân biệt hoa thường.</p>
+<p><b>4. Được cất</b> khi đủ cả: status 200; không có <code>private</code>, <code>no-store</code> (chỉ thị không phân biệt hoa thường); không có <code>set-cookie</code> (chính sách của CDN này); <code>vary</code> không chứa <code>*</code>; nếu request có <code>authorization</code> thì response phải có <code>public</code>, <code>s-maxage</code> hoặc <code>must-revalidate</code>; có <code>s-maxage</code>, <code>max-age</code> hoặc <code>no-cache</code>.</p>
+<p><b>5. Thời hạn.</b> <code>s-maxage</code> đè <code>max-age</code>. <code>no-cache</code> thì thời hạn là 0. Tuổi ban đầu lấy từ header <code>age</code> của origin. Còn mới khi tuổi <b>nhỏ hơn</b> thời hạn.</p>
+<p><b>6. Hết hạn mà có <code>etag</code>:</b> hỏi origin kèm <code>if-none-match</code>. Nhận <code>304</code> thì giữ thân cũ, lấy header của 304 đè lên header cũ, trả <code>REVALIDATED</code>; tuổi lấy từ <code>age</code> của 304, không có thì là 0. Nhận 200 thì thay bản cũ. Response 200 không được phép cất thì bỏ luôn bản cũ của biến thể đó.</p>
+<p><b>7. Purge.</b> <code>purgeTag</code> bỏ mọi bản có đúng nhãn đó (header <code>surrogate-key</code>, các nhãn cách nhau bằng dấu cách). <code>purgeUrl</code> bỏ mọi biến thể của URL. Request đã gửi origin <b>trước</b> lệnh purge trúng nó thì vẫn trả cho người hỏi, nhưng <b>không được cất</b>.</p>
+<p>Bài này bỏ qua <code>stale-while-revalidate</code> và gộp request để bạn tập trung vào chuyện đúng sai.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: tách ba việc</summary>
+<p>Viết <code>keyOf(url)</code>, <code>ttlOf(req, res)</code> (trả <code>null</code> nếu không được cất) và một hàm so biến thể trước. <code>handle</code> chỉ còn: tìm, còn mới thì trả, không thì hỏi origin, rồi cất hoặc bỏ.</p></details>
+<details class="hint"><summary>Gợi ý: purge trong lúc đang bay</summary>
+<p>Khi response chưa về, bạn chưa biết nhãn của nó, nên không đánh dấu trước được. Làm ngược lại: giữ một bộ đếm. Mỗi lần gọi origin lấy một số, mỗi lần purge ghi “nhãn này bị purge ở số mấy”. Lúc cất, nếu có nhãn hoặc URL bị purge ở số lớn hơn số của request thì thôi.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<p>Một container Nginx đóng cả ba vai: PoP (cổng 80) → shield (8081) → origin (8082). Chạy trong Linux, macOS hoặc WSL, từ thư mục chứa <code>cdn.conf</code> ở mục ⑥.</p>
+<div class="lab">
+<ol>
+<li>Chạy: <code>docker run -d --name cdn -p 8080:80 -v "$PWD/cdn.conf:/etc/nginx/conf.d/default.conf:ro" nginx:alpine</code></li>
+<li>Chờ sẵn sàng rồi tạo trang giá: <code>until curl -sf localhost:8080/ping; do sleep 1; done</code> rồi <code>docker exec cdn sh -c 'mkdir -p /tmp/www/p &amp;&amp; echo "gia 250000" &gt; /tmp/www/p/42'</code></li>
+<li>Gọi <code>curl -i localhost:8080/p/42</code> hai lần: <code>X-Edge</code> đổi từ <code>MISS</code> sang <code>HIT</code>.</li>
+<li><b>Rò trang cá nhân:</b> <code>curl -H "Cookie: user=an" localhost:8080/account</code>, rồi đổi thành <code>user=binh</code>. Bình nhận “xin chao an”. Sửa <code>public, max-age=60</code> thành <code>private, no-store</code> trong <code>cdn.conf</code>, chạy <code>docker restart cdn</code>, chờ lại như bước 2, và thử lại. (Restart giữ nguyên thư mục cache: nếu vẫn thấy “an” thì bản cũ còn hạn. Sửa header <b>không</b> xóa bản đã cất.)</li>
+<li><b>Purge sai thứ tự:</b> đổi giá bằng <code>docker exec cdn sh -c 'echo "gia 199000" &gt; /tmp/www/p/42'</code>. Xóa riêng PoP: <code>docker exec cdn sh -c 'rm -rf /tmp/edge/*'</code>, rồi <code>curl -i localhost:8080/p/42</code>: vẫn 250000, lấy từ shield.</li>
+<li><b>Đúng thứ tự:</b> <code>docker exec cdn sh -c 'rm -rf /tmp/shield/*; rm -rf /tmp/edge/*'</code>, gọi lại: 199000. (Xóa file là cách làm thô để mô phỏng purge; Nginx có thể ghi một dòng cảnh báo không mở được file cache.)</li>
+<li>Lấy <code>ETag</code> từ response của <code>/p/42</code>, rồi <code>curl -i localhost:8080/p/42 -H 'If-None-Match: &lt;dán ETag vào đây, giữ cả dấu nháy&gt;'</code>: nhận <code>304</code>.</li>
+<li>Dọn: <code>docker rm -f cdn</code></li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">headers.go · mặc định an toàn, mở cache từng route</div>
+<pre><span class="c">// Mọi route mặc định không được cache ở đâu cả. Route công khai phải gọi public() một cách chủ động.</span>
+<span class="kw">func</span> <span class="f">safeByDefault</span>(next http.Handler) http.Handler {
+    <span class="kw">return</span> http.<span class="f">HandlerFunc</span>(<span class="kw">func</span>(w http.ResponseWriter, r *http.Request) {
+        w.<span class="f">Header</span>().<span class="f">Set</span>(<span class="s">"Cache-Control"</span>, <span class="s">"private, no-store"</span>)
+        next.<span class="f">ServeHTTP</span>(w, r)
+    })
+}
+
+<span class="kw">func</span> <span class="f">public</span>(w http.ResponseWriter, edgeSeconds <span class="kw">int</span>, tags ...<span class="kw">string</span>) {
+    w.<span class="f">Header</span>().<span class="f">Set</span>(<span class="s">"Cache-Control"</span>, fmt.<span class="f">Sprintf</span>(<span class="s">"public, max-age=0, s-maxage=%d"</span>, edgeSeconds))
+    w.<span class="f">Header</span>().<span class="f">Set</span>(<span class="s">"Surrogate-Key"</span>, strings.<span class="f">Join</span>(tags, <span class="s">" "</span>))   <span class="c">// tên header tùy CDN</span>
+}
+
+<span class="kw">func</span> (s *Server) <span class="f">product</span>(w http.ResponseWriter, r *http.Request) {
+    p, <span class="kw">err</span> := s.db.<span class="f">Product</span>(r.<span class="f">Context</span>(), r.<span class="f">PathValue</span>(<span class="s">"id"</span>))
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+        http.<span class="f">Error</span>(w, <span class="s">"không có"</span>, http.StatusNotFound)         <span class="c">// lỗi: giữ private, no-store</span>
+        <span class="kw">return</span>
+    }
+    <span class="f">public</span>(w, <span class="s">300</span>, <span class="s">"sp-"</span>+p.ID, <span class="s">"dm-"</span>+p.Category)               <span class="c">// trang này KHÔNG được chứa tên hay giỏ hàng</span>
+    <span class="f">render</span>(w, p)
+}</pre>
+<div class="file">purge.js · thứ tự khi đổi giá</div>
+<pre><span class="kw">async</span> <span class="kw">function</span> <span class="f">changePrice</span>(id, price) {
+  <span class="kw">await</span> db.<span class="f">query</span>(<span class="s">"UPDATE products SET price = $1 WHERE id = $2"</span>, [price, id]);  <span class="c">// 1. nguồn sự thật</span>
+  <span class="kw">await</span> redis.<span class="f">del</span>(<span class="s">`product:${id}`</span>);                                             <span class="c">// 2. cache trong ứng dụng (bài 8.2)</span>
+  <span class="kw">await</span> jobs.<span class="f">add</span>(<span class="s">"cdn-purge"</span>, { tag: <span class="s">`sp-${id}`</span> }, { attempts: <span class="s">10</span> });           <span class="c">// 3. CDN, có retry</span>
+}
+<span class="c">// Tiến trình chết giữa bước 1 và 3 thì mất lệnh purge: dùng outbox nếu không chấp nhận được (bài 9.2).</span>
+<span class="c">// TTL 300 giây vẫn là lưới đỡ cuối cùng.</span></pre>
+<div class="file">cdn.conf · ba vai trong một Nginx, dùng cho phần làm lại</div>
+<pre>proxy_cache_path /tmp/edge   keys_zone=edge:1m;
+proxy_cache_path /tmp/shield keys_zone=shield:1m;
+
+server {                                      <span class="c"># PoP</span>
+  listen <span class="s">80</span>;
+  location = /ping { return <span class="s">200</span> <span class="s">"ok\n"</span>; }
+  location / {
+    proxy_pass http://<span class="s">127.0.0.1</span>:<span class="s">8081</span>;
+    proxy_cache edge;
+    proxy_cache_lock on;                      <span class="c"># gộp các request cùng khóa khi miss</span>
+    add_header X-Edge $upstream_cache_status;
+  }
+}
+server {                                      <span class="c"># shield</span>
+  listen <span class="s">8081</span>;
+  location / {
+    proxy_pass http://<span class="s">127.0.0.1</span>:<span class="s">8082</span>;
+    proxy_cache shield;
+    proxy_cache_lock on;
+    add_header X-Shield $upstream_cache_status;
+  }
+}
+server {                                      <span class="c"># origin</span>
+  listen <span class="s">8082</span>;
+  location = /p/<span class="s">42</span>    { root /tmp/www; default_type text/plain; add_header Cache-Control <span class="s">"public, max-age=600"</span>; }
+  location = /account { default_type text/plain; add_header Cache-Control <span class="s">"public, max-age=60"</span>;   <span class="c"># cố ý sai</span>
+                        return <span class="s">200</span> <span class="s">"xin chao $cookie_user\n"</span>; }
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="24" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · Speed of Light and Propagation Latency</a><span class="why">Vì sao khoảng cách đặt một sàn cho độ trễ, kèm bảng thời gian giữa các thành phố.</span></li>
+<li><a class="book" data-file="HTTP The Definitive Guide (Gourley, Totty).pdf" data-page="197" data-vi="HTTP The Definitive Guide (Gourley, Totty).vi.mono.pdf">HTTP The Definitive Guide · Server Revalidation</a><span class="why">Hỏi lại có điều kiện: If-Modified-Since, If-None-Match và 304.</span></li>
+<li><a class="book" data-file="HTTP The Definitive Guide (Gourley, Totty).pdf" data-page="421" data-vi="HTTP The Definitive Guide (Gourley, Totty).vi.mono.pdf">HTTP The Definitive Guide · Caching and Alternates</a><span class="why">Một URL nhiều biến thể, và Vary.</span></li>
+<li><a class="book" data-file="HTTP The Definitive Guide (Gourley, Totty).pdf" data-page="441" data-vi="HTTP The Definitive Guide (Gourley, Totty).vi.mono.pdf">HTTP The Definitive Guide · Surrogate Caches in CDNs</a><span class="why">Cache đứng thay mặt origin trong một CDN. Sách cũ, chưa có stale-while-revalidate hay purge theo nhãn.</span></li>
+<li><a class="book" data-file="System Design Interview Vol 1 2nd Ed (Alex Xu).pdf" data-page="17" data-vi="System Design Interview Vol 1 2nd Ed (Alex Xu).vi.mono.pdf">System Design Interview · Content delivery network</a><span class="why">CDN trong bức tranh thiết kế hệ thống: chi phí, TTL, vô hiệu hóa file.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const XS = { 3: [170, 480, 790], 4: [110, 335, 565, 795] };
+const E = (t, s, st) => [t, s || "", st || ""];
+const get = ["GET /p/42", 0, 1], ask = (a, b) => ["MISS, hỏi tiếp", a, b];
+TC.stepper({
+  el: "#demo", vb: [900, 452], aria: "Đường đi của request qua CDN, hết hạn, rò trang cá nhân và purge",
+  legend: [["hl", "request"], ["ok", "bản đúng"], ["warn", "đã cũ"], ["fail", "sai"]],
+  term: true,
+  modes: [
+    { name: "Đường đi", sub: "PoP → shield → origin", cols: ["trình duyệt", "PoP TP.HCM", "shield (Mỹ)", "origin"], steps: [
+      { msgs: [get, ask(1, 2), ask(2, 3)], box: [null, E("trống"), E("trống"), E("giá 250k", "dựng 80 ms")],
+        term: [T("người đầu tiên: MISS ở PoP, MISS ở shield", "p")],
+        n: "Người đầu tiên hỏi trang. PoP chưa có nên hỏi shield, shield chưa có nên hỏi origin. Người này trả giá cho cả đường dài." },
+      { msgs: [get, ask(1, 2), ask(2, 3), ["200 · 250k", 3, 2, "ok"], ["200 · 250k", 2, 1, "ok"], ["200 · 250k", 1, 0, "ok", "340 ms"]],
+        box: [null, E("250k", "hạn 300 s", "ok"), E("250k", "hạn 300 s", "ok"), E("giá 250k")], say: "340 ms, vẫn nhanh hơn 770 ms", good: 1,
+        term: [T("ttfb 0.340  x-cache: MISS", "warn")],
+        n: "Response đi ngược lại và mỗi tầng tự cất một bản. Dù miss, vẫn nhanh hơn không có CDN: người dùng bắt tay TCP và TLS với PoP cách 10 ms, còn PoP giữ sẵn kết nối đường dài." },
+      { msgs: [get, ["200 · 250k (HIT)", 1, 0, "ok", "30 ms"]], box: [null, E("250k", "trúng", "ok"), E("250k"), E("không ai gọi", "", "ghost")],
+        say: "30 ms, origin không biết có request này", good: 1,
+        term: [T("ttfb 0.030  x-cache: HIT", "ok")],
+        n: "Người thứ hai ở gần đó nhận bản đã cất. Đây là trường hợp CDN sinh ra để phục vụ: không đi đường dài, không tốn việc gì của origin." },
+      { t: { 1: "PoP Hà Nội" }, msgs: [get, ask(1, 2), ["200 · Age: 40", 2, 1, "ok"], ["200 · 250k", 1, 0, "ok", "260 ms"]],
+        box: [null, E("250k", "còn 260 s", "ok"), E("250k", "đã 40 s", "ok"), E("không ai gọi", "", "ghost")], say: "shield đỡ cho origin; hạn còn lại là 260 giây", good: 1,
+        term: [T("PoP khác: MISS ở PoP, HIT ở shield", "warn")],
+        n: "40 giây sau, PoP Hà Nội chưa có trang nhưng shield có. Origin không bị gọi. Shield báo Age: 40 nên PoP này chỉ được giữ thêm 260 giây, hết hạn cùng lúc với shield." },
+    ] },
+    { name: "Hết hạn", sub: "ETag, 304, bản cũ", cols: ["trình duyệt", "PoP", "origin"], steps: [
+      { msgs: [get, ["200 (HIT)", 1, 0, "ok"]], box: [null, E("250k · a91f", "còn mới", "ok"), E("250k · a91f")],
+        term: [T("cache-control: public, max-age=60 · etag: \"a91f\"", "p")],
+        n: "Để gọn, bỏ shield và đặt hạn 60 giây. Trong hạn, PoP trả ngay và không hỏi ai." },
+      { msgs: [get, ["If-None-Match: a91f", 1, 2], ["304, không thân", 2, 1, "ok"], ["200 · 250k", 1, 0, "ok"]], box: [null, E("250k · a91f", "hạn tính lại", "ok"), E("250k · a91f")],
+        say: "tốn một lượt đi về, không tải lại nội dung", good: 1,
+        term: [T("x-cache: REVALIDATED", "ok")],
+        n: "Quá 60 giây, PoP không vứt bản cũ mà hỏi origin kèm dấu vân tay. Nội dung chưa đổi nên origin trả 304 rỗng. PoP dùng tiếp bản đang có và tính hạn lại từ đầu." },
+      { msgs: [get, ["200 bản cũ", 1, 0, "ok"], ["hỏi ở nền", 1, 2], ["200 · 199k", 2, 1, "ok"]], box: [null, E("199k · c07e", "cho người sau", "ok"), E("199k · c07e")],
+        say: "stale-while-revalidate: không ai phải chờ", good: 1,
+        term: [T("max-age=60, stale-while-revalidate=30", "p")],
+        n: "Nếu có stale-while-revalidate, người hỏi ngay sau khi hết hạn nhận bản cũ tức thì, PoP lấy bản mới ở nền. Đổi lại, người đó thấy giá cũ thêm một lần." },
+      { msgs: [get, ["GET /p/42", 1, 2], ["503", 2, 1, "bad"], ["200 bản cũ", 1, 0, "ok"]], box: [null, E("199k", "đã cũ", "warn"), E("đang lỗi", "", "bad")],
+        say: "stale-if-error: bản cũ còn hơn trang lỗi", good: 1,
+        term: [T("max-age=60, stale-if-error=86400", "p")],
+        n: "Origin đang lỗi. Với stale-if-error, PoP được trả bản đã cũ thay vì chuyển lỗi cho người dùng. Hợp với trang giới thiệu, không hợp với số dư tài khoản." },
+    ] },
+    { name: "Nhầm người", sub: "/account bị cache", cols: ["An", "Bình", "PoP", "origin"], steps: [
+      { msgs: [["GET /account", 0, 2], ["kèm cookie của An", 2, 3], ["public 3600 s", 3, 2, "bad"], ["Chào An", 2, 0, "ok"]],
+        box: [null, null, E("/account", "Chào An", "bad"), E("header sai", "", "bad")],
+        term: [T("GET /account → cache-control: public, max-age=3600", "err")],
+        n: "An mở trang tài khoản. Framework gắn nhầm header công khai. PoP làm đúng những gì được bảo: cất lại dưới khóa là URL, không có cookie trong đó." },
+      { msgs: [["GET /account", 1, 2], ["Chào An (HIT)", 2, 1, "bad"]], box: [null, null, E("/account", "Chào An", "bad"), E("không ai gọi", "", "ghost")],
+        say: "Bình đọc được trang của An",
+        term: [T("x-cache: HIT · age: 41 · Xin chào, An", "err")],
+        n: "Bình hỏi cùng URL. Khóa trùng nên PoP trả bản của An. Request của Bình không tới origin, nên mọi kiểm tra đăng nhập trong code đều không chạy." },
+      { msgs: [["GET /account", 0, 2], ["kèm cookie của An", 2, 3], ["private, no-store", 3, 2, "ok"], ["Chào An", 2, 0, "ok"]],
+        box: [null, null, E("không cất", "", "ok"), E("header đúng", "", "ok")],
+        term: [T("cache-control: private, no-store", "ok")],
+        n: "Sửa ở origin: trang cá nhân ghi rõ private, no-store. PoP chuyển tiếp mà không cất. Bản đã cất từ trước thì sửa header không xóa được, phải purge." },
+      { msgs: [["GET /account", 1, 2], ["kèm cookie Bình", 2, 3], ["private, no-store", 3, 2, "ok"], ["Chào Bình", 2, 1, "ok"]],
+        box: [null, null, E("không cất", "", "ok"), E("header đúng", "", "ok")], say: "mỗi người một trang, luôn hỏi origin", good: 1,
+        term: [T("x-cache: MISS · Xin chào, Bình", "ok")],
+        n: "Giờ request của Bình tới origin và nhận đúng trang của Bình. Trang cá nhân vẫn được lợi từ CDN ở chỗ bắt tay gần, chỉ không được lợi từ cache." },
+    ] },
+    { name: "Lan toàn cầu", sub: "PoP chậm nhất", cols: ["điều khiển", "PoP TP.HCM", "PoP Frankfurt", "PoP São Paulo"], steps: [
+      { msgs: [["purge #7 sp-42", 0, 1, "", "0 s"], ["purge #7 sp-42", 0, 2], ["purge #7 sp-42", 0, 3, "bad"]], box: [E("lệnh #7", "đã ghi sổ"), E("đã tới #6", ""), E("đã tới #6", ""), E("mất mạng", "giữ 250k", "bad")],
+        term: [T("purge #7 sp-42 → gửi tới mọi PoP (số minh họa)", "p")],
+        n: "Hệ thống điều khiển đánh số lệnh, ghi vào sổ rồi gửi song song tới mọi PoP. São Paulo đang mất liên lạc nên không nhận được." },
+      { msgs: [["purge #7 sp-42", 0, 3, "bad", "0 s"], ["xong #7", 1, 0, "ok", "0,2 s"], ["xong #7", 2, 0, "ok", "0,3 s"]], box: [E("2/3 PoP xong", "chưa xong", "warn"), E("đã bỏ 250k", "", "ok"), E("đã bỏ 250k", "", "ok"), E("mất mạng", "giữ 250k", "bad")],
+        say: "hai PoP xong sớm chưa phải là purge xong",
+        term: [T("0,3 s: 2/3 PoP xác nhận", "warn")],
+        n: "Hai PoP xác nhận rất nhanh. Nếu báo “đã purge” lúc này thì sai: khách nối vào São Paulo vẫn có thể nhận giá cũ." },
+      { msgs: [["purge #7 sp-42", 0, 3, "bad", "0 s"], ["xong #7", 1, 0, "ok", "0,2 s"], ["xong #7", 2, 0, "ok", "0,3 s"], ["tôi mới tới #6", 3, 0, "", "8 s"], ["gửi bù #7", 0, 3]], box: [E("sổ lệnh", "còn giữ #7"), E("đã bỏ 250k", "", "ok"), E("đã bỏ 250k", "", "ok"), E("chưa phục vụ", "đang bắt kịp", "warn")],
+        term: [T("8 s: São Paulo nối lại, xin lệnh sau #6", "p")],
+        n: "Nối lại được, São Paulo chưa được phục vụ từ cache ngay. Nó báo số lệnh cuối cùng đã làm và xin phần còn thiếu. Vì vậy sổ lệnh phải được giữ lại." },
+      { msgs: [["purge #7 sp-42", 0, 3, "bad", "0 s"], ["xong #7", 1, 0, "ok", "0,2 s"], ["xong #7", 2, 0, "ok", "0,3 s"], ["tôi mới tới #6", 3, 0, "", "8 s"], ["gửi bù #7", 0, 3], ["xong #7", 3, 0, "ok", "8,5 s"]], box: [E("3/3 PoP xong", "sau 8,5 s", "ok"), E("đã bỏ 250k", "", "ok"), E("đã bỏ 250k", "", "ok"), E("đã bỏ 250k", "phục vụ lại", "ok")],
+        say: "thời gian purge là thời gian của PoP chậm nhất", good: 1,
+        term: [T("8,5 s: mọi PoP đã xác nhận", "ok")],
+        n: "Giờ mới thật sự xong. Một PoP trục trặc kéo thời gian từ 0,3 giây lên 8,5 giây, nên khi đo hãy nhìn trường hợp xấu nhất, không chỉ trung bình." },
+    ] },
+    { name: "Thứ tự purge", sub: "biên hay shield trước", cols: ["quản trị", "PoP", "shield", "origin"], steps: [
+      { msgs: [["giá mới 199k", 0, 3], ["purge PoP trước", 0, 1]], box: [null, E("trống"), E("250k", "bản cũ", "warn"), E("199k", "", "ok")],
+        term: [T("purge edge sp-42", "warn")],
+        n: "Giá đã đổi ở origin. Lệnh purge xóa PoP trước, shield chưa kịp xóa." },
+      { msgs: [["giá mới 199k", 0, 3], ["purge PoP trước", 0, 1], ["MISS, hỏi shield", 1, 2], ["200 · 250k", 2, 1, "bad"]], box: [null, E("250k", "thêm 300 s", "bad"), E("250k", "bản cũ", "warn"), E("199k", "", "ok")],
+        term: [T("một request chen vào → PoP lấy lại bản cũ", "err")],
+        n: "Đúng lúc đó có khách hỏi. PoP trống nên hỏi shield, shield còn bản cũ. PoP cất nó lại như một bản mới lấy về." },
+      { msgs: [["giá mới 199k", 0, 3], ["purge PoP trước", 0, 1], ["MISS, hỏi shield", 1, 2], ["200 · 250k", 2, 1, "bad"], ["purge shield sau", 0, 2]], box: [null, E("250k", "vẫn cũ", "bad"), E("trống"), E("199k", "", "ok")],
+        say: "purge “xong” mà PoP vẫn giữ giá cũ",
+        term: [T("purge shield sp-42: xong. PoP vẫn 250k", "err")],
+        n: "Shield được xóa sau, nhưng PoP không bị ai đụng tới nữa. Giá cũ sống tới hết hạn, dù cả hai lệnh purge đều báo thành công." },
+      { msgs: [["giá mới 199k", 0, 3], ["1. purge shield", 0, 2, "ok"], ["2. purge PoP", 0, 1, "ok"], ["MISS, hỏi shield", 1, 2], ["MISS, hỏi origin", 2, 3], ["200 · 199k", 3, 2, "ok"], ["200 · 199k", 2, 1, "ok"]],
+        box: [null, E("199k", "", "ok"), E("199k", "", "ok"), E("199k", "", "ok")], say: "xóa từ phía origin ra phía người dùng", good: 1,
+        term: [T("shield trước, PoP sau → 199k", "ok")],
+        n: "Làm lại theo thứ tự đúng: tầng gần origin trước. Khi PoP trống và hỏi lên, phía trên đã sạch. Chỉ còn một kẽ hở: response cũ đang bay (chế độ Đang bay)." },
+    ] },
+    { name: "Đang bay", sub: "response về sau purge", cols: ["quản trị", "PoP", "origin"], steps: [
+      { msgs: [["GET /p/42 (số 1)", 1, 2]], box: [null, E("trống", "đang chờ"), E("250k", "đã đọc DB")],
+        term: [T("request số 1 lên đường", "p")],
+        n: "PoP đang lấy trang. Origin đã đọc giá 250k từ database và đang dựng HTML." },
+      { msgs: [["GET /p/42 (số 1)", 1, 2], ["giá mới 199k", 0, 2], ["purge sp-42 (số 2)", 0, 1]], box: [null, E("trống", "không gì để xóa"), E("199k", "", "ok")],
+        term: [T("purge sp-42: 0 bản bị xóa", "warn")],
+        n: "Giá đổi và purge chạy ngay. PoP chưa có bản nào nên lệnh không xóa được gì. Bản cũ vẫn đang trên đường về." },
+      { msgs: [["GET /p/42 (số 1)", 1, 2], ["giá mới 199k", 0, 2], ["purge sp-42 (số 2)", 0, 1], ["200 · 250k", 2, 1, "bad"]], box: [null, E("250k", "cất 300 s", "bad"), E("199k", "", "ok")],
+        say: "cache ngây thơ cất bản cũ sau khi đã purge",
+        term: [T("response của request số 1 về sau purge", "err")],
+        n: "Response cũ về tới. Cache ngây thơ thấy 200 và được phép cất, nên cất. Purge đã chạy xong từ trước nên không còn gì dọn nó." },
+      { msgs: [["GET /p/42 (số 1)", 1, 2], ["giá mới 199k", 0, 2], ["purge sp-42 (số 2)", 0, 1], ["200 · 250k", 2, 1], ["GET /p/42 (số 3)", 1, 2], ["200 · 199k", 2, 1, "ok"]], box: [null, E("199k", "cất bản số 3", "ok"), E("199k", "", "ok")],
+        say: "1 < 2: trả cho người đang đợi, không cất", good: 1,
+        term: [T("số 1 < số purge 2 → không cất", "ok")],
+        n: "PoP nhớ request số 1 bắt đầu trước lần purge số 2. Response vẫn trả cho người đang đợi, vì họ hỏi từ trước khi giá đổi, nhưng không được cất. Request sau lấy bản mới." },
+    ] },
+  ],
+  draw(g, S, M) {
+    const X = XS[M.cols.length];
+    const L = M.cols.map((t, i) => ({ x: X[i], t: (S.t || {})[i] || t }));
+    seq(g, { msgs: S.msgs }, L, { h: 404, dy: 40, w: 160 });
+    S.box.forEach((b, i) => b && g.box(L[i].x - 85, 362, 170, 58, { title: b[0], sub: b[1], state: b[2], center: true, ts: 14, key: "c" + i + b[0] + b[1] }));
+    if (S.say) g.text(450, 444, S.say, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad", key: "say" + S.say });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// “Có rồi thì trả, chưa có thì lấy.” Chạy được, nhưng rò dữ liệu và không purge được. Hãy viết lại.
+function makeEdge(origin, now) {
+  const store = new Map();
+  return {
+    async handle(req) {
+      const old = store.get(req.url);
+      if (old && now() - old.storedAt < 3600) return { ...old.res, cache: "HIT" };
+      const res = await origin(req);
+      store.set(req.url, { res, storedAt: now() });
+      return { ...res, cache: "MISS" };
+    },
+    purgeTag(tag) {},
+    purgeUrl(url) { store.delete(url); },
+  };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const TRACKING = /^(utm_.*|fbclid|gclid)$/;
+
+function keyOf(url) {
+  const u = new URL(url);
+  for (const name of [...u.searchParams.keys()]) if (TRACKING.test(name)) u.searchParams.delete(name);
+  u.searchParams.sort();                                   // sắp theo tên, giữ thứ tự các giá trị trùng tên
+  return u.host + u.pathname + "?" + u.searchParams;
+}
+
+function directives(value = "") {
+  const d = {};
+  for (const part of value.toLowerCase().split(",")) {
+    const [name, arg] = part.trim().split("=");
+    if (name) d[name] = arg === undefined ? true : arg;
+  }
+  return d;
+}
+
+const varyOf = h => (h.vary || "").split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+const tagsOf = h => (h["surrogate-key"] || "").split(" ").filter(Boolean);
+const variantOf = (req, vary) => JSON.stringify(vary.map(name => req.headers[name] ?? ""));
+
+// Thời hạn tính bằng giây, hoặc null nếu cache dùng chung không được cất
+function ttlOf(req, res) {
+  const h = res.headers, d = directives(h["cache-control"]);
+  if (res.status !== 200 || d.private || d["no-store"]) return null;
+  if (h["set-cookie"] || varyOf(h).includes("*")) return null;
+  if (req.headers.authorization && !(d.public || d["s-maxage"] || d["must-revalidate"])) return null;
+  if (d["no-cache"]) return 0;
+  const ttl = d["s-maxage"] ?? d["max-age"];               // "0" là giá trị thật, đừng dùng ||
+  return ttl === undefined ? null : Number(ttl);
+}
+
+function makeEdge(origin, now) {
+  const pages = new Map();                                 // khóa URL → các biến thể
+  const purged = new Map();                                // "tag:x" hoặc "url:k" → số thứ tự lần purge
+  let seq = 0;
+
+  return {
+    async handle(req) {
+      if (req.method !== "GET") return { ...(await origin(req)), cache: "BYPASS" };
+      const key = keyOf(req.url);
+      const matches = e => variantOf(req, e.vary) === e.variant;
+      const old = (pages.get(key) || []).find(matches);
+
+      if (old) {
+        const age = old.age0 + now() - old.storedAt;
+        if (age < old.ttl) return { status: 200, headers: { ...old.headers, age: String(Math.floor(age)) }, body: old.body, cache: "HIT" };
+      }
+
+      const started = ++seq;                               // ghi mốc TRƯỚC khi gọi origin
+      const etag = old && old.headers.etag;
+      let res = await origin(etag ? { ...req, headers: { ...req.headers, "if-none-match": etag } } : req);
+      let cache = "MISS";
+      if (etag && res.status === 304) {
+        res = { status: 200, body: old.body, headers: { ...old.headers, age: "0", ...res.headers } };
+        cache = "REVALIDATED";
+      }
+
+      const tags = tagsOf(res.headers);
+      const marks = ["url:" + key, ...tags.map(t => "tag:" + t)];
+      const stale = marks.some(m => purged.get(m) > started);   // bị purge trong lúc đang bay
+      if (res.status === 200 && !stale) {
+        const rest = (pages.get(key) || []).filter(e => !matches(e));
+        const ttl = ttlOf(req, res);
+        if (ttl !== null) {
+          const vary = varyOf(res.headers);
+          rest.push({ vary, variant: variantOf(req, vary), tags, ttl, headers: res.headers, body: res.body,
+                      age0: Number(res.headers.age || 0), storedAt: now() });
+        }
+        pages.set(key, rest);
+      }
+      return { status: res.status, headers: { ...res.headers, age: res.headers.age || "0" }, body: res.body, cache };
+    },
+
+    purgeTag(tag) {
+      purged.set("tag:" + tag, ++seq);
+      for (const [key, list] of pages) pages.set(key, list.filter(e => !e.tags.includes(tag)));
+    },
+
+    purgeUrl(url) {
+      const key = keyOf(url);
+      purged.set("url:" + key, ++seq);
+      pages.delete(key);
+    },
+  };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-8-7", file: "edge.js", ntests: 14, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = "";
+    function makeEnv(code) {
+      const { makeEdge } = load(code, ["makeEdge"]);
+      // Dựng một điểm biên với origin giả. reply(req, lần) trả { status, headers, body } hoặc một Promise.
+      function setup(reply) {
+        const s = { t: 0, calls: [] };
+        const origin = async req => {
+          s.calls.push({ url: req.url, headers: { ...req.headers } });
+          const r = await reply(req, s.calls.length);
+          return { status: r.status || 200, headers: { ...(r.headers || {}) }, body: r.body };
+        };
+        s.edge = makeEdge(origin, () => s.t);
+        s.get = async (path, headers = {}, method = "GET") => {
+          const r = await s.edge.handle({ method, url: path.startsWith("http") ? path : "https://shop.vn" + path, headers: { ...headers } });
+          ok(r && r.headers, "handle() phải trả { status, headers, body, cache }");
+          last = method + " " + path + " → " + r.cache + " · " + r.body;
+          return r;
+        };
+        return s;
+      }
+      return { setup };
+    }
+    const cc = (v, extra = {}) => ({ "cache-control": v, ...extra });
+    const is = (r, cache, body, what) => ok(r.cache === cache && r.body === body, what + ": nhận " + r.cache + " «" + r.body + "», phải là " + cache + " «" + body + "»");
+    const count = (s, n, what) => ok(s.calls.length === n, what + ": origin bị gọi " + s.calls.length + " lần, phải là " + n);
+    // mỗi lần origin được gọi trả một thân mới: v1, v2, …
+    const numbered = headers => (req, n) => ({ headers: { ...headers }, body: "v" + n });
+    async function twice(e, headers, reqHeaders, status) {
+      const s = e.setup((req, n) => ({ status, headers: { ...headers }, body: "v" + n }));
+      await s.get("/x", reqHeaders); const r = await s.get("/x", reqHeaders);
+      return { s, r };
+    }
+    const gate = () => { let open; const p = new Promise(r => { open = r; }); return { p, open }; };
+    const TESTS = [
+      { name: "Miss, hit, hết hạn", desc: "max-age=60: lần đầu MISS, sau đó HIT kèm age; đúng giây 60 thì hỏi origin. POST đi thẳng, không cất.",
+        async run(e) { const s = e.setup(numbered(cc("public, max-age=60"))); is(await s.get("/p"), "MISS", "v1", "lần 1"); s.t = 59; const r = await s.get("/p"); is(r, "HIT", "v1", "giây 59"); ok(r.headers.age === "59", "header age phải là chuỗi 59, nhận " + JSON.stringify(r.headers.age)); s.t = 60; is(await s.get("/p"), "MISS", "v2", "giây 60"); is(await s.get("/p", {}, "POST"), "BYPASS", "v3", "POST"); is(await s.get("/p"), "HIT", "v2", "GET sau POST"); is(await s.get("/q", {}, "POST"), "BYPASS", "v4", "POST trang khác"); is(await s.get("/q"), "MISS", "v5", "response của POST không được cất"); } },
+      { name: "Khóa cache", desc: "Đảo thứ tự tham số và thêm utm_, fbclid, gclid vẫn là một trang. Tham số, đường dẫn, tên miền khác nhau là trang khác.",
+        async run(e) { const s = e.setup(numbered(cc("max-age=60"))); await s.get("/l?mau=do&page=1"); is(await s.get("/l?page=1&mau=do"), "HIT", "v1", "đảo thứ tự"); is(await s.get("/l?utm_source=fb&page=1&fbclid=abc&mau=do&gclid=z&utm_medium=cpc"), "HIT", "v1", "tham số quảng cáo"); is(await s.get("/l?page=2&mau=do"), "MISS", "v2", "page=2"); is(await s.get("/l?page=1&mau=do&ref=abc"), "MISS", "v3", "tham số lạ"); is(await s.get("/m?page=1&mau=do"), "MISS", "v4", "đường dẫn khác"); is(await s.get("https://en.shop.vn/l?mau=do&page=1"), "MISS", "v5", "tên miền khác"); is(await s.get("/l?mau=do&page=1&mau=xanh"), "MISS", "v6", "tham số lặp"); is(await s.get("/l?mau=xanh&page=1&mau=do"), "MISS", "v7", "đảo giá trị của cùng một tham số"); } },
+      { name: "Thứ không được cất", desc: "private, no-store (viết hoa cũng vậy), Set-Cookie, Vary: *, không ghi thời hạn, status khác 200.",
+        async run(e) { const bad = [["private", cc("private, max-age=60")], ["s-maxage kèm private", cc("s-maxage=60, private")], ["no-store", cc("public, max-age=60, no-store")], ["NO-STORE viết hoa", cc("max-age=60, NO-STORE")], ["Private viết hoa", cc("Private, max-age=60")], ["Set-Cookie", cc("public, max-age=60", { "set-cookie": "sid=1" })], ["Vary *", cc("max-age=60", { vary: "Accept-Language, *" })], ["không có thời hạn", cc("public")], ["không có Cache-Control", {}]]; for (const [name, h] of bad) { const { s, r } = await twice(e, h); count(s, 2, name); is(r, "MISS", "v2", name); } for (const status of [404, 500]) { const { s } = await twice(e, cc("max-age=60"), {}, status); count(s, 2, "status " + status); } } },
+      { name: "Hai người, một URL", desc: "Trang /account trả private hoặc kèm Set-Cookie: mỗi người phải nhận đúng trang của mình.",
+        async run(e) { for (const h of [cc("private, no-store"), cc("max-age=60", { "set-cookie": "sid=2" })]) { const s = e.setup(req => ({ headers: h, body: "chào " + req.headers.cookie })); await s.get("/account", { cookie: "An" }); const r = await s.get("/account", { cookie: "Bình" }); ok(r.body === "chào Bình", "Bình nhận «" + r.body + "»: rò trang của người khác"); } } },
+      { name: "Authorization", desc: "Request có Authorization: max-age thôi thì không cất; có public, s-maxage hoặc must-revalidate thì được.",
+        async run(e) { const a = { authorization: "Bearer t" }; let { s } = await twice(e, cc("max-age=60"), a); count(s, 2, "chỉ max-age"); for (const v of ["public, max-age=60", "s-maxage=60", "must-revalidate, max-age=60"]) { const { s, r } = await twice(e, cc(v), a); count(s, 1, v); is(r, "HIT", "v1", v); } } },
+      { name: "s-maxage đè max-age", desc: "Dù đứng trước hay sau, kể cả khi bằng 0.",
+        async run(e) { for (const [v, t, cache] of [["max-age=0, s-maxage=300", 200, "HIT"], ["s-maxage=300, max-age=0", 200, "HIT"], ["public,max-age=300,s-maxage=10", 10, "MISS"], ["s-maxage=0, max-age=300", 1, "MISS"], ["max-age=300, s-maxage=0", 1, "MISS"]]) { const s = e.setup(numbered(cc(v))); await s.get("/p"); s.t = t; const r = await s.get("/p"); ok(r.cache === cache, v + " ở giây " + t + ": phải " + cache + ", nhận " + r.cache); } } },
+      { name: "Vary", desc: "Mỗi giá trị của header trong Vary là một biến thể, giữ song song. Header không nằm trong Vary thì bỏ qua.",
+        async run(e) { const s = e.setup(numbered(cc("max-age=60", { vary: "Accept-Language, X-Device" }))); const vi = { "accept-language": "vi" }, en = { "accept-language": "en" }; await s.get("/p", vi); is(await s.get("/p", en), "MISS", "v2", "tiếng Anh"); is(await s.get("/p", vi), "HIT", "v1", "tiếng Việt lần nữa"); is(await s.get("/p", { ...en, cookie: "x" }), "HIT", "v2", "cookie không nằm trong Vary"); is(await s.get("/p", { "x-device": "vi" }), "MISS", "v3", "giá trị nằm ở header khác"); is(await s.get("/p", { ...vi, "x-device": "mobile" }), "MISS", "v4", "header thứ hai khác"); is(await s.get("/p"), "MISS", "v5", "không gửi header nào"); } },
+      { name: "Age qua hai tầng", desc: "Bản đã 50 giây thì chỉ còn mới 10 giây nữa, ở tầng nào cũng vậy.",
+        async run(e) { let s = e.setup(numbered(cc("max-age=60", { age: "50" }))); await s.get("/p"); s.t = 9; let r = await s.get("/p"); ok(r.cache === "HIT" && r.headers.age === "59", "giây 9 phải HIT với age 59, nhận " + r.cache + " age " + r.headers.age); s.t = 10; is(await s.get("/p"), "MISS", "v2", "age 50 + 10 giây"); const shield = e.setup(numbered(cc("max-age=60"))); const pop = e.setup(async req => shield.edge.handle(req)); await shield.get("/p"); shield.t = pop.t = 50; is(await pop.get("/p"), "MISS", "v1", "PoP lấy từ shield"); shield.t = pop.t = 60; is(await pop.get("/p"), "MISS", "v2", "PoP ở giây 60"); } },
+      { name: "ETag và 304", desc: "Hết hạn thì hỏi kèm if-none-match. 304 giữ thân cũ, cập nhật header và tính lại tuổi.",
+        async run(e) { const s = e.setup((req, n) => req.headers["if-none-match"] === "a1" ? { status: 304, headers: cc("max-age=120") } : { headers: cc("max-age=60", { etag: "a1", age: "40" }), body: "v" + n }); await s.get("/p"); s.t = 61; let r = await s.get("/p"); ok(s.calls[1].headers["if-none-match"] === "a1", "lần hỏi lại phải kèm if-none-match: a1"); is(r, "REVALIDATED", "v1", "sau 304"); ok(r.status === 200, "trả cho client status 200, nhận " + r.status); s.t = 100; is(await s.get("/p"), "HIT", "v1", "hạn đã được tính lại"); s.t = 180; is(await s.get("/p"), "HIT", "v1", "304 đổi hạn thành max-age=120"); s.t = 181; is(await s.get("/p"), "REVALIDATED", "v1", "hỏi lại lần hai"); count(s, 3, "tổng"); } },
+      { name: "Bản mới thay bản cũ", desc: "no-cache: lần nào cũng hỏi. Trang đổi thành private thì bản cũ phải bị bỏ.",
+        async run(e) { let s = e.setup((req, n) => req.headers["if-none-match"] ? { status: 304 } : { headers: cc("no-cache", { etag: "a1" }), body: "v" + n }); await s.get("/p"); is(await s.get("/p"), "REVALIDATED", "v1", "no-cache lần 2"); is(await s.get("/p"), "REVALIDATED", "v1", "no-cache lần 3"); count(s, 3, "no-cache"); s = e.setup((req, n) => ({ headers: n < 3 ? cc("max-age=60", { etag: "e" + n }) : cc("private"), body: "v" + n })); await s.get("/p"); s.t = 61; is(await s.get("/p"), "MISS", "v2", "origin trả 200 mới"); is(await s.get("/p"), "HIT", "v2", "bản mới đã được cất"); s.t = 130; await s.get("/p"); is(await s.get("/p"), "MISS", "v4", "sau khi thành private"); ok(!s.calls[3].headers["if-none-match"], "bản cũ phải bị bỏ, không hỏi lại bằng etag của nó"); const v = e.setup((req, n) => ({ headers: n < 3 ? cc("max-age=60", { vary: "accept-language" }) : cc("private"), body: "v" + n })); const vi = { "accept-language": "vi" }, en = { "accept-language": "en" }; await v.get("/p", vi); v.t = 30; await v.get("/p", en); v.t = 61; is(await v.get("/p", vi), "MISS", "v3", "biến thể vi thành private"); is(await v.get("/p", en), "HIT", "v2", "biến thể en không liên quan"); } },
+      { name: "Purge theo nhãn", desc: "Bỏ mọi trang và mọi biến thể có đúng nhãn đó. sp-1 không phải sp-10.",
+        async run(e) { const tags = { "/sp1": "sp-1 gia", "/sp10": "sp-10", "/list": "dm sp-10 sp-1" }; const s = e.setup((req, n) => ({ headers: cc("max-age=60", { "surrogate-key": tags[new URL(req.url).pathname], vary: "accept-language" }), body: "v" + n })); const vi = { "accept-language": "vi" }, en = { "accept-language": "en" }; await s.get("/sp1", vi); await s.get("/sp1", en); await s.get("/sp10", vi); await s.get("/list", vi); s.edge.purgeTag("sp-1"); is(await s.get("/sp10", vi), "HIT", "v3", "trang nhãn sp-10"); is(await s.get("/sp1", vi), "MISS", "v5", "trang sp-1, tiếng Việt"); is(await s.get("/sp1", en), "MISS", "v6", "trang sp-1, tiếng Anh"); is(await s.get("/list", vi), "MISS", "v7", "trang danh mục"); is(await s.get("/sp1", vi), "HIT", "v5", "sau purge vẫn cất được bản mới"); } },
+      { name: "Purge theo URL", desc: "Bỏ mọi biến thể của URL, kể cả khi URL đưa vào có utm_. Trang khác giữ nguyên.",
+        async run(e) { const s = e.setup(numbered(cc("max-age=60", { vary: "accept-language" }))); const vi = { "accept-language": "vi" }, en = { "accept-language": "en" }; await s.get("/p?b=2&a=1", vi); await s.get("/p?b=2&a=1", en); await s.get("/p?a=2", vi); s.edge.purgeUrl("https://shop.vn/p?utm_source=x&a=1&b=2"); is(await s.get("/p?a=2", vi), "HIT", "v3", "query khác"); is(await s.get("/p?b=2&a=1", vi), "MISS", "v4", "tiếng Việt"); is(await s.get("/p?b=2&a=1", en), "MISS", "v5", "tiếng Anh"); } },
+      { name: "Purge khi request đang bay", desc: "Response của request gửi đi trước lệnh purge: trả cho người hỏi, không cất. Purge không liên quan thì không chặn.",
+        async run(e) { for (const purge of [edge => edge.purgeTag("sp-1"), edge => edge.purgeUrl("https://shop.vn/p")]) { const g = gate(); const s = e.setup(async (req, n) => { if (n === 1) await g.p; return { headers: cc("max-age=60", { "surrogate-key": "sp-1" }), body: "v" + n }; }); const first = s.get("/p"); await sleep(1); purge(s.edge); g.open(); is(await first, "MISS", "v1", "người hỏi trước purge"); is(await s.get("/p"), "MISS", "v2", "bản cũ không được cất"); is(await s.get("/p"), "HIT", "v2", "bản mới được cất"); } const g = gate(); const s = e.setup(async (req, n) => { await g.p; return { headers: cc("max-age=60", { "surrogate-key": "sp-1" }), body: "v" + n }; }); const first = s.get("/p"); await sleep(1); s.edge.purgeTag("sp-2"); s.edge.purgeUrl("https://shop.vn/khac"); g.open(); await first; is(await s.get("/p"), "HIT", "v1", "purge không liên quan"); } },
+      { name: "Purge khi đang hỏi lại", desc: "304 về sau lệnh purge không được làm bản đã purge sống lại.",
+        async run(e) { const g = gate(); const s = e.setup(async (req, n) => { if (n === 2) { await g.p; return { status: 304 }; } return { headers: cc("max-age=60", { etag: "a1", "surrogate-key": "sp-1" }), body: "v" + n }; }); await s.get("/p"); s.t = 61; const second = s.get("/p"); await sleep(1); s.edge.purgeTag("sp-1"); g.open(); const r = await second; ok(r.status === 200 && r.body === "v1", "người hỏi trước purge vẫn phải nhận 200 «v1», nhận " + r.status + " «" + r.body + "»"); is(await s.get("/p"), "MISS", "v3", "sau purge"); ok(!s.calls[2].headers["if-none-match"], "bản đã purge không được dùng để hỏi lại"); } },
+    ];
+    function metaOf() { return last.slice(0, 200); }
+  },
+});
+</script>
+</body>
+</html>

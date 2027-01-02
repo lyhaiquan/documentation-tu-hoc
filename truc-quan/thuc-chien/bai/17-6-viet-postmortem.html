@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>17.6 Tự viết postmortem · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="17.6">
+<main>
+<div class="crumb">Phần 17 · Mổ xẻ sự cố thật · Bài 6</div>
+<h1>Bài tổng kết: tự viết postmortem cho một sự cố</h1>
+<p class="lede">API đã chạy lại. Sáng mai phải trả lời: chuyện gì xảy ra, mất bao nhiêu, làm gì để không lặp lại. Trong tay bạn là log của năm nguồn, mỗi nguồn một đồng hồ, và nếu xếp theo giờ ghi trong log thì thủ phạm trông như vô can.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<div class="callout">Sự cố trong bài là <b>dựng</b> trên <code>shop.example</code>. Mọi log, số đo, người trực và ngày giờ đều là số minh họa, không lấy từ công ty nào.</div>
+<p>Tối 8/12, API của shop lỗi hơn một nửa số request trong khoảng 10 phút. Người trực gom log, sắp theo giờ và thấy:</p>
+<pre>gộp thô: xếp theo giờ ghi trong từng log
+  14:02:19  app  pool acquire timeout (lỗi đầu tiên)
+  14:02:20  lb   503 đầu tiên
+  14:02:24  lb   request thử lại đầu tiên
+  14:03:35  db   job backfill: ALTER TABLE orders ADD COLUMN channel   <b>← sau lỗi 76 giây?</b></pre>
+<p>Đọc theo đó thì job chạm vào bảng <code>orders</code> không thể gây ra lỗi: nó bắt đầu sau. Nhưng đồng hồ máy database chạy <b>nhanh 95 giây</b>. Chỉnh xong:</p>
+<pre>gộp sau khi chỉnh đồng hồ
+  14:02:00  db   job backfill: ALTER TABLE orders ADD COLUMN channel   <b>← trước lỗi 19 giây</b>
+  14:02:19  app  pool acquire timeout (lỗi đầu tiên)
+  14:02:20  lb   503 đầu tiên
+  14:02:24  lb   request thử lại đầu tiên</pre>
+<p>Cùng bốn dòng, kết luận ngược nhau.</p>
+<p>Hệ thống của shop lúc đó:</p>
+<ul>
+<li>API chạy 6 pod, mỗi pod một pool 20 kết nối, dùng chung cho mọi route. PostgreSQL để <code>max_connections = 200</code>.</li>
+<li>Autoscaler thêm pod theo <b>số request đang xử lý</b> trên mỗi pod, tối đa 16 pod. Không theo CPU, vì pod đang chờ database gần như không tốn CPU.</li>
+<li>Mỗi pod có cache sản phẩm trong bộ nhớ, TTL 10 phút. Client tự thử lại 2 lần, không chờ giãn cách.</li>
+<li>SLO: 99,9% request thành công trong 30 ngày, khoảng 30 triệu request, ngân sách lỗi 30.000 (cùng cách tính ở bài 13.5).</li>
+</ul>
+<p><b>Nguồn.</b> Cách viết dựa trên Google SRE Book: chương 15 <em>Postmortem Culture: Learning from Failure</em> (John Lunney và Sue Lueder) và phụ lục <em>Example Postmortem</em> (ví dụ Shakespeare Sonnet++, đề ngày 2015-10-21). Sách ghi bản quyền 2017, trang chương không ghi ngày đăng. <code>https://sre.google/sre-book/postmortem-culture/</code> · <code>https://sre.google/sre-book/example-postmortem/</code></p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: kể lại theo trí nhớ</h2>
+<p>Bản nháp đầu tiên thường ngắn như thế này:</p>
+<pre>Sự cố tối 8/12
+  Nguyên nhân: người chạy job backfill không để ý giờ cao điểm.
+  Xử lý: đã hủy job.
+  Để không lặp lại: cẩn thận hơn khi chạy migration.</pre>
+<ul>
+<li><b>Không đo gì.</b> Không biết mất bao nhiêu request, ngân sách còn bao nhiêu, nên không biết đáng bỏ bao nhiêu công để sửa.</li>
+<li><b>Một nguyên nhân duy nhất.</b> Pool dùng chung, thử lại dồn dập, autoscaler mở thêm kết nối đều biến mất. Lần sau một truy vấn chậm cũng đủ kéo đúng chuỗi đó.</li>
+<li><b>Đổ cho người.</b> Chương Postmortem Culture yêu cầu viết không đổ lỗi: tìm các nguyên nhân góp phần mà không kết tội cá nhân hay đội nào, và coi mọi người đã làm đúng nhất theo thông tin họ có lúc đó. Người sợ bị phạt sẽ giấu chi tiết, mà chi tiết là thứ bạn cần.</li>
+<li><b>Việc không kiểm được.</b> "Cẩn thận hơn" không có người nhận, không có hạn, không ai biết đã xong chưa.</li>
+</ul>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: postmortem dựa trên dữ liệu</h2>
+<p>Sách mô tả postmortem là bản ghi sự cố, ảnh hưởng, cách đã xử lý, nguyên nhân gốc và việc làm tiếp. Sách khuyên định trước <b>khi nào phải viết</b>, ví dụ: người dùng bị gián đoạn quá một ngưỡng, mất dữ liệu, người trực phải can thiệp tay, xử lý quá lâu, hoặc giám sát không tự phát hiện. Sự cố này dính ít nhất hai dòng.</p>
+<p>Mẫu trong phụ lục có: tóm tắt, ảnh hưởng, nguyên nhân gốc, kích hoạt, cách xử lý, cách phát hiện, bảng việc cần làm (việc, loại, người nhận, mã ticket), bài học (điều làm tốt, điều chưa tốt, chỗ may mắn), dòng thời gian và tài liệu kèm. Bài này giữ khung đó và <b>thêm</b> bốn thứ, là đề xuất của khóa:</p>
+<table>
+<tr><th>Thêm</th><th>Để làm gì</th></tr>
+<tr><td>Độ lệch đồng hồ của từng nguồn</td><td>Người đọc kiểm lại được thứ tự</td></tr>
+<tr><td>Giả thuyết đã loại, kèm bằng chứng</td><td>Lần sau khỏi đi lại đường cụt</td></tr>
+<tr><td>Hạn cho mỗi việc</td><td>Bảng mẫu không có cột hạn</td></tr>
+<tr><td>Cách kiểm: chỉ số và ngưỡng</td><td>Đóng ticket phải có bằng chứng</td></tr>
+</table>
+<p>Ba khái niệm hay bị viết lẫn:</p>
+<table>
+<tr><th>Khái niệm</th><th>Câu hỏi</th><th>Trong sự cố này</th></tr>
+<tr><td>Kích hoạt</td><td>Việc gì xảy ra đúng lúc đó?</td><td>Job backfill chạy lúc 14:02</td></tr>
+<tr><td>Nguyên nhân gốc</td><td>Vì sao việc đó được phép làm hỏng?</td><td>Không có gì ngăn một giao dịch vừa <code>ALTER TABLE</code> vừa backfill cả bảng trên production</td></tr>
+<tr><td>Yếu tố góp phần</td><td>Gì làm nó lan rộng hoặc kéo dài?</td><td>Pool dùng chung, thử lại, autoscale không giới hạn theo kết nối, cache lạnh, đồng hồ lệch</td></tr>
+</table>
+<p>Bỏ <b>kích hoạt</b> thì chỉ tối nay không sao. Sửa <b>gốc</b> thì hết cả loại lỗi. Sửa <b>yếu tố góp phần</b> thì lỗi cùng loại nhỏ đi.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>a. Chỉnh đồng hồ bằng điểm neo</h3>
+<p>Điểm neo là một việc được <b>hai</b> nguồn cùng ghi, ví dụ request <code>r2</code>: app ghi lúc gửi câu SQL, database ghi lúc chạy <b>xong</b> (nối bằng <code>request_id</code> đi kèm, bài 13.2). Với câu nhanh, hai thời điểm chỉ cách vài ms, nên chênh lệch gần như toàn bộ là lệch đồng hồ.</p>
+<pre>neo   app (chuẩn)   db          db − app
+r0    14:01:02      14:03:13    131   <b>← câu chạy 36 s, db ghi lúc XONG</b>
+r1    14:01:40      14:03:15     95
+r2    14:01:50      14:03:25     95
+r3    14:01:58      14:03:33     95
+r5    14:12:30      14:14:06     96
+trung vị 95 s · trung bình 102,4 s</pre>
+<p>Lấy <b>trung vị</b>, không lấy trung bình: PostgreSQL với <code>log_min_duration_statement</code> ghi dòng log khi câu lệnh chạy xong, nên một câu chậm thành điểm ngoại lai. Trung bình bị nó kéo lệch 7 giây. Sai số còn lại cỡ 1 giây: hai sự kiện cách nhau ít hơn thế thì đừng kết luận cái nào trước.</p>
+<p>Hai bẫy khác: chat ghi giờ Việt Nam (UTC+7), còn log ghi UTC. Và chat không có điểm neo, nên các dòng của nó phải đánh dấu "chưa đối chiếu". Đừng tin đồng hồ chỉ vì máy "có chạy NTP": máy bị chặn mất đường tới máy chủ NTP có thể lệch dần mà không ai biết.</p>
+<h3>b. Đo ảnh hưởng và các mốc</h3>
+<p>Số theo phút lấy ở load balancer. Quy ước của bài: phút <b>xấu</b> khi hơn 1% request lỗi. <b>Bắt đầu</b> là phút xấu đầu tiên. <b>Hồi phục</b> là phút đầu của 3 phút tốt liên tiếp. Ngưỡng 1% và 3 phút là lựa chọn: đổi chúng thì các mốc đổi, nên phải ghi ra.</p>
+<pre>mốc            giờ     tính từ lúc bắt đầu
+bắt đầu        14:02
+phát hiện      14:05   <b>3 phút</b>   (cảnh báo tốc độ đốt, bài 13.6)
+giảm nhẹ       14:12   <b>10 phút</b>  (hủy job, khóa được nhả)
+hồi phục       14:18   <b>16 phút</b>
+request lỗi    18.532 / 30.000 ngân sách = <b>61,8%</b> trong một tối</pre>
+<ul>
+<li><b>Giảm nhẹ chưa phải hồi phục.</b> Khóa nhả lúc 14:12 nhưng cache đã hết hạn và pod mới còn trống, mọi lần trượt dồn xuống database. Phút 14:14 tốt, 14:15 lại xấu. Lấy "phút tốt đầu tiên" sẽ báo hồi phục sớm 4 phút.</li>
+<li><b>Request lỗi không phải số người bị ảnh hưởng.</b> 18.532 gồm cả request thử lại. SLO của shop đếm mọi request nên ngân sách tính trên số này, nhưng postmortem phải ghi rõ, đừng viết thành "18.532 khách".</li>
+<li>Trước tối đó kỳ này đã dùng 35% ngân sách, giờ còn khoảng 3%. Theo bảng chính sách ở bài 13.5 (còn 0–50%): canary lâu hơn, hoãn thay đổi lớn.</li>
+</ul>
+<h3>c. Kiểm giả thuyết</h3>
+<p>Một giả thuyết bị loại khi dữ liệu nói ngược, dù nghe hợp lý đến đâu:</p>
+<ol>
+<li><b>Thứ tự:</b> nguyên nhân không thể đến sau triệu chứng đầu tiên, sau khi đã trừ sai số đồng hồ.</li>
+<li><b>Gỡ mà không đổi:</b> đã gỡ nó mà tỉ lệ lỗi 3 phút sau vẫn từ 80% mức 3 phút trước trở lên thì nó không phải thứ đang giữ sự cố. Ngưỡng 80% là quy ước của bài.</li>
+</ol>
+<table>
+<tr><th>Giả thuyết</th><th>Bằng chứng</th><th>Kết luận</th></tr>
+<tr><td>Cờ <code>goi_y_moi</code> bật lúc 13:58</td><td>Tắt lúc 14:08, lỗi vẫn 73%</td><td>Loại</td></tr>
+<tr><td>Autoscaler gây hết kết nối</td><td>Thêm pod lúc 14:03:40, lỗi có từ 14:02:19</td><td>Không phải thứ khởi phát, vẫn là yếu tố góp phần</td></tr>
+<tr><td>Client thử lại gây quá tải</td><td>Thử lại đầu tiên lúc 14:02:24, sau lỗi</td><td>Không phải thứ khởi phát, vẫn là yếu tố góp phần</td></tr>
+<tr><td>Job backfill giữ khóa</td><td>Trước lỗi 19 giây, hủy job thì lỗi từ 73% xuống 14%</td><td>Còn đứng</td></tr>
+</table>
+<p>Hai phép thử này tìm thứ <b>khởi phát</b>. Nguyên nhân gốc thì không lọc ra từ giờ giấc được: phải hỏi vì sao việc khởi phát được phép xảy ra. Qua hai phép thử cũng chưa phải đã chứng minh. Mạnh hơn là thấy được cơ chế: <code>pg_blocking_pids</code> chỉ đúng tiến trình của job, và chạy lại trên bản sao ra cùng hiện tượng.</p>
+<h3>d. Chuỗi nhân quả và chỗ nối với khóa</h3>
+<p><code>ADD COLUMN</code> không kèm <code>DEFAULT</code> chạy rất nhanh và lấy được khóa <code>ACCESS EXCLUSIVE</code> gần như ngay. Nhưng khóa giữ tới <b>hết giao dịch</b>, mà cùng giao dịch còn một lệnh <code>UPDATE</code> backfill 40 triệu dòng.</p>
+<table>
+<tr><th>Mắt xích</th><th>Chuyện xảy ra</th><th>Bài</th></tr>
+<tr><td>Khóa bảng</td><td>Mọi câu đụng <code>orders</code> xếp hàng</td><td>7.2, 6.6</td></tr>
+<tr><td>Pool cạn</td><td>120 kết nối đều đang chờ khóa, kể cả route sản phẩm cần kết nối cũng chịu</td><td>6.7, 11.4</td></tr>
+<tr><td>Thử lại</td><td>Lưu lượng gấp đôi, không việc nào xong thêm</td><td>11.2</td></tr>
+<tr><td>Autoscale</td><td>6 → 12 pod, muốn 240 kết nối trong khi trần là 200</td><td>12.5</td></tr>
+<tr><td>Cache lạnh</td><td>Nhả khóa xong, lần trượt cache dồn xuống database</td><td>8.3</td></tr>
+<tr><td>Lỗi dây chuyền</td><td>Vòng phản hồi giữa các mắt xích trên</td><td>11.9</td></tr>
+</table>
+<h3>e. Vì sao phòng thủ sẵn có không chặn được</h3>
+<table>
+<tr><th>Đã có</th><th>Vì sao không đủ</th></tr>
+<tr><td>Hạn chờ lấy kết nối 3 giây</td><td>Biến chờ thành lỗi, nhưng câu đang chạy trên database vẫn giữ kết nối. Role của app không có <code>statement_timeout</code></td></tr>
+<tr><td>Autoscaler</td><td>Thêm pod là thêm kết nối. Không ai tính <code>số pod tối đa × pool</code> so với <code>max_connections</code></td></tr>
+<tr><td>Thử lại</td><td>Giúp với lỗi thoáng qua, hại khi lỗi kéo dài</td></tr>
+<tr><td>Lịch sử deploy</td><td>Job chạy bằng cron trên máy database, không nằm trong đó, nên người trực nghi cờ tính năng trước</td></tr>
+<tr><td>Cảnh báo tốc độ đốt</td><td>Kêu đúng sau 3 phút, nhưng không nói gì về khóa</td></tr>
+</table>
+<p><code>lock_timeout</code> cũng không cứu được: nó giới hạn thời gian <b>chờ</b> khóa, còn job này chờ rất ngắn rồi <b>giữ</b> khóa. <code>statement_timeout</code> cho role chạy job thì cắt được lệnh <code>UPDATE</code> dài, hủy giao dịch và nhả khóa. Cách sửa tận gốc là tách <code>ALTER TABLE</code> khỏi backfill (bài 7.3).</p>
+<h3>f. Postmortem mẫu cho sự cố này</h3>
+<pre>POSTMORTEM · API lỗi tối 2026-12-08 (sự cố dựng, shop.example)
+Trạng thái : đã hồi phục, việc làm tiếp đang mở
+Tóm tắt    : job backfill giữ khóa bảng orders; pool cạn; thử lại và
+             autoscale làm nặng thêm; cache lạnh kéo dài sau khi nhả khóa.
+Ảnh hưởng  : 14:02–14:18 UTC, 18.532 request lỗi (gồm cả thử lại),
+             61,8% ngân sách 30 ngày.
+Phát hiện  : cảnh báo tốc độ đốt, 3 phút. Giảm nhẹ 10, hồi phục 16 phút.
+Kích hoạt  : job backfill chạy giờ cao điểm.
+Gốc        : G1 không có rào chặn DDL và backfill chung một giao dịch.
+Góp phần   : Y1 pool chung, app không có statement_timeout
+             Y2 client thử lại không giãn cách
+             Y3 số pod tối đa × pool vượt max_connections
+             Y4 cache sản phẩm lạnh sau khóa dài
+             Y5 đồng hồ máy db nhanh 95 s, job nằm ngoài lịch sử deploy
+Đã loại    : cờ goi_y_moi (tắt rồi lỗi không giảm).
+Làm tốt    : cảnh báo theo triệu chứng kêu sớm; hủy job là lỗi giảm ngay.
+Chưa tốt   : mất 6 phút từ lúc nhận trang tới lúc hủy được câu đang chặn.
+May mắn    : người trực biết có job đó. Người khác có thể chờ nó chạy hết.
+
+Dòng thời gian (UTC; db đã trừ 95 s; chat đổi từ UTC+7, chưa đối chiếu)
+  13:58:00  bật cờ goi_y_moi
+  14:02:00  job: ALTER TABLE + backfill
+  14:02:19  pool acquire timeout đầu tiên          ← OUTAGE BEGINS
+  14:03:40  autoscaler 6 → 12 pod
+  14:04:31  pod mới không mở được kết nối
+  14:05:00  cảnh báo tốc độ đốt
+  14:06:00  người trực nhận trang, tuyên bố sự cố  ← INCIDENT BEGINS
+  14:08:00  tắt cờ goi_y_moi, lỗi không giảm
+  14:12:10  hủy câu của job, khóa nhả              ← OUTAGE MITIGATED
+  14:15:00  bật giới hạn tốc độ ở load balancer
+  14:18:00  hồi phục                               ← OUTAGE ENDS
+
+Việc cần làm (chữa · loại · người nhận · hạn, rồi chỉ số đạt khi)
+  1 job đụng schema chỉ chạy qua pipeline; CI chặn DDL chung backfill
+    G1,Y5 · phòng · đội nền tảng · 2026-12-22 · job ngoài pipeline = 0
+  2 statement_timeout cho role app
+    Y1 · giảm nhẹ · đội API · 2026-12-15 · giữ kết nối khi khóa ≤ 5 s
+  3 giới hạn số pod theo kết nối
+    Y3 · phòng · đội nền tảng · 2026-12-15 · pod tối đa × pool ≤ 180
+  4 thử lại có giãn cách và ngân sách
+    Y2 · giảm nhẹ · đội mobile · 2026-12-31 · tỉ lệ thử lại ≤ 0,1
+  5 cảnh báo phiên chờ khóa
+    G1 · phát hiện · đội DB · 2026-12-18 · giây chờ trước khi kêu ≤ 10
+  6 phục vụ cache cũ khi nạp lại lỗi
+    Y4 · giảm nhẹ · đội API · 2026-12-31 · tỉ lệ lỗi trang sản phẩm ≤ 0,01
+  7 cảnh báo lệch đồng hồ
+    Y5 · phát hiện · đội DB · 2026-12-18 · độ lệch trước khi kêu ≤ 1 s</pre>
+<p>Con số 180 là 200 trừ 20 kết nối chừa cho quản trị và job. Ba loại phòng, phát hiện, giảm nhẹ là cách chia của khóa (mẫu trong sách dùng mitigate, prevent, process, other). Nhãn mốc viết hoa theo mẫu của sách, ở đó <code>INCIDENT BEGINS</code> là lúc sự cố được tuyên bố. Chữ G, Y là mã để mỗi việc trỏ tới thứ nó chữa. Viết xong phải có người duyệt: sách coi bản không ai duyệt gần như chưa tồn tại.</p>
+
+<h2><span class="no">⑤</span>Lab: viết bộ phân tích sự cố</h2>
+<p>Bạn viết năm hàm. Ô code có sẵn <code>sec("14:02:19")</code> đổi giờ ra giây và <code>hms(giây)</code> đổi ngược. <code>med</code> chưa có, tự viết.</p>
+<p><b>1. <code>estimateOffset(events, ref)</code></b>: mỗi phần tử là <code>{ at: "HH:MM:SS", id?, msg }</code>. Ghép các dòng cùng <code>id</code> giữa hai nguồn, trả về <b>trung vị</b> của <code>giờ nguồn − giờ chuẩn</code> tính bằng giây (dương là nguồn chạy nhanh). Số điểm neo chẵn thì lấy trung bình hai giá trị giữa. Không có điểm neo: <code>null</code>.</p>
+<p><b>2. <code>mergeTimeline(sources, refName)</code></b>: <code>sources = [{ name, tzMin, events }]</code> (mọi sự kiện cùng một ngày UTC), <code>tzMin</code> là phút lệch so với UTC (chat Việt Nam: 420). Đổi mọi dòng về UTC <b>trước</b>, rồi ước độ lệch so với nguồn chuẩn và trừ đi. Trả về <code>{ offsets: { tên: số|null }, events: [{ at, source, msg, checked }] }</code>, sắp theo giờ đã chỉnh, trùng giờ thì giữ thứ tự nguồn trong mảng. <code>offsets</code> không có nguồn chuẩn. <code>checked</code> là <code>false</code> khi nguồn không có điểm neo (khi đó không trừ gì).</p>
+<p><b>3. <code>impact(minutes, cfg)</code></b>: <code>minutes = [{ m: "HH:MM", req, err }]</code> liên tục từng phút. <code>cfg = { slo, windowReq, badRatio, goodStreak, alertAt, mitigatedAt }</code> (hai mốc cuối là <code>"HH:MM"</code>). Phút xấu: <code>err / req &gt; badRatio</code>. Phút tốt: có request và không xấu (phút <code>req = 0</code> không tốt cũng không xấu). Trả về <code>{ start, recover, ttd, ttm, ttr, bad, budgetPct }</code>: <code>start</code> là phút xấu đầu tiên. <code>recover</code> là phút đầu của <code>goodStreak</code> phút tốt liên tiếp sau đó, chưa có thì <code>null</code>. <code>ttd</code>, <code>ttm</code>, <code>ttr</code> là số phút từ <code>start</code>. <code>bad</code> là tổng <code>err</code> từ <code>start</code> tới <b>trước</b> <code>recover</code>. <code>budgetPct</code> là <code>bad</code> trên ngân sách <code>(1 − slo) × windowReq</code>, tính phần trăm, làm tròn 1 chữ số. Không có phút xấu: trả <code>null</code>.</p>
+<p><b>4. <code>judge(hyps, symptomAt, minutes, unc)</code></b>: <code>hyps = [{ id, at, removedAt? }]</code>, giờ <code>"HH:MM:SS"</code>, <code>unc</code> là sai số đồng hồ (giây). Xét theo thứ tự: <code>at − symptomAt &gt; unc</code> → <code>"sau_trieu_chung"</code>. Có <code>removedAt</code> mà tỉ lệ lỗi 3 phút sau phút gỡ từ 80% tỉ lệ 3 phút trước phút gỡ trở lên → <code>"go_khong_het"</code> (không tính phút gỡ; tỉ lệ = tổng err / tổng req; một bên không có request thì bỏ phép thử). <code>|at − symptomAt| ≤ unc</code> → <code>"chua_ro_thu_tu"</code>. Còn lại <code>"con_dung"</code>. Trả về <code>{ verdicts: { id: … }, khoiPhat }</code>, <code>khoiPhat</code> là <code>id</code> còn đứng có <code>at</code> sớm nhất, không có thì <code>null</code>. Đó là ứng viên cho thứ khởi phát, chưa phải nguyên nhân gốc.</p>
+<p><b>5. <code>checkPostmortem(pm)</code></b>: trả về mảng mã lỗi, không lỗi thì mảng rỗng. Hàm này chỉ kiểm <b>cấu trúc</b>, không biết nội dung đúng hay sai.</p>
+<table>
+<tr><th>Mã</th><th>Khi nào</th></tr>
+<tr><td><code>thieu:&lt;tên&gt;</code></td><td>Một trong <code>ngay</code>, <code>tomTat</code>, <code>anhHuong</code>, <code>kichHoat</code>, <code>phatHien</code> (chuỗi), <code>dongThoiGian</code>, <code>nguyenNhanGoc</code>, <code>yeuTo</code>, <code>hanhDong</code> (mảng) bị thiếu hoặc rỗng. Chuỗi toàn khoảng trắng là rỗng</td></tr>
+<tr><td><code>hd&lt;i&gt;:loai</code></td><td>Việc thứ i (đếm từ 1) có <code>loai</code> ngoài <code>phong</code>, <code>phat_hien</code>, <code>giam_nhe</code></td></tr>
+<tr><td><code>hd&lt;i&gt;:nguoi_nhan</code></td><td><code>nguoiNhan</code> rỗng</td></tr>
+<tr><td><code>hd&lt;i&gt;:han</code></td><td><code>han</code> không phải ngày có thật dạng <code>YYYY-MM-DD</code>, hoặc không sau <code>ngay</code></td></tr>
+<tr><td><code>hd&lt;i&gt;:kiem</code></td><td><code>kiem.chiSo</code> rỗng, hoặc <code>kiem.nguong</code> không phải số hữu hạn</td></tr>
+<tr><td><code>chan:&lt;id&gt;</code></td><td>Một nguyên nhân gốc hay yếu tố <code>{ id, text }</code> không có việc nào liệt kê <code>id</code> đó trong <code>chan</code></td></tr>
+<tr><td><code>thieu_loai:&lt;loại&gt;</code></td><td>Không có việc nào loại <code>phong</code>, hoặc loại <code>phat_hien</code></td></tr>
+</table>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: ngân sách và số thực</summary>
+<p><code>(1 - 0.999) * 30000000</code> ra hơi lệch 30.000. Cứ tính rồi làm tròn ở cuối bằng <code>Math.round(x * 10) / 10</code>.</p></details>
+<details class="hint"><summary>Gợi ý: kiểm ngày có thật</summary>
+<p><code>new Date("2027-02-30T00:00:00Z")</code> không báo lỗi mà nhảy sang tháng 3 (hoặc ra Invalid Date). Đổi ngược bằng <code>toISOString().slice(0, 10)</code> rồi so với chuỗi gốc, nhớ kiểm <code>getTime()</code> không phải <code>NaN</code> trước.</p></details>
+<h3>Làm lại với hệ thống thật: tự viết postmortem của bạn</h3>
+<div class="lab">
+<ol>
+<li>Chọn một sự cố bạn từng gặp, hoặc tự gây một cái trên máy mình (bên dưới).</li>
+<li>Gom log từ ít nhất hai nguồn. Tìm ba điểm neo trở lên, ghi độ lệch.</li>
+<li>Viết theo mẫu ở mục ⑥. Đưa cho một người không tham gia đọc: họ kể lại được chuỗi nhân quả thì đạt.</li>
+<li>Với mỗi việc cần làm, hỏi: "ba tháng nữa, ai mở cái gì ra để biết việc này còn tác dụng?"</li>
+</ol>
+</div>
+<p>Muốn tự gây sự cố khóa bảng (cần Docker):</p>
+<pre>docker run -d --name pm-pg -e POSTGRES_PASSWORD=pg postgres:<span class="s">17</span>
+until docker exec pm-pg pg_isready -h <span class="s">127.0.0.1</span> -U postgres; do sleep <span class="s">1</span>; done
+docker exec pm-pg psql -U postgres -c <span class="s">"CREATE TABLE orders(id bigint PRIMARY KEY); INSERT INTO orders SELECT generate_series(1,1000);"</span>
+<span class="c"># cửa sổ 1: giữ khóa 60 giây</span>
+docker exec pm-pg psql -U postgres -c <span class="s">"BEGIN; ALTER TABLE orders ADD COLUMN channel text; SELECT pg_sleep(60); COMMIT;"</span>
+<span class="c"># cửa sổ 2, trong vòng 60 giây đó: câu này đứng chờ</span>
+docker exec pm-pg psql -U postgres -c <span class="s">"SELECT count(*) FROM orders;"</span>
+<span class="c"># cửa sổ 3, cũng trong 60 giây đó: ai chặn ai</span>
+docker exec pm-pg psql -U postgres -c <span class="s">"SELECT pid, pg_blocking_pids(pid) AS bi_chan_boi, left(query, 40) AS cau FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) &gt; 0;"</span>
+<span class="c"># xong thì dọn</span>
+docker rm -f pm-pg</pre>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">mẫu postmortem (chép ra file của đội)</div>
+<pre>POSTMORTEM · &lt;tên ngắn&gt; · &lt;ngày&gt;
+Trạng thái:            Người viết (vai trò):            Người duyệt:
+Tóm tắt (3 câu, người ngoài đội đọc hiểu):
+Ảnh hưởng: thời gian, request lỗi (kể và không kể thử lại), % ngân sách
+Phát hiện: nguồn nào, sau mấy phút · Giảm nhẹ · Hồi phục
+Kích hoạt:
+Nguyên nhân gốc (G1…):
+Yếu tố góp phần (Y1…):
+Giả thuyết đã loại, và bằng chứng:
+Làm tốt / Chưa tốt / May mắn:
+Dòng thời gian (múi giờ, độ lệch của từng nguồn):
+Việc cần làm: việc | loại | chữa G/Y nào | người nhận | hạn | chỉ số và ngưỡng
+Tài liệu kèm: dashboard, log, đoạn chat</pre>
+<div class="file">cau-chan.sql · ai đang chặn ai</div>
+<pre><span class="kw">SELECT</span> pid,
+       pg_blocking_pids(pid) <span class="kw">AS</span> bi_chan_boi,
+       now() - query_start <span class="kw">AS</span> da_chay,
+       left(query, <span class="s">60</span>) <span class="kw">AS</span> cau
+<span class="kw">FROM</span> pg_stat_activity
+<span class="kw">WHERE</span> cardinality(pg_blocking_pids(pid)) &gt; <span class="s">0</span>;
+
+<span class="kw">SELECT</span> pg_cancel_backend(<span class="s">12345</span>);   <span class="c">-- thay 12345 bằng pid đang chặn</span></pre>
+<div class="file">migration-sua.sql · tách DDL và backfill</div>
+<pre><span class="kw">SET</span> lock_timeout = <span class="s">'2s'</span>;                          <span class="c">-- không chờ khóa lâu</span>
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders <span class="kw">ADD</span> <span class="kw">COLUMN</span> channel text;       <span class="c">-- tự commit, khóa nhả ngay</span>
+
+<span class="c">-- chạy nhiều lần, mỗi lô một giao dịch, tăng khoảng id dần (bài 7.3)</span>
+<span class="kw">UPDATE</span> orders <span class="kw">SET</span> channel = <span class="s">'web'</span>
+<span class="kw">WHERE</span> id &gt; <span class="s">0</span> <span class="kw">AND</span> id &lt;= <span class="s">5000</span> <span class="kw">AND</span> channel <span class="kw">IS</span> <span class="kw">NULL</span>;
+
+<span class="kw">ALTER</span> ROLE app <span class="kw">SET</span> statement_timeout = <span class="s">'5s'</span>;      <span class="c">-- áp dụng cho kết nối mới</span></pre>
+<h3>Đi hết khóa: một sự cố, nhiều phần</h3>
+<table>
+<tr><th>Mắt xích</th><th>Ôn ở</th></tr>
+<tr><td>Máy chạy code thế nào (nền để đọc mọi mắt xích)</td><td>Phần 1–3</td></tr>
+<tr><td>Kết nối, load balancer, timeout</td><td>Phần 4, 5</td></tr>
+<tr><td>Khóa, pool, migration</td><td>Phần 6, 7</td></tr>
+<tr><td>Cache lạnh</td><td>Phần 8</td></tr>
+<tr><td>Đo, ngân sách, cảnh báo</td><td>Phần 10, 13</td></tr>
+<tr><td>Thử lại, dây chuyền, autoscale, deploy</td><td>Phần 11, 12</td></tr>
+</table>
+<p>Phần 9, 14, 15, 16 sẽ xuất hiện trong những chuỗi khác. Học tiếp: đọc postmortem công khai và tự vẽ chuỗi nhân quả trước khi đọc phần kết; tổ chức một buổi diễn tập đóng vai người trực (sách gọi là Wheel of Misfortune); và nhận trực một dịch vụ thật, có người kèm.</p>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="311" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA · Clock Synchronization and Accuracy</a><span class="why">Vì sao đồng hồ các máy lệch nhau và NTP chỉ chính xác tới đâu.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="31" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA · Human Errors</a><span class="why">Thiết kế hệ thống cho con người hay sai, thay vì đòi họ đừng sai.</span></li>
+<li><a class="book" data-file="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).pdf" data-page="175" data-vi="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).vi.mono.pdf">Observability Engineering · Core Analysis Loop</a><span class="why">Đặt giả thuyết, kiểm bằng dữ liệu, lặp lại.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="206" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Wait Queue</a><span class="why">Vì sao một khóa mạnh làm mọi câu sau phải xếp hàng.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="291">Cloud Native Go · Cascading Failures</a><span class="why">Vòng phản hồi dương và vì sao thêm máy không phải lúc nào cũng cứu.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const E = {
+  app: "14:02:19  app  pool acquire timeout đầu tiên", lb: "14:02:20  lb  503 đầu tiên",
+  re: "14:02:24  lb  request thử lại đầu tiên", raw: "14:03:35  db  ALTER TABLE orders", fix: "14:02:00  db  ALTER TABLE orders",
+};
+// [phút, request, lỗi]
+const MIN = [["13:58",1200,1],["13:59",1190,0],["14:00",1210,1],["14:01",1205,1],["14:02",1240,410],["14:03",1900,1180],["14:04",2300,1610],["14:05",2500,1830],["14:06",2550,1870],["14:07",2520,1850],["14:08",2500,1830],["14:09",2540,1860],["14:10",2510,1840],["14:11",2530,1850],["14:12",2400,1500],["14:13",1900,420],["14:14",1500,12],["14:15",1800,300],["14:16",1600,140],["14:17",1350,30],["14:18",1250,8],["14:19",1210,2],["14:20",1200,1],["14:21",1205,1]];
+const CHAIN = [["Job backfill","14:02:00"],["Khóa bảng","access exclusive"],["Pool cạn","120 kết nối chờ"],["Thử lại","lưu lượng x2"],["Autoscale","6 → 12 pod"],["Hết kết nối","240 > 200"],["Cache lạnh","sau khi nhả khóa"]];
+const POS = [[10,50],[236,50],[462,50],[688,50],[688,210],[462,210],[236,210]];
+const HYP = [["Cờ goi_y_moi","13:58:00"],["Job backfill","14:02:00"],["Client thử lại","14:02:24"],["Autoscaler","14:03:40"],["Cache lạnh","14:12:10"]];
+TC.stepper({
+  el: "#demo", vb: [900, 400], aria: "Chuỗi sự cố, chỉnh đồng hồ, đo ảnh hưởng và thử giả thuyết",
+  legend: [["hl", "đang xét"], ["ok", "khớp dữ liệu"], ["warn", "làm nặng thêm"], ["fail", "lỗi hoặc bị loại"]],
+  term: true,
+  modes: [
+    { name: "Chuỗi sự cố", sub: "bảy mắt xích", steps: [
+      { k: 1, n: "Job chạy bằng cron trên máy database nên không có trong lịch sử deploy. Nó mở một giao dịch, thêm cột rồi backfill ngay trong đó.", term: [T("14:02:00 BEGIN; ALTER TABLE …; UPDATE …", "p")] },
+      { k: 2, n: "Thêm cột rất nhanh, nhưng khóa ACCESS EXCLUSIVE chỉ nhả khi giao dịch kết thúc. Backfill kéo dài bao lâu thì bảng bị khóa bấy lâu.", term: [T("mọi câu đụng orders: chờ khóa", "err")] },
+      { k: 3, n: "Mỗi request chờ khóa giữ một kết nối. Sáu pod có 120 kết nối và chúng đầy rất nhanh. Route sản phẩm dùng chung pool nên lỗi theo.", term: [T("14:02:19 pool acquire timeout", "err")] },
+      { k: 4, n: "Client thử lại ngay. Lưu lượng gấp đôi nhưng database vẫn không làm xong thêm việc nào.", term: [T("14:02:24 request thử lại đầu tiên", "err")] },
+      { k: 5, n: "Số request đang treo tăng nên autoscaler thêm pod. Nó không biết thứ đang thiếu là kết nối database.", term: [T("14:03:40 scale 6 → 12", "p")] },
+      { k: 6, n: "12 pod nhân 20 kết nối là 240, vượt trần 200. Pod mới khởi động lên rồi không mở được kết nối.", term: [T("14:04:31 hết slot kết nối", "err")] },
+      { k: 7, n: "Hủy job lúc 14:12 thì khóa nhả, nhưng cache đã hết hạn và pod mới còn trống. Các lần trượt dồn xuống database nên lỗi còn kéo dài tới 14:18.", term: [T("14:12:10 ERROR: canceling statement due to user request", "ok"), T("14:18 hồi phục", "ok")] },
+    ] },
+    { name: "Lệch đồng hồ", sub: "xếp lại thứ tự", steps: [
+      { rows: ["app", "lb", "re", "raw"], st: { raw: "bad" }, v: "job trông như đến sau lỗi", n: "Xếp theo giờ ghi trong từng log thì câu của job đứng cuối. Ai tin bảng này sẽ loại job khỏi danh sách nghi phạm.", term: [T("sort theo giờ thô", "p")] },
+      { rows: ["app", "lb", "re", "raw"], st: { raw: "warn" }, v: "db − app: 131, 95, 95, 95, 96 → trung vị 95 s", n: "Năm request được cả app và database ghi lại. Điểm 131 là câu chạy 36 giây, database chỉ ghi khi nó xong. Trung vị bỏ qua điểm đó.", term: [T("offset(db) = +95 s (chạy nhanh)", "ok")] },
+      { rows: ["fix", "app", "lb", "re"], st: { fix: "ok" }, v: "job đến trước lỗi đầu tiên 19 giây", good: 1, n: "Trừ 95 giây khỏi mọi dòng của database. 19 giây lớn hơn hẳn sai số khoảng 1 giây, nên thứ tự này tin được.", term: [T("14:02:00 < 14:02:19", "ok")] },
+    ] },
+    { name: "Đo ảnh hưởng", sub: "tỉ lệ lỗi theo phút", steps: [
+      { upto: 7, marks: [[4, "bắt đầu"], [7, "báo"]], v: "14:05 cảnh báo kêu: phát hiện sau 3 phút", n: "Mỗi cột là tỉ lệ lỗi của một phút ở load balancer. Phút đầu tiên trên 1% là 14:02.", term: [T("14:02 410/1240 = 33%", "err"), T("14:05 alert: burn rate", "p")] },
+      { upto: 16, marks: [[4, "bắt đầu"], [7, "báo"], [14, "gỡ khóa"]], v: "gỡ khóa sau 10 phút, 14:14 nhìn như đã xong", n: "Lỗi rơi ngay khi khóa nhả. Phút 14:14 chỉ còn 0,8%, nhưng một phút tốt chưa phải hồi phục.", term: [T("14:12 giảm nhẹ", "ok"), T("14:14 12/1500 = 0,8%", "ok")] },
+      { upto: 23, marks: [[4, "bắt đầu"], [7, "báo"], [14, "gỡ khóa"], [20, "hồi phục"]], v: "18.532 request lỗi = 61,8% ngân sách 30 ngày", good: 1, n: "14:15 lỗi lên lại vì cache lạnh. Ba phút tốt liên tiếp chỉ bắt đầu từ 14:18, tức 16 phút sau khi sự cố bắt đầu.", term: [T("14:15 300/1800 = 17%", "err"), T("14:18 hồi phục · 61,8%", "ok")] },
+    ] },
+    { name: "Thử giả thuyết", sub: "loại bằng dữ liệu", steps: [
+      { r: {}, v: "lỗi đầu tiên: 14:02:19", n: "Liệt kê mọi thứ thay đổi quanh lúc đó, kèm giờ đã chỉnh. Chưa kết luận gì.", term: [T("5 giả thuyết", "p")] },
+      { r: { 2: ["bad", "đến sau lỗi"], 3: ["bad", "đến sau lỗi"], 4: ["bad", "đến sau lỗi"] }, v: "đến sau triệu chứng thì không phải thứ khởi phát", n: "Ba giả thuyết bắt đầu sau lỗi đầu tiên nên không phải thứ khởi phát. Chúng vẫn có thể làm sự cố nặng thêm, và postmortem vẫn phải ghi.", term: [T("thử lại, autoscale, cache: yếu tố góp phần", "p")] },
+      { r: { 0: ["bad", "tắt rồi vẫn 73%"], 2: ["warn", "góp phần"], 3: ["warn", "góp phần"], 4: ["warn", "góp phần"] }, v: "cờ đến trước lỗi nhưng gỡ ra không đổi gì", n: "Cờ bật trước lỗi 4 phút, nghe rất đáng ngờ, và là cái sớm nhất. Nhưng tắt nó lúc 14:08 thì tỉ lệ lỗi vẫn y nguyên.", term: [T("14:05–14:07: 73% · 14:09–14:11: 73%", "err")] },
+      { r: { 0: ["bad", "tắt rồi vẫn 73%"], 1: ["ok", "gỡ thì 73% → 14%"], 2: ["warn", "góp phần"], 3: ["warn", "góp phần"], 4: ["warn", "góp phần"] }, v: "giả thuyết sớm nhất còn đứng: job backfill", good: 1, n: "Job đến trước lỗi và hủy nó thì lỗi giảm mạnh. Cộng với pg_blocking_pids chỉ đúng tiến trình này, đây là kích hoạt.", term: [T("14:13–14:15: 14%", "ok")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    const foot = () => S.v && g.text(450, 384, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+    if (m === 0) {
+      CHAIN.forEach(([t, s], k) => {
+        const [x, y] = POS[k], on = k < S.k;
+        g.box(x, y, 200, 64, { title: t, sub: s, center: true, state: !on ? "ghost" : k === S.k - 1 ? "hl" : k >= 3 && k <= 5 ? "warn" : k === 6 ? "warn" : "bad", key: "c" + k });
+      });
+      for (let k = 0; k < S.k - 1; k++) {
+        const [x, y] = POS[k], [nx, ny] = POS[k + 1];
+        if (ny > y) g.arrow([x + 100, y + 68], [nx + 100, ny - 4], "", { bad: true, key: "a" + k });
+        else if (nx > x) g.arrow([x + 202, y + 32], [nx - 2, ny + 32], "", { bad: true, key: "a" + k });
+        else g.arrow([x - 2, y + 32], [nx + 202, ny + 32], "", { bad: true, key: "a" + k });
+      }
+    } else if (m === 1) {
+      S.rows.forEach((r, k) => g.box(20, 30 + k * 72, 860, 56, { title: E[r], center: true, mono: true, ts: 15, state: (S.st || {})[r] || "", key: "r" + r }));
+      foot();
+    } else if (m === 2) {
+      g.text(20, 30, "tỉ lệ request lỗi", { size: 15, weight: 700 });
+      g.line([22, 310], [878, 310]);
+      MIN.forEach(([t, req, err], k) => {
+        if (k > S.upto) return;
+        const h = Math.max(3, Math.round(err / req * 230)), x = 28 + k * 35.4;
+        g.box(x, 310 - h, 28, h, { r: 3, state: err / req > 0.01 ? "bad" : "ok", key: "b" + k });
+      });
+      [0, 4, 8, 12, 16, 20].forEach(k => g.text(42 + k * 35.4, 340, MIN[k][0], { anchor: "middle", size: 14, color: "mu" }));
+      S.marks.forEach(([k, t]) => {
+        const x = 42 + k * 35.4;
+        g.line([x, 76], [x, 306 - Math.max(3, MIN[k][2] / MIN[k][1] * 230)], { color: "acc", dash: "4 4", key: "l" + k });
+        g.text(x, 66, t, { anchor: "middle", size: 15, weight: 700, color: "acc", key: "t" + k });
+      });
+      foot();
+    } else {
+      HYP.forEach(([t, at], k) => {
+        const [st, why] = S.r[k] || ["", "chưa xét"];
+        const y = 20 + k * 66;
+        g.box(10, y, 280, 52, { title: t, state: st, key: "h" + k });
+        g.box(304, y, 160, 52, { title: at, center: true, mono: true, ts: 15, key: "at" + k });
+        g.box(478, y, 412, 52, { title: why, center: true, state: st, key: "w" + k + why });
+      });
+      foot();
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `const sec = t => t.split(":").reduce((s, x) => s * 60 + +x, 0) * (t.length === 5 ? 60 : 1);
+const hms = s => [s / 3600, s % 3600 / 60, s % 60].map(x => String(Math.floor(x)).padStart(2, "0")).join(":");
+
+// Bản nháp: tin mọi đồng hồ, lấy phút tốt đầu tiên, tin giả thuyết sớm nhất.
+function estimateOffset(events, ref) { return 0; }
+
+function mergeTimeline(sources, refName) {
+  const events = sources.flatMap(s => s.events.map(e => ({ at: e.at, source: s.name, msg: e.msg, checked: true })));
+  return { offsets: {}, events: events.sort((a, b) => sec(a.at) - sec(b.at)) };
+}
+
+function impact(minutes, cfg) {
+  const first = minutes.findIndex(x => x.err / x.req > cfg.badRatio);
+  if (first < 0) return null;
+  const back = minutes.findIndex((x, i) => i > first && x.err / x.req <= cfg.badRatio);
+  const bad = minutes.slice(first, back).reduce((s, x) => s + x.err, 0);
+  return { start: minutes[first].m, recover: minutes[back].m, ttd: 0, ttm: 0, ttr: back - first, bad, budgetPct: 0 };
+}
+
+function judge(hyps, symptomAt, minutes, unc) {
+  const first = [...hyps].sort((a, b) => sec(a.at) - sec(b.at))[0];
+  return { verdicts: {}, khoiPhat: first ? first.id : null };
+}
+
+function checkPostmortem(pm) { return []; }
+`;
+const LAB_SOL = `// Lời giải mẫu
+const sec = t => t.split(":").reduce((s, x) => s * 60 + +x, 0) * (t.length === 5 ? 60 : 1);
+const hms = s => [s / 3600, s % 3600 / 60, s % 60].map(x => String(Math.floor(x)).padStart(2, "0")).join(":");
+const med = a => {
+  const s = [...a].sort((x, y) => x - y), h = s.length >> 1;
+  return s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2;
+};
+
+function estimateOffset(events, ref) {
+  const at = new Map(ref.filter(e => e.id).map(e => [e.id, sec(e.at)]));
+  const diffs = events.filter(e => at.has(e.id)).map(e => sec(e.at) - at.get(e.id));
+  return diffs.length ? med(diffs) : null;
+}
+
+function mergeTimeline(sources, refName) {
+  // đổi về UTC trước rồi mới so các đồng hồ
+  const utc = s => s.events.map(e => ({ ...e, at: hms(sec(e.at) - s.tzMin * 60) }));
+  const ref = utc(sources.find(s => s.name === refName));
+  const offsets = {}, all = [];
+  for (const s of sources) {
+    const list = utc(s);
+    let off = 0, checked = true;
+    if (s.name !== refName) {
+      const est = estimateOffset(list, ref);
+      offsets[s.name] = est;
+      if (est === null) checked = false; else off = est;
+    }
+    for (const e of list) all.push({ t: sec(e.at) - off, source: s.name, msg: e.msg, checked });
+  }
+  all.sort((a, b) => a.t - b.t);                 // sort ổn định: trùng giờ giữ thứ tự nguồn
+  return { offsets, events: all.map(({ t, ...e }) => ({ at: hms(t), ...e })) };
+}
+
+function impact(minutes, cfg) {
+  const isBad = x => x.req > 0 && x.err / x.req > cfg.badRatio;
+  const isGood = x => x.req > 0 && !isBad(x);
+  const first = minutes.findIndex(isBad);
+  if (first < 0) return null;
+  let back = -1;
+  for (let i = first + 1; i + cfg.goodStreak <= minutes.length; i++)
+    if (minutes.slice(i, i + cfg.goodStreak).every(isGood)) { back = i; break; }
+  const start = minutes[first].m;
+  const bad = minutes.slice(first, back < 0 ? minutes.length : back).reduce((s, x) => s + x.err, 0);
+  const since = m => (sec(m) - sec(start)) / 60;
+  const recover = back < 0 ? null : minutes[back].m;
+  return {
+    start, recover, bad,
+    ttd: since(cfg.alertAt), ttm: since(cfg.mitigatedAt), ttr: recover && since(recover),
+    budgetPct: Math.round(bad / ((1 - cfg.slo) * cfg.windowReq) * 1000) / 10,
+  };
+}
+
+function judge(hyps, symptomAt, minutes, unc) {
+  const ratio = (from, to) => {
+    const w = minutes.filter(x => sec(x.m) >= from && sec(x.m) <= to);
+    const req = w.reduce((s, x) => s + x.req, 0);
+    return req ? w.reduce((s, x) => s + x.err, 0) / req : null;
+  };
+  const stillThere = at => {
+    const m = Math.floor(sec(at) / 60) * 60;
+    const before = ratio(m - 180, m - 60), after = ratio(m + 60, m + 180);
+    return before !== null && after !== null && after >= 0.8 * before;
+  };
+  const verdicts = {};
+  for (const h of hyps) {
+    const late = sec(h.at) - sec(symptomAt);
+    verdicts[h.id] = late > unc ? "sau_trieu_chung"
+      : h.removedAt && stillThere(h.removedAt) ? "go_khong_het"
+      : Math.abs(late) <= unc ? "chua_ro_thu_tu"
+      : "con_dung";
+  }
+  const left = hyps.filter(h => verdicts[h.id] === "con_dung").sort((a, b) => sec(a.at) - sec(b.at));
+  return { verdicts, khoiPhat: left.length ? left[0].id : null };
+}
+
+const TYPES = ["phong", "phat_hien", "giam_nhe"];
+const blank = v => typeof v !== "string" || !v.trim();
+const realDate = s => {
+  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(s)) return false;
+  const d = new Date(s + "T00:00:00Z");
+  return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+};
+
+function checkPostmortem(pm) {
+  const out = [];
+  for (const k of ["ngay", "tomTat", "anhHuong", "kichHoat", "phatHien"]) if (blank(pm[k])) out.push("thieu:" + k);
+  for (const k of ["dongThoiGian", "nguyenNhanGoc", "yeuTo", "hanhDong"])
+    if (!Array.isArray(pm[k]) || !pm[k].length) out.push("thieu:" + k);
+  const actions = pm.hanhDong || [];
+  actions.forEach((a, i) => {
+    const bad = code => out.push("hd" + (i + 1) + ":" + code);
+    if (!TYPES.includes(a.loai)) bad("loai");
+    if (blank(a.nguoiNhan)) bad("nguoi_nhan");
+    if (!realDate(a.han) || !(a.han > pm.ngay)) bad("han");
+    if (!a.kiem || blank(a.kiem.chiSo) || !Number.isFinite(a.kiem.nguong)) bad("kiem");
+  });
+  for (const c of [...(pm.nguyenNhanGoc || []), ...(pm.yeuTo || [])])
+    if (!actions.some(a => (a.chan || []).includes(c.id))) out.push("chan:" + c.id);
+  for (const t of ["phong", "phat_hien"]) if (!actions.some(a => a.loai === t)) out.push("thieu_loai:" + t);
+  return out;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-17-6", file: "postmortem.js", ntests: 13, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const NAMES = ["estimateOffset", "mergeTimeline", "impact", "judge", "checkPostmortem"];
+    const copy = x => JSON.parse(JSON.stringify(x));
+    function makeEnv(code) {
+      const f = load(code, NAMES), e = {};
+      NAMES.forEach(n => { e[n] = (...a) => { const r = f[n](...a.map(x => x && typeof x === "object" ? copy(x) : x)); last = r; return r; }; });
+      return e;
+    }
+    const eq = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want));
+    const E = (at, msg, id) => (id ? { at, msg, id } : { at, msg });
+    const APP = [E("14:01:02", "báo cáo", "r0"), E("14:01:40", "SELECT products", "r1"), E("14:01:50", "SELECT orders", "r2"), E("14:01:58", "SELECT orders", "r3"), E("14:02:19", "pool timeout"), E("14:04:10", "pod mới khởi động xong", "p1"), E("14:04:31", "hết slot"), E("14:12:30", "SELECT products", "r5")];
+    const DB = [E("14:03:13", "báo cáo xong", "r0"), E("14:03:15", "r1", "r1"), E("14:03:25", "r2", "r2"), E("14:03:33", "r3", "r3"), E("14:03:35", "job: ALTER TABLE"), E("14:13:45", "hủy câu của job"), E("14:14:06", "r5", "r5")];
+    const LB = [E("14:01:40", "r1", "r1"), E("14:01:58", "r3", "r3"), E("14:02:20", "503 đầu tiên"), E("14:02:24", "thử lại đầu tiên"), E("14:05:00", "cảnh báo"), E("14:15:00", "bật giới hạn tốc độ")];
+    const DEPLOY = [E("13:58:00", "bật cờ"), E("14:03:40", "scale 6 → 12"), E("14:04:10", "pod mới sẵn sàng", "p1"), E("14:08:00", "cờ đã tắt")];
+    const CHAT = [E("21:06:00", "nhận trang"), E("21:08:00", "tắt cờ"), E("21:12:05", "gõ pg_cancel_backend")];
+    const SRC = [{ name: "app", tzMin: 0, events: APP }, { name: "db", tzMin: 0, events: DB }, { name: "lb", tzMin: 0, events: LB }, { name: "deploy", tzMin: 0, events: DEPLOY }, { name: "chat", tzMin: 420, events: CHAT }];
+    const RAW = [[1200,1],[1190,0],[1210,1],[1205,1],[1240,410],[1900,1180],[2300,1610],[2500,1830],[2550,1870],[2520,1850],[2500,1830],[2540,1860],[2510,1840],[2530,1850],[2400,1500],[1900,420],[1500,12],[1800,300],[1600,140],[1350,30],[1250,8],[1210,2],[1200,1],[1205,1]];
+    const mm = i => "14:" + String(i).padStart(2, "0");
+    const MIN = RAW.map(([req, err], i) => ({ m: i < 2 ? "13:" + (58 + i) : mm(i - 2), req, err }));
+    const CFG = { slo: 0.999, windowReq: 30000000, badRatio: 0.01, goodStreak: 3, alertAt: "14:05", mitigatedAt: "14:12" };
+    const series = list => list.map(([req, err], i) => ({ m: mm(i), req, err }));
+    const H = [{ id: "co", at: "13:58:00", removedAt: "14:08:00" }, { id: "job", at: "14:02:00", removedAt: "14:12:10" }, { id: "thu_lai", at: "14:02:24" }, { id: "scale", at: "14:03:40" }, { id: "cache", at: "14:12:10" }];
+    const act = (loai, nguoiNhan, han, chiSo, nguong, chan) => ({ viec: chiSo, loai, nguoiNhan, han, kiem: { chiSo, nguong }, chan });
+    const PM = () => ({
+      ngay: "2026-12-08", tomTat: "job giữ khóa bảng orders", anhHuong: "18532 request lỗi", kichHoat: "job backfill", phatHien: "cảnh báo tốc độ đốt",
+      dongThoiGian: ["14:02:00 job", "14:02:19 lỗi"],
+      nguyenNhanGoc: [{ id: "G1", text: "không rào chặn DDL chung backfill" }],
+      yeuTo: ["Y1", "Y2", "Y3", "Y4", "Y5"].map(id => ({ id, text: id })),
+      hanhDong: [
+        act("phong", "đội nền tảng", "2026-12-22", "job đụng schema chạy ngoài pipeline", 0, ["G1", "Y5"]),
+        act("giam_nhe", "đội API", "2026-12-15", "giây giữ kết nối khi bảng khóa", 5, ["Y1"]),
+        act("phong", "đội nền tảng", "2026-12-15", "pod tối đa x pool", 180, ["Y3"]),
+        act("giam_nhe", "đội mobile", "2026-12-31", "tỉ lệ request thử lại", 0.1, ["Y2"]),
+        act("phat_hien", "đội DB", "2026-12-18", "giây chờ khóa", 10, ["G1"]),
+        act("giam_nhe", "đội API", "2026-12-31", "tỉ lệ lỗi trang sản phẩm", 0.01, ["Y4"]),
+        act("phat_hien", "đội DB", "2026-12-18", "giây lệch đồng hồ", 1, ["Y5"]),
+      ],
+    });
+    const codes = (got, want, what) => { ok(Array.isArray(got), "checkPostmortem phải trả về một mảng"); eq([...got].sort(), [...want].sort(), what); };
+    const TESTS = [
+      { name: "Độ lệch là trung vị", desc: "5 điểm neo có một điểm ngoại lai 131 giây: trung vị 95, không phải trung bình 102,4. Dấu dương là nguồn chạy nhanh.",
+        run(e) { eq(e.estimateOffset(DB, APP), 95, "db so với app"); eq(e.estimateOffset(APP, DB), -95, "app so với db"); } },
+      { name: "Số neo chẵn, không neo", desc: "Hai điểm neo thì lấy trung bình hai giá trị; không điểm nào thì null; độ lệch hai chữ số và ba chữ số sắp theo số.",
+        run(e) { const ref = [E("10:00:00", "", "a"), E("10:00:00", "", "b"), E("10:00:00", "", "c")]; eq(e.estimateOffset([E("09:59:52", "", "a"), E("09:59:58", "", "b")], ref), -5, "hai neo âm"); eq(e.estimateOffset([E("10:00:09", "", "a"), E("10:01:40", "", "b"), E("10:03:20", "", "c"), E("10:00:00", "không id")], ref), 100, "9, 100, 200"); eq(e.estimateOffset(CHAT, APP), null, "chat"); eq(e.estimateOffset([], APP), null, "rỗng"); } },
+      { name: "Gộp năm nguồn", desc: "db trừ 95 giây, chat đổi từ UTC+7 và đánh dấu chưa đối chiếu; job của database đứng trước lỗi đầu tiên.",
+        run(e) { const r = e.mergeTimeline(SRC, "app"); eq(r.offsets, { db: 95, lb: 0, deploy: 0, chat: null }, "offsets"); const ev = r.events; ok(ev.length === APP.length + DB.length + LB.length + DEPLOY.length + CHAT.length, "phải giữ đủ mọi dòng"); const find = m => ev.findIndex(x => x.msg === m); ok(find("job: ALTER TABLE") >= 0 && find("job: ALTER TABLE") < find("pool timeout"), "job phải đứng trước pool timeout"); eq(ev[find("job: ALTER TABLE")], { at: "14:02:00", source: "db", msg: "job: ALTER TABLE", checked: true }, "dòng của job"); eq(ev[find("gõ pg_cancel_backend")], { at: "14:12:05", source: "chat", msg: "gõ pg_cancel_backend", checked: false }, "dòng chat"); eq(ev[0].msg, "bật cờ", "dòng đầu"); ok(ev.every((x, i) => !i || ev[i - 1].at <= x.at), "chưa sắp theo giờ"); } },
+      { name: "Múi giờ trước, độ lệch sau", desc: "Nguồn ghi UTC+7 và nhanh 30 giây, có điểm neo: kết quả phải về đúng UTC. Trùng giờ thì giữ thứ tự nguồn.",
+        run(e) { const src = [{ name: "a", tzMin: 0, events: [E("03:00:00", "A1", "x"), E("03:05:00", "A2")] }, { name: "vn", tzMin: 420, events: [E("10:00:30", "B1", "x"), E("10:05:30", "B2")] }]; const r = e.mergeTimeline(src, "a"); eq(r.offsets, { vn: 30 }, "offsets"); eq(r.events.map(x => x.at + " " + x.msg), ["03:00:00 A1", "03:00:00 B1", "03:05:00 A2", "03:05:00 B2"], "events"); } },
+      { name: "Các mốc của sự cố", desc: "Một phút tốt ở 14:14 chưa phải hồi phục. Ngân sách 30.000, đã đốt 61,8%.",
+        run(e) { eq(e.impact(MIN, CFG), { start: "14:02", recover: "14:18", bad: 18532, ttd: 3, ttm: 10, ttr: 16, budgetPct: 61.8 }, "impact"); } },
+      { name: "Biên của impact", desc: "Đúng 1% vẫn là tốt; phút không có request cắt chuỗi phút tốt; chưa hồi phục thì null; không phút xấu thì null.",
+        run(e) { const c = { ...CFG, windowReq: 1000000, alertAt: "14:02", mitigatedAt: "14:03" }; eq(e.impact(series([[100, 1], [100, 2], [100, 1], [100, 1], [0, 0], [100, 1], [100, 1], [100, 1], [100, 9]]), c), { start: "14:01", recover: "14:05", bad: 4, ttd: 1, ttm: 2, ttr: 4, budgetPct: 0.4 }, "chuỗi có phút req = 0"); const r = e.impact(series([[100, 0], [100, 50], [100, 0], [100, 0], [100, 30]]), c); ok(r && r.recover === null && r.ttr === null, "chưa đủ 3 phút tốt: recover và ttr phải là null"); eq(r.bad, 80, "bad khi chưa hồi phục"); eq(e.impact(series([[100, 1], [100, 0]]), c), null, "không phút xấu"); eq(e.impact([], c), null, "rỗng"); eq(e.impact(series([[0, 0], [100, 2], [100, 0]]), { ...c, goodStreak: 1 }).recover, "14:02", "goodStreak = 1"); } },
+      { name: "Sớm nhất chưa phải đúng", desc: "Cờ tính năng là thứ sớm nhất nhưng tắt đi lỗi không giảm. Thứ khởi phát còn đứng là job.",
+        run(e) { const r = e.judge(H, "14:02:19", MIN, 2); eq(r.verdicts, { co: "go_khong_het", job: "con_dung", thu_lai: "sau_trieu_chung", scale: "sau_trieu_chung", cache: "sau_trieu_chung" }, "verdicts"); eq(r.khoiPhat, "job", "khoiPhat"); eq(e.judge([...H].reverse(), "14:02:19", MIN, 2).khoiPhat, "job", "đảo thứ tự mảng"); } },
+      { name: "Đồng hồ sai thì kết luận sai", desc: "Dùng giờ thô 14:03:35 cho job thì nó bị loại và không còn thứ khởi phát nào.",
+        run(e) { const raw = H.map(h => h.id === "job" ? { ...h, at: "14:03:35" } : h); const r = e.judge(raw, "14:02:19", MIN, 2); eq(r.verdicts.job, "sau_trieu_chung", "job với giờ thô"); eq(r.khoiPhat, null, "khoiPhat"); } },
+      { name: "Trong sai số thì chưa kết luận", desc: "Cách triệu chứng không quá sai số đồng hồ (kể cả đúng bằng) thì chưa rõ thứ tự; quá sai số mới bị loại. Đã bác bỏ được bằng phép gỡ thì vẫn bác bỏ.",
+        run(e) { const h = [{ id: "a", at: "14:02:14" }, { id: "b", at: "14:02:21" }, { id: "c", at: "14:02:22" }, { id: "d", at: "14:02:16" }, { id: "g", at: "14:02:19", removedAt: "14:08:00" }]; const r = e.judge(h, "14:02:19", MIN, 2); eq(r.verdicts, { a: "con_dung", b: "chua_ro_thu_tu", c: "sau_trieu_chung", d: "con_dung", g: "go_khong_het" }, "unc = 2"); eq(r.khoiPhat, "a", "khoiPhat"); const r2 = e.judge(h.slice(0, 1), "14:02:19", MIN, 5); eq(r2.verdicts.a, "chua_ro_thu_tu", "unc = 5"); eq(r2.khoiPhat, null, "khoiPhat khi chỉ có cái chưa rõ"); } },
+      { name: "Cửa sổ gỡ", desc: "Tính tỉ lệ bằng tổng lỗi / tổng request, bỏ phút gỡ, đúng 80% là không hết; thiếu dữ liệu một bên thì bỏ phép thử.",
+        run(e) { const h = [{ id: "x", at: "13:00:00", removedAt: "14:03:30" }]; const go = list => e.judge(h, "14:00:00", series(list), 1).verdicts.x; eq(go([[100, 50], [100, 50], [100, 50], [100, 0], [100, 40], [100, 40], [100, 40]]), "go_khong_het", "đúng 80%"); eq(go([[100, 50], [100, 50], [100, 50], [100, 100], [100, 39], [100, 39], [100, 39]]), "con_dung", "39% so với 50%, phút gỡ không tính"); eq(go([[1000, 500], [10, 0], [10, 0], [100, 0], [1000, 100], [10, 10], [10, 10]]), "con_dung", "tính trên tổng"); eq(go([[100, 50], [100, 50], [100, 50], [100, 50]]), "con_dung", "không có phút sau"); eq(go([[100, 90], [100, 10], [100, 10], [100, 10], [100, 12], [100, 12], [100, 12], [100, 90]]), "con_dung", "chỉ 3 phút mỗi bên"); } },
+      { name: "Postmortem đủ", desc: "Bản mẫu của bài không có mã lỗi nào; bản rỗng báo thiếu đủ mọi mục.",
+        run(e) { codes(e.checkPostmortem(PM()), [], "bản mẫu"); codes(e.checkPostmortem({}), ["thieu:ngay", "thieu:tomTat", "thieu:anhHuong", "thieu:kichHoat", "thieu:phatHien", "thieu:dongThoiGian", "thieu:nguyenNhanGoc", "thieu:yeuTo", "thieu:hanhDong", "thieu_loai:phong", "thieu_loai:phat_hien"], "bản rỗng"); const p = PM(); p.tomTat = "   "; p.dongThoiGian = []; codes(e.checkPostmortem(p), ["thieu:tomTat", "thieu:dongThoiGian"], "khoảng trắng và mảng rỗng"); } },
+      { name: "Việc không kiểm được", desc: "Thiếu người nhận, hạn sai hoặc không sau ngày sự cố, không có chỉ số và ngưỡng, loại lạ. Ngưỡng bằng 0 là hợp lệ.",
+        run(e) { const p = PM(); p.hanhDong[0].han = "2027-02-30"; p.hanhDong[1].han = "2026-12-08"; p.hanhDong[2].han = "31/12"; p.hanhDong[3].nguoiNhan = " "; p.hanhDong[3].kiem = { chiSo: "cẩn thận hơn" }; p.hanhDong[4].kiem.nguong = "thấp"; p.hanhDong[5].loai = "nhac_nho"; p.hanhDong[6].kiem.chiSo = ""; codes(e.checkPostmortem(p), ["hd1:han", "hd2:han", "hd3:han", "hd4:nguoi_nhan", "hd4:kiem", "hd5:kiem", "hd6:loai", "hd7:kiem"], "kết quả"); const q = PM(); delete q.hanhDong[0].kiem; q.hanhDong[1].kiem.nguong = Infinity; q.hanhDong[2].han = "2026-13-01"; codes(e.checkPostmortem(q), ["hd1:kiem", "hd2:kiem", "hd3:han"], "thiếu kiem, vô hạn, tháng 13"); } },
+      { name: "Nguyên nhân không ai chữa", desc: "Mỗi gốc và yếu tố phải có việc trỏ tới; phải có cả việc phòng và việc phát hiện.",
+        run(e) { const p = PM(); p.hanhDong = p.hanhDong.filter(a => !a.chan.includes("Y2")); p.nguyenNhanGoc.push({ id: "G2", text: "x" }); codes(e.checkPostmortem(p), ["chan:Y2", "chan:G2"], "thiếu việc cho Y2 và G2"); const q = PM(); q.hanhDong.forEach(a => a.loai = "giam_nhe"); codes(e.checkPostmortem(q), ["thieu_loai:phong", "thieu_loai:phat_hien"], "toàn giảm nhẹ"); delete q.hanhDong[0].chan; q.hanhDong[4].chan = []; codes(e.checkPostmortem(q), ["chan:G1", "thieu_loai:phong", "thieu_loai:phat_hien"], "việc không có chan"); } },
+    ];
+    function metaOf() { return last === null || last === undefined ? "" : JSON.stringify(last).slice(0, 200); }
+  },
+});
+</script>
+</body>
+</html>

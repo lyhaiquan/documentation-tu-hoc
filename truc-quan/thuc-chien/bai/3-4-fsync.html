@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3.4 fsync và độ bền dữ liệu · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="3.4">
+<main>
+<div class="crumb">Phần 3 · Hệ điều hành bên dưới ứng dụng · Bài 4</div>
+<h1><code>fsync</code> và độ bền dữ liệu: ghi xong rồi mà mất điện vẫn mất dữ liệu</h1>
+<p class="lede">Sau một lần máy ảo bị khởi động lại đột ngột, file cấu hình của dịch vụ còn đúng 0 byte, và dịch vụ không lên nổi. Code ghi file trông hoàn toàn đúng: mở, ghi, đóng, không lỗi nào. <code>write</code> thành công chỉ có nghĩa là dữ liệu đã vào RAM.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một agent cấu hình nhận cấu hình mới từ máy chủ trung tâm và ghi đè file <code>/etc/app/config.json</code>:</p>
+<pre><span class="kw">func</span> <span class="f">save</span>(cfg []<span class="kw">byte</span>) <span class="kw">error</span> {
+    <span class="kw">return</span> os.<span class="f">WriteFile</span>(<span class="s">"/etc/app/config.json"</span>, cfg, <span class="s">0644</span>)   <span class="c">// mở O_TRUNC, ghi, đóng</span>
+}</pre>
+<p>Chạy ổn hàng tháng. Rồi một đêm host ảo hóa gặp sự cố, mọi máy ảo bị khởi động lại đột ngột. Sáng ra, trên vài chục máy:</p>
+<pre>$ ls -l /etc/app/config.json
+-rw-r--r-- 1 root root 0 Dec 19 02:14 /etc/app/config.json
+$ systemctl status app
+… panic: config: unexpected end of JSON input</pre>
+<p>Cấu hình cũ đã mất, cấu hình mới cũng không có. Chuyện gì đã xảy ra?</p>
+<ol>
+<li><code>O_TRUNC</code> cắt file về 0 byte. Đây là thay đổi <b>metadata</b>, và nhiều hệ thống file ghi metadata xuống đĩa sớm (qua journal).</li>
+<li><code>write</code> chép nội dung mới vào page cache (bài 3.3), rồi trả về thành công.</li>
+<li>Máy mất điện trước khi luồng flusher kịp ghi dữ liệu: trên đĩa là một file đã bị cắt về 0, và không có nội dung mới.</li>
+</ol>
+<p>Đây là một lỗi rất nổi tiếng. Năm 2009, ext4 với cơ chế cấp phát trễ (delayed allocation) đã làm hàng loạt người dùng mất file cấu hình đúng theo kiểu này. Animation đi qua ba cách ghi file và cho mất điện ở từng thời điểm.</p>
+
+<div id="demo"></div>
+
+<p>Công thức an toàn đã được dùng hàng chục năm (database, git, trình quản lý gói đều dùng):</p>
+<ol>
+<li>Ghi vào file <b>tạm</b> cùng thư mục.</li>
+<li><code>fsync</code> file tạm.</li>
+<li><code>rename</code> file tạm đè lên file đích (thao tác nguyên tử).</li>
+<li><code>fsync</code> <b>thư mục</b>.</li>
+</ol>
+<p>Mất điện ở bất kỳ đâu, file đích chỉ có thể là bản cũ nguyên vẹn hoặc bản mới nguyên vẹn.</p>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: ghi nguyên tử bằng file tạm + rename</h2>
+<pre><span class="kw">func</span> <span class="f">writeFileAtomic</span>(path <span class="kw">string</span>, data []<span class="kw">byte</span>, perm os.FileMode) <span class="kw">error</span> {
+    dir := filepath.<span class="f">Dir</span>(path)
+    tmp, err := os.<span class="f">CreateTemp</span>(dir, <span class="s">".tmp-*"</span>)          <span class="c">// cùng thư mục → cùng hệ thống file → rename nguyên tử</span>
+    <span class="kw">if</span> err != <span class="kw">nil</span> { <span class="kw">return</span> err }
+    <span class="kw">defer</span> os.<span class="f">Remove</span>(tmp.<span class="f">Name</span>())                        <span class="c">// dọn nếu lỗi giữa chừng (sau rename thì không còn tên này)</span>
+    <span class="kw">if</span> _, err := tmp.<span class="f">Write</span>(data); err != <span class="kw">nil</span> { tmp.<span class="f">Close</span>(); <span class="kw">return</span> err }
+    <span class="kw">if</span> err := tmp.<span class="f">Sync</span>(); err != <span class="kw">nil</span> { tmp.<span class="f">Close</span>(); <span class="kw">return</span> err } <span class="c">// 1. dữ liệu xuống đĩa</span>
+    <span class="kw">if</span> err := tmp.<span class="f">Close</span>(); err != <span class="kw">nil</span> { <span class="kw">return</span> err }
+    <span class="kw">if</span> err := os.<span class="f">Chmod</span>(tmp.<span class="f">Name</span>(), perm); err != <span class="kw">nil</span> { <span class="kw">return</span> err }
+    <span class="kw">if</span> err := os.<span class="f">Rename</span>(tmp.<span class="f">Name</span>(), path); err != <span class="kw">nil</span> { <span class="kw">return</span> err } <span class="c">// 2. đổi tên nguyên tử</span>
+    d, err := os.<span class="f">Open</span>(dir)
+    <span class="kw">if</span> err != <span class="kw">nil</span> { <span class="kw">return</span> err }
+    <span class="kw">defer</span> d.<span class="f">Close</span>()
+    <span class="kw">return</span> d.<span class="f">Sync</span>()                                     <span class="c">// 3. tên mới xuống đĩa</span>
+}</pre>
+<table>
+<tr><th>Bước</th><th>Bỏ đi thì sao</th></tr>
+<tr><td><code>fsync</code> file tạm</td><td>Hệ thống file có thể ghi “đổi tên” xuống đĩa trước dữ liệu. Sau sự cố, file đích tồn tại nhưng rỗng hoặc chứa rác. Đây đúng là lỗi ext4 năm 2009</td></tr>
+<tr><td><code>rename</code> thay vì ghi đè</td><td>Ghi đè tại chỗ luôn có lúc file chỉ mới ghi được một nửa</td></tr>
+<tr><td><code>fsync</code> thư mục</td><td>Hàm trả về thành công, nhưng sau sự cố có thể thấy lại bản <em>cũ</em>, vì việc đổi tên chưa xuống đĩa. Với cấu hình thì có thể chấp nhận; với dữ liệu đã hứa với người dùng là “đã lưu” thì không</td></tr>
+</table>
+<div class="callout"><b>Thư viện có sẵn:</b> Go có <code>github.com/google/renameio</code>; Python có thể dùng <code>os.replace</code> cùng <code>os.fsync</code> theo đúng công thức trên. Database (PostgreSQL, SQLite, etcd) đã tự làm những việc này cho dữ liệu của chúng; bài này dành cho file mà chính chương trình của bạn tự quản lý.</div>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. fsync tốn kém: gộp lại (group commit)</h3>
+<p>Một lần <code>fsync</code> trên SSD tốn khoảng 0,1–2 ms, trên HDD 5–10 ms, và trên ổ mạng của cloud có thể vài ms. Nếu mỗi giao dịch đều <code>fsync</code> riêng thì thông lượng bị giới hạn ở vài trăm tới vài nghìn giao dịch mỗi giây. Database giải quyết bằng <b>group commit</b>: gom các giao dịch tới trong vài trăm µs, ghi chung vào log, rồi một lần <code>fsync</code> cho tất cả. Đánh đổi: mỗi giao dịch chờ thêm một chút.</p>
+<h3>b. Khi fsync báo lỗi</h3>
+<p>Năm 2018, nhóm phát triển PostgreSQL phát hiện (“fsyncgate”): trên Linux, khi <code>fsync</code> thất bại vì lỗi ghi đĩa, kernel có thể <em>xóa cờ bẩn</em> của các trang đó. Gọi <code>fsync</code> lần nữa sẽ báo thành công, trong khi dữ liệu không bao giờ được ghi. Bài học: <b>lỗi fsync phải coi là nghiêm trọng</b>. Đừng thử lại rồi coi như xong; hãy dừng và khôi phục từ log. PostgreSQL từ đó chọn cách dừng ngay khi fsync lỗi.</p>
+<h3>c. Đĩa cũng có bộ đệm riêng</h3>
+<p>Ổ cứng và SSD có bộ đệm ghi riêng trong thiết bị. <code>fsync</code> trên Linux gửi lệnh “flush cache” xuống thiết bị. Một số ổ SSD tiêu dùng giá rẻ trả lời “xong” khi dữ liệu mới vào bộ đệm của nó; SSD cho server có tụ điện để kịp ghi khi mất điện. Trên macOS, <code>fsync</code> <em>không</em> flush bộ đệm của thiết bị; phải dùng <code>fcntl(F_FULLFSYNC)</code>.</p>
+<h3>d. Các mức đồng bộ</h3>
+<table>
+<tr><th>Cách</th><th>Bảo đảm</th></tr>
+<tr><td><code>fsync(fd)</code></td><td>Dữ liệu và metadata của file (kích thước, thời gian) xuống đĩa</td></tr>
+<tr><td><code>fdatasync(fd)</code></td><td>Dữ liệu, và metadata cần để đọc lại (kích thước); bỏ qua thời gian sửa: nhanh hơn một chút</td></tr>
+<tr><td><code>O_SYNC</code> / <code>O_DSYNC</code></td><td>Mỗi <code>write</code> tự đồng bộ: đơn giản nhưng chậm</td></tr>
+<tr><td><code>sync_file_range</code></td><td>Bắt đầu ghi một vùng mà không chờ; không bảo đảm độ bền, dùng để làm đều tải ghi</td></tr>
+</table>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Hai loại thay đổi, hai đường xuống đĩa</h3>
+<ul>
+<li><b>Dữ liệu</b> (nội dung file) nằm trong các trang bẩn của page cache, xuống đĩa khi flusher chạy hoặc khi <code>fsync</code>.</li>
+<li><b>Metadata</b> (tên trong thư mục, kích thước, cắt file, đổi tên) được hệ thống file có journal (ext4, XFS) gom vào giao dịch journal, commit định kỳ khoảng mỗi 5 giây. Thứ tự hai loại này xuống đĩa <b>không</b> được bảo đảm, trừ khi bạn ép bằng <code>fsync</code>.</li>
+</ul>
+<p>Vì vậy “đổi tên” có thể xuống đĩa trước “nội dung”: sau sự cố, tên mới trỏ tới một file chưa có dữ liệu. ext4 về sau thêm một bản vá nhỏ: khi <code>rename</code> đè lên file cũ, nó tự ép ghi dữ liệu của file mới (tùy chọn <code>auto_da_alloc</code>). Nhưng không hệ thống file nào khác hứa điều đó, nên code đúng vẫn phải <code>fsync</code>.</p>
+<h3>Vì sao rename là nguyên tử</h3>
+<p>POSIX bảo đảm: <code>rename(tmp, path)</code> đổi mục thư mục <code>path</code> sang trỏ inode mới trong một thao tác. Bất kỳ ai mở <code>path</code> cũng thấy hoặc file cũ, hoặc file mới, không bao giờ thấy khoảng giữa. Nhưng tính nguyên tử đó là với các <em>tiến trình đang chạy</em>. Để nó cũng đúng sau sự cố, chính mục thư mục phải xuống đĩa, tức là <code>fsync</code> thư mục.</p>
+<h3>WAL: cách database biến ghi ngẫu nhiên thành ghi tuần tự</h3>
+<p>Database không <code>fsync</code> từng trang dữ liệu sau mỗi giao dịch. Nó ghi một bản ghi nhỏ mô tả thay đổi vào cuối file log (<b>write-ahead log</b>), <code>fsync</code> log, rồi báo “đã commit”. Các trang dữ liệu thật được ghi sau, thong thả. Sau sự cố, database đọc lại log và áp lại các thay đổi chưa kịp xuống trang dữ liệu. Ghi thêm vào cuối một file là kiểu ghi nhanh nhất có thể; bài 6.x và khóa Hệ phân tán sẽ đi sâu.</p>
+
+<h2><span class="no">⑤</span>Lab: ghi file chịu được mất điện</h2>
+<p>Bạn sẽ viết <code>saveAtomic(fs, path, data)</code> bằng một API hệ thống file giả lập. Bộ kiểm tra sẽ:</p>
+<ol>
+<li>Chạy hàm của bạn nhiều lần, mỗi lần <b>rút điện</b> sau đúng k thao tác (k = 0, 1, 2, … tới hết), rồi khôi phục từ những gì thật sự đã xuống đĩa.</li>
+<li>Làm điều đó với hai kiểu hệ thống file: “lười” (chỉ <code>fsync</code> mới ghi xuống đĩa) và “ghi metadata sớm” (mọi thay đổi tên và cắt file xuống đĩa ngay, còn dữ liệu thì không, giống ext4 cấp phát trễ).</li>
+<li>Kiểm tra: sau mọi lần rút điện, file đích phải là bản <b>cũ</b> nguyên vẹn hoặc bản <b>mới</b> nguyên vẹn. Và khi hàm đã trả về, bản mới phải chắc chắn còn sau sự cố.</li>
+</ol>
+<table class="api">
+<tr><th>API (<code>fs</code>)</th><th>Ý nghĩa</th></tr>
+<tr><td><code>open(path, { create, trunc })</code> → fd</td><td>Mở file; <code>create</code>: tạo nếu chưa có; <code>trunc</code>: cắt về rỗng</td></tr>
+<tr><td><code>write(fd, data)</code></td><td>Nối <code>data</code> (chuỗi) vào cuối file, chỉ trong page cache</td></tr>
+<tr><td><code>fsync(fd)</code></td><td>Đưa nội dung hiện tại của file xuống đĩa (không gồm tên trong thư mục)</td></tr>
+<tr><td><code>close(fd)</code></td><td>Đóng. Không làm dữ liệu xuống đĩa</td></tr>
+<tr><td><code>rename(from, to)</code></td><td>Đổi tên nguyên tử (với các tiến trình đang chạy)</td></tr>
+<tr><td><code>fsyncDir(dir)</code></td><td>Đưa các tên trong thư mục <code>dir</code> xuống đĩa. <code>dir</code> phải đúng là thư mục chứa file</td></tr>
+<tr><td><code>dirname(path)</code></td><td>Hàm tiện ích: <code>"/etc/app/config.json"</code> → <code>"/etc/app"</code></td></tr>
+</table>
+
+<div id="ide"></div>
+
+<details class="hint"><summary>Gợi ý 1: vì sao cách “mở trunc + ghi” trượt bài kiểm 3?</summary>
+<p>Ở chế độ ghi metadata sớm, ngay sau <code>open(path, { trunc: true })</code> thì việc cắt file đã xuống đĩa. Rút điện ngay sau đó, file còn 0 byte: không phải bản cũ cũng không phải bản mới.</p></details>
+<details class="hint"><summary>Gợi ý 2: vì sao “ghi tạm + rename” mà thiếu fsync vẫn trượt?</summary>
+<p>Ở chế độ ghi metadata sớm, <code>rename</code> xuống đĩa ngay, nhưng nội dung file tạm thì chưa. Rút điện ngay sau rename, đích là một file rỗng. Phải <code>fsync</code> file tạm <em>trước</em> rename.</p></details>
+<details class="hint"><summary>Gợi ý 3: bài kiểm 2</summary>
+<p>Ở chế độ lười, sau rename mà chưa <code>fsyncDir</code>, đĩa vẫn ghi tên đích trỏ tới inode cũ. Hàm đã trả về “thành công” nhưng sự cố sau đó sẽ đưa bản cũ quay lại.</p></details>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li><code>strace -e trace=openat,write,fsync,fdatasync,rename,renameat,close</code> chạy <code>writeFileAtomic</code> ở mục ②, đối chiếu từng bước với công thức.</li>
+<li>Đo chi phí: chương trình ghi 1.000 bản ghi nhỏ, so khi <code>fsync</code> sau mỗi bản ghi và khi <code>fsync</code> một lần mỗi 100 bản ghi.</li>
+<li>Tạo hệ thống file trong file: <code>mkfs.ext4 img; mount -o loop img /mnt</code>. Dùng <code>dm-flakey</code> hoặc đơn giản là <code>echo b &gt; /proc/sysrq-trigger</code> trong máy ảo thử nghiệm ngay sau khi ghi, để thấy dữ liệu chưa fsync biến mất.</li>
+<li>Đọc lại câu chuyện “fsyncgate” trong danh sách thư của PostgreSQL năm 2018 để thấy vì sao lỗi fsync phải coi là nghiêm trọng.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">wal.go · nhật ký ghi trước tối giản: append + fsync theo lô</div>
+<pre><span class="kw">type</span> WAL <span class="kw">struct</span> {
+    mu      sync.Mutex
+    f       *os.File
+    pending []<span class="kw">chan error</span>
+}
+
+<span class="c">// Append ghi bản ghi vào page cache, rồi chờ lần fsync chung tiếp theo (group commit)</span>
+<span class="kw">func</span> (w *WAL) <span class="f">Append</span>(rec []<span class="kw">byte</span>) <span class="kw">error</span> {
+    done := <span class="f">make</span>(<span class="kw">chan error</span>, <span class="s">1</span>)
+    w.mu.<span class="f">Lock</span>()
+    _, err := w.f.<span class="f">Write</span>(<span class="f">frame</span>(rec))                 <span class="c">// độ dài + CRC + dữ liệu</span>
+    w.pending = <span class="f">append</span>(w.pending, done)
+    w.mu.<span class="f">Unlock</span>()
+    <span class="kw">if</span> err != <span class="kw">nil</span> { <span class="kw">return</span> err }
+    <span class="kw">return</span> &lt;-done                                  <span class="c">// chỉ trả "đã commit" sau khi fsync xong</span>
+}
+
+<span class="kw">func</span> (w *WAL) <span class="f">syncLoop</span>() {
+    <span class="kw">for</span> <span class="kw">range</span> time.<span class="f">Tick</span>(<span class="s">2</span> * time.Millisecond) {
+        w.mu.<span class="f">Lock</span>(); batch := w.pending; w.pending = <span class="kw">nil</span>; w.mu.<span class="f">Unlock</span>()
+        <span class="kw">if</span> <span class="f">len</span>(batch) == <span class="s">0</span> { <span class="kw">continue</span> }
+        err := w.f.<span class="f">Sync</span>()                          <span class="c">// một fsync cho cả lô</span>
+        <span class="kw">if</span> err != <span class="kw">nil</span> { log.<span class="f">Fatalf</span>(<span class="s">"wal: fsync lỗi, dừng để khôi phục: %v"</span>, err) }  <span class="c">// đừng thử lại!</span>
+        <span class="kw">for</span> _, d := <span class="kw">range</span> batch { d &lt;- <span class="kw">nil</span> }
+    }
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="283" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · 13.3 Controlling Kernel Buffering of File I/O</a><span class="why">fsync, fdatasync, O_SYNC và đo chi phí của từng cách.</span></li>
+<li><a class="book" data-file="Operating Systems - Three Easy Pieces.pdf" data-page="508" data-vi="Operating Systems - Three Easy Pieces.vi.mono.pdf">OSTEP · 42 Crash Consistency: FSCK and Journaling</a><span class="why">Vì sao hệ thống file cần journal, và các chế độ journal khác nhau thế nào.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="245" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA · The Meaning of ACID</a><span class="why">“Durability” thật sự hứa điều gì, và những giới hạn của nó.</span></li>
+<li><a class="book" data-file="Database Internals - A Deep Dive (Alex Petrov).pdf" data-page="150" data-vi="Database Internals - A Deep Dive (Alex Petrov).vi.mono.pdf">Database Internals · Chương 7: Log-Structured Storage</a><span class="why">Log, WAL và cách database dựng độ bền trên fsync.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: ba cách ghi, rút điện ở từng bước ---------- */
+const OPS = { x: 16, w: 300 }, RAM = { x: 360, w: 250 }, DISK = { x: 650, w: 234 };
+const T = (t, c) => [t, c];
+function draw(g, S) {
+  g.text(OPS.x + OPS.w / 2, 26, "Các thao tác", { anchor: "middle", size: 15, weight: 700 });
+  g.text(RAM.x + RAM.w / 2, 26, "Page cache (RAM)", { anchor: "middle", size: 15, weight: 700 });
+  g.text(DISK.x + DISK.w / 2, 26, S.crash ? "Đĩa sau khi rút điện" : "Trên đĩa", { anchor: "middle", size: 15, weight: 700, color: S.crash ? "bad" : undefined });
+  (S.ops || []).forEach(([t, st], i) => g.box(OPS.x, 44 + i * 50, OPS.w, 42, { title: t, mono: true, ts: 13.5, state: st, key: "o" + i + t }));
+  (S.ram || []).forEach(([t, s, st], i) => g.box(RAM.x, 44 + i * 74, RAM.w, 64, { title: t, sub: s, state: st, key: "r" + i + t }));
+  (S.disk || []).forEach(([t, s, st], i) => g.box(DISK.x, 44 + i * 74, DISK.w, 64, { title: t, sub: s, state: st, key: "d" + i + t }));
+  if (S.verdict) g.text(450, 356, S.verdict, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const OLD = ["config.json", "bản cũ · 2 KB", "ok"];
+TC.stepper({
+  el: "#demo", vb: [900, 372], aria: "Ghi file và rút điện ở từng thời điểm",
+  legend: [["ent", "thao tác"], ["hl", "đang làm"], ["warn", "chỉ ở RAM"], ["ok", "nguyên vẹn"], ["fail", "hỏng / mất"]],
+  term: true,
+  modes: [
+    { name: "Ghi đè tại chỗ", sub: "os.WriteFile", steps: [
+      { ops: [["open(config, O_TRUNC)", "hl"]], ram: [["config.json", "0 byte (đã cắt)", "warn"]], disk: [OLD],
+        n: "os.WriteFile mở file với O_TRUNC: trong page cache, file bị cắt về 0 byte. Trên đĩa vẫn là bản cũ, nhưng không lâu nữa." },
+      { ops: [["open(config, O_TRUNC)", ""], ["(journal commit)", "warn"]], ram: [["config.json", "0 byte", "warn"]], disk: [["config.json", "0 byte (đã cắt)", "bad"]],
+        n: "Việc cắt file là thay đổi metadata. Journal của ext4/XFS commit định kỳ (khoảng 5 giây) và có thể ghi nó xuống đĩa trước cả dữ liệu mới. Trên đĩa giờ là một file rỗng." },
+      { ops: [["open(config, O_TRUNC)", ""], ["write(2 KB mới)", "hl"], ["close()", "ok"]], ram: [["config.json", "bản mới · 2 KB", "warn"]], disk: [["config.json", "0 byte", "bad"]],
+        term: [T("os.WriteFile → nil (thành công)", "ok")],
+        n: "write chép 2 KB mới vào page cache và trả về thành công; close cũng không ép gì xuống đĩa. Chương trình tin rằng đã lưu xong. Dữ liệu mới chỉ nằm trong RAM." },
+      { crash: 1, ops: [["open(config, O_TRUNC)", ""], ["write(2 KB mới)", ""], ["⚡ mất điện", "bad"]], ram: [["(RAM mất hết)", "", "ghost"]], disk: [["config.json", "0 byte", "bad"]],
+        verdict: "✕ Không còn bản cũ, cũng không có bản mới", term: [T("panic: config: unexpected end of JSON input", "err")],
+        n: "Mất điện trước khi flusher ghi dữ liệu: RAM mất hết. Trên đĩa chỉ còn một file 0 byte. Đúng tình huống của hàng chục máy sáng hôm đó." },
+    ] },
+    { name: "File tạm, thiếu fsync", sub: "rename quá sớm", steps: [
+      { ops: [["open(.tmp-1, CREATE)", "hl"], ["write(2 KB mới)", "hl"]], ram: [[".tmp-1", "bản mới · 2 KB", "warn"], ["config.json", "bản cũ", ""]], disk: [OLD],
+        n: "Tiến bộ hơn: ghi bản mới vào file tạm .tmp-1, không đụng tới config.json. Bản cũ vẫn an toàn." },
+      { ops: [["open(.tmp-1, CREATE)", ""], ["write(2 KB mới)", ""], ["rename(.tmp-1 → config)", "hl"]], ram: [["config.json", "→ inode mới (2 KB)", "warn"]],
+        disk: [["config.json", "→ inode mới: 0 byte", "bad"]],
+        n: "rename đè .tmp-1 lên config.json: với các tiến trình đang chạy, đây là thao tác nguyên tử. Nhưng đổi tên là metadata, có thể xuống đĩa trước dữ liệu của inode mới." },
+      { crash: 1, ops: [["open(.tmp-1, CREATE)", ""], ["write(2 KB mới)", ""], ["rename(.tmp-1 → config)", ""], ["⚡ mất điện", "bad"]], ram: [["(RAM mất hết)", "", "ghost"]],
+        disk: [["config.json", "inode mới, 0 byte", "bad"]], verdict: "✕ Tên mới đã xuống đĩa, dữ liệu mới thì chưa",
+        n: "Rút điện lúc này: tên config.json trên đĩa trỏ tới inode mới, mà dữ liệu của inode đó chưa từng được ghi. Lại một file rỗng. Thiếu đúng một bước: fsync file tạm trước khi rename." },
+    ] },
+    { name: "Công thức an toàn", sub: "tmp + fsync + rename + fsync dir", steps: [
+      { ops: [["open(.tmp-1) + write", "hl"]], ram: [[".tmp-1", "bản mới", "warn"]], disk: [OLD], verdict: "⚡ rút điện bây giờ → bản cũ ✓", good: 1,
+        n: "Bước 1: ghi bản mới vào file tạm cùng thư mục. Rút điện lúc này: config.json vẫn là bản cũ nguyên vẹn (.tmp-1 dở dang bị bỏ lại, dọn sau)." },
+      { ops: [["open(.tmp-1) + write", ""], ["fsync(.tmp-1)", "hl"]], ram: [[".tmp-1", "bản mới", "ok"]], disk: [OLD, [".tmp-1", "bản mới · 2 KB", "ok"]], verdict: "⚡ rút điện bây giờ → bản cũ ✓", good: 1,
+        term: [T("fsync(4) = 0   <1.2 ms>")],
+        n: "Bước 2: fsync file tạm. Lệnh này chờ tới khi dữ liệu thật sự nằm trên đĩa (kể cả gửi lệnh flush tới bộ đệm của ổ). Tốn khoảng 1 ms. Từ giờ nội dung mới đã an toàn trên đĩa, dù chưa có tên đích." },
+      { ops: [["open(.tmp-1) + write", ""], ["fsync(.tmp-1)", ""], ["rename(.tmp-1 → config)", "hl"]], ram: [["config.json", "→ bản mới", "ok"]],
+        disk: [["config.json", "cũ hoặc mới", "ok"]], verdict: "⚡ rút điện bây giờ → bản cũ hoặc bản mới, đều nguyên vẹn ✓", good: 1,
+        n: "Bước 3: rename. Dù việc đổi tên đã xuống đĩa hay chưa, cả hai inode đều có dữ liệu đầy đủ trên đĩa. Rút điện lúc này cho ra bản cũ hoặc bản mới, không bao giờ một file rỗng." },
+      { ops: [["open(.tmp-1) + write", ""], ["fsync(.tmp-1)", ""], ["rename(.tmp-1 → config)", ""], ["fsync(/etc/app)", "hl"]], ram: [["config.json", "bản mới", "ok"]],
+        disk: [["config.json", "bản mới · 2 KB", "ok"]], verdict: "✓ Hàm trả về: bản mới chắc chắn còn sau mọi sự cố", good: 1,
+        n: "Bước 4: fsync thư mục, ép mục thư mục (tên → inode) xuống đĩa. Chỉ sau bước này mới được báo “đã lưu”. Cả công thức tốn khoảng 2–3 ms, đổi lấy việc không bao giờ mất file cấu hình." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: ghi nguyên tử, kiểm bằng rút điện ---------- */
+const LAB_START = `// fs: open(path, {create, trunc}) → fd · write(fd, s) · fsync(fd) · close(fd)
+//     rename(from, to) · fsyncDir(dir) · dirname(path)
+function saveAtomic(fs, path, data) {
+  // Cách ngây thơ (trượt khi rút điện): hãy sửa thành công thức an toàn
+  const fd = fs.open(path, { create: true, trunc: true });
+  fs.write(fd, data);
+  fs.close(fd);
+}
+`;
+const LAB_SOL = `// Lời giải mẫu: tmp + fsync + rename + fsync thư mục
+function saveAtomic(fs, path, data) {
+  const dir = fs.dirname(path);
+  const tmp = dir + "/.tmp-" + Math.random().toString(36).slice(2);
+  const fd = fs.open(tmp, { create: true, trunc: true });
+  fs.write(fd, data);
+  fs.fsync(fd);              // 1. nội dung mới xuống đĩa
+  fs.close(fd);
+  fs.rename(tmp, path);      // 2. đổi tên nguyên tử
+  fs.fsyncDir(dir);          // 3. tên mới xuống đĩa
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-3-4", file: "save-atomic.js", ntests: 5, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const OLD = "{\"version\":1,\"mode\":\"cũ\"}", NEW = "{\"version\":2,\"mode\":\"mới\",\"pad\":\"" + "x".repeat(40) + "\"}";
+    const PATH = "/etc/app/config.json", DIR = "/etc/app";
+    const CRASH = { crash: true };
+    // Hệ thống file giả lập. eager: metadata (tạo, cắt, đổi tên) xuống đĩa ngay; dữ liệu thì chỉ khi fsync.
+    function makeFS(eager, crashAfter) {
+      let ops = 0, nextIno = 2, nextFd = 3;
+      const ino = { 1: { cache: OLD, durable: OLD } };
+      const names = { [PATH]: 1 }, dNames = { [PATH]: 1 }, fds = {};
+      const dirname = p => p.slice(0, p.lastIndexOf("/")) || "/";
+      const tick = () => { if (crashAfter !== null && ops >= crashAfter) throw CRASH; ops++; };
+      const fs = {
+        dirname,
+        open(p, o = {}) { tick();
+          if (!(p in names)) { if (!o.create) throw new Error("ENOENT " + p); names[p] = nextIno; ino[nextIno] = { cache: "", durable: "" }; if (eager) dNames[p] = nextIno; nextIno++; }
+          const i = ino[names[p]]; if (o.trunc) { i.cache = ""; if (eager) i.durable = ""; }
+          fds[nextFd] = names[p]; return nextFd++; },
+        write(fd, s) { tick(); if (!(fd in fds)) throw new Error("EBADF"); ino[fds[fd]].cache += String(s); },
+        fsync(fd) { tick(); if (!(fd in fds)) throw new Error("EBADF"); const i = ino[fds[fd]]; i.durable = i.cache; },
+        close(fd) { tick(); if (!(fd in fds)) throw new Error("EBADF"); delete fds[fd]; },
+        rename(a, b) { tick(); if (!(a in names)) throw new Error("ENOENT " + a); names[b] = names[a]; delete names[a];
+          if (eager) { dNames[b] = names[b]; delete dNames[a]; } },
+        fsyncDir(d) { tick(); for (const k of Object.keys(dNames)) if (dirname(k) === d) delete dNames[k];
+          for (const [k, v] of Object.entries(names)) if (dirname(k) === d) dNames[k] = v; },
+      };
+      return { fs, afterCrash: () => (PATH in dNames ? ino[dNames[PATH]].durable : null), live: () => (PATH in names ? ino[names[PATH]].cache : null), ops: () => ops };
+    }
+    let last = null;
+    function makeEnv(code) { const { saveAtomic } = load(code, ["saveAtomic"]); return { save: saveAtomic }; }
+    const show = s => s === null ? "(không có file)" : s === OLD ? "bản cũ" : s === NEW ? "bản mới" : JSON.stringify(s).slice(0, 40) + (s.length ? " (" + s.length + " byte)" : " (rỗng)");
+    function everyCrash(e, eager) {
+      const full = makeFS(eager, null); e.save(full.fs, PATH, NEW); const n = full.ops();
+      for (let k = 0; k <= n; k++) {
+        const m = makeFS(eager, k);
+        try { e.save(m.fs, PATH, NEW); } catch (x) { if (x !== CRASH) throw x; }
+        const got = m.afterCrash();
+        last = { "số thao tác": n, "rút điện sau": k, "sau khôi phục": show(got) };
+        ok(got === OLD || got === NEW, "Rút điện sau thao tác thứ " + k + "/" + n + " (" + (eager ? "metadata ghi sớm" : "lười") + "): file là " + show(got) + ", phải là bản cũ hoặc bản mới nguyên vẹn.");
+      }
+    }
+    const TESTS = [
+      { name: "Không có sự cố", desc: "Chạy hết, tiến trình khác đọc file thấy đúng bản mới.",
+        run(e) { const m = makeFS(false, null); e.save(m.fs, PATH, NEW); last = { live: show(m.live()) }; ok(m.live() === NEW, "Đọc lại thấy " + show(m.live()) + ", phải là bản mới."); } },
+      { name: "Đã trả về thì phải bền", desc: "Hệ thống file lười: hàm vừa trả về thì rút điện → bản mới phải còn (cần fsync dữ liệu và fsync thư mục).",
+        run(e) { const m = makeFS(false, null); e.save(m.fs, PATH, NEW); const got = m.afterCrash(); last = { "sau khôi phục": show(got) };
+          ok(got === NEW, "Hàm đã trả về nhưng sau sự cố file là " + show(got) + ". Thiếu fsync file, hoặc thiếu fsyncDir(thư mục chứa file)?"); } },
+      { name: "Rút điện ở mọi thời điểm (FS lười)", desc: "Sau mọi điểm rút điện: bản cũ hoặc bản mới nguyên vẹn.",
+        run(e) { everyCrash(e, false); } },
+      { name: "Rút điện ở mọi thời điểm (metadata ghi sớm)", desc: "Như ext4 cấp phát trễ: cắt file và đổi tên xuống đĩa ngay, dữ liệu thì không. Vẫn phải luôn là cũ hoặc mới.",
+        run(e) { everyCrash(e, true); } },
+      { name: "fsync đúng thư mục", desc: "File nằm ở /etc/app: fsyncDir phải gọi với \"/etc/app\", không phải \"/\" hay đường dẫn file.",
+        run(e) { const m = makeFS(false, null); const orig = m.fs.fsyncDir; const dirs = []; m.fs.fsyncDir = d => { dirs.push(d); orig(d); };
+          e.save(m.fs, PATH, NEW); last = { fsyncDir: dirs }; ok(dirs.includes(DIR), "fsyncDir được gọi với " + JSON.stringify(dirs) + "; phải có \"/etc/app\"."); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last) : ""; }
+  },
+});
+</script>
+</body>
+</html>

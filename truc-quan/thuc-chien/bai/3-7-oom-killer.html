@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3.7 OOM killer · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="3.7">
+<main>
+<div class="crumb">Phần 3 · Hệ điều hành bên dưới ứng dụng · Bài 7</div>
+<h1>OOM killer: ai giết tiến trình của bạn lúc 3 giờ sáng</h1>
+<p class="lede">Không có log lỗi, không có stack trace, không có panic. Tiến trình biến mất với mã thoát 137, và lý do duy nhất nằm trong log của kernel. Kernel vừa tự quyết định ai phải chết để cả máy sống tiếp.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một dịch vụ Java tạo báo cáo cuối ngày, chạy trên Kubernetes. Mỗi đêm lúc khoảng 3 giờ, pod khởi động lại. Log ứng dụng dừng giữa chừng, không có dòng lỗi nào:</p>
+<pre>$ kubectl describe pod report-7f9c
+    Last State:     Terminated
+      Reason:       <b>OOMKilled</b>
+      Exit Code:    <b>137</b>        ← 128 + 9: bị SIGKILL
+$ dmesg | tail -3        (trên node)
+Memory cgroup out of memory: Killed process 4242 (java) total-vm:9.1GB, anon-rss:1.98GB, file-rss:12MB, oom_score_adj:936
+oom_reaper: reaped process 4242 (java), now anon-rss:0kB</pre>
+<p>Mấy câu hỏi mà đội vận hành không trả lời được:</p>
+<ul>
+<li><b>Vì sao không có <code>OutOfMemoryError</code>?</b> Heap Java đặt <code>-Xmx2g</code>, chưa đầy. Nhưng tiến trình JVM còn metaspace, stack luồng, bộ đệm ngoài heap, mã JIT… Tổng vượt giới hạn 2 GiB của container, và kernel giết từ bên ngoài bằng SIGKILL: không bắt được, không dọn dẹp được.</li>
+<li><b>Vì sao <code>malloc</code> không báo lỗi trước?</b> Linux cấp bộ nhớ “hứa trước” (overcommit): <code>malloc</code> chỉ cấp địa chỉ ảo, trang thật chỉ được cấp khi chạm vào lần đầu (bài 2.6). Lúc chạm vào mới biết là hết.</li>
+<li><b>Vì sao lại là tiến trình này?</b> Kernel chấm điểm từng tiến trình và chọn điểm cao nhất.</li>
+</ul>
+<p>Animation đi qua ba cảnh: bộ nhớ cạn dần thế nào, kernel chọn nạn nhân ra sao, và chuyện gì khác đi khi chạy trong container.</p>
+
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: đặt đúng giới hạn, và để ứng dụng biết giới hạn</h2>
+<ol>
+<li><b>Nhận diện đúng:</b> mã thoát 137, <code>Reason: OOMKilled</code>, hoặc dòng <code>Killed process</code> trong <code>dmesg</code> / <code>journalctl -k</code>. Đếm số lần trong <code>memory.events</code> của cgroup (trường <code>oom_kill</code>).</li>
+<li><b>Cho runtime biết giới hạn của container:</b>
+<ul>
+<li>Java: dùng <code>-XX:MaxRAMPercentage=75</code> thay vì <code>-Xmx</code> cố định, chừa khoảng 25% cho phần ngoài heap.</li>
+<li>Go: đặt <code>GOMEMLIMIT</code> khoảng 90% giới hạn, để GC chạy dày hơn khi gần chạm trần (bài 2.4).</li>
+<li>Node: <code>--max-old-space-size</code>.</li>
+</ul></li>
+<li><b>Đặt <code>requests</code> bằng <code>limits</code></b> với dịch vụ quan trọng, cho <em>cả CPU lẫn bộ nhớ</em>, ở <em>mọi</em> container trong pod. Chỉ khi đó pod mới thuộc lớp QoS <em>Guaranteed</em>: <code>oom_score_adj</code> rất thấp (−997), là ứng viên cuối cùng nếu cả node hết bộ nhớ. Pod <em>BestEffort</em> (không đặt gì) nhận +1000 và chết trước tiên. Pod <em>Burstable</em> nằm giữa, tùy tỉ lệ <code>requests</code> so với bộ nhớ của node; dòng log ở trên (<code>oom_score_adj:936</code>) là một pod Burstable xin ít.</li>
+<li><b>Đo bộ nhớ đúng thứ:</b> giới hạn của cgroup tính cả page cache của file mà container đọc ghi. Theo dõi <code>memory.current</code> và <code>memory.stat</code> (<code>anon</code> và <code>file</code>), không chỉ RSS của tiến trình.</li>
+</ol>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. <code>memory.high</code>: phanh trước khi giết</h3>
+<p>cgroup v2 có hai ngưỡng. Khi vượt <code>memory.high</code>, kernel ép cgroup đó thu hồi bộ nhớ và làm chậm các lần cấp phát của nó: ứng dụng chạy chậm lại nhưng còn sống, và bạn có thời gian phát hiện. Chỉ khi chạm <code>memory.max</code> mới gọi OOM killer. Kubernetes có tính năng “Memory QoS” dùng <code>memory.high</code> theo hướng này.</p>
+<h3>b. OOM sớm dựa trên áp lực (PSI)</h3>
+<p>Trước khi kernel hết sạch bộ nhớ, máy thường đã “quay đĩa”: liên tục bỏ page cache rồi đọc lại, đứng hình nhiều phút. <code>systemd-oomd</code> và <code>earlyoom</code> đọc PSI (<code>/proc/pressure/memory</code>: phần trăm thời gian các tác vụ phải chờ bộ nhớ) và giết sớm, theo chính sách bạn chọn, trước khi máy treo. Meta phát triển <code>oomd</code> chính vì lý do này.</p>
+<h3>c. Chọn ai được sống</h3>
+<ul>
+<li><code>oom_score_adj</code> từ −1000 tới 1000. Giá trị −1000 nghĩa là không bao giờ bị chọn; systemd đặt bằng <code>OOMScoreAdjust=</code>.</li>
+<li><code>memory.oom.group = 1</code>: khi OOM trong cgroup, giết <em>cả nhóm</em> thay vì một tiến trình lẻ, tránh trạng thái nửa sống nửa chết (ví dụ tiến trình chính chết nhưng tiến trình con vẫn giữ cổng).</li>
+</ul>
+<h3>d. Tắt overcommit cho máy database</h3>
+<p><code>vm.overcommit_memory = 2</code>: kernel chỉ hứa tới <code>swap + RAM × overcommit_ratio%</code>. <code>malloc</code> thất bại sớm và đúng chỗ, thay vì bị giết bất ngờ sau đó. PostgreSQL khuyến nghị cách này cho máy chạy riêng database. Đổi lại, các chương trình xin nhiều địa chỉ ảo mà không dùng hết sẽ khởi động thất bại.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Đường đi tới OOM</h3>
+<ol>
+<li>Tiến trình chạm vào một trang chưa có (page fault, bài 2.6). Kernel cần một khung trang trống.</li>
+<li>Không còn trang trống: <b>thu hồi</b>. Bỏ page cache sạch (bài 3.3), ghi trang bẩn xuống đĩa rồi bỏ, đẩy trang ẩn danh ra swap nếu có.</li>
+<li>Thu hồi nhiều lần vẫn không đủ: gọi <code>out_of_memory()</code>. Nếu là cgroup chạm <code>memory.max</code>, chỉ xét các tiến trình trong cgroup đó.</li>
+<li><code>select_bad_process</code> chấm điểm mọi ứng viên, chọn điểm cao nhất, gửi SIGKILL. <code>oom_reaper</code> thu hồi bộ nhớ ẩn danh của nạn nhân ngay, không chờ nó tự thoát.</li>
+</ol>
+<h3>Công thức điểm (<code>oom_badness</code> trong <code>mm/oom_kill.c</code>)</h3>
+<pre>điểm = rss + swap + (bộ nhớ bảng trang / kích thước trang)        <span class="c">// tính bằng số trang</span>
+điểm += oom_score_adj × (tổng_số_trang / 1000)                     <span class="c">// chia nguyên trước rồi mới nhân</span></pre>
+<ul>
+<li>Bỏ qua: tiến trình init (pid 1), luồng kernel, và tiến trình có <code>oom_score_adj = −1000</code>.</li>
+<li><code>tổng_số_trang</code> là RAM + swap của máy, hoặc <code>memory.max</code> của cgroup khi OOM xảy ra trong cgroup.</li>
+<li>Như vậy <code>oom_score_adj</code> là “cộng thêm một phần nghìn bộ nhớ cho mỗi đơn vị”: +500 tương đương giả vờ dùng thêm 50% bộ nhớ.</li>
+<li>Kernel trước 2.6.36 còn tính cả thời gian chạy và độ ưu tiên (nice); bản viết lại năm 2010 bỏ các yếu tố đó, chỉ còn lượng bộ nhớ và <code>oom_score_adj</code>. <code>/proc/&lt;pid&gt;/oom_score</code> cho biết điểm hiện tại theo thang chuẩn hóa.</li>
+</ul>
+
+<h2><span class="no">⑤</span>Lab: viết bộ chọn nạn nhân</h2>
+<p>Bạn sẽ viết <code>oomPick(procs, totalPages, cgroup)</code>, trả về <code>pid</code> của tiến trình bị giết, hoặc <code>null</code> nếu không ai giết được. Mỗi tiến trình có dạng:</p>
+<pre>{ pid, name, rss, swap, pgtables, adj, kthread, cg }
+<span class="c">// rss, swap, pgtables: số trang · adj: oom_score_adj (−1000..1000)</span>
+<span class="c">// kthread: true nếu là luồng kernel · cg: tên cgroup</span></pre>
+<ol>
+<li>Bỏ qua <code>pid === 1</code>, <code>kthread</code>, và <code>adj === −1000</code>.</li>
+<li>Nếu có tham số <code>cgroup</code> (OOM trong cgroup), chỉ xét tiến trình có <code>cg === cgroup</code>.</li>
+<li>Điểm = <code>rss + swap + pgtables + adj × Math.floor(totalPages / 1000)</code>. Chia nguyên <em>trước</em>, như kernel.</li>
+<li>Chọn điểm cao nhất; bằng điểm thì giữ tiến trình gặp trước. Điểm âm vẫn có thể bị chọn nếu không còn ai khác.</li>
+</ol>
+
+<div id="ide"></div>
+
+<details class="hint"><summary>Gợi ý: vì sao bài kiểm “chia nguyên” trượt?</summary>
+<p><code>adj * totalPages / 1000</code> cho kết quả lẻ khi <code>totalPages</code> không chia hết cho 1000. Kernel viết <code>adj *= totalpages / 1000</code> với số nguyên, tức là chia trước (bỏ phần dư) rồi mới nhân.</p></details>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút, trên máy ảo thử nghiệm)</h3>
+<div class="lab">
+<ol>
+<li><code>cat /proc/self/oom_score_adj</code> và <code>for p in /proc/[0-9]*; do echo "$(cat $p/oom_score) $(cat $p/comm)"; done | sort -n | tail</code>: ai đang đứng đầu danh sách.</li>
+<li>Tạo cgroup giới hạn 200 MB: <code>systemd-run --scope -p MemoryMax=200M python3 -c "a=[]; [a.append(bytearray(10**6)) for _ in range(10**4)]"</code>. Xem <code>journalctl -k | tail</code>.</li>
+<li>Lặp lại với <code>-p MemoryHigh=150M -p MemoryMax=200M</code>: chương trình chậm lại thấy rõ trước khi bị giết. Theo dõi <code>memory.events</code> (trường <code>high</code> và <code>oom_kill</code>).</li>
+<li>Trong Kubernetes: chạy một pod <code>limits.memory: 128Mi</code> với chương trình trên, xem <code>kubectl describe</code>. So <code>oom_score_adj</code> của các pod Guaranteed, Burstable, BestEffort trên node.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">deployment.yaml · Java trong container, heap theo phần trăm, QoS Guaranteed</div>
+<pre><span class="kw">containers</span>:
+- <span class="kw">name</span>: report
+  <span class="kw">image</span>: registry.local/report:1.8
+  <span class="kw">env</span>:
+  - { <span class="kw">name</span>: JAVA_TOOL_OPTIONS, <span class="kw">value</span>: <span class="s">"-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"</span> }
+  <span class="kw">resources</span>:
+    <span class="kw">requests</span>: { <span class="kw">memory</span>: <span class="s">2Gi</span>, <span class="kw">cpu</span>: <span class="s">"1"</span> }     <span class="c"># requests = limits → Guaranteed, oom_score_adj −997</span>
+    <span class="kw">limits</span>:   { <span class="kw">memory</span>: <span class="s">2Gi</span>, <span class="kw">cpu</span>: <span class="s">"1"</span> }     <span class="c"># thiếu cpu ở limits là thành Burstable</span></pre>
+<div class="file">oom-watch.sh · cảnh báo khi cgroup bắt đầu bị phanh hoặc bị OOM</div>
+<pre>CG=/sys/fs/cgroup/kubepods.slice/…/cri-containerd-<span class="s">$ID</span>.scope
+<span class="kw">while</span> sleep 10; <span class="kw">do</span>
+  read -r _ high &lt; &lt;(grep <span class="s">'^high '</span> $CG/memory.events)
+  read -r _ kills &lt; &lt;(grep <span class="s">'^oom_kill '</span> $CG/memory.events)
+  psi=$(awk <span class="s">'/^some/ {print $2}'</span> $CG/memory.pressure)      <span class="c"># avg10=…</span>
+  echo <span class="s">"$(date +%T) current=$(cat $CG/memory.current) high_events=$high oom_kills=$kills $psi"</span>
+<span class="kw">done</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="347" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · 7.2.4 Overcommit</a><span class="why">Vì sao malloc thành công mà vẫn có thể hết bộ nhớ.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="391" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · 7.3.2 Software: free list, reaping, OOM killer</a><span class="why">Thứ tự kernel thu hồi bộ nhớ trước khi đi tới OOM killer.</span></li>
+<li><a class="book" data-file="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf" data-page="86" data-vi="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.mono.pdf">Kubernetes: Up and Running · Resource Management</a><span class="why">requests, limits, và điều gì xảy ra khi container vượt giới hạn bộ nhớ.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: bộ nhớ cạn dần, chọn nạn nhân, cgroup ---------- */
+const BX = 16, BW = 868, PY = 168, PW = 200, PX = i => 16 + i * 222;
+const T = (t, c) => [t, c];
+function draw(g, S) {
+  g.text(BX, 32, S.barTitle, { size: 15, weight: 700 });
+  let x = BX; const unit = BW / S.total;
+  for (const [lab, gb, st] of S.bar) {
+    const w = gb * unit;
+    g.box(x, 46, w, 52, { title: w >= 130 ? lab : "", state: st, ts: 13.5, key: "b" + lab + st + gb });
+    x += w;
+  }
+  if (S.procs) {
+    g.text(BX, PY - 16, S.procTitle || "Tiến trình", { size: 15, weight: 700 });
+    S.procs.forEach(([t, s, st], i) => g.box(PX(i), PY, PW, 66, { title: t, sub: s, state: st, key: "p" + i + t + s + st }));
+  }
+  if (S.verdict) g.text(450, 292, S.verdict, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const P0 = [["java", "RSS 12,5 GB", ""], ["postgres", "RSS 1,6 GB", ""], ["node sidecar", "RSS 1,2 GB", ""], ["systemd (pid 1)", "RSS 0,02 GB", ""]];
+TC.stepper({
+  el: "#demo", vb: [900, 312], aria: "Bộ nhớ cạn dần, OOM killer chọn nạn nhân, và OOM trong cgroup",
+  legend: [["ent", "tiến trình khác"], ["hl", "ứng dụng"], ["warn", "page cache"], ["ok", "trống / an toàn"], ["fail", "hết / bị giết"]],
+  term: true,
+  modes: [
+    { name: "Bộ nhớ cạn dần", sub: "overcommit, thu hồi", steps: [
+      { barTitle: "RAM 16 GB, không có swap", total: 16, bar: [["java 1 GB", 1, "hl"], ["khác 3 GB", 3, ""], ["page cache 6 GB", 6, "warn"], ["trống 6 GB", 6, "ok"]],
+        term: [T("mmap(NULL, 15032385536, PROT_READ|PROT_WRITE, …) = 0x7f2a00000000")], verdict: "malloc 14 GB thành công: mới chỉ là địa chỉ ảo", good: 1,
+        n: "Java xin 14 GB cho heap. Linux mặc định cho phép hứa trước (overcommit): mmap trả về ngay một vùng địa chỉ ảo, chưa có trang RAM thật nào được cấp. Trong RAM, java vẫn chỉ chiếm 1 GB." },
+      { barTitle: "RAM 16 GB, không có swap", total: 16, bar: [["java 5 GB", 5, "hl"], ["khác 3 GB", 3, ""], ["page cache 6 GB", 6, "warn"], ["trống 2 GB", 2, "ok"]],
+        n: "Báo cáo chạy, heap được ghi dần: mỗi trang chạm lần đầu gây một page fault và kernel cấp một khung trang thật. RSS của java tăng lên 5 GB, phần trống còn 2 GB." },
+      { barTitle: "RAM 16 GB, không có swap", total: 16, bar: [["java 9 GB", 9, "hl"], ["khác 3 GB", 3, ""], ["cache 3 GB", 3, "warn"], ["1 GB", 1, "ok"]],
+        term: [T("kswapd0: thu hồi page cache …", "warn")],
+        n: "Hết trang trống, kernel bắt đầu thu hồi: bỏ page cache sạch (bài 3.3), các file khác phải đọc lại từ đĩa. Máy chậm đi rõ rệt nhưng chưa ai chết. Không có swap thì trang của tiến trình không đẩy đi đâu được." },
+      { barTitle: "RAM 16 GB, không có swap", total: 16, bar: [["java 12,5 GB", 12.5, "hl"], ["khác 3 GB", 3, ""], ["c", 0.5, "bad"]],
+        term: [T("java invoked oom-killer: gfp_mask=0x140cca, order=0, oom_score_adj=0", "err")], verdict: "Thu hồi không đủ → out_of_memory()",
+        n: "Java tiếp tục chạm trang mới. Cache đã cạn, không còn gì để thu hồi. Lần page fault tiếp theo không thể được đáp ứng: kernel gọi out_of_memory() và phải chọn một tiến trình để giết." },
+    ] },
+    { name: "Chọn nạn nhân", sub: "oom_badness", steps: [
+      { barTitle: "RAM 16 GB: đã cạn", total: 16, bar: [["java 12,5 GB", 12.5, "hl"], ["khác 3 GB", 3, ""], ["c", 0.5, "bad"]],
+        procTitle: "Điểm = rss + swap + bảng trang, tính theo phần nghìn RAM", procs: [["java", "điểm 781", "hl"], ["postgres", "điểm 100", ""], ["node sidecar", "điểm 75", ""], ["systemd (pid 1)", "điểm 1", ""]],
+        n: "select_bad_process duyệt mọi tiến trình. Điểm gốc là phần bộ nhớ nó đang giữ: RSS cộng phần đã ra swap cộng bảng trang. java giữ 12,5/16 GB, tức khoảng 781 phần nghìn." },
+      { barTitle: "RAM 16 GB: đã cạn", total: 16, bar: [["java 12,5 GB", 12.5, "hl"], ["khác 3 GB", 3, ""], ["c", 0.5, "bad"]],
+        procTitle: "Cộng oom_score_adj, loại các trường hợp miễn trừ", procs: [["java +0", "điểm 781", "hl"], ["postgres −1000", "miễn trừ", "ok"], ["node +500", "75 + 500 = 575", "warn"], ["systemd (pid 1)", "luôn bỏ qua", "ok"]],
+        n: "Cộng oom_score_adj: postgres được đặt −1000 nên miễn trừ hoàn toàn, pid 1 luôn được bỏ qua. node sidecar có adj +500, như thể nó dùng thêm 50% RAM: 575 điểm. Nếu java chỉ dùng 7 GB (437 điểm), node sẽ bị giết thay, dù nó không phải thủ phạm." },
+      { barTitle: "RAM 16 GB: sau khi java bị giết", total: 16, bar: [["khác 3 GB", 3, ""], ["trống 13 GB", 13, "ok"]],
+        procTitle: "Kết quả", procs: [["java", "SIGKILL · mã 137", "bad"], ["postgres", "sống", "ok"], ["node sidecar", "sống", "ok"], ["systemd (pid 1)", "sống", "ok"]],
+        term: [T("Out of memory: Killed process 4242 (java) total-vm:15.8GB, anon-rss:12.5GB, oom_score_adj:0", "err"), T("oom_reaper: reaped process 4242 (java), now anon-rss:0kB")],
+        n: "java có điểm cao nhất và nhận SIGKILL: không bắt được, không có shutdown hook, không có log. oom_reaper thu hồi bộ nhớ ẩn danh của nó ngay. Máy sống lại; dấu vết duy nhất nằm trong dmesg." },
+    ] },
+    { name: "Trong container", sub: "memory.high / max", steps: [
+      { barTitle: "cgroup của pod: memory.max = 2 GiB (node còn trống 9 GB)", total: 2, bar: [["heap 1,2 GiB", 1.2, "hl"], ["cache", 0.5, "warn"], ["trống", 0.3, "ok"]],
+        procTitle: "Tiến trình trên node", procs: [["java", "trong pod", "hl"], ["log agent", "trong pod", ""], ["pod khác", "ngoài cgroup", "ghost"], ["kubelet", "ngoài cgroup", "ghost"]],
+        n: "Trong container, giới hạn là memory.max của cgroup, không phải RAM của node. Node còn trống 9 GB, nhưng pod chỉ được 2 GiB, và giới hạn này tính cả page cache của file mà pod đọc ghi." },
+      { barTitle: "Vượt memory.high = 1,8 GiB: bị phanh", total: 2, bar: [["heap + ngoài heap 1,75", 1.75, "hl"], ["c", 0.1, "warn"], ["t", 0.15, "warn"]],
+        procTitle: "Tiến trình trên node", procs: [["java", "bị làm chậm", "warn"], ["log agent", "trong pod", ""], ["pod khác", "ngoài cgroup", "ghost"], ["kubelet", "ngoài cgroup", "ghost"]],
+        term: [T("memory.events: high 1742", "warn")],
+        n: "Nếu có đặt memory.high: vượt ngưỡng này, kernel ép cgroup tự thu hồi và làm chậm mỗi lần cấp phát. Ứng dụng chạy chậm nhưng chưa chết. Đây là lúc cảnh báo nên kêu." },
+      { barTitle: "Chạm memory.max = 2 GiB", total: 2, bar: [["java 1,98 GiB", 1.98, "bad"], ["x", 0.02, "bad"]],
+        procTitle: "OOM chỉ xét tiến trình trong cgroup", procs: [["java", "OOMKilled · 137", "bad"], ["log agent", "sống", "ok"], ["pod khác", "không bị xét", "ghost"], ["kubelet", "không bị xét", "ghost"]],
+        term: [T("Memory cgroup out of memory: Killed process 4242 (java) anon-rss:1.98GB, oom_score_adj:936", "err"), T("kubectl: Reason: OOMKilled · Exit Code: 137 · Restart Count: 14", "err")],
+        n: "Chạm memory.max: OOM killer chạy nhưng chỉ chấm điểm các tiến trình trong cgroup, với tổng số trang là 2 GiB. java bị giết, kubelet khởi động lại container. Heap mới 1,2 GiB nhưng phần ngoài heap đã đẩy tổng vượt trần." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: oomPick ---------- */
+const LAB_START = `// procs: [{ pid, name, rss, swap, pgtables, adj, kthread, cg }]  (rss/swap/pgtables tính bằng trang)
+function oomPick(procs, totalPages, cgroup) {
+  // TODO:
+  //  - bỏ qua pid 1, kthread, adj === -1000
+  //  - nếu có cgroup: chỉ xét p.cg === cgroup
+  //  - điểm = rss + swap + pgtables + adj * Math.floor(totalPages / 1000)
+  //  - trả pid điểm cao nhất (bằng điểm: giữ cái gặp trước), không ai → null
+  let best = null;
+  for (const p of procs) {
+    if (best === null || p.rss > best.rss) best = p;
+  }
+  return best ? best.pid : null;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu: theo oom_badness() + select_bad_process() trong mm/oom_kill.c
+function oomPick(procs, totalPages, cgroup) {
+  const unit = Math.floor(totalPages / 1000);     // chia nguyên trước, như kernel
+  let bestPid = null, bestPts = -Infinity;
+  for (const p of procs) {
+    if (p.pid === 1 || p.kthread || p.adj === -1000) continue;
+    if (cgroup !== undefined && p.cg !== cgroup) continue;
+    const pts = p.rss + p.swap + p.pgtables + p.adj * unit;
+    if (pts > bestPts) { bestPts = pts; bestPid = p.pid; }
+  }
+  return bestPid;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-3-7", file: "oom-pick.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const P = (pid, name, rss, o = {}) => Object.assign({ pid, name, rss, swap: 0, pgtables: 0, adj: 0, kthread: false, cg: "/" }, o);
+    function makeEnv(code) { const { oomPick } = load(code, ["oomPick"]); return { pick: oomPick }; }
+    function expect(e, procs, total, cg, want, why) {
+      const got = cg === undefined ? e.pick(procs, total) : e.pick(procs, total, cg);
+      const nm = pid => pid === null ? "null" : pid + " (" + (procs.find(p => p.pid === pid) || { name: "?" }).name + ")";
+      last = { "chọn": nm(got), "mong đợi": nm(want) };
+      ok(got === want, why + ": chọn " + nm(got) + ", phải là " + nm(want));
+    }
+    const TESTS = [
+      { name: "Ai giữ nhiều nhất", desc: "Ba tiến trình thường, adj 0: chọn RSS lớn nhất.",
+        run(e) { expect(e, [P(310, "nginx", 20000), P(4242, "java", 3200000), P(512, "redis", 400000)], 4194304, undefined, 4242, "RSS lớn nhất"); } },
+      { name: "Swap và bảng trang", desc: "A: rss 1000. B: rss 700 + swap 250 + bảng trang 100 = 1050 → B.",
+        run(e) { expect(e, [P(10, "A", 1000), P(11, "B", 700, { swap: 250, pgtables: 100 })], 1000000, undefined, 11, "phải cộng swap và pgtables"); } },
+      { name: "Miễn trừ −1000", desc: "postgres to nhất nhưng adj −1000 → không bao giờ bị chọn.",
+        run(e) { expect(e, [P(900, "postgres", 900000, { adj: -1000 }), P(901, "worker", 50000)], 1000000, undefined, 901, "adj −1000 là miễn trừ"); } },
+      { name: "adj dương", desc: "total 1.000.000: A 300.000 điểm; B 100.000 + 300×1000 = 400.000 → B.",
+        run(e) { expect(e, [P(20, "A", 300000), P(21, "B", 100000, { adj: 300 })], 1000000, undefined, 21, "adj +300 cộng 300 phần nghìn"); } },
+      { name: "Chia nguyên như kernel", desc: "total 1.999.999 → đơn vị 1999. A: 500.000. B: 100.100 + 200×1999 = 499.900 → A.",
+        run(e) { expect(e, [P(30, "A", 500000), P(31, "B", 100100, { adj: 200 })], 1999999, undefined, 30, "phải dùng Math.floor(total/1000) rồi mới nhân"); } },
+      { name: "init, luồng kernel, cgroup", desc: "Bỏ pid 1 và kthread. Với cgroup \"pod-a\", chỉ xét tiến trình trong pod-a.",
+        run(e) {
+          const ps = [P(1, "systemd", 9000000), P(2, "kswapd0", 8000000, { kthread: true }), P(40, "app-b", 700000, { cg: "pod-b" }), P(41, "app-a", 300000, { cg: "pod-a" }), P(42, "sidecar-a", 20000, { cg: "pod-a" })];
+          expect(e, ps, 4194304, undefined, 40, "OOM toàn máy");
+          expect(e, ps, 524288, "pod-a", 41, "OOM trong cgroup pod-a");
+        } },
+      { name: "Điểm âm, và không ai cả", desc: "Chỉ còn một tiến trình điểm âm → vẫn chọn nó. Tất cả miễn trừ → null.",
+        run(e) {
+          expect(e, [P(50, "guard", 100, { adj: -1000 }), P(51, "small", 1000, { adj: -900 })], 1000000, undefined, 51, "điểm âm vẫn có thể bị chọn");
+          expect(e, [P(1, "init", 5000), P(3, "kthreadd", 10, { kthread: true }), P(60, "db", 90000, { adj: -1000 })], 1000000, undefined, null, "không ai giết được");
+        } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last) : ""; }
+  },
+});
+</script>
+</body>
+</html>

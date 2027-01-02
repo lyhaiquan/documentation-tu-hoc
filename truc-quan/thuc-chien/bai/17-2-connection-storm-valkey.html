@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>17.2 Bão kết nối ở cache node · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="17.2">
+<main>
+<div class="crumb">Phần 17 · Mổ xẻ sự cố thật · Bài 2</div>
+<h1>Connection storm làm cache node lên 100% CPU</h1>
+<p class="lede">Một node cache đứng hình đúng 1 giây. Một phút sau nó vẫn chạy 100% CPU, không trả lời được lệnh nào, dù lưu lượng y như cũ. Thứ giữ nó ở đó là cách client phản ứng với timeout.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p><code>shop.example</code> có 400 instance API, mỗi instance giữ pool 10 kết nối TLS tới mỗi node Valkey. Xét một node: <b>4.000 kết nối</b>, <b>20.000 lệnh/giây</b>, mỗi lệnh tốn 20 µs nên luồng chính bận 40%. Một kết nối TLS mới tốn 2 ms CPU, bằng <b>100 lệnh</b>. Client cho mỗi lệnh 100 ms; quá hạn thì đóng kết nối và nối lại ngay.</p>
+<p>Ở giây 0, node đứng hình 1 giây rồi chạy lại bình thường. Đây là output của <code>mophong.js</code> (mục ⑥), một <b>mô phỏng</b>, không phải số đo production. Thêm một giả định quyết định kết quả: node làm việc <b>theo thứ tự đến</b>, bắt tay và lệnh chung một hàng, tối đa 511 bắt tay chờ. Đây là trường hợp xấu (mục ④).</p>
+<pre>che_do=dong          (quá hạn là đóng, nối lại ngay)
+giay  cpu%  connected_clients  ket_noi_moi/s  lenh_ok/s  lenh_loi/s
+  -1    40         4000                 0        20000          0
+   2   100           58               499            0      19848
+  10   100           51               500            0      20010
+  90   100           57               500            <b>0</b>      19997</pre>
+<ul>
+<li><code>cpu% 100</code>: 500 kết nối mới × 2 ms = đúng 1 giây CPU mỗi giây.</li>
+<li><code>connected_clients 58</code>: node gần như không giữ được ai. Kết nối vừa mở xong đã bị client đóng.</li>
+<li><code>ket_noi_moi/s 500</code>: ngoài đời tính từ <code>total_connections_received</code> trong <code>INFO</code>.</li>
+<li><code>lenh_ok/s 0</code> kéo dài 90 giây, dù chuyện gây ra chỉ dài 1 giây.</li>
+</ul>
+<p>Sửa <b>ở client</b>: quá hạn thì báo lỗi cho người gọi nhưng <b>giữ kết nối</b>, chỉ đóng khi kết nối im lặng 2 giây.</p>
+<pre>che_do=giu           (cùng node, cùng cú đứng hình)
+giay  cpu%  connected_clients  ket_noi_moi/s  lenh_ok/s  lenh_loi/s
+  -1    40         4000                 0        20000          0
+   1     0         4000                 0            0      18000
+   2    80         4000                 0         9999      12001
+   3    40         4000                 <b>0</b>        20000          0</pre>
+<p>Vẫn mất khoảng 2 giây lệnh, vì node đứng thật; giây thứ 3 đã xong. CPU 80% ở giây 2 là node làm nốt đống lệnh mà client đã bỏ.</p>
+<div id="demo"></div>
+<h3>Nguồn</h3>
+<p>Bài dựa trên ba tài liệu công khai, đọc tháng 12/2026:</p>
+<ul>
+<li>"Managing Connection Storms in Valkey at Scale", Allen Helton (kỹ sư ở Momento, một công ty làm cache), đăng trên blog Valkey ngày 10/6/2026: <code>https://valkey.io/blog/managing-connection-storms-in-valkey-at-scale/</code>. Bài <b>thuật lại</b> buổi nói chuyện ở hội nghị Unlocked San Jose của Yang Yang và Shawn Wang (Uber) cùng Ovais Khan (Snap).</li>
+<li>"The NxM Connection Problem in Distributed Caches", cũng Allen Helton, blog Momento, 20/2/2026: <code>https://www.gomomento.com/blog/understanding-the-nxm-problem-in-distributed-caches/</code>. Cùng tác giả với bài trên, nên không phải nguồn kiểm chứng độc lập.</li>
+<li>Slide "Connection Storms: Detecting and Defusing Outages Before Valkey Crashes", Vadym Khoptynets (<b>AWS</b>, không phải Uber), Keyspace Amsterdam, 28/8 (2025): <code>https://valkey.io/events/keyspace-2025/slides/connection-storms.pdf</code>.</li>
+</ul>
+<p>Bài blog Valkey viết rằng Uber chạy khoảng 1 tỉ request/giây trên 2.000 cluster, và node trục trặc chốc lát thì hàng trăm tới hàng nghìn instance đang dùng nó cùng đóng rồi mở lại kết nối. Mọi con số về <code>shop.example</code> là của khóa.</p>
+<h3>Chuỗi sự cố</h3>
+<p>Đây là một <b>kiểu hỏng</b>, không phải postmortem của một đêm cụ thể: bài gốc không nói ngày giờ, thời lượng hay số node bị.</p>
+<ol>
+<li>Một node ngừng trả lời chốc lát (bài gốc nêu ví dụ: mạng chớp, máy khởi động lại, tài nguyên tăng vọt).</li>
+<li>Mọi instance đang dùng node đó thấy lỗi I/O gần như cùng lúc, đóng kết nối và mở lại ngay.</li>
+<li>Bắt tay TCP, TLS, xác thực đổ vào một lúc; node tốn CPU, lệnh không kịp, lại thêm lỗi.</li>
+<li>Uber cắt lưu lượng tới node bằng <code>iptables</code> để phá vòng.</li>
+</ol>
+<table>
+<tr><th>Mắt xích</th><th>Cơ chế</th><th>Bài</th></tr>
+<tr><td>Bắt tay đắt hơn lệnh khoảng 100 lần</td><td>Độ trễ, CPU và TLS</td><td>2.1, 4.5</td></tr>
+<tr><td>Kết nối mới phải xếp hàng</td><td>Hàng SYN và accept</td><td>4.1</td></tr>
+<tr><td>Pool giữ kết nối để khỏi trả giá đó</td><td>Keep-alive; kích thước pool</td><td>4.3, 6.7</td></tr>
+<tr><td>Một luồng chạy mọi lệnh</td><td>Redis và Valkey bên trong</td><td>8.6</td></tr>
+<tr><td>Vì sao có node nóng, đám đông cùng làm lại một việc</td><td>Hot key, stampede</td><td>8.4, 8.3</td></tr>
+<tr><td>Thử lại làm tải tăng đúng lúc yếu nhất</td><td>Retry storm; circuit breaker</td><td>11.2, 11.3</td></tr>
+<tr><td>Nghìn client nối lại cùng lúc</td><td>Connection storm nói chung</td><td>11.8</td></tr>
+</table>
+<h3>Vì sao phòng thủ sẵn có không chặn được</h3>
+<ul>
+<li><b>Timeout và nối lại</b> đúng với một client, cộng lại trên cả đội thì giết cả cụm.</li>
+<li><b>Trần <code>maxclients</code></b> (mặc định 10.000 trong <code>valkey.conf</code> 8.1) không chạm tới, <code>rejected_connections</code> vẫn 0.</li>
+<li><b>Giới hạn nhận kết nối mỗi vòng lặp</b> (<code>max-new-tls-connections-per-cycle</code>, mặc định 1) là phòng thủ có thật và trong mô phỏng đủ phá vòng (mục ④). Bài gốc kể node của Uber vẫn lên 100%, không nói node đó cấu hình ra sao.</li>
+<li><b>Dashboard và benchmark</b>: bài gốc mở đầu bằng cảnh metric của cache đều xanh mà ứng dụng vẫn hỏng, vì lỗi nằm ở chỗ cache gặp client, pool, proxy; còn benchmark không mô phỏng hàng nghìn client cùng phản ứng.</li>
+</ul>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: cắt lưu lượng rồi mở lại</h2>
+<p>Đang cháy thì không bản sửa client nào kịp deploy. Bài gốc kể Uber dùng <code>iptables</code> chặn lưu lượng tới node để vòng khuếch đại dừng trước khi khép lại. Bài không nói node của họ sau đó hồi phục ra sao. Bài cũng nói rõ cách này <b>không cứu</b> được node đã kẹt ở 100%; nó có ích khi chặn được vòng lặp trước lúc đó.</p>
+<p>Bài gốc không nói Uber mở lại thế nào. "Mở dần" là suy luận của khóa, thử bằng mô phỏng: chặn ở giây 15, mở từ giây 20, client vẫn là bản đóng-khi-quá-hạn.</p>
+<table>
+<tr><th>Cách mở lại</th><th>Kết nối mới/giây</th><th>CPU cần: bắt tay + lệnh</th><th>Kết quả mô phỏng</th></tr>
+<tr><td>Mở hết một lượt</td><td>4.000 kết nối dồn trong vài giây</td><td>quá 100%</td><td>Bão lại, không hồi phục</td></tr>
+<tr><td>Thêm 1 instance mỗi 25 ms</td><td>400</td><td>80% + 40% = 120%</td><td>Bão lại, không hồi phục</td></tr>
+<tr><td>Thêm 1 instance mỗi 50 ms</td><td>200</td><td>40% + 40% = 80%</td><td>Hồi phục ở giây 41</td></tr>
+</table>
+<p>Điều kiện: <b>kết nối mới/giây × CPU một bắt tay + CPU cho lệnh &lt; 100%</b>, ở đây là dưới 300 kết nối/giây. Con số đổi theo giá bắt tay, tải lệnh và timeout. Mỗi bước mở cũng phải đủ nhỏ để hàng ở node ngắn hơn timeout.</p>
+<p>Trong bảng, cắt lúc node đã 100% vẫn giúp, vì mô hình bỏ gói trước khi tới node nên hàng cạn trong khoảng 1 giây. Bài gốc nói node thật đã kẹt 100% thì không được cứu. Đây là giới hạn của mô hình.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: chặn từ nguồn</h2>
+<h3>a. Một lệnh quá hạn không phải một kết nối hỏng</h3>
+<p>Timeout chỉ nói "tôi không chờ nữa", không nói đường truyền đứt. Đóng lúc đó là bắt node trả lại 2 ms đúng lúc nó đang chậm.</p>
+<p>Giữ kết nối thì có một bẫy. Giao thức RESP không đánh số lệnh: câu trả lời thứ nhất thuộc về lệnh gửi trước nhất. Lệnh đã quá hạn phải <b>vẫn giữ chỗ trong hàng</b>, câu trả lời muộn của nó được đọc rồi bỏ. Rút nó khỏi hàng thì lệnh sau nhận nhầm dữ liệu, ví dụ giỏ hàng của người khác. Client thật còn phải tách tin đẩy (pub/sub, push của RESP3) khỏi hàng này.</p>
+<p>Vẫn phải đóng khi lỗi I/O, hoặc khi đang chờ trả lời mà <b>không nhận được gì</b> trong <code>silentMs</code>. Ngưỡng này phải dài hơn hẳn thời gian chờ xấu nhất ở một node còn sống. Trong mô phỏng, khi cả 4.000 kết nối đứt một lượt (<code>rot</code>), <code>silentMs=2000</code> hồi phục sau 15 giây; <code>silentMs=900</code> thì <b>không hồi phục</b> trong 90 giây mô phỏng, vì watchdog đóng chính những kết nối vừa mở còn đang đứng sau hàng bắt tay.</p>
+<h3>b. Hạn mức nối lại, tính cho cả node</h3>
+<ul>
+<li>Mỗi instance chỉ quay số tới một node <b>vài kết nối một lúc</b>, dù pool to.</li>
+<li>Lỗi thì backoff có full jitter (bài 11.2), số lần hỏng đếm chung cho node.</li>
+<li>Lệnh chờ quá nhiều trên một kết nối thì từ chối ngay (<code>maxPending</code>), đừng xếp thêm việc cho node đang chậm.</li>
+</ul>
+<p>Chỉ hạn mức là chưa đủ. Trong mô phỏng, client vừa giới hạn quay số và backoff, vừa <b>đóng khi quá hạn</b>, vẫn không hồi phục (thử: thêm <code>drop(s, c)</code> vào hẹn giờ lệnh trong <code>client.js</code>, chạy <code>giu</code>). Hạn mức lo trường hợp kết nối mất thật.</p>
+<p>Về lâu dài, theo bài gốc, Uber nâng <code>go-redis</code> v8 lên v9 để bỏ việc dọn kết nối quá tay (bài gốc không giải thích cơ chế), thêm rate limiter theo từng node và circuit breaker ở client (bài 11.3).</p>
+<h3>c. Bớt kết nối và bớt lệnh</h3>
+<p>Mỗi node nhận <code>n × p</code> kết nối. Bài gốc nêu các cách Uber giảm áp lực: cache phía client cho hot key (bài 8.4), gộp request trùng, gom lệnh, và xem xét <b>multiplexing</b> (Lettuce, Valkey GLIDE): một kết nối chở nhiều lệnh cùng lúc, tức giảm <code>p</code>. Với <code>p = 1</code>, một đợt nối lại chỉ còn 0,8 giây CPU thay vì 8.</p>
+<p>Giá phải trả là <b>head-of-line blocking</b>. Multiplexing thêm một tầng ngoài luồng thực thi: câu trả lời về theo thứ tự trên một kết nối, nên một câu trả lời lớn hay một lệnh chờ kiểu <code>BLPOP</code> giữ chân mọi lệnh xếp sau (bài 4.4). Bài gốc lưu ý nặng nhất là khi kết nối dùng chung toả ra nhiều cluster: một node chậm giữ cả lưu lượng tới node khỏe. Và đã multiplexing thì càng không được đóng vì một timeout: đóng là làm hỏng mọi lệnh đang bay.</p>
+<h3>d. Phía server và proxy</h3>
+<ul>
+<li><b>Ưu tiên kết nối đã có.</b> Bài gốc kể proxy của Uber từng là chỗ bão thứ hai, và họ thêm thuật toán ưu tiên lưu lượng của kết nối cũ hơn kết nối mới. Trong mô phỏng, <code>uutien</code> (chỉ nhận kết nối khi không còn lệnh chờ) và <code>xoay</code> (mỗi vòng lặp nhận tối đa 1) đều cứu được cả client xấu, hồi phục ở giây 3. Proxy còn giữ số kết nối tới node ổn định khi app deploy (bài 6.7).</li>
+<li><b>Luồng I/O.</b> Theo bài gốc, Valkey 8.0 cho luồng I/O chạy song song với luồng chính, và 8.1 đẩy cả thương lượng TLS sang luồng I/O, tăng tốc độ nhận kết nối mới khoảng 300%. <code>io-threads</code> tính cả luồng chính; mặc định 1. Client vẫn phải biết dừng.</li>
+</ul>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Vì sao một luồng nghẽn vì việc nhận kết nối</h3>
+<p>Lệnh được thực thi lần lượt trên <b>một luồng chính</b> (bài 8.6). Khi không bật luồng I/O, luồng đó cũng làm luôn accept, bắt tay TLS, đọc và ghi socket (bài 3.5). Bắt tay TLS đắt vì phép toán khóa công khai; bài NxM nêu khoảng 2–3 ms CPU cho một lần TLS 1.3 đầy đủ, mô phỏng lấy 2 ms (lab phóng to 10 lần). 2 ms đó là 100 lệnh không chạy.</p>
+<p>Trước đó, kết nối mới đi qua hàng SYN, rồi hàng accept của kernel (bài 4.1), dài <code>min(tcp-backlog, somaxconn)</code>; <code>tcp-backlog</code> mặc định 511. Đầy thì Linux mặc định <b>bỏ</b> gói; nó chỉ trả RST khi bật <code>tcp_abort_on_overflow</code>. Slide AWS ghi là RST, nên đừng chỉ dựa vào lỗi client thấy để đoán hàng có đầy hay không.</p>
+<h3>Vì sao bão không tự tắt</h3>
+<p>Kết nối vừa mở xong, lệnh đầu tiên của nó đứng sau những bắt tay đang chờ. Hàng đầy 511 bắt tay là 511 × 2 ms = <b>1,02 giây</b>, gấp 10 lần timeout 100 ms. Lệnh quá hạn, client đóng kết nối vừa tốn 2 ms mới có, và xếp thêm một bắt tay vào cuối hàng. Trạng thái này tự nuôi nó: nguyên nhân ban đầu đã hết từ lâu. Điều kiện để vòng khép là <b>thời gian chờ ở node > timeout của client</b> và <b>client phản ứng timeout bằng việc tốn thêm của node</b>. Bẻ một trong hai là thoát.</p>
+<p><b>Cách node xếp việc quyết định kết quả</b>: với <code>xoay</code> (③d), client xấu cũng hồi phục. Valkey 8.1 có giới hạn đó theo mặc định, nên <code>dong</code> không phải ảnh chụp của một Valkey 8.1; nó giống một node hay proxy không chừa phần cho kết nối cũ. Ngược lại, <code>xoay</code> coi bắt tay là một cục 2 ms làm trong một vòng, còn bắt tay thật trải qua nhiều vòng và tốn cả ở kernel. Bài không đo trên Valkey thật.</p>
+<h3>Phép nhân</h3>
+<p>Với cụm 6 node: mỗi instance 60 kết nối, mỗi node 4.000, cả cụm 24.000. Thêm node không giảm số kết nối mỗi node.</p>
+<h3>Đọc dấu hiệu trong số đo</h3>
+<table class=api>
+<tr><th>Số đo</th><th>Trong bão thì thấy gì</th></tr>
+<tr><td><code>total_connections_received</code></td><td>Số cộng dồn. Lấy hai mẫu rồi trừ: tăng hàng trăm, hàng nghìn mỗi giây</td></tr>
+<tr><td><code>connected_clients</code></td><td>Dao động hoặc tụt, không đứng yên ở <code>n × p</code></td></tr>
+<tr><td><code>instantaneous_ops_per_sec</code></td><td>Rớt trong khi ứng dụng vẫn gửi đều</td></tr>
+<tr><td>CPU của luồng chính</td><td><code>used_cpu_sys_main_thread</code> cộng <code>used_cpu_user_main_thread</code>: tăng gần 1 giây mỗi giây</td></tr>
+<tr><td><code>rejected_connections</code></td><td>Có thể vẫn 0: chỉ đếm lần vượt <code>maxclients</code></td></tr>
+<tr><td><code>SLOWLOG</code></td><td>Có thể sạch: thời gian ở đó không tính I/O với client</td></tr>
+<tr><td>Phía hệ điều hành</td><td><code>ss -lnt</code> thấy hàng accept đầy; <code>nstat</code> thấy <code>ListenOverflows</code>, <code>ListenDrops</code> tăng</td></tr>
+</table>
+<p>Theo slide AWS, metric của Valkey không cho thấy hàng SYN/accept, bảng conntrack (bài 4.8), băng thông và số gói trên cloud. Khi node đã kẹt, chính <code>INFO</code> cũng có thể không trả lời, nên phải thu sẵn số đo từ hệ điều hành.</p>
+<p>Node chậm vì lệnh nặng thì khác: <code>SLOWLOG</code> có tên lệnh, và <code>total_connections_received</code> gần như đứng yên cho tới khi client bắt đầu đóng kết nối.</p>
+
+<h2><span class="no">⑤</span>Lab: viết client của một node</h2>
+<p>Viết <code>createClient(env, opt)</code>: quản lý pool tới <b>một</b> node. Code ban đầu chạy được nhưng chính là bản gây bão. Thời gian và ngẫu nhiên đi qua <code>env</code>.</p>
+<table class=api>
+<tr><th>Thứ được đưa vào</th><th>Ý nghĩa</th></tr>
+<tr><td><code>env.now()</code></td><td>Giờ hiện tại (ms)</td></tr>
+<tr><td><code>env.random()</code></td><td>Số trong [0, 1)</td></tr>
+<tr><td><code>env.setTimer(fn, ms)</code></td><td>Hẹn giờ, trả về id</td></tr>
+<tr><td><code>env.clearTimer(id)</code></td><td>Hủy hẹn giờ</td></tr>
+<tr><td><code>env.connect(h)</code></td><td>Quay số; trả về socket có <code>send(cmd)</code>, <code>close()</code></td></tr>
+<tr><td><code>h.onOpen()</code></td><td>Kết nối đã sẵn sàng</td></tr>
+<tr><td><code>h.onReply(value)</code></td><td>Một câu trả lời, theo đúng thứ tự gửi</td></tr>
+<tr><td><code>h.onClose()</code></td><td>Server đóng hoặc lỗi I/O</td></tr>
+<tr><td><code>opt</code></td><td><code>size</code>, <code>timeoutMs</code>, <code>silentMs</code>, <code>maxPending</code>, <code>maxDialing</code>, <code>connectMs</code>, <code>baseMs</code>, <code>capMs</code></td></tr>
+</table>
+<p>Trả về <code>{ start(), request(cmd, cb) }</code>, <code>cb(err, value)</code> được gọi <b>đúng một lần</b>.</p>
+<ol>
+<li><code>start()</code> tạo <code>size</code> ô và xếp vào hàng quay số. Cả client có tối đa <code>maxDialing</code> kết nối đang quay.</li>
+<li>Quay quá <code>connectMs</code> chưa mở, hoặc đóng trước khi mở: đó là một lần <b>hỏng</b>. Mở được: số lần hỏng về 0.</li>
+<li>Ô mất kết nối chờ <code>random() × min(capMs, baseMs × 2^số_lần_hỏng)</code> rồi mới vào lại hàng quay số.</li>
+<li><code>request</code>: chọn kết nối đang mở có ít lệnh chờ nhất (bằng nhau thì ô trước). Không có: <code>cb(new Error("unavailable"))</code>. Đã đủ <code>maxPending</code>: <code>"overloaded"</code>.</li>
+<li>Quá <code>timeoutMs</code>: <code>"timeout"</code>. Không đóng, không rút khỏi hàng.</li>
+<li>Đang có lệnh chờ mà <code>silentMs</code> không nhận được câu trả lời nào: đóng.</li>
+<li>Đóng (từ phía nào cũng vậy): lệnh chưa được báo nhận <code>"closed"</code>. Mọi sự kiện đến sau của socket cũ bị bỏ qua.</li>
+</ol>
+<p>Hai bài kiểm cuối chạy 40 instance trên một node một luồng, thu nhỏ 1/10 so với đầu bài (mỗi bắt tay 20 ms, mỗi lệnh 0,2 ms, 2.000 lệnh/giây).</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: hàng lệnh chờ</summary>
+<p>Mỗi kết nối có một mảng <code>pending</code>. <code>onReply</code> luôn <code>shift()</code> phần tử đầu, rồi mới xét nó đã quá hạn chưa. Timer của lệnh chỉ đánh dấu <code>done</code>.</p></details>
+<details class="hint"><summary>Gợi ý: đồng hồ im lặng</summary>
+<p>Một timer cho mỗi kết nối. Đặt khi hàng đi từ rỗng sang có một lệnh; khi nhận trả lời thì hủy, còn lệnh chờ thì đặt lại. Gửi thêm lệnh không đụng tới nó.</p></details>
+<details class="hint"><summary>Gợi ý: hạn mức quay số</summary>
+<p>Một hàng <code>queue</code> các ô chờ và một biến <code>dialing</code>, cả hai ở ngoài hàm quay số. Viết <code>pump()</code> và gọi nó mỗi khi một lần quay kết thúc, dù mở được hay hỏng.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<p><b>Phần 1, chỉ cần Node.</b> Lưu lời giải lab thành <code>client.js</code>, cạnh <code>mophong.js</code> (mục ⑥), rồi chạy:</p>
+<pre>node mophong.js dong
+node mophong.js giu
+node mophong.js rot
+node mophong.js rot silentMs=<span class="s">900</span>
+node mophong.js xoay
+node mophong.js uutien
+node mophong.js cat_het
+node mophong.js cat_dan
+node mophong.js cat_dan moiMs=<span class="s">25</span></pre>
+<p>Sửa <code>TLS</code>, <code>CMD</code> theo số đo của bạn và đoán trước khi chạy.</p>
+<p><b>Phần 2, cần Docker.</b> Đo giá nối lại trên Valkey thật (không TLS, có TLS còn đắt hơn). Chạy trong Git Bash, WSL hoặc terminal Linux/macOS. Khóa chưa chạy thử khối này.</p>
+<pre>docker run -d --name vk172 valkey/valkey:<span class="s">8.1</span>
+until docker exec vk172 valkey-cli ping; do sleep <span class="s">1</span>; done
+docker exec vk172 valkey-benchmark -q -t get -n <span class="s">20000</span> -c <span class="s">50</span> -k <span class="s">1</span>
+docker exec vk172 valkey-cli info stats | grep total_connections_received
+docker exec vk172 valkey-benchmark -q -t get -n <span class="s">20000</span> -c <span class="s">50</span> -k <span class="s">0</span>
+docker exec vk172 valkey-cli info stats | grep total_connections_received
+docker rm -f vk172</pre>
+<p><code>-k 0</code> là nối lại cho mỗi lệnh. So request/giây và bộ đếm kết nối.</p>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">mophong.js · node một luồng và hai loại client</div>
+<pre><span class="c">// mophong.js: 400 instance × pool 10 = 4.000 kết nối TLS vào MỘT node một luồng.</span>
+<span class="c">// node mophong.js dong | giu | rot | xoay | uutien | cat_het | cat_dan   (cần client.js = lời giải lab, để cùng thư mục)</span>
+<span class="kw">const</span> fs = <span class="f">require</span>(<span class="s">"fs"</span>);
+<span class="kw">const</span> createClient = <span class="kw">new</span> <span class="f">Function</span>(fs.<span class="f">readFileSync</span>(__dirname + <span class="s">"/client.js"</span>, <span class="s">"utf8"</span>) + <span class="s">";return createClient"</span>)();
+<span class="kw">const</span> N = <span class="s">400</span>, P = <span class="s">10</span>, RPS = <span class="s">20000</span>;               <span class="c">// shop.example, số minh họa</span>
+<span class="kw">const</span> CMD = <span class="s">0.02</span>, TLS = <span class="s">2</span>;                        <span class="c">// CPU (ms) cho một lệnh và một kết nối mới</span>
+<span class="kw">const</span> STALL = [<span class="s">30000</span>, <span class="s">31000</span>], END = <span class="s">120000</span>;     <span class="c">// node đứng hình 1 giây; giây in ra tính từ lúc đó</span>
+<span class="kw">const</span> CUT = <span class="s">45000</span>, REOPEN = <span class="s">50000</span>;                <span class="c">// cat_*: chặn ở giây +15, mở lại từ giây +20</span>
+<span class="kw">const</span> mode = process.argv[<span class="s">2</span>] || <span class="s">"dong"</span>;
+<span class="kw">const</span> sua = Object.<span class="f">fromEntries</span>(process.argv.<span class="f">slice</span>(<span class="s">3</span>).<span class="f">map</span>(a =&gt; a.<span class="f">split</span>(<span class="s">"="</span>)));   <span class="c">// ví dụ: silentMs=900</span>
+
+<span class="kw">let</span> now = <span class="s">0</span>, seq = <span class="s">0</span>, seed = <span class="s">7</span>; <span class="kw">const</span> heap = [];
+<span class="kw">const</span> rnd = () =&gt; (seed = (seed * <span class="s">48271</span>) % <span class="s">2147483647</span>) / <span class="s">2147483647</span>;
+<span class="kw">function</span> <span class="f">at</span>(t, fn) { <span class="kw">const</span> e = { t, s: seq++, fn }; <span class="kw">let</span> i = heap.<span class="f">push</span>(e) - <span class="s">1</span>;
+  <span class="kw">while</span> (i) { <span class="kw">const</span> u = (i - <span class="s">1</span>) &gt;&gt; <span class="s">1</span>; <span class="kw">if</span> (heap[u].t &lt; t || (heap[u].t === t &amp;&amp; heap[u].s &lt; e.s)) break; heap[i] = heap[u]; i = u; } heap[i] = e; <span class="kw">return</span> e; }
+<span class="kw">function</span> <span class="f">pop</span>() { <span class="kw">const</span> top = heap[<span class="s">0</span>], e = heap.<span class="f">pop</span>(); <span class="kw">if</span> (heap.length) { <span class="kw">let</span> i = <span class="s">0</span>;
+  <span class="kw">for</span> (;;) { <span class="kw">let</span> a = <span class="s">2</span> * i + <span class="s">1</span>; <span class="kw">if</span> (a &gt;= heap.length) break; <span class="kw">const</span> b = a + <span class="s">1</span>;
+    <span class="kw">if</span> (b &lt; heap.length &amp;&amp; (heap[b].t - heap[a].t || heap[b].s - heap[a].s) &lt; <span class="s">0</span>) a = b;
+    <span class="kw">if</span> ((e.t - heap[a].t || e.s - heap[a].s) &lt;= <span class="s">0</span>) break; heap[i] = heap[a]; i = a; }
+  heap[i] = e; } <span class="kw">return</span> top; }
+
+<span class="c">// ----- node: một luồng, hai nguồn việc (kết nối mới đang chờ, lệnh đang chờ) -----</span>
+<span class="kw">const</span> BACKLOG = <span class="s">511</span>;                              <span class="c">// tcp-backlog mặc định trong valkey.conf 8.1</span>
+<span class="kw">const</span> tlsQ = { a: [], i: <span class="s">0</span> }, cmdQ = { a: [], i: <span class="s">0</span> };
+<span class="kw">const</span> size = q =&gt; q.a.length - q.i, first = q =&gt; q.a[q.i];
+<span class="kw">const</span> stat = { cpu: <span class="s">0</span>, conn: <span class="s">0</span>, moi: <span class="s">0</span>, ok: <span class="s">0</span>, loi: <span class="s">0</span> };
+<span class="kw">let</span> busy = <span class="kw">false</span>, conLenh = <span class="s">0</span>;
+<span class="kw">function</span> <span class="f">push</span>(q, c) {
+  <span class="kw">if</span> (q === tlsQ &amp;&amp; <span class="f">size</span>(tlsQ) &gt;= BACKLOG) <span class="kw">return</span>;   <span class="c">// hàng đầy: SYN bị bỏ, client tự hết giờ</span>
+  q.a.<span class="f">push</span>({ c, s: seq++ }); <span class="kw">if</span> (!busy) <span class="f">run</span>();
+}
+<span class="kw">function</span> <span class="f">run</span>() {
+  <span class="kw">while</span> (<span class="f">size</span>(cmdQ) &amp;&amp; <span class="f">first</span>(cmdQ).c.closed) cmdQ.i++;          <span class="c">// lệnh của socket đã đóng: bỏ</span>
+  <span class="kw">if</span> (!<span class="f">size</span>(cmdQ) &amp;&amp; !<span class="f">size</span>(tlsQ)) { busy = <span class="kw">false</span>; <span class="kw">return</span>; }
+  busy = <span class="kw">true</span>;
+  <span class="kw">if</span> (now &gt;= STALL[<span class="s">0</span>] &amp;&amp; now &lt; STALL[<span class="s">1</span>]) { <span class="f">at</span>(STALL[<span class="s">1</span>], run); <span class="kw">return</span>; }
+  <span class="c">// mặc định: ai đến trước làm trước. uutien: còn lệnh của kết nối cũ thì chưa nhận kết nối mới</span>
+  <span class="c">// xoay: mỗi vòng lặp nhận tối đa 1 kết nối mới, rồi làm hết số lệnh đang chờ lúc đó</span>
+  <span class="kw">if</span> (!<span class="f">size</span>(cmdQ)) conLenh = <span class="s">0</span>;
+  <span class="kw">const</span> tls = !<span class="f">size</span>(cmdQ) || (<span class="f">size</span>(tlsQ) &gt; <span class="s">0</span> &amp;&amp; (mode === <span class="s">"xoay"</span> ? conLenh === <span class="s">0</span>
+    : mode !== <span class="s">"uutien"</span> &amp;&amp; <span class="f">first</span>(tlsQ).s &lt; <span class="f">first</span>(cmdQ).s));
+  <span class="kw">if</span> (!tls &amp;&amp; conLenh) conLenh--;
+  <span class="kw">const</span> q = tls ? tlsQ : cmdQ, c = q.a[q.i++].c, cost = tls ? TLS : CMD;
+  <span class="f">at</span>(now + cost, () =&gt; {
+    stat.cpu += cost;
+    <span class="kw">if</span> (tls) { stat.moi++; <span class="kw">if</span> (!c.closed) { c.up = <span class="kw">true</span>; stat.conn++; c.h.<span class="f">onOpen</span>(); } }   <span class="c">// client đã bỏ đi: công phí</span>
+    <span class="kw">else</span> <span class="kw">if</span> (!c.closed) c.h.<span class="f">onReply</span>(<span class="s">"OK"</span>);
+    <span class="kw">if</span> (tls) conLenh = <span class="f">size</span>(cmdQ);
+    <span class="f">run</span>();
+  });
+}
+<span class="kw">function</span> <span class="f">reachable</span>(i) {                            <span class="c">// iptables chặn gói tới node</span>
+  <span class="kw">if</span> (!mode.<span class="f">startsWith</span>(<span class="s">"cat"</span>) || now &lt; CUT) <span class="kw">return</span> <span class="kw">true</span>;
+  <span class="kw">if</span> (now &lt; REOPEN) <span class="kw">return</span> <span class="kw">false</span>;
+  <span class="kw">return</span> mode === <span class="s">"cat_het"</span> || i &lt; (now - REOPEN) / (+sua.moiMs || <span class="s">50</span>);   <span class="c">// cat_dan: thêm 1 instance (10 kết nối) mỗi 50 ms</span>
+}
+<span class="kw">const</span> envOf = i =&gt; ({
+  now: () =&gt; now, random: rnd,
+  setTimer: (fn, ms) =&gt; <span class="f">at</span>(now + ms, fn), clearTimer: e =&gt; { <span class="kw">if</span> (e) e.fn = <span class="kw">null</span>; },
+  <span class="f">connect</span>(h) {
+    <span class="kw">const</span> c = { h, closed: <span class="kw">false</span>, up: <span class="kw">false</span> };
+    socks.<span class="f">push</span>(c);
+    <span class="kw">if</span> (<span class="f">reachable</span>(i)) <span class="f">at</span>(now, () =&gt; { <span class="kw">if</span> (!c.closed) <span class="f">push</span>(tlsQ, c); });
+    <span class="kw">return</span> {
+      <span class="f">send</span>() { <span class="kw">if</span> (<span class="f">reachable</span>(i)) <span class="f">push</span>(cmdQ, c); },
+      <span class="f">close</span>() { <span class="kw">if</span> (c.up &amp;&amp; !c.closed) stat.conn--; c.closed = <span class="kw">true</span>; },
+    };
+  },
+});
+<span class="c">// client "ngây thơ": lệnh quá hạn thì đóng kết nối và nối lại ngay</span>
+<span class="kw">function</span> <span class="f">naive</span>(env) {
+  <span class="kw">const</span> pool = Array.<span class="f">from</span>({ length: P }, () =&gt; <span class="kw">null</span>);
+  <span class="kw">function</span> <span class="f">dial</span>(k) {
+    <span class="kw">const</span> c = { open: <span class="kw">false</span>, pending: [] };
+    <span class="kw">const</span> drop = () =&gt; { <span class="kw">if</span> (pool[k] !== c) <span class="kw">return</span>; env.<span class="f">clearTimer</span>(c.t); c.sock.<span class="f">close</span>(); c.pending.<span class="f">splice</span>(<span class="s">0</span>).<span class="f">forEach</span>(p =&gt; { env.<span class="f">clearTimer</span>(p.t); p.<span class="f">cb</span>(<span class="s">1</span>); }); <span class="f">dial</span>(k); };
+    pool[k] = c;
+    c.sock = env.<span class="f">connect</span>({ <span class="f">onOpen</span>() { c.open = <span class="kw">true</span>; env.<span class="f">clearTimer</span>(c.t); },
+      <span class="f">onReply</span>() { <span class="kw">const</span> p = c.pending.<span class="f">shift</span>(); <span class="kw">if</span> (p) { env.<span class="f">clearTimer</span>(p.t); p.<span class="f">cb</span>(); } } });
+    c.t = env.<span class="f">setTimer</span>(drop, <span class="s">3000</span> + <span class="f">rnd</span>() * <span class="s">1000</span>);   <span class="c">// lệch nhau chút, như ngoài đời</span>
+    c.drop = drop;
+  }
+  <span class="kw">return</span> {
+    <span class="f">start</span>() { <span class="kw">for</span> (<span class="kw">let</span> k = <span class="s">0</span>; k &lt; P; k++) <span class="f">dial</span>(k); },
+    <span class="f">request</span>(cmd, cb) {
+      <span class="kw">let</span> c = <span class="kw">null</span>; <span class="kw">for</span> (<span class="kw">const</span> x <span class="kw">of</span> pool) <span class="kw">if</span> (x &amp;&amp; x.open &amp;&amp; (!c || x.pending.length &lt; c.pending.length)) c = x;
+      <span class="kw">if</span> (!c) <span class="kw">return</span> <span class="f">cb</span>(<span class="s">1</span>);
+      <span class="kw">const</span> p = { cb }; p.t = env.<span class="f">setTimer</span>(c.drop, <span class="s">100</span>); c.pending.<span class="f">push</span>(p); c.sock.<span class="f">send</span>();
+    },
+  };
+}
+<span class="kw">const</span> OPT = { size: P, timeoutMs: <span class="s">100</span>, silentMs: <span class="s">2000</span>, maxPending: <span class="s">50</span>, maxDialing: <span class="s">1</span>, connectMs: <span class="s">3000</span>, baseMs: <span class="s">200</span>, capMs: <span class="s">5000</span> };
+<span class="kw">for</span> (<span class="kw">const</span> k <span class="kw">in</span> sua) <span class="kw">if</span> (k <span class="kw">in</span> OPT) OPT[k] = +sua[k];
+<span class="kw">const</span> socks = [];
+<span class="kw">const</span> clients = Array.<span class="f">from</span>({ length: N }, (_, i) =&gt; mode === <span class="s">"giu"</span> || mode === <span class="s">"rot"</span> ? <span class="f">createClient</span>(<span class="f">envOf</span>(i), OPT) : <span class="f">naive</span>(<span class="f">envOf</span>(i)));
+<span class="c">// khởi động êm: 400 instance bật rải trong 20 giây đầu, không tính vào số đo</span>
+clients.<span class="f">forEach</span>((c, i) =&gt; <span class="f">at</span>(i * <span class="s">20000</span> / N, () =&gt; c.<span class="f">start</span>()));
+<span class="kw">let</span> n = <span class="s">0</span>;
+(<span class="kw">function</span> <span class="f">load</span>() { clients[n++ % N].<span class="f">request</span>(<span class="s">"GET"</span>, e =&gt; { e ? stat.loi++ : stat.ok++; }); <span class="f">at</span>(n * <span class="s">1000</span> / RPS, load); })();
+
+<span class="c">// rot: thay vì đứng hình, node đóng mọi kết nối đang có (ví dụ tiến trình khởi động lại)</span>
+<span class="kw">if</span> (mode === <span class="s">"rot"</span>) <span class="f">at</span>(STALL[<span class="s">0</span>], () =&gt; { <span class="kw">for</span> (<span class="kw">const</span> c <span class="kw">of</span> socks.<span class="f">splice</span>(<span class="s">0</span>)) <span class="kw">if</span> (c.up &amp;&amp; !c.closed) { c.h.<span class="f">onClose</span>(); } });
+console.<span class="f">log</span>(<span class="s">"che_do="</span> + mode);
+console.<span class="f">log</span>(<span class="s">"giay  cpu%  connected_clients  ket_noi_moi/s  lenh_ok/s  lenh_loi/s"</span>);
+<span class="kw">const</span> SHOW = { dong: [-<span class="s">1</span>, <span class="s">1</span>, <span class="s">2</span>, <span class="s">3</span>, <span class="s">5</span>, <span class="s">10</span>, <span class="s">30</span>, <span class="s">90</span>], giu: [-<span class="s">1</span>, <span class="s">1</span>, <span class="s">2</span>, <span class="s">3</span>, <span class="s">5</span>, <span class="s">30</span>, <span class="s">90</span>], cat_het: [-<span class="s">1</span>, <span class="s">10</span>, <span class="s">16</span>, <span class="s">21</span>, <span class="s">22</span>, <span class="s">25</span>, <span class="s">30</span>, <span class="s">60</span>, <span class="s">90</span>], cat_dan: [-<span class="s">1</span>, <span class="s">10</span>, <span class="s">16</span>, <span class="s">21</span>, <span class="s">25</span>, <span class="s">30</span>, <span class="s">40</span>, <span class="s">45</span>, <span class="s">60</span>], uutien: [-<span class="s">1</span>, <span class="s">1</span>, <span class="s">2</span>, <span class="s">3</span>, <span class="s">5</span>, <span class="s">10</span>, <span class="s">15</span>, <span class="s">30</span>, <span class="s">90</span>], xoay: [-<span class="s">1</span>, <span class="s">1</span>, <span class="s">2</span>, <span class="s">3</span>, <span class="s">5</span>, <span class="s">10</span>, <span class="s">15</span>, <span class="s">30</span>, <span class="s">90</span>], rot: [-<span class="s">1</span>, <span class="s">1</span>, <span class="s">2</span>, <span class="s">3</span>, <span class="s">5</span>, <span class="s">10</span>, <span class="s">15</span>, <span class="s">30</span>, <span class="s">90</span>] }[mode] || [];
+<span class="kw">let</span> prev = { ...stat }, total = <span class="s">0</span>, back = <span class="kw">null</span>;
+(<span class="kw">function</span> <span class="f">report</span>() {
+  <span class="f">at</span>(now + <span class="s">1000</span>, () =&gt; {
+    <span class="kw">const</span> s = Math.<span class="f">round</span>(now / <span class="s">1000</span>), d = k =&gt; stat[k] - prev[k];
+    <span class="kw">if</span> (SHOW.<span class="f">includes</span>(s - <span class="s">30</span>)) console.<span class="f">log</span>(<span class="f">String</span>(s - <span class="s">30</span>).<span class="f">padStart</span>(<span class="s">4</span>), <span class="f">String</span>(Math.<span class="f">round</span>(<span class="f">d</span>(<span class="s">"cpu"</span>) / <span class="s">10</span>)).<span class="f">padStart</span>(<span class="s">5</span>), <span class="f">String</span>(stat.conn).<span class="f">padStart</span>(<span class="s">12</span>), <span class="f">String</span>(<span class="f">d</span>(<span class="s">"moi"</span>)).<span class="f">padStart</span>(<span class="s">17</span>), <span class="f">String</span>(<span class="f">d</span>(<span class="s">"ok"</span>)).<span class="f">padStart</span>(<span class="s">12</span>), <span class="f">String</span>(<span class="f">d</span>(<span class="s">"loi"</span>)).<span class="f">padStart</span>(<span class="s">10</span>));
+    <span class="kw">if</span> (s &gt; <span class="s">30</span> &amp;&amp; <span class="f">d</span>(<span class="s">"ok"</span>) &gt;= <span class="s">0.99</span> * RPS) back ??= s; <span class="kw">else</span> back = <span class="kw">null</span>;
+    total += s &gt; <span class="s">30</span> ? <span class="f">d</span>(<span class="s">"moi"</span>) : <span class="s">0</span>; prev = { ...stat }; <span class="f">report</span>();
+  });
+})();
+<span class="kw">while</span> (heap.length) { <span class="kw">const</span> e = <span class="f">pop</span>(); <span class="kw">if</span> (e.t &gt; END) break; now = e.t; <span class="kw">if</span> (e.fn) e.<span class="f">fn</span>(); }
+console.<span class="f">log</span>(<span class="s">"ket noi moi sau su co:"</span>, total, <span class="s">"| phuc hoi (&gt;=99% lenh ok, giu den het):"</span>, back ? <span class="s">"giay +"</span> + (back - <span class="s">30</span>) : <span class="s">"KHONG"</span>);</pre>
+<div class="file">do.sh · lấy mẫu dấu hiệu bão mỗi giây trên máy chạy Valkey</div>
+<pre>while true; do
+  date +%T
+  valkey-cli info | grep -E <span class="s">"^(connected_clients|total_connections_received|rejected_connections|instantaneous_ops_per_sec|used_cpu_(sys|user)_main_thread):"</span>
+  ss -lnt <span class="s">"sport = :6379"</span>                                    <span class="c"># Recv-Q: đang chờ accept, Send-Q: trần</span>
+  nstat -az TcpExtListenOverflows TcpExtListenDrops
+  sleep <span class="s">1</span>
+done</pre>
+<div class="file">cat.sh · cắt lưu lượng từ mạng của app, rồi mở lại (lệnh minh họa của khóa, chưa chạy thử)</div>
+<pre>iptables -I INPUT -p tcp --dport <span class="s">6379</span> -s <span class="s">10.20.0.0</span>/<span class="s">16</span> -j DROP     <span class="c"># chặn</span>
+iptables -D INPUT -p tcp --dport <span class="s">6379</span> -s <span class="s">10.20.0.0</span>/<span class="s">16</span> -j DROP     <span class="c"># gỡ</span></pre>
+<div class="callout">Dải <code>10.20.0.0/16</code> là ví dụ. Kiểm trước để không chặn replica, máy quản trị và health check. Muốn mở dần thì viết luật theo từng dải nhỏ và gỡ lần lượt. Tập trước ở môi trường thử.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="210" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · HTTP Pipelining</a><span class="why">Nhiều request trên một kết nối, câu trả lời phải về đúng thứ tự: cùng ràng buộc với hàng lệnh chờ.</span></li>
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="68" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · TLS Handshake</a><span class="why">Vì sao kết nối mới tốn vòng mạng và CPU.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="1201" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">The Linux Programming Interface · listen() và hàng chờ</a><span class="why">Kết nối nằm đâu trước khi tiến trình kịp accept.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="303" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Timeouts and Unbounded Delays</a><span class="why">Timeout không cho biết bên kia đã chết hay chỉ chậm.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="291">Cloud Native Go · Cascading Failures</a><span class="why">Lỗi ở một chỗ kéo theo phản ứng làm nó nặng thêm.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const M = (h, a, b, v, extra) => ({ h, a, b, v, ...extra });
+function hang(g, y, title, q) {
+  if (title) g.text(14, y - 14, title, { size: 14, weight: 700 });
+  (q || []).forEach((c, i) => g.box(10 + i * 89, y, 81, 50, { title: c[0], state: c[1], mono: true, center: true, ts: 14, key: "q" + i + c[0] }));
+}
+TC.stepper({
+  el: "#demo", vb: [900, 392], aria: "Vòng tự khuếch đại của connection storm trên một node cache",
+  legend: [["hl", "đang chú ý"], ["ok", "chạy tốt"], ["warn", "tốn hoặc chờ"], ["fail", "hỏng"]],
+  term: true,
+  draw(g, S) {
+    g.text(450, 30, S.h, { anchor: "middle", size: 16, weight: 700 });
+    const row = (list, y, key) => (list || []).forEach((c, i) => c && g.box(10 + i * 224, y, 208, 66, { title: c[0], sub: c[1], state: c[2], center: true, key: key + i + c[0] }));
+    row(S.a, 56, "a");
+    if (S.flow) for (let i = 0; i < S.a.length - 1; i++) g.arrow([219, 89].map((v, k) => k ? v : v + i * 224), [233 + i * 224, 89], "", { key: "f" + i });
+    hang(g, 188, S.qt, S.q);
+    row(S.b, 276, "b");
+    g.text(450, 378, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+  },
+  modes: [
+    { name: "Một luồng", sub: "lệnh và bắt tay", steps: [
+      M("Bình thường: chỉ có lệnh", [["4.000 kết nối", "đã mở sẵn", "ok"], ["20.000 lệnh/s", "20 µs mỗi lệnh"], ["CPU 40%", "còn dư 60%", "ok"]], null, "Hàng việc ngắn, lệnh chạy gần như ngay",
+        { good: 1, qt: "hàng việc của luồng chính", q: [T("GET", "ok"), T("GET", "ok"), T("SET", "ok"), T("GET", "ok")], n: "Luồng chính lấy từng việc ra làm, mỗi lần một việc. Lệnh Valkey rất rẻ nên một luồng gánh được hàng chục nghìn lệnh mỗi giây.",
+          term: [T("cpu 40%   connected_clients 4000   ops 20000", "ok")] }),
+      M("Một bắt tay TLS bằng 100 lệnh", [["TLS mới", "2 ms CPU", "warn"], ["1 lệnh", "0,02 ms CPU"], ["tỉ lệ", "100 lần", "hl"]], null, "Việc đắt đứng chung hàng với việc rẻ",
+        { qt: "hàng việc của luồng chính", q: [T("TLS", "warn"), T("GET", "ghost"), T("GET", "ghost"), T("GET", "ghost")], n: "Kết nối mới cần phép toán khóa công khai, đắt hơn một lệnh đọc khoảng hai bậc độ lớn. Trong lúc luồng làm nó, mọi lệnh phía sau phải chờ.",
+          term: [T("1 kết nối mới = 2 ms = 100 lệnh GET", "p")] }),
+      M("Node đứng hình 1 giây", [["node", "không xử lý gì", "bad"], ["lệnh dồn lại", "20.000 lệnh", "warn"], ["client", "quá hạn 100 ms", "bad"]], null, "Chuyện gây ra chỉ dài 1 giây",
+        { qt: "hàng việc dồn lại", q: [T("GET", "warn"), T("GET", "warn"), T("GET", "warn"), T("GET", "warn"), T("GET", "warn"), T("GET", "warn"), T("GET", "warn"), T("GET", "warn"), T("GET", "warn"), T("…", "warn")], n: "Vì sao đứng không quan trọng: mạng chớp, máy ảo bị treo, một lệnh quá nặng. Quan trọng là mọi client cùng thấy quá hạn trong cùng một khoảnh khắc.",
+          term: [T("giây 1: lenh_ok 0", "err")] }),
+      M("Đóng hết, nối lại hết", [["client", "đóng kết nối", "bad"], ["4.000 lần nối", "cùng một lúc", "bad"], ["cần CPU", "8 giây", "bad"]], null, "Hàng chờ accept đầy ở 511",
+        { qt: "hàng chờ: bắt tay TLS", q: [T("TLS", "warn"), T("TLS", "warn"), T("TLS", "warn"), T("TLS", "warn"), T("TLS", "warn"), T("TLS", "warn"), T("TLS", "warn"), T("TLS", "warn"), T("TLS", "warn"), T("…", "warn")], n: "4.000 kết nối × 2 ms là 8 giây CPU, trong khi client chỉ chờ lệnh 100 ms. Hàng của kernel chứa được 511 chỗ, phần thừa bị bỏ và client gõ lại.",
+          term: [T("giây 2: cpu 100%   ket_noi_moi 499/s", "err")] }),
+      M("Lệnh đầu tiên đã quá hạn", [["kết nối mới", "vừa tốn 2 ms", "ok"], ["lệnh đầu tiên", "sau 511 bắt tay", "warn"], ["chờ 1,02 s", "hạn 0,1 s", "bad"]], null, "Đóng kết nối vừa mở, xếp thêm một bắt tay",
+        { qt: "lệnh đứng sau hàng bắt tay", q: [T("TLS", "warn"), T("TLS", "warn"), T("TLS", "warn"), T("TLS", "warn"), T("…", "warn"), T("TLS", "warn"), T("GET", "bad")], n: "511 bắt tay × 2 ms là hơn 1 giây. Lệnh quá hạn, client vứt kết nối node vừa trả giá để có, rồi bắt node làm lại. Đây là chỗ vòng lặp khép lại.",
+          term: [T("giây 90: connected_clients 57   lenh_ok 0", "err")] }),
+    ] },
+    { name: "Vòng khuếch đại", sub: "đóng hay giữ", steps: [
+      M("Client đóng khi quá hạn", [["lệnh quá hạn", "100 ms", "bad"], ["đóng socket", "mất 2 ms đã trả", "bad"], ["nối lại ngay", "thêm 2 ms", "bad"], ["hàng dài hơn", "lại quá hạn", "bad"]], [null, ["node", "CPU 100%", "bad"], ["lệnh xong", "0 mỗi giây", "bad"]], "Vòng lặp không cần nguyên nhân ban đầu nữa",
+        { flow: 1, n: "Mỗi vòng làm vòng sau tệ hơn hoặc ít nhất giữ nguyên. Cú đứng 1 giây đã hết từ lâu, nhưng hàng bắt tay do chính client tạo ra vẫn còn.",
+          term: [T("che_do=dong, giây 10: cpu 100%, ok 0", "err")] }),
+      M("Client giữ kết nối", [["lệnh quá hạn", "100 ms", "warn"], ["báo lỗi", "cho người gọi", "ok"], ["giữ socket", "vẫn giữ chỗ", "ok"], ["đọc trả lời", "muộn thì bỏ", "ok"]], [null, ["node", "không tốn thêm", "ok"], ["bắt tay mới", "0", "ok"]], "Lỗi dừng lại khi nguyên nhân dừng",
+        { flow: 1, good: 1, n: "Timeout chỉ kết thúc việc chờ của người gọi. Câu trả lời muộn vẫn được đọc ra và bỏ đi để thứ tự không lệch.",
+          term: [T("che_do=giu, giây 3: cpu 40%, ok 20000", "ok")] }),
+      M("Bẫy: rút lệnh khỏi hàng", [["gửi A", "rồi quá hạn", "warn"], ["rút A", "khỏi hàng", "bad"], ["gửi B", "đứng đầu hàng", "warn"], ["trả lời A", "giao cho B", "bad"]], [null, ["hậu quả", "B nhận sai", "bad"]], "Giữ kết nối thì phải giữ cả chỗ trong hàng",
+        { flow: 1, n: "Giao thức không đánh số lệnh, chỉ dựa vào thứ tự. Bỏ A khỏi hàng thì câu trả lời của A rơi vào B. Lỗi này nguy hiểm hơn chậm: nó trả dữ liệu của người khác.",
+          term: [T("B nhận dữ liệu của A", "err")] }),
+      M("Vẫn phải đóng khi kết nối chết", [["có lệnh chờ", "", "warn"], ["im lặng 2 s", "không byte nào", "bad"], ["đóng", "vào hàng quay số", "hl"], ["quay lại", "có jitter", "ok"]], [null, ["hạn mức", "1 lần quay một lúc", "hl"], ["ngưỡng", "dài hơn hàng chờ", "hl"]], "Trong mô phỏng: 2000 ms được, 900 ms thì không",
+        { flow: 1, good: 1, n: "Kết nối hỏng thật có thể không báo lỗi gì. Đồng hồ im lặng bắt được nó. Đặt ngưỡng ngắn hơn thời gian chờ ở node đang bận thì chính đồng hồ này tạo bão.",
+          term: [T("rot silentMs=900: không hồi phục", "warn")] }),
+    ] },
+    { name: "n × p", sub: "phép nhân", steps: [
+      M("Một instance, sáu node", [["1 instance", "pool 10 mỗi node"], ["6 node", "cache"], ["60 kết nối", "mỗi instance", "hl"]], null, "Nhìn từ app thì con số rất bé",
+        { flow: 1, n: "Mỗi instance giữ một pool riêng cho từng node, vì khóa có thể nằm ở bất kỳ node nào.", term: [T("1 × 10 × 6 = 60", "p")] }),
+      M("400 instance", [["400 instance", "pool 10"], ["mỗi node", "4.000 kết nối", "warn"], ["cả cụm", "24.000", "warn"]], [["một đợt nối lại", "8 s CPU mỗi node", "bad"], ["timeout lệnh", "0,1 s"], ["chênh nhau", "80 lần", "bad"]], "Lúc bình thường không ai thấy gì",
+        { n: "Kết nối mở sẵn gần như không tốn CPU, nên con số này ẩn đi cho tới ngày cả đám phải nối lại cùng lúc.", term: [T("400 × 10 × 2 ms = 8 s", "warn")] }),
+      M("Multiplexing: p = 1", [["400 instance", "1 kết nối", "ok"], ["mỗi node", "400 kết nối", "ok"], ["cả cụm", "2.400", "ok"]], [["một đợt nối lại", "0,8 s CPU", "ok"], ["đổi lại", "head-of-line", "warn"]], "Giảm p là giảm kích thước cơn bão",
+        { good: 1, n: "Một kết nối chở nhiều lệnh cùng lúc nên không cần pool lớn. Nhưng vẫn là n nhân với số node, và thêm cái giá head-of-line.", term: [T("400 × 1 × 2 ms = 0,8 s", "ok")] }),
+    ] },
+    { name: "Cắt rồi mở", sub: "dập lửa", steps: [
+      M("Chặn lưu lượng tới node", [["app", "400 instance"], ["iptables", "bỏ gói", "warn"], ["node", "CPU về 0", "ok"]], null, "Dập vòng lặp, chưa phải phục hồi",
+        { flow: 1, good: 1, n: "Trong mô hình, không còn gói mới thì node làm nốt hàng đang có rồi rảnh. Uber dùng iptables để chặn, nhưng bài gốc nói node đã kẹt ở 100% thì cách này không cứu được, nên hãy chặn sớm.", term: [T("giây +15: chặn", "p")] }),
+      M("Mở hết một lượt", [["4.000 kết nối", "dồn trong vài giây", "bad"], ["node", "CPU 100%", "bad"], ["kết quả", "bão lại", "bad"]], null, "Quay về đúng chỗ cũ",
+        { flow: 1, n: "Client vẫn là bản cũ, đang chờ đường thông để nối. Mở hết thì đám đông đến cùng lúc như lần đầu.", term: [T("cat_het: không hồi phục", "err")] }),
+      M("Mở 400 kết nối mỗi giây", [["bắt tay", "400 × 2 ms: 80%", "warn"], ["lệnh", "40%"], ["tổng cần", "120%", "bad"]], null, "Mở dần mà vẫn quá sức thì như không",
+        { n: "Cộng cả hai loại việc. Vượt 100% thì hàng dài ra, lệnh quá hạn, và các kết nối đã mở quay lại đóng mở.", term: [T("cat_dan moiMs=25: không hồi phục", "err")] }),
+      M("Mở 200 kết nối mỗi giây", [["bắt tay", "200 × 2 ms: 40%", "ok"], ["lệnh", "40%", "ok"], ["tổng cần", "80%", "ok"]], null, "Hồi phục ở giây 41",
+        { good: 1, n: "Còn dư 20% nên hàng không dài ra. 4.000 kết nối mất 20 giây để mở. Chậm hơn, nhưng là đường duy nhất trong ba cách đi tới đích.", term: [T("cat_dan moiMs=50: phục hồi giây +41", "ok")] }),
+    ] },
+    { name: "Head-of-line", sub: "giá của multiplexing", steps: [
+      M("Nhiều lệnh, một kết nối", [["1 kết nối", "nhiều lệnh bay"], ["trả lời", "đúng thứ tự", "hl"], ["pool", "không cần lớn", "ok"]], null, "Tiết kiệm kết nối",
+        { good: 1, qt: "lệnh đang bay trên một kết nối", q: [T("A", "ok"), T("B", "ok"), T("C", "ok"), T("D", "ok")], n: "Client gửi tiếp mà không chờ câu trả lời trước. Câu trả lời về theo đúng thứ tự gửi.", term: [T("A B C D đang bay", "p")] }),
+      M("Đầu hàng chậm", [["A", "trả lời rất lớn", "bad"], ["B, C, D", "đã xong vẫn chờ", "warn"], ["người gọi", "quá hạn chùm", "bad"]], null, "Một lệnh giữ chân cả hàng",
+        { qt: "lệnh đang bay trên một kết nối", q: [T("A", "bad"), T("B", "warn"), T("C", "warn"), T("D", "warn")], n: "B, C, D không thể vượt A vì câu trả lời không có số hiệu. Một kết nối trong pool riêng thì chỉ A chịu.", term: [T("B, C, D chờ A", "warn")] }),
+      M("Đóng kết nối vì một timeout", [["đóng", "1 socket", "bad"], ["mất theo", "mọi lệnh đang bay", "bad"], ["nên", "giữ và bỏ trả lời", "ok"]], null, "Multiplexing càng phải giữ kết nối",
+        { qt: "lệnh đang bay trên một kết nối", q: [T("A", "bad"), T("B", "bad"), T("C", "bad"), T("D", "bad")], n: "Trên kết nối dùng chung, đóng vì một lệnh chậm là làm hỏng hàng loạt lệnh khỏe và sinh ra đúng loại lỗi khiến người gọi thử lại.", term: [T("1 timeout, 4 lệnh lỗi", "err")] }),
+    ] },
+  ],
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Client cho MỘT node. Bản này đang gây bão: quá hạn là đóng, đóng là nối lại ngay.
+function createClient(env, opt) {
+  const slots = [];
+  function dial(s) {
+    const c = { pending: [], open: false, dead: false };
+    s.conn = c;
+    const drop = () => {
+      if (c.dead) return;
+      c.dead = true;
+      c.sock.close();
+      for (const p of c.pending.splice(0)) { env.clearTimer(p.timer); p.cb(new Error("closed")); }
+      dial(s);                                   // nối lại ngay lập tức
+    };
+    c.drop = drop;
+    c.sock = env.connect({
+      onOpen() { c.open = true; },
+      onReply(value) {
+        const p = c.pending.shift();
+        if (p) { env.clearTimer(p.timer); p.cb(null, value); }
+      },
+      onClose() { drop(); },
+    });
+  }
+  return {
+    start() {
+      for (let i = 0; i < opt.size; i++) { slots.push({ conn: null }); dial(slots[i]); }
+    },
+    request(cmd, cb) {
+      let s = null;
+      for (const x of slots) if (x.conn.open && !x.conn.dead && (!s || x.conn.pending.length < s.conn.pending.length)) s = x;
+      if (!s) return cb(new Error("unavailable"));
+      const c = s.conn;
+      const p = { cb };
+      p.timer = env.setTimer(c.drop, opt.timeoutMs);   // một lệnh chậm là đóng cả kết nối
+      c.pending.push(p);
+      c.sock.send(cmd);
+    },
+  };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu: phần client cho MỘT node
+function createClient(env, opt) {
+  const slots = [], queue = [];          // queue: các ô đang chờ tới lượt quay số
+  let dialing = 0, fails = 0;            // đếm chung cho cả pool, tức cho cả node
+
+  function pump() {
+    while (dialing < opt.maxDialing && queue.length) dial(queue.shift());
+  }
+  function dial(s) {
+    dialing++;
+    const c = { pending: [], open: false, dead: false, quiet: null };
+    s.conn = c;
+    c.sock = env.connect({
+      onOpen() {
+        if (c.dead) return;
+        c.open = true; env.clearTimer(c.connectTimer);
+        dialing--; fails = 0; pump();
+      },
+      onReply(value) {
+        if (c.dead) return;
+        const p = c.pending.shift();            // câu trả lời về đúng thứ tự lệnh đã gửi
+        env.clearTimer(c.quiet); c.quiet = null;
+        if (c.pending.length) watch(s, c);
+        if (p && !p.done) { p.done = true; env.clearTimer(p.timer); p.cb(null, value); }
+      },
+      onClose() { drop(s, c); },
+    });
+    c.connectTimer = env.setTimer(() => drop(s, c), opt.connectMs);
+  }
+  function watch(s, c) { c.quiet = env.setTimer(() => drop(s, c), opt.silentMs); }
+  function drop(s, c) {
+    if (c.dead) return;
+    c.dead = true;
+    env.clearTimer(c.connectTimer); env.clearTimer(c.quiet);
+    if (!c.open) { dialing--; fails++; }
+    c.sock.close();
+    const wait = env.random() * Math.min(opt.capMs, opt.baseMs * 2 ** fails);
+    env.setTimer(() => { queue.push(s); pump(); }, wait);
+    for (const p of c.pending.splice(0)) if (!p.done) { p.done = true; env.clearTimer(p.timer); p.cb(new Error("closed")); }
+    pump();
+  }
+  return {
+    start() {
+      for (let i = 0; i < opt.size; i++) { slots.push({ conn: null }); queue.push(slots[i]); }
+      pump();
+    },
+    request(cmd, cb) {
+      let s = null;
+      for (const x of slots) if (x.conn && x.conn.open && !x.conn.dead && (!s || x.conn.pending.length < s.conn.pending.length)) s = x;
+      if (!s) return cb(new Error("unavailable"));
+      const c = s.conn;
+      if (c.pending.length >= opt.maxPending) return cb(new Error("overloaded"));
+      const p = { cb, done: false };
+      p.timer = env.setTimer(() => { p.done = true; cb(new Error("timeout")); }, opt.timeoutMs);   // KHÔNG đóng, KHÔNG rút khỏi hàng
+      c.pending.push(p);
+      if (c.pending.length === 1) watch(s, c);
+      c.sock.send(cmd);
+    },
+  };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-17-2", file: "client.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const OPT = { size: 3, timeoutMs: 100, silentMs: 2000, maxPending: 4, maxDialing: 1, connectMs: 3000, baseMs: 200, capMs: 5000 };
+    // đồng hồ ảo: một đống hẹn giờ, chạy đồng bộ
+    function clock() {
+      let now = 0, seq = 0; const heap = [];
+      const less = (a, b) => a.t < b.t || (a.t === b.t && a.s < b.s);
+      const at = (t, fn) => { const e = { t, s: seq++, fn }; let i = heap.push(e) - 1; while (i) { const u = (i - 1) >> 1; if (less(heap[u], e)) break; heap[i] = heap[u]; i = u; } heap[i] = e; return e; };
+      const pop = () => { const top = heap[0], e = heap.pop(); if (heap.length) { let i = 0; for (;;) { let a = 2 * i + 1; if (a >= heap.length) break; if (a + 1 < heap.length && less(heap[a + 1], heap[a])) a++; if (less(e, heap[a])) break; heap[i] = heap[a]; i = a; } heap[i] = e; } return top; };
+      return {
+        at, now: () => now,
+        runTo(t) { let n = 0; while (heap.length && heap[0].t <= t) { const e = pop(); now = e.t; if (e.fn) e.fn(); ok(++n < 3000000, "Quá nhiều sự kiện: có hẹn giờ 0 ms tự gọi lại mãi?"); } now = t; },
+        setTimer: (fn, ms) => { ok(typeof fn === "function", "env.setTimer cần một hàm"); return at(now + Math.max(0, +ms || 0), fn); },
+        clearTimer: e => { if (e) e.fn = null; },
+      };
+    }
+    let last = "";
+    function makeEnv(code) {
+      const { createClient } = load(code, ["createClient"]);
+      last = "";
+      // môi trường cho bài kiểm từng tình huống: bài kiểm tự quyết khi nào socket mở, trả lời, đứt
+      function lab(extra = {}, rand = 0.5) {
+        const C = clock(), socks = [];
+        const env = { now: C.now, random: () => rand, setTimer: C.setTimer, clearTimer: C.clearTimer,
+          connect(h) {
+            const s = { h, sent: [], closed: false, open: false, at: C.now() };
+            socks.push(s); ok(socks.length < 500, "Mở hơn 500 socket trong một bài kiểm: vòng nối lại không có khoảng nghỉ.");
+            return { send(cmd) { ok(!s.closed, "Gửi lệnh trên socket đã đóng"); s.sent.push(cmd); }, close() { s.closed = true; } };
+          } };
+        const client = createClient(env, { ...OPT, ...extra });
+        ok(client && typeof client.start === "function" && typeof client.request === "function", "createClient() phải trả về { start(), request() }");
+        const log = [];
+        return {
+          C, socks, client, log,
+          go: ms => C.runTo(C.now() + ms),
+          open(i) { const s = socks[i]; ok(s && !s.closed, "Chờ đợi socket thứ " + (i + 1) + " còn sống ở đây, nhưng nó chưa được mở hoặc đã đóng."); s.open = true; s.h.onOpen(); },
+          openAll() { for (let i = 0; i < socks.length; i++) if (!socks[i].open && !socks[i].closed) this.open(i); },
+          reply(i, v) { socks[i].h.onReply(v); },
+          kill(i) { socks[i].closed = true; socks[i].h.onClose(); },
+          send(name) { client.request(name, (err, v) => log.push(name + "=" + (err ? err.message : v))); },
+          live: () => socks.filter(s => !s.closed).length,
+          dialing: () => socks.filter(s => !s.closed && !s.open).length,
+        };
+      }
+      // môi trường đội client: N instance, một node một luồng
+      function fleet({ reset }) {
+        const C = clock(), N = 40, SIZE = 10, RPS = 2000, TLS = 20, CMD = 0.2, BACKLOG = 51;
+        const tlsQ = [], cmdQ = [], socks = [];
+        let busy = false, stallEnd = 0, hsAfter = 0, peak = 0, seed = 7;
+        const rnd = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+        const stat = { ok: 0, sent: 0 };
+        const push = (q, c) => { if (q === tlsQ && tlsQ.length >= BACKLOG) return; q.push({ c, t: C.now() }); if (!busy) run(); };
+        function run() {
+          while (cmdQ.length && cmdQ[0].c.closed) cmdQ.shift();
+          if (!cmdQ.length && !tlsQ.length) { busy = false; return; }
+          busy = true;
+          if (C.now() < stallEnd) { C.at(stallEnd, run); return; }
+          const tls = !cmdQ.length || (tlsQ.length && tlsQ[0].t < cmdQ[0].t);
+          const { c } = (tls ? tlsQ : cmdQ).shift();
+          C.at(C.now() + (tls ? TLS : CMD), () => {
+            if (!c.closed) { if (tls) { c.up = true; c.h.onOpen(); } else c.h.onReply("OK"); }
+            run();
+          });
+        }
+        const clients = [];
+        for (let i = 0; i < N; i++) {
+          const mine = [];
+          const env = { now: C.now, random: rnd, setTimer: C.setTimer, clearTimer: C.clearTimer,
+            connect(h) {
+              const c = { h, closed: false, up: false };
+              mine.push(c); socks.push(c); if (C.now() >= 20000) hsAfter++;
+              ok(socks.length < 200000, "Quá nhiều kết nối được mở.");
+              peak = Math.max(peak, mine.filter(x => !x.closed && !x.up).length);
+              C.at(C.now(), () => { if (!c.closed) push(tlsQ, c); });
+              return { send() { push(cmdQ, c); }, close() { c.closed = true; } };
+            } };
+          clients.push(createClient(env, { size: SIZE, timeoutMs: 100, silentMs: 2000, maxPending: 50, maxDialing: 1, connectMs: 3000, baseMs: 200, capMs: 5000 }));
+          C.at(i * 375, () => clients[i].start());                       // khởi động rải trong 15 giây
+        }
+        let n = 0, good = 0, total = 0;
+        const load1 = () => {
+          const t = C.now(); if (t >= 45000) return;
+          const late = t >= 38000;
+          if (late) total++;
+          clients[n++ % N].request("GET", err => { if (!err && late) good++; });
+          C.at(t + 1000 / RPS, load1);
+        };
+        C.at(16000, load1);
+        C.at(20000, () => {
+          if (reset) { for (const c of socks.slice()) if (c.up && !c.closed) { c.closed = true; c.h.onClose(); } }
+          else stallEnd = 21000;
+        });
+        C.runTo(19999);
+        const up = socks.filter(c => c.up && !c.closed).length;
+        ok(up === N * SIZE, "Trước sự cố phải có đủ " + N * SIZE + " kết nối mở, mới có " + up);
+        C.runTo(45500);
+        const pct = Math.round(good / total * 1000) / 10;
+        last = "lệnh thành công ở giây 18–25 sau sự cố: " + pct + "% · kết nối mở thêm sau sự cố: " + hsAfter;
+        return { pct, hsAfter, peak };
+      }
+      return { lab, fleet };
+    }
+    const eq = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want));
+    const TESTS = [
+      { name: "Quay số có hạn cho cả node", desc: "maxDialing tính chung cả pool: đang quay đủ số thì ô khác xếp hàng, xong một cái mới tới cái sau.",
+        run(e) { let t = e.lab(); t.client.start(); eq(t.socks.length, 1, "size 3, maxDialing 1: số socket ngay sau start()"); t.open(0); eq(t.socks.length, 2, "sau khi socket 1 mở"); t.open(1); t.open(2); eq(t.socks.length, 3, "tổng số socket");
+          t = e.lab({ size: 5, maxDialing: 2 }); t.client.start(); eq(t.socks.length, 2, "size 5, maxDialing 2"); t.kill(0); eq(t.socks.length, 3, "một lần quay hỏng phải trả lại chỗ cho ô đang chờ"); eq(t.dialing(), 2, "số đang quay");
+          for (let k = 0; k < 40; k++) { t.go(100); ok(t.dialing() <= 2, "Có lúc hơn 2 kết nối đang quay"); t.openAll(); } eq(t.live(), 5, "cuối cùng đủ 5 kết nối"); } },
+      { name: "Câu trả lời về đúng lệnh", desc: "Giao thức không có số hiệu lệnh: câu trả lời thứ nhất là của lệnh gửi trước nhất trên kết nối đó.",
+        run(e) { const t = e.lab({ size: 1 }); t.client.start(); t.open(0); t.send("A"); t.send("B"); t.send("C"); eq(t.socks[0].sent, ["A", "B", "C"], "lệnh đã gửi"); t.reply(0, "ra"); t.reply(0, "rb"); t.reply(0, "rc"); eq(t.log, ["A=ra", "B=rb", "C=rc"], "kết quả"); t.go(5000); eq(t.log.length, 3, "không callback nào được gọi thêm"); } },
+      { name: "Quá hạn lệnh thì giữ kết nối", desc: "Đúng timeoutMs người gọi nhận 'timeout'. Socket vẫn mở, không quay số mới.",
+        run(e) { const t = e.lab({ size: 1 }); t.client.start(); t.open(0); t.send("A"); t.go(99); eq(t.log, [], "ở 99 ms"); t.go(1); eq(t.log, ["A=timeout"], "ở 100 ms"); ok(!t.socks[0].closed, "Đã đóng kết nối chỉ vì một lệnh quá hạn"); t.go(500); eq(t.socks.length, 1, "số socket đã mở"); } },
+      { name: "Câu trả lời muộn bị bỏ đi", desc: "Lệnh đã quá hạn vẫn giữ chỗ trong hàng, để câu trả lời của nó không rơi vào lệnh sau.",
+        run(e) { const t = e.lab({ size: 1 }); t.client.start(); t.open(0); t.send("A"); t.go(150); t.send("B"); t.reply(0, "ra"); eq(t.log, ["A=timeout"], "sau câu trả lời của A (đến muộn)"); t.reply(0, "rb"); eq(t.log, ["A=timeout", "B=rb"], "sau câu trả lời của B"); t.send("C"); t.reply(0, "rc"); eq(t.log[2], "C=rc", "lệnh tiếp theo"); t.go(3000); eq(t.log.length, 3, "mỗi callback chỉ gọi một lần"); } },
+      { name: "Im lặng quá lâu thì đóng", desc: "Đang có lệnh chờ mà silentMs không nhận được câu trả lời nào thì đóng và quay lại. Gửi thêm lệnh không đặt lại đồng hồ; nhận câu trả lời thì đặt lại.",
+        run(e) { let t = e.lab({ size: 1 }); t.client.start(); t.open(0); t.send("A"); t.go(500); t.send("B"); t.go(1499); ok(!t.socks[0].closed, "Đóng sớm: mới im lặng 1999 ms"); t.go(1); ok(t.socks[0].closed, "Sau 2000 ms im lặng phải đóng socket"); t.go(100); eq(t.socks.length, 2, "phải quay số lại sau random × baseMs");
+          t = e.lab({ size: 1 }); t.client.start(); t.open(0); t.send("A"); t.send("B"); t.go(1500); t.reply(0, "ra"); t.go(1999); ok(!t.socks[0].closed, "Đã nhận một câu trả lời ở 1500 ms thì đồng hồ im lặng tính lại từ đó"); t.go(1); ok(t.socks[0].closed, "Còn lệnh chờ mà im 2000 ms kể từ câu trả lời cuối: phải đóng");
+          t = e.lab({ size: 1 }); t.client.start(); t.open(0); t.send("A"); t.reply(0, "ra"); t.go(60000); ok(!t.socks[0].closed, "Kết nối rảnh, không lệnh chờ, thì không được đóng"); t.send("B"); t.go(100); t.reply(0, "rb"); t.go(60000); ok(!t.socks[0].closed, "Hết lệnh chờ (kể cả lệnh đã quá hạn) thì tắt đồng hồ im lặng"); } },
+      { name: "Chọn kết nối và chặn hàng chờ", desc: "Chọn kết nối mở có ít lệnh chờ nhất, tính cả lệnh đã quá hạn. Đủ maxPending thì báo 'overloaded', không có kết nối mở thì 'unavailable', đều báo ngay.",
+        run(e) { let t = e.lab({ size: 2 }); t.client.start(); t.send("A"); eq(t.log, ["A=unavailable"], "chưa có kết nối nào mở"); t.open(0); t.send("B"); t.send("C"); eq(t.socks[0].sent, ["B", "C"], "chỉ mới một kết nối mở"); t.open(1); t.send("D"); t.send("E"); t.send("F"); eq(t.socks[1].sent, ["D", "E"], "D và E vào kết nối đang rảnh hơn"); eq(t.socks[0].sent, ["B", "C", "F"], "bằng nhau thì lấy kết nối đứng trước");
+          t = e.lab({ size: 2, maxPending: 2, maxDialing: 2 }); t.client.start(); t.openAll(); ["a", "b", "c", "d"].forEach(n => t.send(n)); t.go(150); const before = t.socks[0].sent.length + t.socks[1].sent.length; t.send("x"); eq(t.log[t.log.length - 1], "x=overloaded", "4 lệnh đã quá hạn vẫn chiếm chỗ"); eq(t.socks[0].sent.length + t.socks[1].sent.length, before, "lệnh bị từ chối không được gửi"); t.reply(0, "r"); t.send("y"); eq(t.socks[0].sent[2], "y", "câu trả lời muộn giải phóng một chỗ"); } },
+      { name: "Đứt kết nối", desc: "Lệnh đang chờ nhận 'closed' đúng một lần, lệnh đã quá hạn không bị gọi lại, sự kiện của socket cũ bị bỏ qua.",
+        run(e) { const t = e.lab({ size: 1 }); t.client.start(); t.open(0); t.send("A"); t.go(150); t.send("B"); t.kill(0); eq(t.log, ["A=timeout", "B=closed"], "sau khi server đóng"); t.send("C"); eq(t.log[2], "C=unavailable", "không gửi vào kết nối đã chết"); t.go(100); eq(t.socks.length, 2, "quay số lại"); t.open(1); t.send("D"); t.reply(0, "cu"); t.socks[0].h.onClose(); eq(t.log.length, 3, "socket cũ không được đụng tới lệnh mới"); ok(!t.socks[1].closed, "onClose của socket cũ làm đóng socket mới"); t.reply(1, "rd"); eq(t.log[3], "D=rd", "lệnh trên kết nối mới"); } },
+      { name: "Backoff: đếm chung, có trần, đặt lại", desc: "Chờ random × min(capMs, baseMs × 2^số_lần_hỏng), số lần hỏng đếm cho cả node. Sau khi một kết nối mở được, lần chờ tiếp theo quay về random × baseMs.",
+        run(e) { const t = e.lab({ size: 1, connectMs: 1e9 }); t.client.start(); const gap = () => { const n = t.socks.length, at = t.C.now(); t.kill(n - 1); while (t.socks.length === n) { t.go(10); ok(t.C.now() - at <= 20000, "Không thấy quay số lại"); } return t.C.now() - at; };
+          eq([gap(), gap(), gap(), gap(), gap(), gap()], [200, 400, 800, 1600, 2500, 2500], "các lần chờ khi hỏng liên tiếp"); t.open(t.socks.length - 1); eq(gap(), 100, "rớt sau khi đã mở"); eq(gap(), 200, "hỏng lần đầu sau khi đặt lại");
+          const j = e.lab({ size: 1 }, 0.1); j.client.start(); j.kill(0); j.go(39); eq(j.socks.length, 1, "random = 0,1: mới 39 ms"); j.go(1); eq(j.socks.length, 2, "random = 0,1: chờ 0,1 × 400 ms");
+          const u = e.lab({ size: 2, maxDialing: 2 }); u.client.start(); u.kill(0); u.kill(1); u.go(200); eq(u.socks.length, 3, "200 ms sau: chỉ ô hỏng trước được quay lại"); u.go(200); eq(u.socks.length, 4, "400 ms sau: ô hỏng sau (số lần hỏng đếm chung nên chờ lâu hơn)"); } },
+      { name: "Quay số treo", desc: "Quá connectMs chưa mở thì đóng socket, trả lại chỗ quay số, tính là một lần hỏng.",
+        run(e) { const t = e.lab({ size: 2 }); t.client.start(); t.go(2999); ok(!t.socks[0].closed, "Đóng trước connectMs"); t.go(1); ok(t.socks[0].closed, "Quá 3000 ms chưa mở: phải đóng"); eq(t.socks.length, 2, "ô đang chờ được quay ngay"); t.socks[0].h.onOpen(); t.send("A"); eq(t.log, ["A=unavailable"], "onOpen đến muộn của socket đã bỏ không được tính"); t.go(300); eq(t.dialing(), 1, "onOpen muộn không được trả thêm chỗ quay số"); t.open(1); eq(t.socks.length, 3, "ô hỏng đã chờ đủ, quay ngay khi có chỗ"); t.open(2); eq(t.live(), 2, "cả hai ô đều nối được"); t.go(60000); eq(t.socks.length, 3, "kết nối khỏe thì không quay thêm"); } },
+      { name: "Đội 40 instance, node đứng 1 giây", desc: "Cả đội 400 kết nối, node ngừng xử lý 1 giây. Sự cố qua rồi thì gần như mọi lệnh phải chạy lại, không mở thêm kết nối nào.",
+        run(e) { const r = e.fleet({ reset: false }); ok(r.pct >= 99, "18 giây sau sự cố mới có " + r.pct + "% lệnh thành công: bão vẫn đang tự nuôi nó"); ok(r.hsAfter === 0, "Node chỉ đứng hình, không đóng gì, mà client mở thêm " + r.hsAfter + " kết nối"); } },
+      { name: "Đội 40 instance, mất hết kết nối", desc: "400 kết nối bị đóng cùng lúc. Mỗi instance quay lần lượt, mỗi kết nối chỉ mở lại đúng một lần.",
+        run(e) { const r = e.fleet({ reset: true }); ok(r.peak <= 1, "Một instance có lúc quay " + r.peak + " kết nối cùng lúc"); ok(r.pct >= 99, "18 giây sau mới có " + r.pct + "% lệnh thành công"); ok(r.hsAfter <= 440, "Cần mở lại 400 kết nối mà client mở " + r.hsAfter + " lần: công bắt tay bị phí"); } },
+    ];
+    function metaOf() { return last; }
+  },
+});
+</script>
+</body>
+</html>

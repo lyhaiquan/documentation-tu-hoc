@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.5 Tương thích schema · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="7.5">
+<main>
+<div class="crumb">Phần 7 · Tiến hóa dữ liệu và migration · Bài 5</div>
+<h1>Tương thích xuôi và ngược của schema: Avro, Protobuf, JSON</h1>
+<p class="lede">Sự kiện đơn hàng được thêm trường <code>currency</code>. Billing deploy trước, đúng như quy trình đội vẫn làm. Nó đứng ngay ở tin đầu tiên, 10 phút sau tồn 12.000 tin. Không tin nào hỏng: tin được viết theo schema cũ, còn code đọc theo schema mới.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p><code>order-service</code> đẩy sự kiện <code>Order</code> vào topic <code>orders</code>, 20 tin mỗi giây, mã hóa bằng Avro, topic giữ tin 7 ngày. <code>billing</code> đọc topic đó. Đội thêm trường <code>currency</code> kiểu <code>string</code>, không có giá trị mặc định, và deploy <code>billing</code> trước. Không ai đem schema mới đi hỏi registry trước khi deploy. Deploy một consumer không đăng ký gì lên registry, nên chế độ kiểm của nó không tự chặn được.</p>
+<pre>billing log (minh họa)
+  offset=500000  AvroTypeException: Found Order, expecting Order, missing required field currency
+  offset=500000  retry 1, retry 2, retry 3 …                    <b>← kẹt ở một tin</b>
+
+$ kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group billing
+  (10 phút sau deploy, rút gọn cột)
+  TOPIC    CURRENT-OFFSET  LOG-END-OFFSET     LAG
+  orders           500000          512000   <b>12000</b></pre>
+<ul>
+<li><code>CURRENT-OFFSET</code> đứng yên ở 500000: consumer không qua được tin này. Giả định ở đây là code không bỏ qua tin lỗi.</li>
+<li><code>LAG</code> = 20 tin/giây × 600 giây = 12.000 đơn chưa tính tiền.</li>
+<li>Tin ở offset 500000 không hỏng. <code>order-service</code> còn chạy bản cũ nên tin không có <code>currency</code>, và code mới không biết điền gì vào đó.</li>
+</ul>
+<p>Sửa bằng một dòng: cho trường mới một mặc định, <code>"default": "VND"</code>. Deploy lại <code>billing</code> ở phút thứ 10. Giả sử nó xử lý được 100 tin/giây thì mỗi giây bớt 80 tin tồn, hết sau 150 giây:</p>
+<pre>  (2 phút 30 giây sau khi deploy bản sửa)
+  TOPIC    CURRENT-OFFSET  LOG-END-OFFSET     LAG
+  orders           515000          515000   <b>0</b></pre>
+<p>Và nếu CI đem file schema đi hỏi registry đang ở chế độ <code>BACKWARD</code> (lệnh ở mục ⑥), thay đổi thiếu mặc định đã bị chặn trước khi merge: registry trả <code>{"is_compatible": false}</code>.</p>
+<h3>Vì sao bản cũ và bản mới luôn cùng tồn tại</h3>
+<p>Deploy không đổi được mọi thứ trong một khoảnh khắc:</p>
+<ul>
+<li><b>Tin trong hàng đợi và log</b> được viết trước khi deploy, được đọc sau khi deploy. Tua lại offset thì đọc cả tin của 7 ngày trước.</li>
+<li><b>Dữ liệu lưu lâu</b> (cột JSON, file, event store) sống nhiều năm, qua hàng chục phiên bản code.</li>
+<li><b>Rolling update</b> (bài 12.1): trong lúc chuyển, pod cũ và pod mới cùng đọc, cùng ghi.</li>
+<li><b>Rollback:</b> code quay về bản cũ, dữ liệu do bản mới ghi thì ở lại.</li>
+</ul>
+<p>Vì vậy có hai câu hỏi riêng cho mỗi thay đổi:</p>
+<table>
+<tr><th>Tên</th><th>Câu hỏi</th><th>Ai đọc cái gì</th></tr>
+<tr><td>Tương thích <b>ngược</b> (backward)</td><td>Code mới đọc được dữ liệu cũ không?</td><td>schema mới đọc, schema cũ ghi</td></tr>
+<tr><td>Tương thích <b>xuôi</b> (forward)</td><td>Code cũ đọc được dữ liệu mới không?</td><td>schema cũ đọc, schema mới ghi</td></tr>
+</table>
+<p>Sự cố ở trên là gãy tương thích <b>ngược</b>. Gãy tương thích xuôi thì người chịu là những consumer chưa kịp nâng cấp.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: deploy cho đúng thứ tự, hoặc đổi cả hai cùng lúc</h2>
+<p><b>Đổi cả hai cùng lúc:</b> dừng producer, chờ consumer đọc hết, deploy tất cả, bật lại. Cách này cần dừng dịch vụ, cần biết <b>mọi</b> consumer, và vẫn không giúp gì khi đọc lại dữ liệu cũ hay khi rollback.</p>
+<p><b>Luôn deploy bên đọc trước:</b> đúng cho một nửa số thay đổi. Như ở trên, deploy đúng thứ tự mà vẫn gãy, vì thay đổi đó không tương thích ngược. Thứ tự chỉ có tác dụng khi bạn biết thay đổi của mình tương thích theo chiều nào.</p>
+<p><b>Nhét số phiên bản vào tin rồi <code>if</code>:</b> <code>if msg.version == 2 {…}</code>. Chạy được, nhưng code đọc phải biết mọi phiên bản từng tồn tại, và consumer cũ vẫn không biết làm gì với phiên bản 3.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: viết luật vào schema và để máy kiểm</h2>
+<p>Ba việc:</p>
+<ol>
+<li>Chọn định dạng có schema và học đúng luật của nó (mục ④).</li>
+<li>Chọn <b>chiều</b> tương thích theo thứ tự deploy mà bạn làm được.</li>
+<li>Cho máy kiểm mỗi schema mới trước khi nó được dùng: Confluent Schema Registry (cho Avro, Protobuf, JSON Schema), hoặc công cụ như <code>buf breaking</code> cho Protobuf.</li>
+</ol>
+<table>
+<tr><th>Chế độ của registry</th><th>Bảo đảm</th><th>Nâng cấp ai trước</th></tr>
+<tr><td><code>BACKWARD</code> (mặc định)</td><td>schema mới đọc được dữ liệu của bản ngay trước</td><td>bên đọc</td></tr>
+<tr><td><code>FORWARD</code></td><td>bản ngay trước đọc được dữ liệu của schema mới</td><td>bên ghi</td></tr>
+<tr><td><code>FULL</code></td><td>cả hai chiều</td><td>bên nào trước cũng được</td></tr>
+<tr><td><code>NONE</code></td><td>không kiểm gì</td><td>tự lo</td></tr>
+</table>
+<p>Ba chế độ đầu có thêm đuôi <code>_TRANSITIVE</code>: so với <b>mọi</b> phiên bản từng đăng ký, thay vì chỉ bản gần nhất. Khác biệt này quan trọng khi dữ liệu cũ còn nằm đó:</p>
+<pre>v1: id, total
+v2: id, total, currency (default "VND")     ← BACKWARD so với v1: đạt
+v3: id, total, currency (bỏ default)        ← BACKWARD so với v2: đạt, vì tin v2 luôn có currency
+    v3 đọc tin v1 còn trong topic           <b>← vỡ</b></pre>
+<p><code>BACKWARD</code> cho v3 đi qua. <code>BACKWARD_TRANSITIVE</code> chặn, vì nó so v3 với cả v1. Nếu bạn có thể đọc lại từ đầu topic, hoặc lưu dữ liệu lâu, hãy dùng bản <code>_TRANSITIVE</code>.</p>
+<div class="callout">Registry chỉ so <b>schema với schema</b>. Nó không biết code của bạn làm gì với giá trị mặc định, không biết <code>"VND"</code> có đúng cho đơn cũ không, và không biết consumer nào đọc rồi ghi đè lại dữ liệu.</div>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Protobuf: số trường là danh tính</h3>
+<p>Mỗi trường trên dây là một thẻ (số trường + kiểu dây) rồi tới giá trị. Tên trường không được gửi đi (cách đóng gói và varint ở bài 5.2). Từ đó suy ra:</p>
+<ul>
+<li>Gặp số lạ, bên đọc nhảy qua và <b>giữ lại</b> các byte đó. Ghi lại message thì trường lạ vẫn còn (protobuf từ bản 3.5).</li>
+<li>Đổi tên trường không ảnh hưởng dạng nhị phân, nhưng <b>làm vỡ dạng JSON</b> (ProtoJSON dùng tên).</li>
+<li>Xóa trường thì khai <code>reserved</code> cả số lẫn tên, để <code>protoc</code> báo lỗi nếu ai đó dùng lại.</li>
+</ul>
+<pre><span class="kw">message</span> Order {
+  int64 id    = <span class="s">1</span>;
+  int64 total = <span class="s">2</span>;
+  <span class="kw">reserved</span> <span class="s">3</span>;              <span class="c">// từng là string coupon</span>
+  <span class="kw">reserved</span> <span class="s">"coupon"</span>;       <span class="c">// tên cũng giữ chỗ (quan trọng với JSON)</span>
+  string currency = <span class="s">4</span>;     <span class="c">// trường mới, số mới</span>
+}</pre>
+<p>Dùng lại số 3 cho <code>currency</code> thì hỏng cả hai chiều mà không có lỗi giải mã: tin cũ cho <code>currency = "SALE10"</code>, còn code cũ đọc tin mới thấy <code>coupon = "VND"</code>.</p>
+<p>Đổi kiểu của một trường (kết quả chạy bằng thư viện Python <code>protobuf</code>):</p>
+<table>
+<tr><th>Đổi</th><th>Kết quả</th></tr>
+<tr><td><code>int32</code> ↔ <code>int64</code>, <code>uint32</code>, <code>uint64</code></td><td>đọc được, nhưng vượt tầm thì <b>cắt bit</b>: <code>int64</code> 3000000000 đọc bằng <code>int32</code> ra −1294967296, <code>int32</code> −1 đọc bằng <code>uint32</code> ra 4294967295</td></tr>
+<tr><td>số nguyên → <code>bool</code></td><td>mọi giá trị khác 0 thành <code>true</code></td></tr>
+<tr><td><code>int32</code> → <code>sint32</code></td><td>đọc được mà <b>sai</b>: 5 thành −3, 250000 thành 125000</td></tr>
+<tr><td><code>int32</code> → <code>fixed32</code>, <code>string</code> → <code>int64</code> (khác kiểu dây)</td><td>trường thành 0, giá trị cũ bị coi là trường lạ, không có lỗi</td></tr>
+<tr><td><code>string</code> ↔ <code>bytes</code></td><td>được; bytes không phải UTF-8 đọc bằng <code>string</code> thì lỗi giải mã</td></tr>
+</table>
+<p>Với proto3, số <code>0</code> và chuỗi rỗng không phân biệt được với “không gửi”, trừ khi khai <code>optional</code>. Thêm giá trị enum thì code cũ phải có nhánh cho giá trị không biết (bài 5.7).</p>
+<h3>Avro: không có số trường, ghép hai schema theo tên</h3>
+<p>Dữ liệu Avro chỉ là các giá trị nối nhau theo thứ tự trường của <b>schema người ghi</b>, không thẻ, không tên. Muốn đọc phải có đúng schema đó. Với registry của Confluent, mỗi tin mang theo ID của schema, bên đọc tải schema theo ID rồi ghép với <b>schema người đọc</b> (schema trong code của nó):</p>
+<table>
+<tr><th>Tình huống</th><th>Bên đọc làm gì</th></tr>
+<tr><td>Trường có ở cả hai (cùng tên)</td><td>đọc; kiểu được <b>nâng</b> một chiều: <code>int</code> → <code>long</code> → <code>double</code></td></tr>
+<tr><td>Người ghi có, người đọc không</td><td>bỏ qua</td></tr>
+<tr><td>Người đọc có, người ghi không</td><td>lấy <code>default</code> của <b>người đọc</b>; không có thì lỗi</td></tr>
+<tr><td>Người đọc khai <code>aliases: ["total"]</code></td><td>ghép được với trường <code>total</code> của người ghi</td></tr>
+<tr><td>Giá trị enum người đọc không biết</td><td>lấy <code>default</code> khai trong <b>kiểu enum</b> của người đọc; không có thì lỗi</td></tr>
+</table>
+<p><code>default</code> chỉ được dùng <b>lúc đọc</b>. Nó không tự điền cho bên ghi.</p>
+<p>Áp bảng trên cho từng loại thay đổi:</p>
+<table>
+<tr><th>Thay đổi trong Avro</th><th>Ngược</th><th>Xuôi</th></tr>
+<tr><td>Thêm trường có default</td><td>✓</td><td>✓</td></tr>
+<tr><td>Thêm trường không default</td><td>✗</td><td>✓</td></tr>
+<tr><td>Xóa trường có default</td><td>✓</td><td>✓</td></tr>
+<tr><td>Xóa trường không default</td><td>✓</td><td>✗</td></tr>
+<tr><td><code>int</code> thành <code>long</code></td><td>✓</td><td>✗</td></tr>
+<tr><td>Đổi tên, có alias</td><td>✓</td><td>✗ nếu trường cũ không có default</td></tr>
+<tr><td>Thêm giá trị enum</td><td>✓</td><td>✗ nếu enum cũ không có default</td></tr>
+<tr><td>Bớt giá trị enum</td><td>✗ nếu enum mới không có default</td><td>✓</td></tr>
+</table>
+<p>Đổi tên mà trường cũ <b>có</b> default thì registry báo đạt chiều xuôi, nhưng code cũ lặng lẽ nhận giá trị mặc định thay cho dữ liệu thật.</p>
+<h3>JSON: không có gì bắt buộc</h3>
+<p>JSON không có schema đi kèm, nên luật nằm trong code đọc:</p>
+<ul>
+<li><b>Trường lạ:</b> tùy thư viện. <code>encoding/json</code> của Go bỏ qua. Jackson 2.x mặc định <b>báo lỗi</b> (<code>FAIL_ON_UNKNOWN_PROPERTIES</code>).</li>
+<li><b>Thiếu, <code>null</code> và <code>0</code></b> là ba chuyện khác nhau, nhưng dễ bị gộp:</li>
+</ul>
+<table>
+<tr><th>Nhận</th><th>Go, trường <code>int</code></th><th>Go, trường <code>*int</code></th></tr>
+<tr><td><code>{}</code></td><td>0</td><td><code>nil</code></td></tr>
+<tr><td><code>{"discount": null}</code></td><td>0</td><td><code>nil</code></td></tr>
+<tr><td><code>{"discount": 0}</code></td><td>0</td><td>con trỏ tới 0</td></tr>
+</table>
+<ul>
+<li><b>Số lớn:</b> JavaScript đọc <code>9007199254740993</code> thành <code>…992</code>. ID 64 bit nên gửi dạng chuỗi.</li>
+<li><b>Enum mới:</b> code cũ cần nhánh “không biết” (bài 5.7).</li>
+</ul>
+<p>Muốn máy kiểm được thì dùng JSON Schema, nhưng luật tương thích của nó khó đoán hơn (phụ thuộc <code>additionalProperties</code>), hãy thử trên registry thay vì suy ra từ bảng Avro.</p>
+<h3>Bản cũ đọc rồi ghi lại</h3>
+<p>Tương thích xuôi bảo đảm code cũ <b>đọc</b> được. Nó không bảo đảm code cũ <b>giữ</b> được thứ nó không hiểu:</p>
+<pre><span class="kw">var</span> o OrderV1                      <span class="c">// không có Currency</span>
+json.<span class="f">Unmarshal</span>(doc, &amp;o)            <span class="c">// đọc được, currency bị bỏ</span>
+o.Status = <span class="s">"PACKED"</span>
+doc, _ = json.<span class="f">Marshal</span>(o)           <span class="c">// ghi lại: currency biến mất</span></pre>
+<p>Registry vẫn xanh, không log nào báo. Ba cách chặn:</p>
+<ol>
+<li><b>Giữ trường lạ.</b> Protobuf tự làm, miễn là bạn ghi lại chính message đã đọc. Chuyển qua JSON hoặc chép từng trường sang đối tượng khác là mất. Với JSON trong Go, giải vào <code>map[string]json.RawMessage</code>.</li>
+<li><b>Chỉ cập nhật phần mình đổi:</b> <code>UPDATE orders SET doc = doc || '{"status":"PACKED"}' WHERE id = 88117;</code> (cột <code>doc</code> kiểu <code>jsonb</code>)</li>
+<li><b>Nâng cấp mọi service có ghi vào bản ghi đó trước</b>, rồi mới bắt đầu dùng trường mới.</li>
+</ol>
+<h3>Thứ tự nâng cấp</h3>
+<ul>
+<li>Thay đổi chỉ tương thích <b>ngược</b>: nâng <b>mọi</b> bên đọc trước, rồi tới bên ghi.</li>
+<li>Chỉ tương thích <b>xuôi</b>: bên ghi trước. Sau đó chỉ nâng bên đọc khi dữ liệu cũ đã hết hạn.</li>
+<li>Cả hai chiều: tùy ý. Đây là thứ nên nhắm tới, và trong Avro nghĩa là chỉ thêm hoặc xóa trường <b>có default</b>.</li>
+<li>Không chiều nào (đổi kiểu, đổi nghĩa): thêm trường mới hoặc topic mới, ghi cả hai, chuyển dần (expand–contract, bài 7.1).</li>
+</ul>
+<p>Một service vừa đọc vừa ghi cùng một dữ liệu, chạy nhiều pod, thì trong lúc rolling update cần <b>cả hai</b> chiều.</p>
+
+<h2><span class="no">⑤</span>Lab: viết bộ ghép schema và bộ kiểm tương thích</h2>
+<p>Schema trong lab là một phần của Avro:</p>
+<pre>{ fields: [
+  { name: <span class="s">"id"</span>,     type: <span class="s">"long"</span> },
+  { name: <span class="s">"amount"</span>, type: <span class="s">"long"</span>, aliases: [<span class="s">"total"</span>] },
+  { name: <span class="s">"status"</span>, type: { enum: [<span class="s">"NEW"</span>, <span class="s">"PAID"</span>, <span class="s">"UNKNOWN"</span>], default: <span class="s">"UNKNOWN"</span> }, default: <span class="s">"NEW"</span> },
+] }</pre>
+<p>Kiểu là <code>"int"</code>, <code>"long"</code>, <code>"double"</code>, <code>"string"</code> hoặc <code>{ enum: […], default? }</code>. Lab bỏ qua union, bytes, record lồng nhau và tên record.</p>
+<p><b>Hàm 1, <code>read(writer, reader, values)</code>.</b> <code>values</code> là mảng giá trị theo đúng thứ tự trường của <code>writer</code> (giống Avro thật: không có tên). Trả về object chỉ gồm các trường của <code>reader</code>. Không đọc được thì <code>throw</code>.</p>
+<ul>
+<li>Ghép mỗi trường của reader với trường writer cùng <code>name</code>; không có thì thử lần lượt các <code>aliases</code> của <b>reader</b>.</li>
+<li>Không ghép được: dùng <code>default</code> của trường reader, không có thì lỗi.</li>
+<li>Ghép được: cùng kiểu cơ bản, hoặc nâng <code>int</code> → <code>long</code>, <code>int</code> → <code>double</code>, <code>long</code> → <code>double</code>. Khác nữa là lỗi, kể cả khi trường có <code>default</code>.</li>
+<li>Cả hai là enum: giá trị reader có biết thì giữ; không thì lấy <code>default</code> <b>của enum</b> phía reader; không có thì lỗi.</li>
+</ul>
+<p><b>Hàm 2, <code>check(mode, history, next)</code>.</b> <code>history</code> là các schema đã đăng ký, cũ trước mới sau. <code>mode</code> là <code>NONE</code>, <code>BACKWARD</code>, <code>FORWARD</code>, <code>FULL</code> hoặc ba cái sau cùng kèm <code>_TRANSITIVE</code>. Trả <code>true</code> nếu được đăng ký <code>next</code>.</p>
+<p>Khác với <code>read</code>, <code>check</code> chỉ nhìn schema: nó phải từ chối nếu <b>có thể</b> tồn tại dữ liệu không đọc được. Ví dụ writer có ký hiệu enum mà reader không biết và không có default: <code>check</code> trả <code>false</code>, dù <code>read</code> chỉ lỗi khi ký hiệu đó thật sự xuất hiện.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: tách một hàm ghép tên dùng chung</summary>
+<p><code>match(writer, f)</code> trả về chỉ số trường writer (hoặc -1): tìm <code>f.name</code> trước, rồi từng phần tử của <code>f.aliases</code>. Cả <code>read</code> và <code>check</code> đều dùng nó.</p></details>
+<details class="hint"><summary>Gợi ý: hai chiều chỉ là đổi chỗ tham số</summary>
+<p>Viết <code>canRead(writer, reader)</code>. Ngược là <code>canRead(cũ, next)</code>, xuôi là <code>canRead(next, cũ)</code>. <code>_TRANSITIVE</code> chỉ đổi danh sách “cũ”: cả <code>history</code> thay vì phần tử cuối.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 15 phút)</h3>
+<div class="lab">
+<ol>
+<li><code>pip install protobuf fastavro</code>.</li>
+<li>Chạy <code>reuse.py</code> ở mục ⑥: thấy tận mắt việc dùng lại số trường. Không cần cài <code>protoc</code>.</li>
+<li>Chạy <code>avro_demo.py</code> ở mục ⑥: một tin viết bằng v1, đọc bằng v2 có và không có default.</li>
+<li>Thêm vào cuối <code>reuse.py</code>: <code>N = order("num", 3, "currency", F.TYPE_INT64)</code> rồi <code>print(N.FromString(old).currency)</code>. Số 3 giờ khác kiểu dây: xem nó đọc ra gì.</li>
+<li>Nếu đội bạn đã có Schema Registry, chạy hai lệnh <code>curl</code> ở mục ⑥ trên một registry <b>thử nghiệm</b>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">reuse.py · dùng lại số trường</div>
+<pre><span class="kw">from</span> google.protobuf <span class="kw">import</span> descriptor_pb2, descriptor_pool, message_factory
+F = descriptor_pb2.FieldDescriptorProto
+
+<span class="kw">def</span> <span class="f">order</span>(pkg, num, name, typ=F.TYPE_STRING):   <span class="c"># dựng message Order khi chạy, thay cho protoc</span>
+    fd = descriptor_pb2.<span class="f">FileDescriptorProto</span>(name=pkg + <span class="s">".proto"</span>, package=pkg, syntax=<span class="s">"proto3"</span>)
+    m = fd.message_type.<span class="f">add</span>(name=<span class="s">"Order"</span>)
+    m.field.<span class="f">add</span>(name=<span class="s">"id"</span>, number=<span class="s">1</span>, type=F.TYPE_INT64, label=F.LABEL_OPTIONAL)
+    m.field.<span class="f">add</span>(name=name, number=num, type=typ, label=F.LABEL_OPTIONAL)
+    pool = descriptor_pool.<span class="f">DescriptorPool</span>()
+    pool.<span class="f">Add</span>(fd)
+    <span class="kw">return</span> message_factory.<span class="f">GetMessageClass</span>(pool.<span class="f">FindMessageTypeByName</span>(pkg + <span class="s">".Order"</span>))
+
+V1, Bad, Good = <span class="f">order</span>(<span class="s">"v1"</span>, <span class="s">3</span>, <span class="s">"coupon"</span>), <span class="f">order</span>(<span class="s">"bad"</span>, <span class="s">3</span>, <span class="s">"currency"</span>), <span class="f">order</span>(<span class="s">"good"</span>, <span class="s">4</span>, <span class="s">"currency"</span>)
+old = <span class="f">V1</span>(id=<span class="s">88117</span>, coupon=<span class="s">"SALE10"</span>).<span class="f">SerializeToString</span>()
+<span class="f">print</span>(<span class="f">repr</span>(Bad.<span class="f">FromString</span>(old).currency))     <span class="c"># 'SALE10'</span>
+<span class="f">print</span>(<span class="f">repr</span>(Good.<span class="f">FromString</span>(old).currency))    <span class="c"># ''</span>
+new = <span class="f">Good</span>(id=<span class="s">88117</span>, currency=<span class="s">"VND"</span>).<span class="f">SerializeToString</span>()
+<span class="f">print</span>(<span class="f">repr</span>(V1.<span class="f">FromString</span>(new).coupon))        <span class="c"># '' : bản cũ không hiểu trường 4</span>
+<span class="f">print</span>(V1.<span class="f">FromString</span>(new).<span class="f">SerializeToString</span>() == new)   <span class="c"># True: trường lạ vẫn được giữ</span></pre>
+<div class="file">avro_demo.py · schema người ghi và người đọc</div>
+<pre><span class="kw">import</span> io, fastavro
+
+<span class="kw">def</span> <span class="f">schema</span>(*extra):
+    <span class="kw">return</span> fastavro.<span class="f">parse_schema</span>({<span class="s">"type"</span>: <span class="s">"record"</span>, <span class="s">"name"</span>: <span class="s">"Order"</span>,
+        <span class="s">"fields"</span>: [{<span class="s">"name"</span>: <span class="s">"id"</span>, <span class="s">"type"</span>: <span class="s">"long"</span>}, *extra]})
+
+v1 = <span class="f">schema</span>()
+bad = <span class="f">schema</span>({<span class="s">"name"</span>: <span class="s">"currency"</span>, <span class="s">"type"</span>: <span class="s">"string"</span>})
+good = <span class="f">schema</span>({<span class="s">"name"</span>: <span class="s">"currency"</span>, <span class="s">"type"</span>: <span class="s">"string"</span>, <span class="s">"default"</span>: <span class="s">"VND"</span>})
+
+buf = io.<span class="f">BytesIO</span>()
+fastavro.<span class="f">schemaless_writer</span>(buf, v1, {<span class="s">"id"</span>: <span class="s">88117</span>})
+<span class="kw">for</span> reader <span class="kw">in</span> (good, bad):
+    buf.<span class="f">seek</span>(<span class="s">0</span>)
+    <span class="kw">try</span>:
+        <span class="f">print</span>(fastavro.<span class="f">schemaless_reader</span>(buf, v1, reader))
+    <span class="kw">except</span> Exception <span class="kw">as</span> err:
+        <span class="f">print</span>(<span class="f">type</span>(err).__name__, err)</pre>
+<div class="file">Kiểm và khóa chế độ trên Schema Registry (cần registry ở localhost:8081, cần jq)</div>
+<pre>H=<span class="s">'Content-Type: application/vnd.schemaregistry.v1+json'</span>
+
+<span class="c"># so với mọi bản đã đăng ký của subject</span>
+curl -s -X PUT localhost:<span class="s">8081</span>/config/orders-value -H <span class="s">"$H"</span> \
+  -d <span class="s">'{"compatibility":"BACKWARD_TRANSITIVE"}'</span>
+
+<span class="c"># trong CI: kiểm order.avsc trước khi merge, không đăng ký gì</span>
+jq -n --rawfile s order.avsc <span class="s">'{schema: $s}'</span> |
+  curl -s -X POST <span class="s">'localhost:8081/compatibility/subjects/orders-value/versions?verbose=true'</span> \
+    -H <span class="s">"$H"</span> -d @- |
+  tee /dev/stderr | jq -e <span class="s">'.is_compatible'</span> &gt;/dev/null     <span class="c"># false thì lệnh thoát khác 0</span></pre>
+<div class="callout"><code>curl</code> thoát mã 0 cả khi kết quả là <code>"is_compatible": false</code>, nên bước CI dựa vào mã thoát của <code>jq -e</code>. Ngoài ra, hãy tắt tự đăng ký schema ở producer production (<code>auto.register.schemas=false</code>) để schema chỉ vào registry qua đường đã kiểm.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="139" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA · Thrift and Protocol Buffers</a><span class="why">Số trường, trường lạ, và đổi kiểu nào thì mất dữ liệu.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="144" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA · Avro</a><span class="why">Schema người ghi và người đọc, ghép theo tên, vai trò của default.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="151" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA · Dataflow Through Databases</a><span class="why">Dữ liệu sống lâu hơn code, và trường mới bị mất khi bản cũ ghi lại.</span></li>
+<li><a class="book" data-file="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).pdf" data-page="116" data-vi="Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).vi.mono.pdf">Kafka: The Definitive Guide · Serializing Using Apache Avro</a><span class="why">Avro cùng Kafka và Schema Registry.</span></li>
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="228" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · 6.1.7 Evolving domain events</a><span class="why">Sự kiện lưu mãi thì phải đọc được mọi phiên bản cũ.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const C = (g, x, y, w, t, sub, state, key, h = 60) => g.box(x, y, w, h, { title: t, sub, state, center: true, key: key + t + (sub || "") });
+const head = (g, t, y) => g.text(20, y, t, { size: 15, weight: 700 });
+const verdict = (g, S) => S.v && g.text(450, 424, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Bản cũ và bản mới của schema cùng tồn tại, và ba định dạng xử lý ra sao",
+  legend: [["ok", "đọc đúng"], ["warn", "cần để ý"], ["fail", "lỗi hoặc mất dữ liệu"]],
+  term: true,
+  modes: [
+    { name: "Sự cố", sub: "thiếu default", steps: [
+      { w: ["order-service", "ghi v1", ""], r: ["billing", "đọc v1", "ok"], q: [["v1", ""], ["v1", ""], ["v1", ""], ["v1", ""], ["v1", ""]], lag: "0", v: "v1 ghi, v1 đọc", good: 1,
+        n: "Lúc bình thường, bên ghi và bên đọc dùng cùng một schema. Lỗi về schema không thể lộ ra, nên không ai để ý rằng hai bên được deploy riêng.",
+        term: [T("20 tin/giây, LAG 0", "ok")] },
+      { w: ["order-service", "ghi v1", ""], r: ["billing", "đọc v2", "warn"], q: [["v1", ""], ["v1", ""], ["v1", ""], ["v1", ""], ["v1", ""]], lag: "0", v: "billing đã đổi, dữ liệu thì chưa",
+        n: "Deploy billing trước, có trường currency không mặc định. Mọi tin đang nằm trong topic và mọi tin sắp tới vẫn do bản v1 viết. Đây là tình huống code mới đọc dữ liệu cũ.",
+        term: [T("deploy billing v2: currency, không default", "p")] },
+      { w: ["order-service", "ghi v1", ""], r: ["billing", "thiếu currency", "bad"], q: [["v1", "bad"], ["v1", ""], ["v1", ""], ["v1", ""], ["v1", ""]], lag: "tăng", v: "không có giá trị nào để điền: lỗi",
+        n: "Schema người đọc đòi currency, tin không có, và không có default. Thư viện không được phép đoán nên ném lỗi. Consumer thử lại đúng tin đó, mãi mãi.",
+        term: [T("offset=500000 missing required field currency", "err")] },
+      { w: ["order-service", "ghi v1", ""], r: ["billing", "kẹt 10 phút", "bad"], q: [["v1", "bad"], ["v1", "warn"], ["v1", "warn"], ["v1", "warn"], ["v1", "warn"]], lag: "12.000", v: "20 tin/giây × 600 giây = 12.000 tin tồn",
+        n: "Một tin không đọc được chặn cả partition phía sau nó. Số tin tồn tăng đều theo tốc độ ghi, và các đơn đó chưa được tính tiền.",
+        term: [T("CURRENT 500000  END 512000  LAG 12000", "err")] },
+      { w: ["order-service", "ghi v1", ""], r: ["billing", "v2: default VND", "ok"], q: [["v1", "ok"], ["v1", "ok"], ["v1", "ok"], ["v1", ""], ["v1", ""]], lag: "giảm", v: "100 − 20 = 80 tin/giây, hết sau 150 giây", good: 1,
+        n: "Sửa schema người đọc: thiếu currency thì coi là VND. Cùng những byte cũ giờ đọc được. Mặc định này phải đúng về nghiệp vụ: trước v2 mọi đơn đều là tiền đồng.",
+        term: [T("deploy billing v2 sửa: default \"VND\"", "p")] },
+      { w: ["order-service", "ghi v2", ""], r: ["billing", "v2: default VND", "ok"], q: [["v1", "ok"], ["v1", "ok"], ["v2", "ok"], ["v2", "ok"], ["v2", "ok"]], lag: "0", v: "topic chứa cả v1 lẫn v2, cả hai đều đọc được", good: 1,
+        n: "Giờ mới nâng order-service. Trong topic có tin của hai phiên bản trộn lẫn, và sẽ còn như vậy tới khi tin v1 hết hạn sau 7 ngày. Consumer nào còn dùng schema v1 đọc tin v2 thì bỏ qua currency.",
+        term: [T("CURRENT 515000  END 515000  LAG 0", "ok")] },
+    ] },
+    { name: "Avro", sub: "ghép theo tên", steps: [
+      { wn: "người ghi: v1", rn: "người đọc: v2", on: [0], v: "cùng tên, cùng kiểu: đọc", good: 1,
+        n: "Byte Avro không mang tên hay số trường, chỉ có giá trị theo thứ tự của schema người ghi. Bên đọc lấy schema đó, rồi ghép từng trường của mình theo tên.",
+        term: [T("id: 88117", "ok")] },
+      { wn: "người ghi: v1", rn: "người đọc: v2", on: [0, 1], v: "alias total + int nâng lên long", good: 1,
+        n: "Người đọc không thấy trường amount bên ghi, nên thử alias total. Kiểu int được nâng lên long vì không mất gì. Chiều ngược lại long sang int thì bị từ chối.",
+        term: [T("amount: 250000 (từ total)", "ok")] },
+      { wn: "người ghi: v1", rn: "người đọc: v2", on: [0, 1, 2], v: "coupon bị bỏ, currency lấy default", good: 1,
+        n: "coupon chỉ có bên ghi nên bị đọc qua rồi bỏ. currency chỉ có bên đọc nên lấy default của người đọc. Không có default thì dừng ở đây với lỗi.",
+        term: [T("currency: \"VND\" (default)", "ok")] },
+      { wn: "người ghi: v1", rn: "người đọc: v2", on: [0, 1, 2, 3], st3: "warn", v: "v2 đã bỏ REFUNDED: lấy default của enum", good: 1,
+        n: "Tin cũ mang REFUNDED, ký hiệu mà v2 đã bỏ khỏi enum. Nhờ enum khai default UNKNOWN nên đọc tiếp được. Code phải xử lý UNKNOWN cho tử tế.",
+        term: [T("status: \"UNKNOWN\"", "warn")] },
+      { wn: "người ghi: v2", rn: "người đọc: v1", rev: 1, on: [0], v: "bản cũ không biết amount, mà total không có default",
+        n: "Đảo chiều: code cũ đọc tin mới. Schema v1 đòi total, v2 chỉ ghi amount và alias chỉ nằm trong v2, v1 không hề biết. Đổi tên có alias chỉ tương thích ngược.",
+        term: [T("v1 đọc tin v2: missing required field total", "err")] },
+    ] },
+    { name: "Protobuf", sub: "số trường", steps: [
+      { w: ["1: id", "2: total", "3: coupon"], b: ["08 b5 b0 05", "10 90 a1 0f", "1a 06 SALE10"], r: ["1: id", "2: total", "3: coupon"], st: ["ok", "ok", "ok"], v: "v1 ghi, v1 đọc", good: 1,
+        n: "Mỗi trường là một thẻ rồi tới giá trị. Thẻ 1a nghĩa là trường số 3, kiểu chuỗi. Chữ coupon không hề nằm trong dữ liệu.",
+        term: [T("08 b5b005 10 90a10f 1a06 53414c453130", "p")] },
+      { w: ["1: id", "2: total", "3: coupon"], b: ["08 b5 b0 05", "10 90 a1 0f", "1a 06 SALE10"], r: ["1: id", "2: total", "3: currency"], st: ["ok", "ok", "bad"], v: "currency = \"SALE10\", không có lỗi giải mã",
+        n: "Bản mới xóa coupon rồi đặt currency vào số 3. Tin cũ còn trong hàng đợi có số 3 là mã giảm giá. Cùng số, cùng kiểu dây, nên thư viện gán thẳng vào currency.",
+        term: [T("bản mới đọc tin cũ: currency='SALE10'", "err")] },
+      { w: ["1: id", "2: total", "3: currency"], b: ["08 b5 b0 05", "10 90 a1 0f", "1a 03 VND"], r: ["1: id", "2: total", "3: coupon"], st: ["ok", "ok", "bad"], v: "coupon = \"VND\": bản cũ cũng đọc sai",
+        n: "Chiều còn lại cũng hỏng. Consumer chưa nâng cấp nhận tin mới và thấy mã giảm giá tên là VND. Dùng lại số trường làm gãy cả hai chiều cùng lúc.",
+        term: [T("bản cũ đọc tin mới: coupon='VND'", "err")] },
+      { w: ["1: id", "2: total", "4: currency"], b: ["08 b5 b0 05", "10 90 a1 0f", "22 03 VND"], r: ["1: id", "2: total", "3: coupon"], st: ["ok", "ok", "warn"], v: "số 4 lạ: bản cũ bỏ qua, nhưng giữ byte", good: 1,
+        n: "Khai reserved 3 và cho currency số 4. Bản cũ gặp số 4 chưa biết, giữ nguyên 5 byte đó và để coupon rỗng. Nếu nó ghi lại message này, currency vẫn còn.",
+        term: [T("bản cũ: coupon='', trường 4 được giữ", "ok")] },
+      { w: ["1: id", "2: total", "3: coupon"], b: ["08 b5 b0 05", "10 90 a1 0f", "1a 06 SALE10"], r: ["1: id", "2: total", "4: currency"], st: ["ok", "ok", "warn"], v: "currency rỗng: code mới hiểu là VND", good: 1,
+        n: "Bản mới đọc tin cũ: số 3 nay là trường lạ, currency không có nên nhận chuỗi rỗng. Proto3 không cho khai default, nên quy ước rỗng nghĩa là VND phải viết trong code.",
+        term: [T("bản mới: currency=''", "ok")] },
+    ] },
+    { name: "Ghi đè", sub: "bản cũ ghi lại", steps: [
+      { db: ["88117", "250000", "", "NEW"], who: "", v: "bản ghi JSON trong database", good: 1,
+        n: "Đơn được lưu dưới dạng JSON. Hai service cùng cập nhật nó: thanh toán đã nâng lên v2, kho hàng còn chạy v1.",
+        term: [T("doc: id, total, status", "p")] },
+      { db: ["88117", "250000", "USD", "NEW"], who: "v2", v: "v2 thêm currency = USD", good: 1,
+        n: "Service v2 ghi thêm currency. Thay đổi này tương thích cả hai chiều trên giấy: v1 đọc được và bỏ qua trường lạ.",
+        term: [T("v2: currency = USD", "ok")] },
+      { db: ["88117", "250000", "USD", "NEW"], who: "v1", mem: ["88117", "250000", "NEW"], v: "struct v1 không có chỗ chứa currency",
+        n: "Service v1 đọc bản ghi vào struct của nó. Không có lỗi nào. Nhưng thứ không nằm trong struct thì đã rơi mất ngay từ lúc này.",
+        term: [T("v1: Unmarshal vào OrderV1", "p")] },
+      { db: ["88117", "250000", "", "PACKED"], who: "v1", mem: ["88117", "250000", "PACKED"], lost: 1, v: "USD mất: đơn 250.000 USD giờ bị hiểu là VND",
+        n: "v1 đổi status rồi ghi lại cả bản ghi. currency biến mất, và quy ước thiếu nghĩa là VND biến nó thành số tiền sai. Không registry, không log nào báo.",
+        term: [T("v1: ghi đè cả doc → mất currency", "err")] },
+      { db: ["88117", "250000", "USD", "PACKED"], who: "v1", mem: ["88117", "250000", "PACKED"], v: "chỉ cập nhật status: currency còn nguyên", good: 1,
+        n: "Sửa bằng cách chỉ ghi trường mình đổi, hoặc giữ mọi trường lạ rồi ghi lại đủ. Cách chắc nhất vẫn là nâng mọi service có ghi trước khi dùng trường mới.",
+        term: [T("doc = doc || '{\"status\":\"PACKED\"}'", "ok")] },
+    ] },
+    { name: "Thứ tự nâng", sub: "ai trước, so bản nào", steps: [
+      { p: ["producer v1", ""], q: [["v1", "ok"], ["v1", "ok"], ["v1", "ok"]], c: ["consumer v2", "ok"], at: 0, v: "tương thích ngược: bên đọc đi trước", good: 1,
+        n: "Thay đổi tương thích ngược thì nâng mọi consumer trước. Consumer v2 đọc được tin v1, nên producer đổi lúc nào cũng được.",
+        term: [T("BACKWARD: consumer trước, producer sau", "ok")] },
+      { p: ["producer v2", ""], q: [["v1", ""], ["v1", ""], ["v2", "ok"]], c: ["consumer v1", "ok"], at: 2, v: "tương thích xuôi: bên ghi đi trước", good: 1,
+        n: "Thay đổi tương thích xuôi thì producer được đi trước, consumer v1 vẫn hiểu tin v2. Sau đó muốn nâng consumer phải chờ tin v1 hết, vì không ai hứa v2 đọc được v1.",
+        term: [T("FORWARD: producer trước, consumer sau", "ok")] },
+      { p: ["producer v2", "warn"], q: [["v1", ""], ["v1", ""], ["v2", "bad"]], c: ["consumer v1", "bad"], at: 2, v: "sai thứ tự: đổi tên có alias mà producer đi trước",
+        n: "Đổi total thành amount có alias chỉ tương thích ngược. Cho producer đi trước thì consumer v1 gặp tin thiếu total và đứng.",
+        term: [T("consumer v1: missing required field total", "err")] },
+      { p: ["producer v3", ""], q: [["v2", "ok"], ["v2", "ok"], ["v3", "ok"]], c: ["consumer v3", "ok"], at: 2, v: "BACKWARD chỉ so v3 với v2: đạt", good: 1,
+        n: "v3 bỏ default của currency vì mọi producer đã gửi trường này. So với v2 thì đúng là đọc được, nên chế độ BACKWARD cho đăng ký.",
+        term: [T("BACKWARD: v3 so với v2 → đạt", "ok")] },
+      { p: ["producer v3", ""], q: [["v1", "bad"], ["v2", ""], ["v3", ""]], c: ["consumer v3", "bad"], at: 0, v: "đọc lại từ đầu gặp tin v1: vỡ",
+        n: "Vài hôm sau tua offset về đầu để dựng lại báo cáo. Tin v1 vẫn còn, v3 không có gì điền vào currency. BACKWARD_TRANSITIVE so v3 với cả v1 nên đã chặn từ trước.",
+        term: [T("BACKWARD_TRANSITIVE: v3 so với v1 → từ chối", "err")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m === 0) {
+      C(g, 20, 30, 300, S.w[0], S.w[1], S.w[2], "w");
+      C(g, 580, 30, 300, "LAG: " + S.lag, "tin chưa đọc", S.lag === "0" ? "ok" : "warn", "lag");
+      head(g, "topic orders (vẽ 5 tin, cũ bên trái)", 138);
+      S.q.forEach(([v, st], k) => C(g, 20 + k * 175, 154, 160, "tin " + (k + 1), "viết bằng " + v, st, "q" + k));
+      C(g, 20, 290, 300, S.r[0], S.r[1], S.r[2], "r");
+      g.arrow([100, 214], [100, 288], "", { bad: S.r[2] === "bad", ok: S.r[2] === "ok", key: "a" + S.r[2] });
+      verdict(g, S);
+    } else if (m === 1) {
+      const W = S.rev ? [["id", "long"], ["amount", "long"], ["currency", "string"], ["status", "enum"]] : [["id", "long"], ["total", "int"], ["coupon", "string"], ["status", "enum"]];
+      const R = S.rev ? [["id", "long"], ["total", "int"], ["coupon", "string"], ["status", "enum"]] : [["id", "long"], ["amount", "alias total"], ["currency", "default VND"], ["status", "enum"]];
+      head(g, S.wn, 36); head(g, S.rn, 340);
+      W.forEach(([n, t], k) => C(g, 20 + k * 220, 52, 200, n, t, !S.rev && k === 2 && S.on.includes(2) ? "ghost" : "", "w" + k));
+      R.forEach(([n, t], k) => {
+        const st = S.rev && (k === 1 || k === 2) ? "bad" : S.on.includes(k) ? (k === 3 && S.st3 ? S.st3 : "ok") : "";
+        C(g, 20 + k * 220, 252, 200, n, t, st, "r" + k);
+        if (S.on.includes(k) && (S.rev || k !== 2)) g.arrow([120 + k * 220, 116], [120 + k * 220, 248], "", { ok: true, key: "m" + k + S.wn });
+      });
+      if (!S.rev && S.on.includes(2)) g.text(560, 190, "không ghép", { anchor: "middle", size: 14, color: "mu" });
+      verdict(g, S);
+    } else if (m === 2) {
+      head(g, "schema bên ghi", 36); head(g, "byte trên dây", 146); head(g, "schema bên đọc", 256);
+      S.w.forEach((t, k) => C(g, 20 + k * 296, 50, 268, t, "", "", "w" + k));
+      S.b.forEach((t, k) => g.box(20 + k * 296, 160, 268, 60, { title: t, mono: true, ts: 14, center: true, state: k === 2 ? "hl" : "", key: "b" + k + t }));
+      S.r.forEach((t, k) => C(g, 20 + k * 296, 270, 268, t, "", S.st[k], "r" + k));
+      verdict(g, S);
+    } else if (m === 3) {
+      C(g, 20, 30, 300, "thanh toán", "đã lên v2", S.who === "v2" ? "hl" : "", "s2");
+      C(g, 580, 30, 300, "kho hàng", "còn chạy v1", S.who === "v1" ? "hl" : "", "s1");
+      head(g, "bản ghi trong database", 148);
+      ["id", "total", "currency", "status"].forEach((n, k) => C(g, 20 + k * 220, 164, 200, n, S.db[k] || "không có", k === 2 ? (S.lost ? "bad" : S.db[2] ? "ok" : "ghost") : "", "d" + k));
+      if (S.mem) {
+        head(g, "struct trong bộ nhớ của v1", 282);
+        ["id", "total", "status"].forEach((n, k) => C(g, 20 + (k === 2 ? 3 : k) * 220, 298, 200, n, S.mem[k], "hl", "m" + k));
+        C(g, 460, 298, 200, "currency", "không có chỗ", "ghost", "mx");
+      }
+      verdict(g, S);
+    } else {
+      C(g, 300, 30, 300, S.p[0], "", S.p[1], "p");
+      head(g, "tin trong topic", 138);
+      S.q.forEach(([v, st], k) => C(g, 150 + k * 210, 154, 180, "tin " + v, "", st, "q" + k));
+      C(g, 300, 290, 300, S.c[0], "", S.c[1], "c");
+      g.arrow([450, 94], [240 + (S.q.length - 1) * 210, 150], "", { key: "pa" });
+      g.arrow([240 + S.at * 210, 218], [450, 286], "", { ok: S.c[1] === "ok", bad: S.c[1] === "bad", key: "ca" + S.c[1] + S.at });
+      verdict(g, S);
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// “Thêm trường hay bớt trường đều được, bên đọc tự lo.” Hãy viết lại cho đúng.
+// read(writer, reader, values): values theo thứ tự trường của writer
+function read(writer, reader, values) {
+  const out = {};
+  reader.fields.forEach((f, i) => { out[f.name] = values[i] || f.default; });
+  return out;
+}
+
+// check(mode, history, next): history cũ trước, mới sau
+function check(mode, history, next) {
+  return true;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const PROMOTE = { int: ["long", "double"], long: ["double"] };
+
+// vị trí trường của writer khớp với trường f của reader, hoặc -1
+function match(writer, f) {
+  for (const name of [f.name, ...(f.aliases || [])]) {
+    const i = writer.fields.findIndex(w => w.name === name);
+    if (i >= 0) return i;
+  }
+  return -1;
+}
+
+const isEnum = t => typeof t === "object";
+const sameKind = (w, r) => isEnum(w) || isEnum(r)
+  ? isEnum(w) && isEnum(r)
+  : w === r || (PROMOTE[w] || []).includes(r);
+
+function read(writer, reader, values) {
+  const out = {};
+  for (const f of reader.fields) {
+    const i = match(writer, f);
+    if (i < 0) {
+      if (!("default" in f)) throw new Error("thiếu " + f.name);
+      out[f.name] = f.default;
+      continue;
+    }
+    if (!sameKind(writer.fields[i].type, f.type)) throw new Error("sai kiểu " + f.name);
+    let v = values[i];
+    if (isEnum(f.type) && !f.type.enum.includes(v)) {
+      if (!("default" in f.type)) throw new Error("ký hiệu lạ " + v);
+      v = f.type.default;
+    }
+    out[f.name] = v;
+  }
+  return out;
+}
+
+// mọi dữ liệu viết bằng writer đều đọc được bằng reader?
+function canRead(writer, reader) {
+  return reader.fields.every(f => {
+    const i = match(writer, f);
+    if (i < 0) return "default" in f;
+    const w = writer.fields[i].type;
+    if (!sameKind(w, f.type)) return false;
+    return !isEnum(w) || "default" in f.type || w.enum.every(s => f.type.enum.includes(s));
+  });
+}
+
+function check(mode, history, next) {
+  if (mode === "NONE") return true;
+  const olds = mode.endsWith("_TRANSITIVE") ? history : history.slice(-1);
+  const kind = mode.replace("_TRANSITIVE", "");
+  return olds.every(old =>
+    (kind === "FORWARD" || canRead(old, next)) &&      // ngược: next đọc dữ liệu cũ
+    (kind === "BACKWARD" || canRead(next, old)));      // xuôi: bản cũ đọc dữ liệu của next
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-7-5", file: "schema-compat.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = "";
+    const clone = x => JSON.parse(JSON.stringify(x));
+    const F = (name, type, more = {}) => ({ name, type, ...more });
+    const S = (...fields) => ({ fields });
+    const E = (symbols, def) => def === undefined ? { enum: symbols } : { enum: symbols, default: def };
+    function makeEnv(code) {
+      const fns = load(code, ["read", "check"]);
+      return {
+        read(w, r, v) { const out = fns.read(clone(w), clone(r), clone(v)); last = "read → " + JSON.stringify(out); return out; },
+        check(mode, history, next) { const h = clone(history); const got = fns.check(mode, h, clone(next)); ok(JSON.stringify(h) === JSON.stringify(history), "check không được sửa history"); last = "check(" + mode + ") → " + got; return got; },
+      };
+    }
+    const sorted = o => JSON.stringify(Object.keys(o || {}).sort().map(k => [k, o[k]]));
+    const gives = (e, w, r, v, want, what) => { const got = e.read(w, r, v); ok(got && sorted(got) === sorted(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const fails = (e, w, r, v, what) => { let threw = false; try { e.read(w, r, v); } catch (x) { threw = true; } ok(threw, what + ": read phải throw"); };
+    const says = (e, mode, history, next, want, what) => { const got = e.check(mode, history, next); ok(got === want, what + " · " + mode + ": phải là " + want + ", nhận " + got); };
+    const ID = F("id", "long"), TOTAL = F("total", "long");
+    const V1 = S(ID, TOTAL);
+    const V2 = S(ID, TOTAL, F("currency", "string", { default: "VND" }));
+    const V3 = S(ID, TOTAL, F("currency", "string"));
+    const TESTS = [
+      { name: "Ghép theo tên", desc: "Reader xếp trường khác thứ tự và bỏ bớt một trường: vẫn lấy đúng giá trị, không trả trường thừa.",
+        run(e) { gives(e, S(ID, F("coupon", "string"), TOTAL), S(TOTAL, ID), [88117, "SALE10", 250000], { id: 88117, total: 250000 }, "đảo thứ tự"); gives(e, V1, S(), [1, 2], {}, "reader rỗng"); } },
+      { name: "Giá trị 0 và chuỗi rỗng", desc: "Giá trị thật là 0 hoặc rỗng phải được giữ, không bị thay bằng default.",
+        run(e) { const w = S(F("n", "int"), F("s", "string")), r = S(F("n", "int", { default: 7 }), F("s", "string", { default: "x" })); gives(e, w, r, [0, ""], { n: 0, s: "" }, "giá trị falsy"); } },
+      { name: "Trường thiếu lấy default của reader", desc: "Default 0 và rỗng vẫn là default. Không có default thì lỗi. Default của writer không liên quan.",
+        run(e) { const w = S(ID); gives(e, w, S(ID, F("fee", "int", { default: 0 }), F("note", "string", { default: "" })), [5], { id: 5, fee: 0, note: "" }, "default 0 và rỗng"); fails(e, w, S(ID, F("currency", "string")), [5], "thiếu, không default"); fails(e, S(ID, F("coupon", "string", { default: "A" })), S(ID, F("currency", "string")), [5, "A"], "default của writer không dùng được cho trường khác"); gives(e, S(F("x", "int", { default: 1 })), S(F("x", "int", { default: 2 })), [9], { x: 9 }, "có dữ liệu thì bỏ qua default"); } },
+      { name: "Alias của reader", desc: "Reader đổi tên total thành amount và khai alias. Alias viết trong schema writer không có tác dụng.",
+        run(e) { const r = S(ID, F("amount", "long", { aliases: ["sum", "total"] })); gives(e, V1, r, [1, 250000], { id: 1, amount: 250000 }, "alias"); fails(e, r, V1, [1, 250000], "bản cũ đọc bản đã đổi tên"); } },
+      { name: "Nâng kiểu một chiều", desc: "int đọc được thành long hoặc double, long thành double. Chiều ngược lại và khác kiểu là lỗi, kể cả khi có default.",
+        run(e) { const one = (t, more) => S(F("x", t, more)); for (const [a, b] of [["int", "long"], ["int", "double"], ["long", "double"], ["double", "double"]]) gives(e, one(a), one(b), [3], { x: 3 }, a + " → " + b); for (const [a, b] of [["long", "int"], ["double", "long"], ["double", "int"], ["string", "long"], ["int", "string"]]) fails(e, one(a), one(b, { default: 0 }), [3], a + " → " + b); fails(e, one("string"), one(E(["A"], "A")), ["A"], "string → enum"); fails(e, one(E(["A"])), one("string"), ["A"], "enum → string"); } },
+      { name: "Ký hiệu enum lạ", desc: "Lấy default khai trong kiểu enum của reader, không phải default của trường. Ký hiệu reader biết thì giữ nguyên.",
+        run(e) { const w = S(F("s", E(["NEW", "PAID", "REFUNDED"]))); const safe = S(F("s", E(["NEW", "PAID", "UNKNOWN"], "UNKNOWN"), { default: "NEW" })); gives(e, w, safe, ["REFUNDED"], { s: "UNKNOWN" }, "enum có default"); gives(e, w, safe, ["PAID"], { s: "PAID" }, "ký hiệu quen"); const strict = S(F("s", E(["NEW", "PAID"]), { default: "NEW" })); fails(e, w, strict, ["REFUNDED"], "chỉ có default của trường"); gives(e, w, strict, ["NEW"], { s: "NEW" }, "read chỉ lỗi khi ký hiệu lạ xuất hiện"); } },
+      { name: "check nhìn schema, không nhìn dữ liệu", desc: "Writer có ký hiệu mà reader không biết thì check từ chối, trừ khi enum của reader có default.",
+        run(e) { const old = S(F("s", E(["NEW", "PAID"]))), more = S(F("s", E(["NEW", "PAID", "REFUNDED"]))); says(e, "BACKWARD", [old], more, true, "thêm ký hiệu"); says(e, "FORWARD", [old], more, false, "thêm ký hiệu"); const oldSafe = S(F("s", E(["NEW", "PAID"], "NEW"))); says(e, "FORWARD", [oldSafe], more, true, "thêm ký hiệu, bản cũ có default"); says(e, "BACKWARD", [more], old, false, "bớt ký hiệu"); says(e, "FORWARD", [S(F("s", E(["NEW"]), { default: "NEW" }))], more, false, "default của trường không cứu enum"); } },
+      { name: "Hai chiều", desc: "Thêm trường không default chỉ đạt FORWARD, xóa trường không default chỉ đạt BACKWARD, FULL cần cả hai.",
+        run(e) { says(e, "BACKWARD", [V1], V3, false, "thêm không default"); says(e, "FORWARD", [V1], V3, true, "thêm không default"); says(e, "FULL", [V1], V3, false, "thêm không default"); says(e, "BACKWARD", [V3], V1, true, "xóa không default"); says(e, "FORWARD", [V3], V1, false, "xóa không default"); says(e, "FULL", [V3], V1, false, "xóa không default"); says(e, "FULL", [V1], V2, true, "thêm có default"); says(e, "FULL", [V2], V1, true, "xóa có default"); says(e, "NONE", [V1], V3, true, "không kiểm"); says(e, "FULL", [S(ID)], S(ID, F("fee", "int", { default: 0 }), F("note", "string", { default: "" })), true, "default 0 và rỗng"); says(e, "BACKWARD", [S(ID)], S(ID, F("fee", "int", { default: 0 })), true, "default 0"); } },
+      { name: "Kiểu và alias trong check", desc: "int thành long chỉ tương thích ngược. Đổi tên có alias cũng vậy.",
+        run(e) { const small = S(F("x", "int")), big = S(F("x", "long")); says(e, "BACKWARD", [small], big, true, "int → long"); says(e, "FORWARD", [small], big, false, "int → long"); const ren = S(ID, F("amount", "long", { aliases: ["total"] })); says(e, "BACKWARD", [V1], ren, true, "đổi tên có alias"); says(e, "FORWARD", [V1], ren, false, "đổi tên có alias"); says(e, "BACKWARD", [V1], S(ID, F("total", "string", { default: "" })), false, "đổi long thành string"); const x = t => S(F("x", t)); for (const [a, b] of [["int", "double"], ["long", "double"]]) { says(e, "BACKWARD", [x(a)], x(b), true, a + " → " + b); says(e, "FORWARD", [x(a)], x(b), false, a + " → " + b); } says(e, "BACKWARD", [x("string")], x(E(["A"], "A")), false, "string → enum"); says(e, "BACKWARD", [x(E(["A"]))], x("string"), false, "enum → string"); } },
+      { name: "Bản gần nhất hay mọi bản", desc: "v3 bỏ default: đạt khi chỉ so với v2, trượt khi so cả v1. Bản gần nhất là phần tử cuối của history.",
+        run(e) { says(e, "BACKWARD", [V1, V2], V3, true, "chỉ so v2"); says(e, "BACKWARD_TRANSITIVE", [V1, V2], V3, false, "so cả v1"); says(e, "BACKWARD", [V2, V1], V3, false, "bản cuối là v1"); says(e, "FORWARD", [V3, V2], V1, true, "chỉ so v2"); says(e, "FORWARD_TRANSITIVE", [V3, V2], V1, false, "so cả v3"); says(e, "FULL", [V1, V2], V3, true, "chỉ so v2"); says(e, "FULL_TRANSITIVE", [V1, V2], V3, false, "so cả v1"); says(e, "FULL_TRANSITIVE", [V1, V2], V2, true, "mọi bản đều ổn"); says(e, "BACKWARD_TRANSITIVE", [V2, V1, V2], V3, false, "bản không đọc được nằm giữa"); says(e, "FORWARD_TRANSITIVE", [V2, V3, V2], V1, false, "bản không đọc được nằm giữa"); } },
+      { name: "Chưa có phiên bản nào", desc: "history rỗng: schema đầu tiên luôn được đăng ký, ở mọi chế độ.",
+        run(e) { for (const m of ["NONE", "BACKWARD", "FORWARD", "FULL", "BACKWARD_TRANSITIVE", "FORWARD_TRANSITIVE", "FULL_TRANSITIVE"]) says(e, m, [], V3, true, "history rỗng"); } },
+    ];
+    function metaOf() { return last.slice(0, 220); }
+  },
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,1018 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.3 Inode và liên kết · Lập trình hệ thống và kernel</title>
+<link rel="stylesheet" href="../../thuc-chien/assets/tc.css">
+<link rel="stylesheet" href="../assets/ht.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="6.3" data-course="Lập trình hệ thống và kernel" data-seen="he-thong-da-doc" data-ten-sang="Nền bơ" data-ten-toi="Nền sô cô la">
+<main>
+<div class="crumb">Phần 6 · File và đĩa · Bài 3</div>
+<h1>Inode và liên kết: xóa file log rồi mà đĩa vẫn đầy</h1>
+<p class="lede">Bạn <code>rm</code> file log 300 MB. <code>du</code> báo thư mục gần như rỗng, <code>df</code> không nhúc nhích một byte. Hai công cụ không cái nào sai: thứ bạn vừa xóa là một cái tên, còn file là thứ khác.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, ext4 trên đĩa ảo (<code>data=ordered</code>, <code>relatime</code>). Chương trình <code>ghilog</code> (mục ⑥) ghi 300 MB vào <code>app.log</code>, <code>fsync</code>, rồi ngồi giữ file mở.</p>
+<pre>$ df -B1 --output=used .          # trước khi chạy ghilog
+3780780032
+$ ./ghilog &amp;                      # đợi dòng "san sang"
+$ df -B1 --output=used .
+4095356928
+$ du -sh app.log
+300M	app.log
+$ stat -c 'ino %i nlink %h size %s blocks %b' app.log
+ino 76164 nlink 1 size 314572800 blocks 614400
+$ rm app.log ; sync
+$ df -B1 --output=used .
+<b>4095356928</b>
+$ du -sh .
+76K	.</pre>
+<p>File đã mất khỏi thư mục, chỗ trống không về. Hỏi tiến trình:</p>
+<pre>$ ls -l /proc/1282/fd/3
+l-wx------ 1 hocvien hocvien 64 … 3 -&gt; /tmp/thu/app.log <b>(deleted)</b>
+$ lsof +L1
+COMMAND  PID    USER   FD   TYPE DEVICE  SIZE/OFF NLINK  NODE NAME
+ghilog  1282 hocvien    3w   REG   8,48 314572800     <b>0</b> 76164 /tmp/thu/app.log (deleted)</pre>
+<p><code>lsof +L1</code> liệt kê file đang mở có số liên kết nhỏ hơn 1. Vẫn inode 76164, vẫn 300 MB, chỉ là không còn tên nào. <code>du</code> đi theo tên nên không thấy nó. <code>df</code> hỏi hệ thống file còn bao nhiêu block trống nên vẫn tính nó.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: xóa lại, hoặc giết tiến trình</h2>
+<p>Xóa lại thì không được, vì không còn tên để <code>rm</code>. Giết tiến trình thì được:</p>
+<pre>$ kill 1645                       # một lượt chạy khác, ghilog có PID 1645
+$ df -B1 --output=used .
+<b>3780784128</b></pre>
+<p>Đúng con số trước khi ghi, cộng 4 KB. Nhưng giết dịch vụ để lấy lại đĩa thường là cái giá quá đắt. Có một cửa khác: <code>/proc/PID/fd/3</code> mở lại được đúng inode đó, kể cả khi nó không còn tên. Cắt nó về 0:</p>
+<pre>$ : &gt; /proc/1282/fd/3
+$ df -B1 --output=used .
+3780784128
+$ stat -L -c 'size %s blocks %b nlink %h' /proc/1282/fd/3
+size 0 blocks 0 nlink 0</pre>
+<p>Tiến trình vẫn sống, đĩa đã về. <b>Nhưng có bẫy.</b> Cắt file không đổi vị trí ghi của người đang ghi. <code>ghilog</code> mở không có <code>O_APPEND</code>, <code>fdinfo</code> ghi <code>pos: 314572800</code>. Bảo nó ghi thêm 4 KB:</p>
+<pre>size <b>314576896</b> blocks 8</pre>
+<p>File "dài" lại 300 MB nhưng chỉ chiếm 8 sector 512 byte: <b>file thưa</b>, phần đầu là một lỗ đọc ra toàn byte 0. Chạy lại với <code>O_APPEND</code>, cùng thao tác cho <code>size 4096 blocks 8</code>, vì mỗi lần ghi kernel tự đặt vị trí về cuối file.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: xoay log mà không đẻ ra inode mồ côi</h2>
+<p>Bài 3.2 khóa Bên dưới lớp vỏ đã nêu hai kiểu của logrotate. Nhìn chúng bằng inode:</p>
+<table>
+<tr><th>Kiểu</th><th>Inode của <code>app.log</code></th><th>Người ghi phải làm gì</th><th>Rủi ro</th></tr>
+<tr><td><code>create</code> + tín hiệu</td><td>đổi tên inode cũ, tạo inode mới</td><td>đóng fd cũ, mở lại theo tên</td><td>quên gửi tín hiệu: log vẫn chảy vào file đã đổi tên</td></tr>
+<tr><td><code>copytruncate</code></td><td>giữ nguyên, chép ra rồi cắt</td><td>không làm gì</td><td>mất dòng ghi giữa lúc chép và lúc cắt; không <code>O_APPEND</code> thì file thưa</td></tr>
+</table>
+<p>Rủi ro thứ hai của <code>copytruncate</code> chạy thử được, không cần root. Người ghi đã ghi 1.000.000 byte, logrotate 3.21 chạy, người ghi thêm 1.000 byte:</p>
+<pre>--- không O_APPEND
+app.log size <b>1001000</b> blocks 8        byte 0 ở đầu file: 1000000
+--- có O_APPEND
+app.log size 1000 blocks 8           byte 0 ở đầu file: 0</pre>
+<p>Ai đọc file thưa đó (grep, bộ gom log) phải lội qua một triệu byte 0, ngoài đời là vài GB. Vậy việc đầu tiên khi dùng <code>copytruncate</code> là kiểm người ghi có mở bằng <code>O_APPEND</code> không: <code>grep flags /proc/PID/fdinfo/N</code>, chữ số <code>02000</code> trong số bát phân (máy đo: <code>0100001</code> là không, <code>0102001</code> là có).</p>
+<p>Để bắt sớm chuyện "xóa mà chưa giải phóng", thêm vào bộ kiểm tra đĩa một lệnh <code>lsof +L1</code>, hoặc tìm <code>(deleted)</code> trong <code>/proc/*/fd</code>.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Inode chứa gì, và không chứa gì</h3>
+<p>Tạo một ảnh ext4 16 MB trong một file thường, rồi soi bằng <code>debugfs</code> (không cần root):</p>
+<pre>$ debugfs -R "stat /etc/app.conf" anh.img
+Inode: 13   Type: regular    Mode:  0644   Flags: 0x80000
+User:  1000   Group:  1000   Project:     0   Size: 10
+<b>Links: 2</b>   Blockcount: 8
+ ctime: … atime: … mtime: … crtime: …
+EXTENTS:
+(0):1044</pre>
+<p>Loại, quyền, chủ, kích thước, mốc thời gian, <b>số liên kết</b>, và bản đồ từ vị trí trong file sang block trên đĩa. <b>Không có tên, không có đường dẫn</b>, cũng không ghi ai đang mở: chuyện đó chỉ sống trong RAM.</p>
+<h3>Thư mục là file chứa cặp tên và số inode</h3>
+<p>Đổ 64 byte đầu block 1043, block của thư mục <code>/etc</code>:</p>
+<pre>00000000: 0c00 0000 0c00 0102 2e00 0000 0200 0000  ................
+00000010: 0c00 0202 2e2e 0000 <b>0d00 0000</b> 1000 0801  ................
+00000020: 6170 702e 636f 6e66 <b>0d00 0000</b> 1800 0d01  app.conf........
+00000030: 6170 702e 636f 6e66 2e63 756e 6700 0000  app.conf.cung...</pre>
+<p>Mỗi mục (<code>struct ext4_dir_entry_2</code>) gồm 4 byte số inode, 2 byte độ dài mục, 1 byte độ dài tên, 1 byte loại, rồi tên. Hai mục <code>app.conf</code> và <code>app.conf.cung</code> cùng ghi <code>0x0d</code> = 13. Đó là toàn bộ <b>hard link</b>: hai dòng trong thư mục, một inode. <code>ncheck 13</code> trả về cả hai đường dẫn, không cái nào là "bản gốc".</p>
+<table>
+<tr><th>Luật</th><th>Vì sao</th><th>Thử trên máy đo</th></tr>
+<tr><td>hard link không qua file system khác</td><td>số inode chỉ có nghĩa trong một file system</td><td><code>link</code> sang <code>/dev/shm</code>: <code>EXDEV</code></td></tr>
+<tr><td>không hard link thư mục</td><td>sẽ tạo được vòng, và <code>..</code> không biết trỏ về đâu</td><td><code>link()</code> một thư mục: <code>EPERM</code></td></tr>
+<tr><td>thư mục rỗng có <code>nlink</code> 2</td><td>tên của nó ở cha, cộng <code>.</code> của chính nó</td><td>thêm 3 thư mục con: <code>nlink</code> 5</td></tr>
+</table>
+<p><code>..</code> của mỗi thư mục con là một liên kết về cha, nên trên ext4 <code>nlink</code> = 2 + số thư mục con. Đây là quy ước, không phải luật chung: quá 65.000 thì ext4 (khi bật <code>dir_index</code>) đặt <code>nlink</code> = 1.</p>
+<h3>Symlink: một inode khác, nội dung là một đường dẫn</h3>
+<pre>$ debugfs -R "stat /etc/link.conf" anh.img
+Inode: 14   Type: symlink    Mode:  0777   Flags: 0x0
+Links: 1   Blockcount: <b>0</b>
+Fast link dest: "app.conf"</pre>
+<p>Đường dẫn ngắn được cất ngay trong 60 byte <code>i_block</code> của inode, chỗ bình thường để bản đồ block: <b>fast symlink</b>. Trên máy đo, đích dài 59 ký tự cho <code>blocks 0</code>, 60 ký tự cho <code>blocks 8</code>, tức thêm một block 4 KB.</p>
+<p>Symlink không giữ gì của đích: không tăng <code>nlink</code>, đích bị xóa thì nó <b>gãy</b>, và tạo lại file cùng tên thì nó trỏ sang inode mới. Kernel đếm symlink đã đi theo trong một lần tra đường dẫn: tới 40 thì được, cái thứ 41 trả <code>ELOOP</code> (<code>MAXSYMLINKS</code>). Đo đúng như vậy, và hai symlink trỏ vòng nhau cũng ra lỗi này.</p>
+<h3>Từ unlink tới lúc block được trả</h3>
+<p><code>rm</code> gọi <code>unlinkat</code>. ext4 xóa mục thư mục, giảm <code>i_nlink</code>. Hết tên thì chưa chắc hết file, vì trong RAM còn một bộ đếm nữa: <code>i_count</code>, số tham chiếu tới inode. Nó <b>không</b> phải số lần <code>open</code>: mỗi <code>struct file</code> giữ một dentry, và dentry mới là thứ giữ một tham chiếu inode (bài 6.2, 6.4).</p>
+<ol>
+<li><code>unlink</code>: <code>i_nlink</code> về 0, ext4 ghi inode vào sổ <b>orphan</b>. Dentry còn người dùng thì chỉ bị gỡ khỏi bảng băm, không ai tra ra nữa.</li>
+<li><code>close</code> cuối cùng (hoặc tiến trình chết): <code>__fput</code> thả dentry, dentry gọi <code>iput</code>.</li>
+<li><code>i_count</code> về 0: <code>iput_final</code> thấy <code>i_nlink</code> = 0 nên không giữ inode lại trong cache mà gọi <code>evict</code>.</li>
+<li><code>ext4_evict_inode</code>: bỏ các trang của file khỏi page cache, <code>ext4_truncate</code> trả block, xóa khỏi sổ orphan, giải phóng số inode.</li>
+</ol>
+<p>Sổ orphan là lời dặn cho lần mount sau. Mất điện khi file đã hết tên mà còn mở thì không còn đường dẫn nào tới nó; <code>ext4_orphan_cleanup</code> đi theo sổ (danh sách nối bắt đầu từ superblock, hoặc một file riêng nếu bật tính năng <code>orphan_file</code>; ảnh tạo trên máy đo không bật) và giải phóng nốt. Bài này <b>không đo</b> được bước đó, vì cần mount và cắt điện thật.</p>
+<h3>Vì sao rm file lớn lại chậm</h3>
+<p><code>xoa.c</code> đo <code>unlink</code> và <code>close</code> riêng, trung bình 3 lượt:</p>
+<table>
+<tr><th>File</th><th><code>rm</code>, không ai mở</th><th><code>rm</code>, đang mở</th><th><code>close</code> cuối</th></tr>
+<tr><td>300 MB, còn trong page cache</td><td>35 ms</td><td>0,04 ms</td><td>34 ms</td></tr>
+<tr><td>300 MB, đã bỏ cache</td><td>0,08 ms</td><td>0,04 ms</td><td>0,07 ms</td></tr>
+<tr><td>100 MB, còn cache</td><td>14 ms</td><td>0,06 ms</td><td>14 ms</td></tr>
+<tr><td>100 MB ghi cách quãng, 25.600 extent, còn cache</td><td>197 ms</td><td>0,05 ms</td><td>195 ms</td></tr>
+<tr><td>như trên, đã bỏ cache</td><td>175 ms</td><td>0,05 ms</td><td>168 ms</td></tr>
+</table>
+<ul>
+<li>Tiền giải phóng được trả ở <b>bước cuối cùng bỏ tham chiếu</b>. File đang mở thì <code>rm</code> gần như miễn phí, còn <code>close</code> chịu trận.</li>
+<li>Với file liền một mạch, gần như toàn bộ 35 ms là gỡ 76.800 trang khỏi page cache (bài 3.3 khóa Bên dưới lớp vỏ), khoảng 0,45 µs mỗi trang (suy ra).</li>
+<li>Với file vụn, chi phí nằm ở việc trả từng extent vào bitmap, khoảng 7 µs mỗi extent (suy ra). Số mảnh quan trọng hơn cỡ file: đếm số dòng extent của <code>filefrag -v</code>, đừng tin dòng tổng kết <code>extents found</code>.</li>
+</ul>
+<h3>Extent, lỗ, và cấp phát trễ</h3>
+<p>ext4 không ghi từng block một. Nó ghi <b>extent</b>: "từ block logic L, dài n, nằm ở block vật lý P".</p>
+<pre>$ debugfs -R "dump_extents /var/log/app.log" anh.img
+Level Entries       Logical      Physical Length Flags
+ 0/ 0   1/  1     0 -     9  1047 -  1056     10</pre>
+<p>Một dòng cho 40 KB. Trong inode đủ chỗ cho 4 extent; nhiều hơn thì thành cây, nút nằm ở block riêng. Đoạn logic không có extent nào là <b>lỗ</b>. Ghi 4 KB ở đầu và 4 KB ở vị trí 1 GB:</p>
+<pre>size 1073745920 blocks 16
+data 0 -&gt; 4096                      ← lseek(SEEK_DATA), lseek(SEEK_HOLE)
+data 1073741824 -&gt; 1073745920</pre>
+<p><code>write</code> cũng chưa chọn block. Nó chỉ <b>giữ chỗ</b> (delayed allocation), lúc đẩy xuống đĩa mới chọn một dải liền:</p>
+<pre>ngay sau ghi: size 16777216 <b>blocks 32768</b>
+   0:        0..    4095:          0..         0:      0:             last,unknown_loc,<b>delalloc</b>,eof
+sau sync: blocks 32768
+   0:        0..    4095:   40161280..  40165375:   4096:             last,eof</pre>
+<p><code>blocks</code> đủ 32768 ngay cả khi chưa có block nào: <code>ext4_file_getattr</code> cộng luôn số đã giữ chỗ để <code>du</code> không báo thiếu. Muốn thấy sự trễ thì phải dùng <code>filefrag -v</code>.</p>
+<h3>rename: đổi một dòng, inode đứng yên</h3>
+<p><code>rename</code> chỉ sửa mục thư mục. <code>doi.c</code> mở file cấu hình, rồi ghi bản mới ra file tạm và đổi tên đè lên:</p>
+<pre>trước   : ino 196305 nlink 1 port=8080
+fd cũ   : ino 196305 nlink 0 port=8080
+mở lại  : ino 196306 nlink 1 port=9090</pre>
+<p>Người mở trước đọc trọn bản cũ (inode mồ côi), người mở sau đọc trọn bản mới, không ai thấy nửa nọ nửa kia. Đó là nguyên tử <b>với tiến trình đang chạy</b>; để bền qua mất điện còn phải <code>fsync</code> file tạm và thư mục (bài 3.4 khóa Bên dưới lớp vỏ, bài 6.5). Hệ quả ngược: chương trình giữ fd cũ sẽ không bao giờ thấy cấu hình mới.</p>
+<p>Cùng ý "file trước, tên sau", Linux có <code>O_TMPFILE</code>: tạo inode không tên, viết xong mới <code>linkat</code> đặt tên. <code>tam.c</code> in <code>nlink 0</code> rồi <code>nlink 1</code>, cùng số inode. Chương trình chết giữa chừng thì không để lại file rác.</p>
+<h3>Còn chỗ mà vẫn "No space left on device": hết inode</h3>
+<p><code>tmpfs</code> cho đặt trần số inode, và mount được trong user namespace:</p>
+<pre>$ unshare -Urm bash e.sh        # mount tmpfs size=64m,nr_inodes=100
+tạo được 99 file rỗng, rồi:
+e.sh: line 5: f99: <b>No space left on device</b>
+tmpfs            64M     0   64M   0% ~/m          ← df -h
+tmpfs             100   100     0  100% ~/m        ← df -i</pre>
+<p>Inode thứ 100 là thư mục gốc. ext4 còn cứng hơn: bảng inode được chia sẵn lúc <code>mkfs</code>, mặc định một inode cho mỗi 16.384 byte (<code>/etc/mke2fs.conf</code>), mỗi inode 256 byte. Ổ <code>/</code> của máy đo có 67.108.864 inode cho khoảng 1 TB. Ảnh tạo bằng <code>mkfs.ext4 -N 64</code> còn 53 inode trống; dùng hết bằng <code>debugfs write</code> file rỗng thì <code>dumpe2fs</code> báo <code>Free inodes: 0</code> trong khi <code>Free blocks: 3057</code>. (Đó là công cụ ghi thẳng vào ảnh, không phải lỗi <code>ENOSPC</code> từ kernel.) Muốn thêm inode phải nới file system hoặc tạo lại. Trên máy thật, kiểm <code>df -i</code> bên cạnh <code>df -h</code>; thủ phạm quen là thư mục chứa hàng triệu file nhỏ: session, cache, hàng đợi thư.</p>
+<h3>Hai chi tiết hay gây bất ngờ</h3>
+<ul>
+<li><b>Số inode được dùng lại ngay.</b> Tạo rồi xóa 5 lần liền, cả 5 đều là inode 76142, chỉ <code>i_generation</code> (một số ngẫu nhiên đặt lúc cấp) khác nhau. Công cụ theo dõi log mà nhận diện file chỉ bằng số inode có thể nhầm file mới với file cũ.</li>
+<li><b><code>relatime</code></b>: đọc file chỉ cập nhật <code>atime</code> khi <code>atime</code> đang không mới hơn <code>mtime</code> hoặc <code>ctime</code>, hoặc đã cũ quá 24 giờ. Đừng dựa vào <code>atime</code> để biết file có được đọc hôm nay mấy lần.</li>
+</ul>
+
+<h2><span class="no">⑤</span>Lab: viết hệ thống tên và inode</h2>
+<p>Bạn viết phần mà bài này nói tới: tên, inode, hai bộ đếm và lúc nào được trả block. Đĩa được cấp sẵn và <b>biết kêu</b>: trả block hai lần, giải phóng inode còn tên hay còn mở, hay quên trả đều bị bắt.</p>
+<table class=api>
+<tr><th>Có sẵn</th><th>Ý nghĩa</th></tr>
+<tr><td><code>d.root</code></td><td>số inode của <code>/</code></td></tr>
+<tr><td><code>d.get(ino)</code></td><td>inode: <code>{ino, type, nlink, opens, blocks, entries, parent, target}</code></td></tr>
+<tr><td><code>d.ialloc(type)</code></td><td>inode mới (<code>"dir"</code>, <code>"reg"</code>, <code>"lnk"</code>), mọi bộ đếm 0; hết thì <code>null</code></td></tr>
+<tr><td><code>d.ifree(ino)</code></td><td>trả số inode (trả block trước)</td></tr>
+<tr><td><code>d.balloc(n)</code></td><td>mảng <code>n</code> block, hoặc <code>null</code> nếu không đủ; <code>balloc(0)</code> là <code>[]</code></td></tr>
+<tr><td><code>d.bfree(list)</code></td><td>trả block</td></tr>
+<tr><td><code>d.fds</code></td><td><code>Map</code> từ fd sang số inode</td></tr>
+<tr><td><code>d.phan(path)</code></td><td><code>"/a/b"</code> thành <code>["a","b"]</code></td></tr>
+</table>
+<p>Đường dẫn luôn tuyệt đối, không có <code>.</code> và <code>..</code>. Đích symlink thì có thể <b>tương đối</b> (tính từ thư mục chứa symlink). Hàm trả <code>"ok"</code> (hoặc inode, hoặc fd) khi được, mã lỗi khi không; <b>lỗi thì không đổi gì và không rò gì</b>. Lỗi tra thư mục cha (<code>ENOENT</code>, <code>ENOTDIR</code>, <code>ELOOP</code>) luôn trả trước.</p>
+<table>
+<tr><th>Hàm</th><th>Lỗi, theo đúng thứ tự kiểm</th><th>Ghi chú</th></tr>
+<tr><td><code>resolve(d, path, follow)</code></td><td><code>ENOENT</code>, <code>ENOTDIR</code>, <code>ELOOP</code></td><td>hơn 40 symlink; <code>follow</code> chỉ nói về thành phần cuối</td></tr>
+<tr><td><code>create(d, path, n)</code></td><td><code>EEXIST</code>, <code>ENOSPC</code></td><td>file thường, <code>n</code> block</td></tr>
+<tr><td><code>mkdir(d, path)</code></td><td><code>EEXIST</code>, <code>ENOSPC</code></td><td>không tốn block; đặt <code>parent</code></td></tr>
+<tr><td><code>symlink(d, target, path)</code></td><td><code>EEXIST</code>, <code>ENOSPC</code></td><td>đích từ 60 ký tự tốn 1 block</td></tr>
+<tr><td><code>link(d, cu, moi)</code></td><td><code>cu</code> không có; <code>EEXIST</code>; <code>EPERM</code></td><td>không đi theo symlink cuối</td></tr>
+<tr><td><code>unlink(d, path)</code></td><td><code>ENOENT</code>, <code>EISDIR</code></td><td>không đi theo symlink cuối</td></tr>
+<tr><td><code>rmdir(d, path)</code></td><td><code>ENOENT</code>, <code>ENOTDIR</code>, <code>ENOTEMPTY</code></td><td></td></tr>
+<tr><td><code>open(d, path)</code></td><td><code>ENOENT</code>, <code>EISDIR</code></td><td>coi như mở để ghi; đi theo symlink; fd nhỏ nhất từ 3</td></tr>
+<tr><td><code>close(d, fd)</code></td><td><code>EBADF</code></td><td></td></tr>
+</table>
+<p><code>rename(d, cu, moi)</code> không đi theo symlink cuối. Thứ tự: cha của <code>cu</code>, cha của <code>moi</code>; <code>ENOENT</code>; hai tên cùng inode thì <code>"ok"</code> và không làm gì; thư mục chuyển vào chính nó hoặc con cháu nó là <code>EINVAL</code>; đích là tổ tiên của nguồn là <code>ENOTEMPTY</code>; thư mục đè file là <code>ENOTDIR</code>, file đè thư mục là <code>EISDIR</code>, đè thư mục không rỗng là <code>ENOTEMPTY</code>.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: một chỗ duy nhất trả tài nguyên</summary>
+<p>Viết <code>tha(d, node)</code>: chỉ khi <code>nlink === 0</code> <b>và</b> <code>opens === 0</code> thì <code>bfree</code> rồi <code>ifree</code>. Gọi nó ở <code>unlink</code>, <code>rmdir</code>, <code>rename</code> đè và <code>close</code>.</p></details>
+<details class="hint"><summary>Gợi ý: resolve với symlink</summary>
+<p>Giữ mảng thành phần còn phải đi. Gặp symlink (ở giữa, hoặc ở cuối mà <code>follow</code>) thì chèn các thành phần của đích lên đầu mảng; đích tuyệt đối thì quay về gốc, tương đối thì đứng yên. Đếm tổng số lần.</p></details>
+<details class="hint"><summary>Gợi ý: nlink của thư mục</summary>
+<p>Thư mục mới có 2, cha thêm 1. <code>rmdir</code>, chuyển thư mục sang cha khác, và đè lên thư mục rỗng đều phải sửa <code>nlink</code> của cha.</p></details>
+<details class="hint"><summary>Gợi ý: rename vào cây con</summary>
+<p>Đi từ thư mục đích mới lên gốc theo <code>parent</code>. Gặp chính nguồn thì <code>EINVAL</code>. Làm trước khi đổi bất cứ gì.</p></details>
+<h3>Làm lại trên Linux thật (tùy chọn, 15 phút)</h3>
+<p>Cần <code>gcc</code>, <code>e2fsprogs</code>. Không cần root. Làm trong một thư mục riêng trên ext4, xong thì xóa thư mục đó.</p>
+<div class="lab">
+<ol>
+<li><code>gcc -O1 -Wall ghilog.c -o ghilog &amp;&amp; ./ghilog &amp;</code>, chờ dòng <code>san sang</code>, <code>rm app.log</code>, rồi so <code>df .</code> và <code>du -sh .</code>; tìm bằng <code>ls -l /proc/$!/fd</code> và <code>lsof +L1</code>.</li>
+<li><code>: &gt; /proc/$!/fd/3</code>, rồi <code>kill -USR1 $!</code> và <code>stat -L /proc/$!/fd/3</code>. Làm lại với <code>./ghilog append</code>.</li>
+<li><code>bash anh.sh</code> để tạo ảnh và soi inode, block thư mục, extent.</li>
+<li><code>gcc -O1 -Wall xoa.c -o xoa &amp;&amp; ./xoa</code> (ghi tổng cộng khoảng 6 GB, mỗi lúc tối đa 300 MB).</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">ghilog.c · giữ mở một file log 300 MB</div>
+<pre><span class="c">// ghilog.c — ghi 300 MB vào app.log rồi giữ nguyên fd; SIGUSR1: ghi thêm 4 KB</span>
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">char</span> buf[<span class="s">1</span> &lt;&lt; <span class="s">20</span>];
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+    <span class="kw">int</span> co = O_WRONLY | O_CREAT | O_TRUNC;
+    <span class="kw">if</span> (argc &gt; <span class="s">1</span> &amp;&amp; !<span class="f">strcmp</span>(argv[<span class="s">1</span>], <span class="s">"append"</span>)) co |= O_APPEND;
+    <span class="kw">int</span> fd = <span class="f">open</span>(<span class="s">"app.log"</span>, co, <span class="s">0644</span>);
+    <span class="kw">if</span> (fd &lt; <span class="s">0</span>) { <span class="f">perror</span>(<span class="s">"open"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+    sigset_t s;
+    <span class="f">sigemptyset</span>(&amp;s);
+    <span class="f">sigaddset</span>(&amp;s, SIGUSR1);
+    <span class="f">sigprocmask</span>(SIG_BLOCK, &amp;s, <span class="kw">NULL</span>);
+    <span class="f">memset</span>(buf, <span class="s">'x'</span>, <span class="kw">sizeof</span> buf);
+    <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; <span class="s">300</span>; i++)
+        <span class="kw">if</span> (<span class="f">write</span>(fd, buf, <span class="kw">sizeof</span> buf) != <span class="kw">sizeof</span> buf) { <span class="f">perror</span>(<span class="s">"write"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+    <span class="f">fsync</span>(fd);
+    <span class="f">puts</span>(<span class="s">"san sang"</span>);
+    <span class="f">fflush</span>(stdout);
+    <span class="kw">for</span> (;;) {
+        <span class="kw">int</span> sig;
+        <span class="f">sigwait</span>(&amp;s, &amp;sig);
+        <span class="kw">if</span> (<span class="f">write</span>(fd, buf, <span class="s">4096</span>) != <span class="s">4096</span>) <span class="f">perror</span>(<span class="s">"write"</span>);
+        <span class="f">fsync</span>(fd);
+        <span class="f">puts</span>(<span class="s">"da ghi them 4 KB"</span>);
+        <span class="f">fflush</span>(stdout);
+    }
+}</pre>
+<div class="file">xoa.c · tiền giải phóng trả ở unlink hay close</div>
+<pre><span class="c">// xoa.c — tiền giải phóng block được trả ở unlink() hay ở close() cuối?</span>
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> double <span class="f">ms</span>(<span class="kw">void</span>) {
+    <span class="kw">struct</span> timespec t;
+    <span class="f">clock_gettime</span>(CLOCK_MONOTONIC, &amp;t);
+    <span class="kw">return</span> t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+<span class="c">// roi = 1: ghi cách quãng (4 KB ghi, 4 KB bỏ trống) để mỗi trang là một extent</span>
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">tao</span>(<span class="kw">const</span> <span class="kw">char</span> *ten, <span class="kw">int</span> mb, <span class="kw">int</span> roi) {
+    <span class="kw">static</span> <span class="kw">char</span> b[<span class="s">4096</span>];
+    <span class="f">memset</span>(b, <span class="s">'x'</span>, <span class="kw">sizeof</span> b);
+    <span class="kw">int</span> fd = <span class="f">open</span>(ten, O_WRONLY | O_CREAT | O_TRUNC, <span class="s">0644</span>);
+    <span class="kw">if</span> (fd &lt; <span class="s">0</span>) { <span class="f">perror</span>(<span class="s">"open"</span>); <span class="f">exit</span>(<span class="s">1</span>); }
+    <span class="kw">for</span> (<span class="kw">long</span> i = <span class="s">0</span>; i &lt; mb * 256L; i++)
+        <span class="kw">if</span> (<span class="f">pwrite</span>(fd, b, <span class="kw">sizeof</span> b, i * (roi ? <span class="s">8192</span> : <span class="s">4096</span>)) != <span class="kw">sizeof</span> b) { <span class="f">perror</span>(<span class="s">"pwrite"</span>); <span class="f">exit</span>(<span class="s">1</span>); }
+    <span class="f">fsync</span>(fd);
+    <span class="f">close</span>(fd);
+}
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">do_</span>(<span class="kw">int</span> mb, <span class="kw">int</span> roi, <span class="kw">int</span> cache) {
+    double rm = <span class="s">0</span>, rm_mo = <span class="s">0</span>, dong = <span class="s">0</span>;
+    <span class="kw">for</span> (<span class="kw">int</span> lan = <span class="s">0</span>; lan &lt; <span class="s">3</span>; lan++)
+        <span class="kw">for</span> (<span class="kw">int</span> mo = <span class="s">0</span>; mo &lt; <span class="s">2</span>; mo++) {
+            <span class="f">tao</span>(<span class="s">"f"</span>, mb, roi);
+            <span class="f">sync</span>();
+            <span class="f">usleep</span>(<span class="s">300000</span>);
+            <span class="kw">int</span> fd = <span class="f">open</span>(<span class="s">"f"</span>, O_RDONLY);
+            <span class="kw">if</span> (!cache) <span class="f">posix_fadvise</span>(fd, <span class="s">0</span>, <span class="s">0</span>, POSIX_FADV_DONTNEED);
+            <span class="kw">else</span> { <span class="kw">static</span> <span class="kw">char</span> b[<span class="s">1</span> &lt;&lt; <span class="s">20</span>]; <span class="kw">while</span> (<span class="f">read</span>(fd, b, <span class="kw">sizeof</span> b) &gt; <span class="s">0</span>) ; }
+            <span class="kw">if</span> (!mo) {
+                <span class="f">close</span>(fd);
+                double t = <span class="f">ms</span>(); <span class="f">unlink</span>(<span class="s">"f"</span>); rm += (<span class="f">ms</span>() - t) / <span class="s">3</span>;
+            } <span class="kw">else</span> {
+                double t = <span class="f">ms</span>(); <span class="f">unlink</span>(<span class="s">"f"</span>); rm_mo += (<span class="f">ms</span>() - t) / <span class="s">3</span>;
+                t = <span class="f">ms</span>(); <span class="f">close</span>(fd); dong += (<span class="f">ms</span>() - t) / <span class="s">3</span>;
+            }
+        }
+    <span class="f">printf</span>(<span class="s">"%3d MB %-9s %-13s | rm (không ai mở) %6.2f ms | rm (đang mở) %5.2f ms, close %6.2f ms\n"</span>,
+           mb, roi ? <span class="s">"cách quãng"</span> : <span class="s">"liền"</span>, cache ? <span class="s">"còn cache"</span> : <span class="s">"đã bỏ cache"</span>, rm, rm_mo, dong);
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+    <span class="f">do_</span>(<span class="s">300</span>, <span class="s">0</span>, <span class="s">1</span>); <span class="f">do_</span>(<span class="s">300</span>, <span class="s">0</span>, <span class="s">0</span>);
+    <span class="f">do_</span>(<span class="s">100</span>, <span class="s">0</span>, <span class="s">1</span>); <span class="f">do_</span>(<span class="s">100</span>, <span class="s">0</span>, <span class="s">0</span>);
+    <span class="f">do_</span>(<span class="s">100</span>, <span class="s">1</span>, <span class="s">1</span>); <span class="f">do_</span>(<span class="s">100</span>, <span class="s">1</span>, <span class="s">0</span>);
+    <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">doi.c · rename đè file đang mở</div>
+<pre><span class="c">// doi.c — rename() đè lên file cấu hình đang có người mở</span>
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;sys/stat.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">ghi</span>(<span class="kw">const</span> <span class="kw">char</span> *ten, <span class="kw">const</span> <span class="kw">char</span> *nd) {
+    FILE *f = <span class="f">fopen</span>(ten, <span class="s">"w"</span>);
+    <span class="f">fputs</span>(nd, f);
+    <span class="f">fflush</span>(f);
+    <span class="f">fsync</span>(<span class="f">fileno</span>(f));          <span class="c">// nội dung phải xuống đĩa trước khi đổi tên</span>
+    <span class="f">fclose</span>(f);
+}
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">xem</span>(<span class="kw">const</span> <span class="kw">char</span> *ai, <span class="kw">int</span> fd) {
+    <span class="kw">struct</span> stat st;
+    <span class="kw">char</span> b[<span class="s">32</span>] = {<span class="s">0</span>};
+    <span class="f">fstat</span>(fd, &amp;st);
+    <span class="kw">if</span> (<span class="f">pread</span>(fd, b, <span class="kw">sizeof</span> b - <span class="s">1</span>, <span class="s">0</span>) &lt; <span class="s">0</span>) <span class="f">perror</span>(<span class="s">"pread"</span>);
+    <span class="f">printf</span>(<span class="s">"%s: ino %lu nlink %lu %s"</span>, ai, (<span class="kw">unsigned</span> <span class="kw">long</span>)st.st_ino, (<span class="kw">unsigned</span> <span class="kw">long</span>)st.st_nlink, b);
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+    <span class="f">ghi</span>(<span class="s">"app.conf"</span>, <span class="s">"port=8080\n"</span>);
+    <span class="kw">int</span> cu = <span class="f">open</span>(<span class="s">"app.conf"</span>, O_RDONLY);
+    <span class="f">xem</span>(<span class="s">"trước   "</span>, cu);
+    <span class="f">ghi</span>(<span class="s">"app.conf.tmp"</span>, <span class="s">"port=9090\n"</span>);
+    <span class="kw">if</span> (<span class="f">rename</span>(<span class="s">"app.conf.tmp"</span>, <span class="s">"app.conf"</span>)) { <span class="f">perror</span>(<span class="s">"rename"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+    <span class="kw">int</span> dirfd = <span class="f">open</span>(<span class="s">"."</span>, O_RDONLY | O_DIRECTORY);
+    <span class="f">fsync</span>(dirfd);              <span class="c">// để chính việc đổi tên cũng bền</span>
+    <span class="f">xem</span>(<span class="s">"fd cũ   "</span>, cu);
+    <span class="kw">int</span> moi = <span class="f">open</span>(<span class="s">"app.conf"</span>, O_RDONLY);
+    <span class="f">xem</span>(<span class="s">"mở lại  "</span>, moi);
+    <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">tam.c · file chưa có tên rồi mới đặt tên</div>
+<pre><span class="c">// tam.c — file chưa có tên (O_TMPFILE), viết xong mới đặt tên bằng linkat()</span>
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;fcntl.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;sys/stat.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">in</span>(<span class="kw">const</span> <span class="kw">char</span> *luc, <span class="kw">int</span> fd) {
+    <span class="kw">struct</span> stat st;
+    <span class="f">fstat</span>(fd, &amp;st);
+    <span class="f">printf</span>(<span class="s">"%-10s ino %lu nlink %lu\n"</span>, luc, (<span class="kw">unsigned</span> <span class="kw">long</span>)st.st_ino, (<span class="kw">unsigned</span> <span class="kw">long</span>)st.st_nlink);
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+    <span class="kw">int</span> fd = <span class="f">open</span>(<span class="s">"."</span>, O_TMPFILE | O_WRONLY, <span class="s">0644</span>);
+    <span class="kw">if</span> (fd &lt; <span class="s">0</span>) { <span class="f">perror</span>(<span class="s">"O_TMPFILE"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+    <span class="kw">if</span> (<span class="f">write</span>(fd, <span class="s">"xin chao\n"</span>, <span class="s">9</span>) != <span class="s">9</span>) <span class="kw">return</span> <span class="s">1</span>;
+    <span class="f">in</span>(<span class="s">"chưa tên"</span>, fd);
+    <span class="kw">char</span> p[<span class="s">64</span>];
+    <span class="f">snprintf</span>(p, <span class="kw">sizeof</span> p, <span class="s">"/proc/self/fd/%d"</span>, fd);
+    <span class="kw">if</span> (<span class="f">linkat</span>(AT_FDCWD, p, AT_FDCWD, <span class="s">"hien"</span>, AT_SYMLINK_FOLLOW)) { <span class="f">perror</span>(<span class="s">"linkat"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+    <span class="f">in</span>(<span class="s">"sau linkat"</span>, fd);
+    <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">e.sh · hết inode trên tmpfs (chạy bằng unshare -Urm bash e.sh)</div>
+<pre>mkdir -p m
+mount -t tmpfs -o size=64m,nr_inodes=<span class="s">100</span> tmpfs m || exit <span class="s">1</span>   <span class="c"># chỉ sống trong namespace này</span>
+cd m
+i=<span class="s">0</span>
+while (: &gt; f$i) <span class="s">2</span>&gt;../err; do i=$((i+<span class="s">1</span>)); done
+echo <span class="s">"tạo được $i file rỗng, rồi:"</span>; cat ../err
+df -h . ; df -i .
+rm f0; : &gt; moi &amp;&amp; echo <span class="s">"xóa 1 file -&gt; tạo lại được"</span></pre>
+<div class="file">anh.sh · tạo ảnh ext4 và soi bằng debugfs</div>
+<pre>mkdir -p goc/etc goc/var/log
+echo <span class="s">'port=8080'</span> &gt; goc/etc/app.conf
+ln goc/etc/app.conf goc/etc/app.conf.cung
+ln -s app.conf goc/etc/link.conf
+head -c <span class="s">40960</span> /dev/urandom &gt; goc/var/log/app.log
+mkfs.ext4 -q -F -N <span class="s">128</span> -d goc anh.img 16M        <span class="c"># chỉ ghi vào file anh.img</span>
+D() { debugfs -R <span class="s">"$1"</span> anh.img <span class="s">2</span>&gt;/dev/null; }
+D <span class="s">"stat /etc/app.conf"</span>
+D <span class="s">"stat /etc/link.conf"</span>
+B=$(D <span class="s">"blocks /etc"</span> | tr -d <span class="s">' \n'</span>)
+dd if=anh.img bs=<span class="s">4096</span> skip=$B count=<span class="s">1</span> status=none | head -c <span class="s">96</span> | xxd
+D <span class="s">"dump_extents /var/log/app.log"</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="383" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · Directories and Links</a><span class="why">Chương 18: thư mục, hard link, symlink, vì sao không link được thư mục.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="388" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · Symlink cất trong inode</a><span class="why">Tối ưu cất đích ngắn ngay trong inode, và các luật đi theo symlink.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="391" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · t_unlink.c</a><span class="why">Chương trình xóa file còn mở rồi xem df trước và sau khi close.</span></li>
+<li><a class="book" data-file="Operating Systems - Three Easy Pieces.pdf" data-page="472" data-vi="Operating Systems - Three Easy Pieces.vi.mono.pdf">OSTEP · Hard link và link count</a><span class="why">Vì sao lời gọi xóa file tên là unlink.</span></li>
+<li><a class="book" data-file="Linux Kernel Development 3rd Ed (Robert Love).pdf" data-page="297" data-vi="Linux Kernel Development 3rd Ed (Robert Love).vi.mono.pdf">Linux Kernel Development · The Inode Object</a><span class="why">Inode object trong VFS. Viết cho 2.6.34, một số trường đã đổi.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../../thuc-chien/assets/tc-core.js"></script>
+<script src="../assets/ht-3d.js"></script>
+<script src="../../thuc-chien/assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* một hàng ô: arr = [[chữ, trạng thái, số ô gộp]]; ô thứ i nằm ở cột i */
+const BX = i => 24 + i * 85.4, BW = 80;
+function cells(g, y, title, arr, key) {
+  if (title) g.text(24, y - 12, title, { size: 14, weight: 700 });
+  (arr || []).forEach((c, i) => c && g.box(BX(i), y, BW * (c[2] || 1) + 5.4 * ((c[2] || 1) - 1), 46, { title: c[0], state: c[1], mono: true, center: true, ts: 14, key: key + i + c[0] }));
+}
+/* Sân khấu chia cột: bên trái là thư mục (các dòng tên) và tiến trình, giữa là inode (khối + hai bộ đếm),
+   bên phải là block dữ liệu. Mỗi inode nằm trên một hàng; rm chỉ cắt dây từ tên. */
+const Y = [170, 310, 450];                         // đáy khối inode của ba hàng
+/* ten: [key, chữ, inode đích, hàng]  ino: [key, hàng, nhãn, dòng phụ, {tone, o (số block còn), thua, chu}]
+   tt: [key, chữ, dòng phụ, inode] */
+const C = (ten, ino, tt, k) => ({ ten, ino, tt, ...k });
+const F = (k, hang, nl, mo, o = {}) => [k, hang, "nlink " + nl, "mở " + mo, o];
+const df = (p, t) => ({ df: p, dft: t });
+HT.scene({
+  el: "#demo", vb: [960, 600], aria: "Thư mục là bảng tên trỏ tới các khối inode; mỗi inode có số liên kết, số người đang mở và các block dữ liệu. rm chỉ cắt dây tên, block chỉ được trả khi không còn tên và không còn ai mở",
+  legend: [["kem", "tên trong thư mục"], ["coban", "inode"], ["bo", "block đang dùng"], ["loi", "lỗi"]],
+  term: true,
+  modes: [
+    { name: "rm khi đang mở", sub: "file log", steps: [
+      C([["t1", "app.log → 12", "i12", 1]], [F("i12", 1, 1, 1, { o: 24, num: 12 })], [["p", "ghilog", "fd 3, ghi", "i12"]], { ...df(.9, "đĩa đầy 90%"), v: "Một tên, một inode, một người mở", n: "Dòng trong thư mục chỉ ghi tên và số 12. Kích thước, block, số liên kết nằm ở inode. ghilog đi thẳng tới inode qua fd, không qua tên.", term: [["$ du -sh app.log → 300M", "p"]] }),
+      C([], [F("i12", 1, 0, 1, { o: 24, num: 12 })], [["p", "ghilog", "fd 3, ghi", "i12"]], { ...df(.9, "vẫn 90%"), v: "rm cắt dây tên. Inode còn nguyên", bad: 1, n: "unlink xóa dòng trong thư mục và giảm nlink về 0. Vì fd còn trỏ tới, kernel chưa được trả block nào. ext4 ghi inode vào sổ orphan.", term: [["$ rm app.log", "p"], ["$ df: không đổi", "err"]] }),
+      C([], [F("i12", 1, 0, 1, { o: 32, num: 12 })], [["p", "ghilog", "fd 3, ghi", "i12"]], { ...df(.97, "tăng tiếp: 97%"), v: "File không tên vẫn lớn lên", bad: 1, ghi: 1, n: "ghilog không biết tên đã mất và không cần biết. Nó ghi vào inode. du không thấy gì, df thì thấy đĩa cứ đầy thêm.", term: [["$ ls -l /proc/PID/fd", "p"], ["3 -> app.log (deleted)", "warn"]] }),
+      C([], [F("i12", 1, 0, 1, { o: 0, num: 12 })], [["p", "ghilog", "fd 3, vị trí cũ", "i12"]], { ...df(.3, "về 30%"), v: "Cắt về 0 qua /proc: đĩa về", good: 1, n: "/proc/PID/fd/3 mở lại đúng inode đó. Cắt nó thì block được trả ngay, tiến trình không phải dừng. Nhưng vị trí ghi của fd 3 vẫn ở cuối file cũ.", term: [["$ : > /proc/PID/fd/3", "p"], ["size 0 blocks 0", "ok"]] }),
+      C([], [F("i12", 1, 0, 1, { o: 1, num: 12, thua: 1 })], [["p", "ghilog", "không O_APPEND", "i12"]], { ...df(.31, "31%"), v: "Ghi ở vị trí cũ: file thưa", bad: 1, ghi: 1, n: "Lần ghi sau rơi đúng vị trí cũ, nên kích thước nhảy lại 300 MB dù chỉ có một block thật. Phía trước là lỗ, đọc ra toàn byte 0. O_APPEND thì không bị.", term: [["size 314576896 blocks 8", "warn"]] }),
+      C([], [], [["p", "kết thúc", "fd đã đóng", null]], { ...df(.3, "30%"), v: "Đóng nốt: inode cũng biến mất", good: 1, huy: 1, n: "Hết tên và hết người giữ. iput_final gọi evict: bỏ trang khỏi page cache, trả block, trả số inode. Đây mới là lúc file bị xóa.", term: [["$ kill PID", "p"], ["evict inode 12", "ok"]] }),
+    ] },
+    { name: "Hard link và symlink", sub: "hai kiểu tên", steps: [
+      C([["t1", "goc → 13", "i13", 1]], [F("i13", 2, 1, 0, { o: 16, num: 13 })], [], { ...df(.4, "40%"), v: "Một file bình thường", n: "Tên goc trỏ tới inode 13. Không ai mở, nhưng còn một tên nên inode và block được giữ.", term: [["$ stat goc → Links: 1", "p"]] }),
+      C([["t1", "goc → 13", "i13", 1], ["t2", "cung → 13", "i13", 2]], [F("i13", 2, 2, 0, { o: 16, num: 13 })], [], { ...df(.4, "không đổi"), v: "Hard link: thêm một dòng tên", good: 1, n: "ln chỉ thêm một mục thư mục cùng số inode và tăng nlink. Không chép byte nào. Hai tên ngang hàng nhau, không cái nào là bản gốc.", term: [["$ ln goc cung", "p"], ["Links: 2", "ok"]] }),
+      C([["t1", "goc → 13", "i13", 1], ["t2", "cung → 13", "i13", 2], ["t3", "mem → 15", "i15", 0]], [F("i13", 2, 2, 0, { o: 16, num: 13 }), F("i15", 0, 1, 0, { o: 0, num: 15, chu: "\"goc\"" })], [], { ...df(.4, "không đổi"), v: "Symlink: inode riêng, chứa đường dẫn", tro: "t1", n: "Inode 15 chỉ chứa chữ goc, nằm ngay trong inode nên không tốn block. nlink của inode 13 không tăng: symlink không giữ gì cả.", term: [["$ ln -s goc mem", "p"], ["Fast link dest: \"goc\"", "p"]] }),
+      C([["t2", "cung → 13", "i13", 2], ["t3", "mem → 15", "i15", 0]], [F("i13", 2, 1, 0, { o: 16, num: 13 }), F("i15", 0, 1, 0, { o: 0, num: 15, chu: "\"goc\"", tone: "loi" })], [], { ...df(.4, "không đổi"), v: "rm goc: hard link sống, symlink gãy", bad: 1, gay: 1, n: "nlink còn 1 nên dữ liệu ở lại dưới tên cung. Còn mem vẫn chứa chữ goc, mà không còn tên nào như thế: mở mem trả ENOENT.", term: [["$ rm goc", "p"], ["$ cat mem → ENOENT", "err"]] }),
+      C([["t1", "goc → 16", "i16", 1], ["t2", "cung → 13", "i13", 2], ["t3", "mem → 15", "i15", 0]], [F("i13", 2, 1, 0, { o: 16, num: 13 }), F("i16", 1, 1, 0, { o: 8, num: 16 }), F("i15", 0, 1, 0, { o: 0, num: 15, chu: "\"goc\"" })], [], { ...df(.5, "50%"), v: "Tạo lại goc: mem đi theo file mới", tro: "t1", n: "Symlink được giải mỗi lần mở, theo tên. File mới tên goc là inode khác, nên mem và cung giờ cho ra hai nội dung khác nhau.", term: [["$ echo moi > goc", "p"], ["mem → goc → inode 16", "warn"]] }),
+    ] },
+    { name: "rename thay cấu hình", sub: "nguyên tử", steps: [
+      C([["t1", "app.conf → 13", "i13", 1]], [F("i13", 1, 1, 1, { o: 8, num: 13, nd: "port=8080" })], [["p", "dịch vụ", "đang đọc", "i13"]], { ...df(.4, "40%"), v: "Dịch vụ đang đọc bản cũ", n: "Mục tiêu: đổi nội dung mà không ai thấy file viết dở.", term: [["port=8080", "p"]] }),
+      C([["t1", "app.conf → 13", "i13", 1]], [F("i13", 1, 1, 1, { o: 0, num: 13, tone: "loi", nd: "file rỗng" })], [["p", "dịch vụ", "đọc được rỗng", "i13"]], { ...df(.32, "32%"), v: "Cách sai: ghi đè tại chỗ", bad: 1, lac: "i13", n: "Mở với O_TRUNC cắt chính inode mà người khác đang đọc. Đọc đúng lúc này được file rỗng hoặc một nửa. Máy sập ở đây thì mất cả hai bản.", term: [["$ echo port=9090 > app.conf", "p"], ["người đọc: rỗng!", "err"]] }),
+      C([["t1", "app.conf → 13", "i13", 1], ["t2", "conf.tmp → 14", "i14", 0]], [F("i13", 1, 1, 1, { o: 8, num: 13, nd: "port=8080" }), F("i14", 0, 1, 0, { o: 8, num: 14, nd: "port=9090" })], [["p", "dịch vụ", "đang đọc", "i13"]], { ...df(.45, "45%"), v: "Đúng: ghi ra file tạm rồi fsync", n: "Quay lại từ đầu và làm đúng. Bản mới nằm ở inode riêng, chưa ai mở theo tên app.conf. fsync xong thì nội dung đã bền, dù tên chưa đổi.", term: [["ghi conf.tmp; fsync", "p"]] }),
+      C([["t1", "app.conf → 14", "i14", 1]], [F("i13", 1, 0, 1, { o: 8, num: 13, nd: "port=8080" }), F("i14", 0, 1, 0, { o: 8, num: 14, nd: "port=9090" })], [["p", "dịch vụ", "vẫn bản cũ", "i13"]], { ...df(.45, "45%"), v: "rename: dây tên đổi đích một nhát", good: 1, n: "Một thao tác thư mục: app.conf trỏ sang 14, conf.tmp biến mất, nlink của 13 về 0. Không inode nào bị chép hay di chuyển.", term: [["rename(tmp, app.conf)", "ok"], ["fd cũ: nlink 0", "p"]] }),
+      C([["t1", "app.conf → 14", "i14", 1]], [F("i14", 0, 1, 1, { o: 8, num: 14, nd: "port=9090" })], [["p", "dịch vụ", "mở lại: 9090", "i14"]], { ...df(.4, "40%"), v: "Đóng fd cũ, mở lại: thấy bản mới", good: 1, n: "Chừng nào dịch vụ chưa mở lại, nó còn đọc bản cũ. Khi đóng fd cũ, inode 13 mới thật sự được giải phóng.", term: [["open(app.conf) → 14", "ok"]] }),
+    ] },
+    { name: "Hết inode, còn block", sub: "ENOSPC", steps: [
+      { inode: 1, i: 1, b: 1, v: "Bảng inode: 8 ô, chia sẵn lúc mkfs", n: "Đây là mô hình thu nhỏ: 8 inode và 32 block. Thư mục gốc đã chiếm một inode và một block. Số ô này không tự mọc thêm khi cần.", term: [["mkfs: 8 inode, 32 block", "p"]] },
+      { inode: 1, i: 4, b: 1, v: "Mỗi file rỗng tốn một inode", n: "File 0 byte không cần block nào, nhưng vẫn cần một inode để ghi quyền, chủ, thời gian. Ba tên mới nằm chung trong block sẵn có của thư mục.", term: [["touch s1 s2 s3", "p"]] },
+      { inode: 1, i: 8, b: 1, v: "Đầy inode, block gần như trống", bad: 1, n: "Bảy file rỗng đã lấp kín bảng. 31 trong 32 block còn trống và không ai dùng được chúng để làm thêm inode.", term: [["df -h: 3%", "p"], ["df -i: 100%", "err"]] },
+      { inode: 1, i: 8, b: 1, fail: 1, v: "No space left on device", bad: 1, n: "create cần một inode mới. Hết inode thì kernel trả ENOSPC, cùng mã lỗi với hết block, nên thông báo dễ làm người ta đi tìm sai chỗ.", term: [["$ touch s8", "p"], ["No space left on device", "err"]] },
+      { inode: 1, i: 7, b: 1, v: "rm một file: trả lại một ô inode", n: "Xóa file rỗng không trả byte nào nhưng trả một inode.", term: [["$ rm s7", "p"], ["df -i: 7/8", "ok"]] },
+      { inode: 1, i: 8, b: 1, moi: 1, v: "Tạo được file mới", good: 1, n: "Ô vừa trả được cấp ngay cho file mới. Vì vậy khi gặp lỗi hết chỗ phải xem df -i chứ không chỉ df -h.", term: [["$ touch s8", "p"], ["ok", "ok"]] },
+    ] },
+  ],
+  draw(g, S, M) {
+    if (S.inode) {
+      g.text("h1", 60, 52, "BẢNG INODE (8 ô)", { size: 20, weight: 800, align: "left", tone: "coban" });
+      g.text("h2", 520, 52, "BLOCK DỮ LIỆU (32 ô)", { size: 20, weight: 800, align: "left", tone: "bo" });
+      for (let k = 0; k < 8; k++) {
+        const dung = k < S.i, x = 90 + (k % 4) * 95, y = 170 + Math.floor(k / 4) * 130;
+        g.block("in" + k, x, y, { r: 36, h: dung ? 52 : 10, tone: dung ? (S.fail ? "loi" : "coban") : "mo", ghost: !dung });
+        g.text("int" + k, x, y + 36, dung ? (k ? "s" + (k === 7 && S.moi ? 8 : k) : "/") : "trống", { size: 18, tone: dung ? "kem" : "mo" });
+      }
+      g.cells("blk", 530, 100, 8, 4, { size: 42, tones: Array.from({ length: 32 }, (_, k) => (k < S.b ? "bo" : "mo")) });
+      g.text("free", 700, 340, "trống: " + (32 - S.b) + " block", { size: 20, tone: "kem" });
+      g.slab("dfh", 110, 400, 330, 62, { text: "df -i: " + S.i + "/8 inode", sub: S.i === 8 ? "hết" : "còn " + (8 - S.i), tone: S.i === 8 ? "loi" : "socola" });
+      g.slab("dfb", 530, 400, 330, 62, { text: "df -h: " + Math.round(S.b / 32 * 100) + "% block", sub: "còn " + (32 - S.b) + " block", tone: "socola" });
+      if (S.fail) { g.pill("moi", 480, 500, "touch s8: ENOSPC", { tone: "loi" }); }
+      return;
+    }
+    g.text("dh", 24, 52, "THƯ MỤC", { size: 20, weight: 800, align: "left", tone: "kem" });
+    g.text("hi", 420, 52, "INODE", { size: 20, weight: 800, tone: "coban" });
+    g.text("hb", 740, 52, "BLOCK", { size: 20, weight: 800, tone: "bo" });
+    S.ten.forEach(([k, chu, , h]) => g.slab(k, 24, Y[h] - 70, 232, 52, { text: chu, mono: true, tone: "kem" }));
+    if (!S.ten.length) g.text("rong", 140, Y[1] - 38, "(không còn tên)", { size: 18, tone: "mo" });
+    S.ino.forEach(([k, h, nl, mo, o]) => {
+      const y = Y[h];
+      g.plate("be" + k, 420, y + 10, 66, { tone: "mo" });
+      g.block(k, 420, y, { r: 48, h: 56, text: k.replace("i", "#"), ts: 23, tone: o.tone || "coban" });
+      g.text("nl" + k, 560, y - 46, nl, { size: 20, weight: 800, tone: nl === "nlink 0" ? "loi" : "kem" });
+      g.text("mo" + k, 560, y - 18, mo, { size: 18, tone: "kem" });
+      if (o.chu) g.pill("ch" + k, 740, y - 42, "chứa " + o.chu, { tone: "kem" });
+      else {
+        const n = o.o ?? 0;
+        g.cells("c" + k, 660, y - 82, 8, 4, { size: 20, tones: Array.from({ length: 32 }, (_, j) => (o.thua ? (j === 31 ? "bo" : "mo") : j < n ? "bo" : "mo")) });
+        const nd = o.nd || (o.thua ? "lỗ + 1 block" : n ? "" : "đã trả block");
+        if (nd) g.text("cn" + k, 740, y + 24, nd, { size: 18, tone: o.thua || o.tone === "loi" ? "loi" : o.nd ? "kem" : "mo" });
+      }
+    });
+    S.ten.forEach(([k, , i]) => g.wire("w" + k, k + ":r", i + ":l", { tone: k === "t3" ? "coban" : "bo" }));
+    S.tt.forEach(([k, ten, sub, i]) => {
+      g.slab(k, 24, Y[2] - 72, 232, 64, { text: ten, sub, tone: i ? "socola" : "mo" });
+      if (i) g.wire("wp", k + ":r", i + ":b", { tone: "coban", dash: 1 });
+    });
+    if (S.tro) { g.pulse("wt3", { tone: "coban", at: [.1, .5] }); g.shock(S.tro, { tone: "bo", at: [.5, .9] }); }
+    if (S.gay) g.pill("gay", 140, Y[1] - 44, "goc: không có", { tone: "loi" });
+    if (S.huy) g.pill("huy", 500, Y[1] - 40, "inode và block đã trả", { tone: "ok" });
+    g.slab("dfv", 250, 530, 460 * S.df, 18, { tone: S.df > .85 ? "loi" : "bo" });
+    g.text("dft", 40, 545, "đĩa", { size: 18, align: "left", tone: "mo" });
+    g.text("dfs", 730, 545, S.dft, { size: 19, align: "left", weight: 700, tone: "kem" });
+    if (S.ghi) g.pulse("wp", { text: "ghi", tone: "bo", at: [.15, .7] });
+    if (S.lac) g.shock(S.lac, { tone: "loi", at: [.45, .9] });
+    if (S.good && S.ten.length && S.tt.length) g.pulse("wt1", { tone: "bo", at: [.4, .8] });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Cách ngây thơ: coi tên chính là file.
+function resolve(d, path, follow = true) {
+  let cur = d.get(d.root);
+  for (const ten of d.phan(path)) {
+    if (cur.type !== "dir") return "ENOTDIR";
+    const ino = cur.entries.get(ten);
+    if (ino === undefined) return "ENOENT";
+    cur = d.get(ino);                     // chưa đi theo symlink
+  }
+  return cur;
+}
+
+// trả {dir, ten, ino} của thành phần cuối, hoặc mã lỗi
+function cha(d, path) {
+  const p = d.phan(path), ten = p.pop();
+  const dir = resolve(d, "/" + p.join("/"), true);
+  if (typeof dir === "string") return dir;
+  if (dir.type !== "dir") return "ENOTDIR";
+  return { dir, ten, ino: dir.entries.get(ten) };
+}
+
+function create(d, path, n) {
+  const c = cha(d, path);
+  if (typeof c === "string") return c;
+  const node = d.ialloc("reg");
+  node.blocks = d.balloc(n);
+  node.nlink = 1;
+  c.dir.entries.set(c.ten, node.ino);
+  return "ok";
+}
+
+function mkdir(d, path) {
+  const c = cha(d, path);
+  if (typeof c === "string") return c;
+  const node = d.ialloc("dir");
+  node.nlink = 1;
+  node.parent = c.dir.ino;
+  c.dir.entries.set(c.ten, node.ino);
+  return "ok";
+}
+
+function symlink(d, target, path) {
+  const c = cha(d, path);
+  if (typeof c === "string") return c;
+  const node = d.ialloc("lnk");
+  node.target = target;
+  node.nlink = 1;
+  c.dir.entries.set(c.ten, node.ino);
+  return "ok";
+}
+
+function link(d, cu, moi) {
+  const src = resolve(d, cu, false);
+  if (typeof src === "string") return src;
+  const c = cha(d, moi);
+  if (typeof c === "string") return c;
+  c.dir.entries.set(c.ten, src.ino);
+  return "ok";
+}
+
+function unlink(d, path) {
+  const c = cha(d, path);
+  if (typeof c === "string") return c;
+  if (c.ino === undefined) return "ENOENT";
+  const node = d.get(c.ino);
+  c.dir.entries.delete(c.ten);
+  d.bfree(node.blocks);                   // xóa luôn, không hỏi ai
+  d.ifree(node.ino);
+  return "ok";
+}
+
+function rmdir(d, path) {
+  return unlink(d, path);
+}
+
+function open(d, path) {
+  const node = resolve(d, path, true);
+  if (typeof node === "string") return node;
+  let fd = 3;
+  while (d.fds.has(fd)) fd++;
+  d.fds.set(fd, node.ino);
+  return fd;
+}
+
+function close(d, fd) {
+  d.fds.delete(fd);
+  return "ok";
+}
+
+function rename(d, cu, moi) {
+  const a = cha(d, cu), b = cha(d, moi);
+  if (typeof a === "string") return a;
+  if (typeof b === "string") return b;
+  if (a.ino === undefined) return "ENOENT";
+  a.dir.entries.delete(a.ten);
+  b.dir.entries.set(b.ten, a.ino);
+  return "ok";
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function resolve(d, path, follow = true) {
+  let cur = d.get(d.root), phan = d.phan(path), lan = 0;
+  while (phan.length) {
+    if (cur.type !== "dir") return "ENOTDIR";
+    const ino = cur.entries.get(phan.shift());
+    if (ino === undefined) return "ENOENT";
+    const node = d.get(ino);
+    if (node.type === "lnk" && (phan.length || follow)) {
+      if (++lan > 40) return "ELOOP";
+      phan = [...d.phan(node.target), ...phan];
+      if (node.target.startsWith("/")) cur = d.get(d.root);
+      continue;                           // tương đối: đi tiếp từ thư mục đang đứng
+    }
+    cur = node;
+  }
+  return cur;
+}
+
+// trả {dir, ten, ino} của thành phần cuối, hoặc mã lỗi
+function cha(d, path) {
+  const p = d.phan(path), ten = p.pop();
+  const dir = resolve(d, "/" + p.join("/"), true);
+  if (typeof dir === "string") return dir;
+  if (dir.type !== "dir") return "ENOTDIR";
+  return { dir, ten, ino: dir.entries.get(ten) };
+}
+
+// chỗ DUY NHẤT trả tài nguyên: hết tên và hết người mở
+function tha(d, node) {
+  if (node.nlink === 0 && node.opens === 0) {
+    d.bfree(node.blocks);
+    d.ifree(node.ino);
+  }
+}
+
+function moiInode(d, path, type, n) {
+  const c = cha(d, path);
+  if (typeof c === "string") return c;
+  if (c.ino !== undefined) return "EEXIST";
+  const node = d.ialloc(type);
+  if (!node) return "ENOSPC";
+  const b = d.balloc(n);
+  if (!b) { d.ifree(node.ino); return "ENOSPC"; }   // không rò inode
+  node.blocks = b;
+  node.nlink = 1;
+  c.dir.entries.set(c.ten, node.ino);
+  return { node, dir: c.dir };
+}
+
+const xong = r => (typeof r === "string" ? r : "ok");
+
+function create(d, path, n) {
+  return xong(moiInode(d, path, "reg", n));
+}
+
+function mkdir(d, path) {
+  const r = moiInode(d, path, "dir", 0);
+  if (typeof r === "string") return r;
+  r.node.nlink = 2;                       // tên ở cha, và "."
+  r.node.parent = r.dir.ino;
+  r.dir.nlink++;                          // ".." của con
+  return "ok";
+}
+
+function symlink(d, target, path) {
+  const r = moiInode(d, path, "lnk", target.length >= 60 ? 1 : 0);
+  if (typeof r === "string") return r;
+  r.node.target = target;
+  return "ok";
+}
+
+function link(d, cu, moi) {
+  const src = resolve(d, cu, false);
+  if (typeof src === "string") return src;
+  const c = cha(d, moi);
+  if (typeof c === "string") return c;
+  if (c.ino !== undefined) return "EEXIST";
+  if (src.type === "dir") return "EPERM";
+  src.nlink++;
+  c.dir.entries.set(c.ten, src.ino);
+  return "ok";
+}
+
+function unlink(d, path) {
+  const c = cha(d, path);
+  if (typeof c === "string") return c;
+  if (c.ino === undefined) return "ENOENT";
+  const node = d.get(c.ino);
+  if (node.type === "dir") return "EISDIR";
+  c.dir.entries.delete(c.ten);
+  node.nlink--;
+  tha(d, node);
+  return "ok";
+}
+
+function rmdir(d, path) {
+  const c = cha(d, path);
+  if (typeof c === "string") return c;
+  if (c.ino === undefined) return "ENOENT";
+  const node = d.get(c.ino);
+  if (node.type !== "dir") return "ENOTDIR";
+  if (node.entries.size) return "ENOTEMPTY";
+  c.dir.entries.delete(c.ten);
+  c.dir.nlink--;
+  node.nlink = 0;
+  tha(d, node);
+  return "ok";
+}
+
+function open(d, path) {
+  const node = resolve(d, path, true);
+  if (typeof node === "string") return node;
+  if (node.type === "dir") return "EISDIR";
+  let fd = 3;
+  while (d.fds.has(fd)) fd++;
+  node.opens++;
+  d.fds.set(fd, node.ino);
+  return fd;
+}
+
+function close(d, fd) {
+  if (!d.fds.has(fd)) return "EBADF";
+  const node = d.get(d.fds.get(fd));
+  d.fds.delete(fd);
+  node.opens--;
+  tha(d, node);
+  return "ok";
+}
+
+// thư mục x có nằm trên đường từ dir lên gốc không
+function toTien(d, x, dir) {
+  for (let y = dir; ; y = d.get(y.parent)) {
+    if (y === x) return true;
+    if (y.ino === d.root) return false;
+  }
+}
+
+function rename(d, cu, moi) {
+  const a = cha(d, cu);
+  if (typeof a === "string") return a;
+  const b = cha(d, moi);
+  if (typeof b === "string") return b;
+  if (a.ino === undefined) return "ENOENT";
+  if (a.ino === b.ino) return "ok";
+  const src = d.get(a.ino), laDir = src.type === "dir";
+  if (laDir && toTien(d, src, b.dir)) return "EINVAL";
+  const dich = b.ino === undefined ? null : d.get(b.ino);
+  if (dich) {
+    const dd = dich.type === "dir";
+    if (dd && toTien(d, dich, a.dir)) return "ENOTEMPTY";
+    if (laDir && !dd) return "ENOTDIR";
+    if (!laDir && dd) return "EISDIR";
+    if (dd && dich.entries.size) return "ENOTEMPTY";
+  }
+  a.dir.entries.delete(a.ten);
+  b.dir.entries.set(b.ten, src.ino);
+  if (laDir) { a.dir.nlink--; b.dir.nlink++; src.parent = b.dir.ino; }
+  if (dich) {
+    if (dich.type === "dir") { b.dir.nlink--; dich.nlink = 0; }
+    else dich.nlink--;
+    tha(d, dich);
+  }
+  return "ok";
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "ht-lab-6-3", file: "inode.js", ntests: 10, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+const HAM = ["resolve", "create", "mkdir", "symlink", "link", "unlink", "rmdir", "open", "close", "rename"];
+
+/* ---------- đĩa ---------- */
+function taoDia(soInode, soBlock) {
+  const bang = new Map(), ranh = new Set();
+  for (let i = 0; i < soBlock; i++) ranh.add(i);
+  const moi = (ino, type) => ({ ino, type, nlink: 0, opens: 0, blocks: [], entries: type === "dir" ? new Map() : null, parent: null, target: null });
+  const d = { root: 1, fds: new Map(), soInode, soBlock,
+    phan: p => p.split("/").filter(Boolean),
+    get(ino) { const n = bang.get(ino); ok(n, "đọc inode " + ino + " đã giải phóng (hoặc chưa từng cấp)"); return n; },
+    ialloc(type) { if (bang.size >= soInode) return null; let i = 2; while (bang.has(i)) i++; const n = moi(i, type); bang.set(i, n); return n; },
+    ifree(ino) {
+      const n = bang.get(ino); ok(n, "ifree inode " + ino + " hai lần");
+      ok(n.nlink === 0, "giải phóng inode " + ino + " khi còn tên (nlink " + n.nlink + ")");
+      ok(n.opens === 0, "giải phóng inode " + ino + " khi còn người mở (opens " + n.opens + ")");
+      ok((n.blocks || []).every(b => ranh.has(b)), "ifree inode " + ino + " mà chưa trả block của nó: rò block");
+      bang.delete(ino);
+    },
+    balloc(n) { if (n > ranh.size) return null; const r = [...ranh].sort((a, b) => a - b).slice(0, n); r.forEach(b => ranh.delete(b)); return r; },
+    bfree(list) { for (const b of list) { ok(!ranh.has(b), "trả block " + b + " hai lần"); ranh.add(b); } },
+    blockRanh: () => ranh.size, inodeRanh: () => soInode - bang.size, co: ino => bang.has(ino),
+  };
+  const r = moi(1, "dir"); r.nlink = 2; r.parent = 1; bang.set(1, r);
+  return d;
+}
+
+/* ---------- ảnh chụp trạng thái của đĩa (bài làm) ---------- */
+function chup(d) {
+  const ra = [], nhom = new Map(), dem = new Map();
+  const g = ino => { if (!nhom.has(ino)) nhom.set(ino, nhom.size + 1); return nhom.get(ino); };
+  (function di(node, duong, sau) {
+    ok(sau < 30, "cây thư mục có vòng: " + duong);
+    for (const ten of [...node.entries.keys()].sort()) {
+      ok(d.co(node.entries.get(ten)), "tên " + duong + "/" + ten + " trỏ tới inode đã giải phóng");
+      const n = d.get(node.entries.get(ten)), p = duong + "/" + ten;
+      ra.push(p + " " + n.type + " nlink " + n.nlink + " blk " + n.blocks.length + (n.type === "lnk" ? " → " + n.target : "") + " #" + g(n.ino));
+      if (n.type === "dir") di(n, p, sau + 1);
+    }
+  })(d.get(1), "", 0);
+  const fds = [...d.fds.keys()].sort((a, b) => a - b).map(fd => { const n = d.get(d.fds.get(fd)); return "fd " + fd + " " + n.type + " nlink " + n.nlink + " blk " + n.blocks.length; });
+  return ["gốc nlink " + d.get(1).nlink, ...ra, ...fds, "inode trống " + d.inodeRanh(), "block trống " + d.blockRanh()];
+}
+
+/* ---------- mô hình đối chiếu: không có nlink, không có parent, mọi số đếm được tính lại từ cây ---------- */
+function moHinh(soInode, soBlock) {
+  const N = new Map([[1, { t: "dir", con: new Map(), b: 0 }]]), fds = new Map();
+  let ke = 2;
+  const tach = p => p.split("/").filter(Boolean);
+  const giai = (path, follow) => {
+    const dem = { n: 0 };
+    const di = (o, phan) => {                       // o: id thư mục đang đứng
+      if (!phan.length) return { id: o };
+      if (N.get(o).t !== "dir") return "ENOTDIR";
+      const [dau, ...sau] = phan, id = N.get(o).con.get(dau);
+      if (id === undefined) return "ENOENT";
+      const n = N.get(id);
+      if (n.t === "lnk" && (sau.length || follow)) {
+        if (++dem.n > 40) return "ELOOP";
+        return di(n.dich[0] === "/" ? 1 : o, [...tach(n.dich), ...sau]);
+      }
+      return di(id, sau);
+    };
+    return di(1, tach(path));
+  };
+  const cha = path => {
+    const p = tach(path), ten = p.pop(), r = giai("/" + p.join("/"), true);
+    if (typeof r === "string") return r;
+    if (N.get(r.id).t !== "dir") return "ENOTDIR";
+    return { o: r.id, ten, id: N.get(r.id).con.get(ten) };
+  };
+  const song = () => {                               // còn tên hoặc còn mở
+    const s = new Set([1]);
+    for (const x of s) if (N.get(x).t === "dir") for (const id of N.get(x).con.values()) s.add(id);
+    for (const id of fds.values()) s.add(id);
+    return s;
+  };
+  const don = () => { const s = song(); for (const id of [...N.keys()]) if (!s.has(id)) N.delete(id); };
+  const tenCua = id => { let k = 0; const s = song(); for (const x of s) if (N.get(x).t === "dir") for (const y of N.get(x).con.values()) if (y === id) k++; return k; };
+  const nlink = id => { const n = N.get(id); if (n.t !== "dir") return tenCua(id); if (id !== 1 && !tenCua(id)) return 0; return 2 + [...n.con.values()].filter(c => N.get(c).t === "dir").length; };
+  const chua = (tren, duoi) => tren === duoi || [...(N.get(tren).con || new Map()).values()].some(c => chua(c, duoi));
+  const daDung = () => [...N.values()].reduce((s, n) => s + n.b, 0);
+  const them = (path, node) => {
+    const c = cha(path); if (typeof c === "string") return c;
+    if (c.id !== undefined) return "EEXIST";
+    if (N.size - 1 >= soInode - 1 || daDung() + node.b > soBlock) return "ENOSPC";
+    N.set(ke, node); N.get(c.o).con.set(c.ten, ke++); return "ok";
+  };
+  const m = {
+    create: (p, n) => them(p, { t: "reg", b: n }),
+    mkdir: p => them(p, { t: "dir", con: new Map(), b: 0 }),
+    symlink: (dich, p) => them(p, { t: "lnk", dich, b: dich.length >= 60 ? 1 : 0 }),
+    link: (cu, moi) => { const s = giai(cu, false); if (typeof s === "string") return s; const c = cha(moi); if (typeof c === "string") return c; if (c.id !== undefined) return "EEXIST"; if (N.get(s.id).t === "dir") return "EPERM"; N.get(c.o).con.set(c.ten, s.id); return "ok"; },
+    unlink: p => { const c = cha(p); if (typeof c === "string") return c; if (c.id === undefined) return "ENOENT"; if (N.get(c.id).t === "dir") return "EISDIR"; N.get(c.o).con.delete(c.ten); don(); return "ok"; },
+    rmdir: p => { const c = cha(p); if (typeof c === "string") return c; if (c.id === undefined) return "ENOENT"; const n = N.get(c.id); if (n.t !== "dir") return "ENOTDIR"; if (n.con.size) return "ENOTEMPTY"; N.get(c.o).con.delete(c.ten); don(); return "ok"; },
+    open: p => { const r = giai(p, true); if (typeof r === "string") return r; if (N.get(r.id).t === "dir") return "EISDIR"; let fd = 3; while (fds.has(fd)) fd++; fds.set(fd, r.id); return fd; },
+    close: fd => { if (!fds.has(fd)) return "EBADF"; fds.delete(fd); don(); return "ok"; },
+    rename: (cu, moi) => {
+      const a = cha(cu); if (typeof a === "string") return a;
+      const b = cha(moi); if (typeof b === "string") return b;
+      if (a.id === undefined) return "ENOENT";
+      if (a.id === b.id) return "ok";
+      const laDir = N.get(a.id).t === "dir";
+      if (laDir && chua(a.id, b.o)) return "EINVAL";
+      if (b.id !== undefined) {
+        const d = N.get(b.id), dd = d.t === "dir";
+        if (dd && chua(b.id, a.o)) return "ENOTEMPTY";
+        if (laDir && !dd) return "ENOTDIR";
+        if (!laDir && dd) return "EISDIR";
+        if (dd && d.con.size) return "ENOTEMPTY";
+      }
+      N.get(a.o).con.delete(a.ten); N.get(b.o).con.set(b.ten, a.id); don(); return "ok";
+    },
+    chup() {
+      const ra = [], nhom = new Map();
+      const g = id => { if (!nhom.has(id)) nhom.set(id, nhom.size + 1); return nhom.get(id); };
+      const di = (o, duong) => { for (const ten of [...N.get(o).con.keys()].sort()) { const id = N.get(o).con.get(ten), n = N.get(id), p = duong + "/" + ten; ra.push(p + " " + n.t + " nlink " + nlink(id) + " blk " + n.b + (n.t === "lnk" ? " → " + n.dich : "") + " #" + g(id)); if (n.t === "dir") di(id, p); } };
+      di(1, "");
+      const f = [...fds.keys()].sort((a, b) => a - b).map(fd => { const id = fds.get(fd); return "fd " + fd + " " + N.get(id).t + " nlink " + nlink(id) + " blk " + N.get(id).b; });
+      return ["gốc nlink " + nlink(1), ...ra, ...f, "inode trống " + (soInode - N.size), "block trống " + (soBlock - daDung())];
+    },
+  };
+  return m;
+}
+
+/* ---------- chạy một dãy thao tác trên cả hai ---------- */
+const viet = ([ten, ...a]) => ten + "(" + a.map(x => (typeof x === "string" && x.length > 24 ? "\"" + x.slice(0, 8) + "…\" (" + x.length + " ký tự)" : JSON.stringify(x))).join(", ") + ")";
+function so(f, ops, cauHinh = [12, 16]) {
+  const d = taoDia(...cauHinh), m = moHinh(...cauHinh);
+  for (let i = 0; i < ops.length; i++) {
+    const [ten, ...a] = ops[i];
+    const muon = m[ten](...a);
+    let nhan, thayDoi;
+    try {
+      nhan = f[ten](d, ...a);
+      if (nhan !== muon) return { i, loi: "trả " + JSON.stringify(nhan) + ", phải là " + JSON.stringify(muon) };
+      const x = chup(d), y = m.chup();
+      if (x.join("\n") !== y.join("\n")) {
+        const thieu = y.filter(l => !x.includes(l)), thua = x.filter(l => !y.includes(l));
+        return { i, loi: "trạng thái sai. Phải có: " + (thieu.join(" ; ") || "(thứ tự)") + " | đang là: " + (thua.join(" ; ") || "(không có dòng đó)") };
+      }
+    } catch (e) { return { i, loi: e.fail || String(e && e.message || e) }; }
+  }
+  return null;
+}
+/* bỏ dần thao tác thừa để còn dãy ngắn nhất vẫn gây lỗi */
+function rutGon(f, ops, cauHinh) {
+  let k = so(f, ops, cauHinh);
+  ops = ops.slice(0, k.i + 1);
+  for (let khuc = Math.ceil(ops.length / 2); khuc >= 1; khuc = Math.floor(khuc / 2)) {
+    for (let i = 0; i < ops.length; ) {
+      const thu = [...ops.slice(0, i), ...ops.slice(i + khuc)], r = so(f, thu, cauHinh);
+      if (r) { ops = thu.slice(0, r.i + 1); k = r; } else i += khuc;
+    }
+  }
+  return { ops, loi: k.loi };
+}
+function phai(f, ops, cauHinh) {
+  if (!so(f, ops, cauHinh)) return;
+  const r = rutGon(f, ops, cauHinh);
+  ok(false, "dãy ngắn nhất gây lỗi: " + r.ops.map(viet).join("; ") + " → " + r.loi);
+}
+
+function ngauNhien(hat) {
+  let s = hat >>> 0;
+  const r = n => { s = (Math.imul(s ^ (s >>> 15), 2246822507) + 2654435761) >>> 0; s = (s ^ (s >>> 13)) >>> 0; return s % n; };
+  const ten = () => "abc"[r(3)];
+  const duong = () => { const k = r(10) < 6 ? 1 : r(10) < 8 ? 2 : 3; return "/" + Array.from({ length: k }, ten).join("/"); };
+  const dich = () => (r(2) ? duong() : r(2) ? ten() : ten() + "/" + ten());
+  const loai = [["create", 14], ["mkdir", 14], ["symlink", 8], ["link", 10], ["unlink", 10], ["rmdir", 7], ["open", 10], ["close", 9], ["rename", 18]];
+  const tong = loai.reduce((a, x) => a + x[1], 0);
+  return Array.from({ length: 300 }, () => {
+    let k = r(tong), t;
+    for (const [n, w] of loai) { if (k < w) { t = n; break; } k -= w; }
+    if (t === "create") return [t, duong(), r(4)];
+    if (t === "symlink") return [t, dich(), duong()];
+    if (t === "link" || t === "rename") return [t, duong(), duong()];
+    if (t === "close") return [t, 3 + r(4)];
+    return [t, duong()];
+  });
+}
+
+function makeEnv(code) {
+  const f = load(code, HAM);
+  for (const n of HAM) ok(f[n], "thiếu hàm " + n + "()");
+  return { f };
+}
+const dai = "/" + "x".repeat(58), dai60 = "/" + "y".repeat(59);
+const TESTS = [
+  { name: "tạo, mở, đóng và tra đường dẫn", desc: "Cây thư mục nhỏ, lỗi ENOENT, ENOTDIR, EEXIST, EBADF.", run({ f }) {
+    phai(f, [["mkdir", "/a"], ["create", "/a/b", 3], ["open", "/a/b"], ["open", "/a/b"], ["close", 3], ["open", "/a/b"], ["close", 3], ["close", 4], ["close", 4], ["open", "/x"], ["open", "/a"], ["create", "/a/b/c", 1], ["create", "/a/b", 1], ["create", "/x/y", 1], ["mkdir", "/a"]]);
+  } },
+  { name: "hard link: hai tên, một inode", desc: "Block chỉ được trả khi tên cuối cùng bị xóa.", run({ f }) {
+    phai(f, [["create", "/a", 3], ["link", "/a", "/b"], ["unlink", "/a"], ["open", "/b"], ["close", 3], ["link", "/b", "/c"], ["unlink", "/c"], ["unlink", "/b"], ["create", "/a", 16]]);
+    phai(f, [["create", "/a", 1], ["create", "/b", 1], ["mkdir", "/c"], ["link", "/a", "/b"], ["link", "/c", "/d"], ["link", "/c", "/a"], ["link", "/x", "/a"], ["unlink", "/c"], ["unlink", "/x"]]);
+  } },
+  { name: "xóa file đang mở: trả block ở close cuối", desc: "Hai fd trên một inode không còn tên.", run({ f }) {
+    phai(f, [["create", "/a", 8], ["open", "/a"], ["open", "/a"], ["unlink", "/a"], ["create", "/a", 8], ["close", 3], ["create", "/b", 1], ["close", 4], ["create", "/b", 8]]);
+    phai(f, [["create", "/a", 4], ["open", "/a"], ["close", 3], ["link", "/a", "/b"], ["open", "/b"], ["unlink", "/a"], ["close", 3], ["open", "/b"]]);
+  } },
+  { name: "nlink của thư mục, rmdir", desc: "2 cộng số thư mục con; rmdir không rỗng, không phải thư mục.", run({ f }) {
+    phai(f, [["mkdir", "/a"], ["mkdir", "/a/b"], ["mkdir", "/a/c"], ["create", "/a/f", 1], ["rmdir", "/a"], ["rmdir", "/a/f"], ["unlink", "/a/b"], ["rmdir", "/a/b"], ["rmdir", "/a/c"], ["unlink", "/a/f"], ["rmdir", "/a"], ["rmdir", "/a"], ["symlink", "/", "/l"], ["rmdir", "/l"]]);
+  } },
+  { name: "symlink: đi theo đúng lúc, không giữ đích", desc: "Tương đối, ở giữa đường dẫn, gãy, và các hàm không đi theo thành phần cuối.", run({ f }) {
+    phai(f, [["mkdir", "/a"], ["create", "/a/f", 2], ["symlink", "f", "/a/l"], ["open", "/a/l"], ["symlink", "a", "/d"], ["open", "/d/l"], ["create", "/d/g", 1], ["unlink", "/a/l"], ["close", 3], ["close", 4], ["symlink", "/a/f", "/m"], ["link", "/m", "/n"], ["unlink", "/a/f"], ["open", "/m"], ["create", "/a/f", 1], ["open", "/n"], ["create", "/m", 1], ["rename", "/m", "/o"], ["unlink", "/o"]]);
+    phai(f, [["create", "/a", 1], ["mkdir", "/b"], ["symlink", "../x", "/c"], ["symlink", "c", "/b/c"], ["open", "/b/c"], ["create", "/b/a", 1], ["symlink", "a", "/b/l"], ["open", "/b/l"], ["mkdir", "/b/d"], ["symlink", "d", "/b/e"], ["create", "/b/e/f", 1], ["symlink", "/b", "/s"], ["create", "/s/g", 1]]);
+  } },
+  { name: "ELOOP ở cái thứ 41, symlink dài tốn block", desc: "Chuỗi 40 được, 41 không; vòng tròn; đích 59 và 60 ký tự.", run({ f }) {
+    const ops = [["create", "/c0", 1]];
+    for (let i = 1; i <= 41; i++) ops.push(["symlink", "c" + (i - 1), "/c" + i]);
+    ops.push(["open", "/c40"], ["open", "/c41"], ["symlink", "v2", "/v1"], ["symlink", "v1", "/v2"], ["open", "/v1"], ["create", "/v1/x", 1], ["unlink", "/v1"]);
+    phai(f, ops, [60, 8]);
+    const giua = [["mkdir", "/a"], ["create", "/a/f", 1], ["symlink", "a", "/s1"]];
+    for (let i = 2; i <= 41; i++) giua.push(["symlink", "s" + (i - 1), "/s" + i]);
+    giua.push(["open", "/s40/f"], ["open", "/s41/f"], ["symlink", "f", "/a/l1"], ["open", "/s39/l1"], ["open", "/s40/l1"]);   // đếm CỘNG DỒN cả đường dẫn
+    phai(f, giua, [60, 8]);
+    phai(f, [["symlink", dai, "/a"], ["symlink", dai60, "/b"], ["unlink", "/b"], ["create", "/c", 16], ["symlink", dai60, "/d"], ["symlink", "c", "/d"]]);
+  } },
+  { name: "rename: đè file, cùng inode, file đang mở", desc: "Bản cũ sống tới close cuối; hai tên của một inode thì không làm gì.", run({ f }) {
+    phai(f, [["create", "/a", 3], ["create", "/b", 5], ["open", "/b"], ["rename", "/a", "/b"], ["create", "/c", 9], ["close", 3], ["create", "/c", 9]]);
+    phai(f, [["create", "/a", 2], ["link", "/a", "/b"], ["rename", "/a", "/b"], ["rename", "/a", "/a"], ["create", "/c", 1], ["rename", "/c", "/a"], ["rename", "/x", "/a"], ["rename", "/x", "/y/z"], ["rename", "/x/y", "/a"]]);
+    phai(f, [["create", "/a", 1], ["symlink", "a", "/l"], ["create", "/b", 2], ["rename", "/b", "/l"], ["symlink", "a", "/m"], ["rename", "/m", "/n"], ["unlink", "/n"]]);
+  } },
+  { name: "rename thư mục: nlink của hai cha, và các ca cấm", desc: "Đè thư mục rỗng, không rỗng, lệch loại, vào con cháu mình, đè tổ tiên.", run({ f }) {
+    phai(f, [["mkdir", "/a"], ["mkdir", "/a/b"], ["mkdir", "/c"], ["rename", "/a/b", "/c/b"], ["mkdir", "/a/d"], ["rename", "/c/b", "/a/d"], ["rename", "/a/d", "/a/e"], ["rmdir", "/a/e"], ["rmdir", "/a"]]);
+    phai(f, [["mkdir", "/a"], ["mkdir", "/a/b"], ["mkdir", "/a/b/c"], ["rename", "/a", "/a/x"], ["rename", "/a", "/a/b/c/x"], ["rename", "/a/b", "/a/b/c"], ["create", "/f", 1], ["rename", "/a", "/f"], ["rename", "/f", "/a"], ["rename", "/a/b/c", "/a"], ["mkdir", "/d"], ["rename", "/d", "/a"], ["create", "/a/g", 1], ["rename", "/a/g", "/a"]]);
+    phai(f, [["mkdir", "/a"], ["mkdir", "/b"], ["rename", "/b", "/a/b"], ["rename", "/a", "/a/b/x"], ["mkdir", "/c"], ["rename", "/a/b", "/c/b"], ["rename", "/c", "/c/b/x"], ["rename", "/a", "/c/b/a"]]);
+    phai(f, [["mkdir", "/a"], ["mkdir", "/b"], ["symlink", "/a", "/s"], ["rename", "/a", "/s/x"], ["mkdir", "/b/c"], ["rename", "/b", "/b/c/d"], ["rename", "/a", "/b"], ["rename", "/a", "/b/c"], ["mkdir", "/a"], ["rename", "/a", "/s"]]);
+  } },
+  { name: "hết inode, hết block: ENOSPC và không rò", desc: "Lời gọi trượt không được giữ lại gì.", run({ f }) {
+    phai(f, [["create", "/a", 3], ["create", "/b", 2], ["create", "/b", 1], ["mkdir", "/c"], ["create", "/d", 0], ["create", "/e", 0], ["unlink", "/a"], ["create", "/e", 3]], [5, 4]);
+    phai(f, [["create", "/a", 4], ["symlink", dai60, "/b"], ["create", "/b", 0], ["create", "/c", 0], ["mkdir", "/d"], ["symlink", "a", "/e"], ["mkdir", "/e"], ["unlink", "/c"], ["mkdir", "/d"], ["mkdir", "/d/e"]], [4, 4]);
+  } },
+  { name: "thao tác ngẫu nhiên so với mô hình (8 hạt giống)", desc: "2.400 thao tác trên tên a, b, c; kiểm từng bước, in dãy ngắn nhất nếu lệch.", run({ f }) {
+    for (const hat of [1, 7, 42, 99, 2024, 31337, 5, 123456]) phai(f, ngauNhien(hat), hat % 2 ? [8, 10] : [14, 20]);
+  } },
+];
+  },
+});
+</script>
+</body>
+</html>

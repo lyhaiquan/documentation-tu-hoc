@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.4 Watch và informer · Container và Kubernetes</title>
+<link rel="stylesheet" href="../../thuc-chien/assets/tc.css">
+<link rel="stylesheet" href="../assets/ct.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="4.4" data-course="Container và Kubernetes" data-seen="container-da-doc">
+<main>
+<div class="crumb">Phần 4 · Bên trong Kubernetes · Bài 4</div>
+<h1>Watch và informer: hàng nghìn kubelet biết tin mà API server không gục</h1>
+<p class="lede">Một script hỏi danh sách pod mỗi giây. Với 200 pod, 30 lần hỏi tải về 22,8 MB để thấy 5 thay đổi. Bài này đo cách Kubernetes chỉ gửi phần đổi, và chuyện gì xảy ra khi kết nối đứt.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề <span class="bac">Cơ bản</span></h2>
+<p>Đội vận hành viết một script theo dõi pod. Nó chạy đúng và ngắn:</p>
+<div class="file">theo-doi.sh</div>
+<pre>while true; do
+  kubectl get pods -A -o json &gt; hien-tai.json
+  python3 so-sanh.py truoc.json hien-tai.json   <span class="c"># pod nào mới, mất, đổi</span>
+  mv hien-tai.json truoc.json
+  sleep <span class="s">1</span>
+done</pre>
+<p>Vài tháng sau cụm có 5.000 pod. API server ngốn CPU và băng thông, còn script vẫn bỏ sót những pod sống chưa tới một giây.</p>
+<p>Đo thử ở cỡ nhỏ: 200 pod, trên một cụm chạy etcd, API server, controller-manager và scheduler thật. Kubelet là <b>giả</b>: nó chỉ báo pod đang chạy, không chạy container nào. Hỏi danh sách 30 lần, trong lúc đó đổi nhãn 5 pod:</p>
+<div class="file">đo trên Kubernetes v1.37.4, kubelet giả lập, curl</div>
+<pre>json          757884 byte, HTTP 200
+json+gzip     45793 byte
+protobuf      442238 byte
+protobuf+gzip 28378 byte
+vong poll keo dai 35 giay
+JSON:     poll 30 lan = 22750347 byte; list 1 lan 757884 + watch 20160 = 778044 byte; gap 29.2 lan
+protobuf: poll 30 lan = 13275192 byte; list 1 lan 442238 + watch 11780 = 454018 byte; gap 29.2 lan</pre>
+<p>30 lần hỏi tải về <b>22,8 MB</b> JSON. Cách kia, lấy danh sách một lần rồi để server báo thay đổi, tốn <b>0,78 MB</b>, gần như toàn bộ là lần lấy đầu. Với 5 thay đổi, phần báo thêm chỉ 20.160 byte.</p>
+<p>Nói cho đủ: <code>kubectl</code> mặc định xin server nén, nên byte trên dây ít hơn nhiều (xem dòng <code>gzip</code>, và 200 pod giống hệt nhau thì nén tốt bất thường). Nén không bớt việc cho server: mỗi lần hỏi nó vẫn phải dựng đủ danh sách, mã hóa, rồi nén. Nhân lên 5.000 pod cùng cỡ thì một lần hỏi là khoảng 19 MB JSON trước khi nén (tính, không đo), mỗi giây một lần.</p>
+<p>Trong một cụm thật, mỗi node có kubelet cần biết pod của mình, mỗi controller cần biết mọi thay đổi của loại nó lo. Nếu tất cả đều hỏi kiểu script trên thì API server không sống nổi. Câu hỏi của bài: hàng nghìn client biết tin gần như ngay mà server không phải gửi lại mọi thứ, bằng cách nào. Bốn thẻ dưới đây lần lượt là hỏi liên tục, list rồi watch, đứt kết nối, và bên trong thư viện client.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: list một lần rồi watch <span class="bac">Cơ bản</span></h2>
+<p>API của Kubernetes có hai động từ cho việc này. <b>list</b> trả về toàn bộ object, kèm một con số <code>resourceVersion</code>: mốc "danh sách này đúng tới đây". <b>watch</b> là một request GET không đóng: server giữ kết nối và viết thêm một dòng JSON mỗi khi có thay đổi sau mốc bạn đưa.</p>
+<p>Watch từ mốc của list, rồi tạo một pod, gắn nhãn, xóa nó:</p>
+<div class="file">đo trên Kubernetes v1.37.4, kubelet giả lập, đã rút còn loại, tên, RV, node, phase</div>
+<pre>list: 2 pod, resourceVersion=323
+ADDED    tam    rv=327 node=-      Pending
+MODIFIED tam    rv=328 node=node-3 Pending
+MODIFIED tam    rv=330 node=node-3 Running
+MODIFIED tam    rv=331 node=node-3 Running
+MODIFIED tam    rv=332 node=node-3 Running (đang xóa)
+MODIFIED tam    rv=336 node=node-3 Running (đang xóa)
+<b>DELETED</b>  tam    rv=337 node=node-3 Running (đang xóa)</pre>
+<p>Ba loại sự kiện chính: <code>ADDED</code>, <code>MODIFIED</code>, <code>DELETED</code>. Mỗi dòng mang <b>cả object</b> sau thay đổi, không phải phần chênh. Một lệnh <code>run</code> và một lệnh <code>delete</code> thành bảy dòng, vì API server, scheduler và kubelet lần lượt ghi vào cùng một pod (<a href="4-1-apply-toi-container.html">bài 4.1</a>).</p>
+<p>Client có danh sách đầu, áp từng sự kiện vào đó, thì luôn có một bản sao gần đúng của cụm ngay trong RAM. Ý "đọc tiếp một nhật ký từ vị trí đã đọc" cũng gặp ở <a href="../../phan-tan/ch14-log-su-kien.html">chương Log và sự kiện của khóa Hệ phân tán</a>.</p>
+<p><code>kubectl get pods -w</code> làm đúng hai bước này, xem bằng <code>-v=6</code> sẽ thấy ở mục "Làm lại".</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: đứt thì nối lại từ đâu <span class="bac">Nâng cao</span></h2>
+<h3>Nối lại từ mốc cuối</h3>
+<p>Kết nối dài kiểu gì cũng đứt: mạng chập, load balancer cắt, server tự đóng sau một thời hạn. Client không cần list lại. Nó watch tiếp từ <code>resourceVersion</code> của sự kiện cuối cùng đã xử lý. Tôi dừng watch, tạo pod <code>mu-1</code> rồi xóa, sau đó mới nối lại:</p>
+<div class="file">đo trên Kubernetes v1.37.4, kubelet giả lập</div>
+<pre>RV cuoi da thay: 337
+(trong luc khong ai watch: tao mu-1 roi xoa mu-1)
+<b>ADDED</b>    mu-1    rv=338 node=- Pending
+MODIFIED mu-1    rv=339 node=node-3 Pending
+…
+<b>DELETED</b>  mu-1    rv=350 node=node-3 Running (đang xóa)</pre>
+<p>Không sự kiện nào bị lỡ, kể cả pod đã sinh ra và mất đi trong lúc client mù. Hỏi theo chu kỳ không làm được điều này.</p>
+<h3>410 Gone: mốc quá cũ</h3>
+<p>Server chỉ giữ lịch sử một khoảng. Tài liệu ghi etcd 3 mặc định giữ thay đổi của 5 phút cuối. Xin watch từ mốc đã bị bỏ thì nhận lỗi. Tôi tạo lỗi bằng cách khởi động lại API server:</p>
+<div class="file">đo trên Kubernetes v1.37.4, kubelet giả lập</div>
+<pre>{"type":"<b>ERROR</b>","object":{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"too old resource version: 439 (452)","reason":"Expired","code":<b>410</b>}}</pre>
+<p>Lưu ý: HTTP trả <b>200</b>, lỗi nằm trong luồng dưới dạng sự kiện <code>ERROR</code>. Gặp 410 thì chỉ còn một đường: list lại, so với bản sao đang giữ để biết cái gì đã mất, rồi watch từ mốc mới.</p>
+<p>Một chi tiết đo được khác với dự đoán của tôi: chạy <code>etcdctl compact</code> để xóa lịch sử trong etcd thì watch từ mốc cũ <b>vẫn chạy</b>, vì API server phát từ bộ đệm riêng của nó. 410 đến khi bộ đệm đó không còn mốc bạn xin.</p>
+<h3>Bookmark: đẩy mốc khi không có gì đổi</h3>
+<p>Một kubelet ít việc có thể cả giờ không nhận sự kiện nào, trong khi cả cụm đã ghi hàng vạn lần. Mốc của nó cũ dần, đứt là ăn 410. Thêm <code>allowWatchBookmarks=true</code>, server thỉnh thoảng gửi một dòng <code>BOOKMARK</code> chỉ mang <code>resourceVersion</code> mới:</p>
+<div class="file">đo trên Kubernetes v1.37.4, watch 75 giây, list ở rv=330</div>
+<pre>giay 60: {"type":"<b>BOOKMARK</b>","object":{"kind":"Pod","apiVersion":"v1","metadata":{"resourceVersion":"812"},"spec":{"containers":null},"status":{}}}
+giay 73: {"type":"BOOKMARK","object":{"kind":"Pod","apiVersion":"v1","metadata":{"resourceVersion":"812"},"spec":{"containers":null},"status":{}}}</pre>
+<p>Mã nguồn gửi chừng mỗi phút và thêm một lần khoảng 2 giây trước khi hết hạn watch, khớp giây 60 và 73. Watch 6 giây thì tôi không nhận bookmark nào. Tài liệu cũng dặn đừng trông chờ nó theo nhịp cố định.</p>
+<h3>Streaming list</h3>
+<p>list lớn buộc server dựng cả khối JSON trong RAM. Cách mới: gửi watch kèm <code>sendInitialEvents=true&amp;resourceVersionMatch=NotOlderThan</code>. Server gửi từng object dưới dạng <code>ADDED</code>, rồi một <code>BOOKMARK</code> có annotation <code>k8s.io/initial-events-end</code>, rồi tiếp tục như watch thường. Trong v1.37.4, tính năng này (<code>WatchList</code>) bật sẵn ở server, và client-go bật sẵn <code>WatchListClient</code>; hỏng thì quay về list như cũ.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết <span class="bac">Đào sâu</span></h2>
+<h3>Một watch tới etcd, phát cho mọi client</h3>
+<p>Nếu mỗi watch của client mở một watch xuống etcd thì chỉ đẩy gánh nặng xuống dưới. API server không làm vậy. Với mỗi loại tài nguyên, nó có một <b>watch cache</b> (<code>apiserver/pkg/storage/cacher</code>): list etcd một lần, watch etcd <b>một</b> watch, giữ object và một đoạn lịch sử trong RAM. Client watch là đăng ký vào bộ đệm này.</p>
+<p>Kiểm bằng metric số watcher của etcd. Mở 50 watch pod cùng lúc, rồi đối chứng bằng 50 watch <code>events</code>, loại mà mã nguồn tắt watch cache:</p>
+<div class="file">đo trên Kubernetes v1.37.4</div>
+<pre>truoc:          etcd watcher=62  apiserver WATCH pods=5 events=0
+50 watch pods:  etcd watcher=62  apiserver WATCH pods=55
+50 watch events: etcd watcher=112  apiserver WATCH events=50</pre>
+<p>50 watch pod: etcd không thêm watcher nào. 50 watch event: etcd thêm đúng 50. Vì thế thêm một kubelet hay một controller gần như không làm etcd nặng hơn. Chi phí còn lại ở API server: mã hóa và gửi sự kiện cho từng người nghe.</p>
+<p>Bộ đệm cũng phục vụ list. <code>resourceVersion=0</code> nghĩa là "bản nào cũng được", luôn đọc từ cache và có thể cũ. Không ghi <code>resourceVersion</code> nghĩa là "bản mới nhất": server hỏi etcd tiến độ (progress notification), chờ cache đuổi kịp rồi trả từ cache. Trên một API server, tôi ghi rồi đọc ngay 200 lần cho mỗi kiểu và không lần nào thấy bản cũ. Trong cụm nhiều API server thì kiểu <code>0</code> không có bảo đảm đó.</p>
+<p>Lịch sử trong bộ đệm ngắn hơn bạn tưởng. Mã v1.37.4 đặt mục tiêu giữ ít nhất 75 giây sự kiện: một nhịp bookmark (60 giây) cộng 15 giây dư. Đừng lấy con số 5 phút của etcd làm thời gian client được phép mất kết nối. Đứt lâu hơn thì vẫn có thể nối được, nhưng code phải luôn sẵn đường list lại. Bộ đệm nằm trong RAM của một tiến trình, nên khởi động lại là lịch sử mất, đúng như phép thử 410 ở trên.</p>
+<h3>Lọc ở server</h3>
+<p>Kubelet không nhận pod của cả cụm. Nó watch với <code>fieldSelector=spec.nodeName=&lt;tên node&gt;</code>. Tạo ba pod trên ba node:</p>
+<div class="file">đo trên Kubernetes v1.37.4</div>
+<pre>watch co fieldSelector: 2 su kien, 5644 byte; khong co: 6 su kien, 16932 byte
+ADDED    o-node-1                rv=766 node=node-1 Pending 
+MODIFIED o-node-1                rv=767 node=node-1 Running </pre>
+<p>Với 200 pod, list của riêng node-1 (67 pod) là 254.172 byte thay vì 758.807.</p>
+<h3>Bên trong client: informer</h3>
+<p>Controller không tự viết vòng list, watch, 410. Chúng dùng <b>informer</b> trong <code>client-go</code>. Đường đi của một thay đổi trong v1.37.4:</p>
+<table>
+<tr><th>Mảnh</th><th>Việc</th></tr>
+<tr><td>Reflector</td><td>list (hoặc streaming list), watch, nhớ mốc, nối lại</td></tr>
+<tr><td>hàng đợi (RealFIFO)</td><td>xếp sự kiện đúng thứ tự</td></tr>
+<tr><td>Indexer</td><td>bộ đệm: tên tới object, có chỉ mục phụ</td></tr>
+<tr><td>handler</td><td>hàm <code>OnAdd</code>, <code>OnUpdate</code>, <code>OnDelete</code> của bạn</td></tr>
+<tr><td>workqueue</td><td>handler bỏ <b>tên</b> vào đây; worker lấy ra làm</td></tr>
+</table>
+<p>Sách và bài viết cũ vẽ <code>DeltaFIFO</code> ở ô thứ hai. Trong mã v1.37.4, cổng <code>InOrderInformers</code> đã GA và khóa bật, nên nó dùng <code>RealFIFO</code>. Workqueue không nằm trong informer: bạn tự tạo. Cách nó khử trùng và giãn cách để ở <a href="4-5-vong-reconcile.html">bài 4.5</a>.</p>
+<p>Nhiều controller trong cùng một tiến trình dùng chung một informer (<b>shared informer</b>): một watch, một bộ đệm, nhiều handler. controller-manager nhờ vậy không mở mười watch pod cho mười controller.</p>
+<p>Các con số Reflector dùng, đọc từ mã:</p>
+<ul>
+<li>Watch tự hết hạn sau một khoảng ngẫu nhiên từ 5 đến 10 phút, rồi nối lại. Ngẫu nhiên để hàng nghìn client không nối lại cùng lúc.</li>
+<li>Lỗi thì chờ 800 ms, gấp đôi, trần 30 giây, cộng thêm phần ngẫu nhiên. Yên được 2 phút thì đếm lại.</li>
+<li>Gặp 410 thì list lại. Gặp <code>429</code> thì chờ. Đa số lỗi khác cũng kết thúc bằng list lại.</li>
+</ul>
+<p><b>Resync</b> không phải list lại. Nó đẩy mọi object <b>đang có trong bộ đệm</b> qua <code>OnUpdate</code> một lần nữa, không gửi request nào. Nó giúp handler làm lại việc đã hỏng, không chữa được bộ đệm sai.</p>
+<p><code>resourceVersion</code> chỉ nên coi là mốc để gửi trả lại server. Từ 1.35 tài liệu cho phép so lớn nhỏ giữa các object cùng loại, nhưng code bình thường chỉ cần so bằng.</p>
+<h3>Chỗ dễ hỏng</h3>
+<p><b>List lại đồng loạt.</b> API server khởi động lại thì mọi watch đứt cùng lúc. Nếu nhiều client phải list lại, server vừa dậy đã nhận một loạt request nặng nhất. Client-go giãn các lần thử bằng backoff có phần ngẫu nhiên. Client tự viết mà thử lại ngay trong vòng <code>while</code> thì làm sự cố kéo dài. Chạy client-go với <code>-v=4</code> thì thấy dòng <code>Watch closed</code> kèm <code>too old resource version</code>; ở mức log mặc định dòng này không in ra.</p>
+<p><b>Đọc bộ đệm ngay sau khi ghi.</b> Ghi đi thẳng tới API server, còn bộ đệm chỉ đổi khi sự kiện chạy về. Tôi chạy informer ở mục ⑥, sửa nhãn một pod 200 lần và đọc bộ đệm ngay sau mỗi lần server trả lời:</p>
+<div class="file">đo trên Kubernetes v1.37.4, cùng một máy</div>
+<pre>ghi xong rồi đọc kho ngay: 19/200 lần thấy bản cũ
+kho bắt kịp sau: trung vị 0.0 ms, lâu nhất 1.3 ms</pre>
+<p>Trên mạng thật độ trễ còn lớn hơn, và khi watch đứt thì bộ đệm đứng yên mà vẫn đọc được. Triệu chứng: controller vừa tạo pod, đếm trong đệm thấy vẫn thiếu, tạo thêm. Cách chống ở <a href="4-5-vong-reconcile.html">bài 4.5</a>.</p>
+<p><b>Sửa thẳng object lấy từ lister.</b> Object đó chính là cái đang nằm trong bộ đệm, mọi handler dùng chung. Sửa nó thì người khác thấy dữ liệu không hề có trên server. Mã client-go ghi rõ phải coi là chỉ đọc: gọi <code>DeepCopy()</code> trước khi sửa.</p>
+<p><b>Handler chậm.</b> Mỗi handler có một hàng chờ riêng không giới hạn. Gọi API chậm ngay trong handler thì hàng chờ phình ra và ăn RAM. Nhận ra khi RAM của controller tăng đều lúc cụm có nhiều thay đổi. Handler chỉ nên bỏ tên vào workqueue.</p>
+<p><b>Script chạy trên mọi node.</b> Một DaemonSet mà mỗi pod đều <code>kubectl get pods -A</code> theo chu kỳ là bài toán ở đầu bài nhân với số node. Lọc bằng <code>--field-selector spec.nodeName=…</code> và dùng watch.</p>
+
+<h2><span class="no">⑤</span>Lab: viết informer</h2>
+<p>Bạn viết <code>chay(api, kho, bao)</code>: giữ <code>kho</code> (một <code>Map</code> từ tên sang object) khớp với server, và gọi <code>bao</code> mỗi khi nó đổi. API server giả chạy trên đồng hồ ảo.</p>
+<table class=api>
+<tr><th>Lời gọi</th><th>Nghĩa</th></tr>
+<tr><td><code>await api.list()</code></td><td><code>{ items: [{ ten, rv }], rv }</code></td></tr>
+<tr><td><code>api.watch(rv)</code></td><td>dòng sự kiện, đọc bằng <code>for await</code></td></tr>
+<tr><td><code>await api.sleep(ms)</code></td><td>chờ</td></tr>
+<tr><td><code>bao(loai, object)</code></td><td><code>"them"</code>, <code>"sua"</code>, <code>"xoa"</code></td></tr>
+</table>
+<p>Mỗi sự kiện là <code>{ type, object }</code>. <code>type</code> là <code>ADDED</code>, <code>MODIFIED</code>, <code>DELETED</code>, <code>BOOKMARK</code> hoặc <code>ERROR</code>. Với <code>ERROR</code>, <code>object</code> là <code>{ code, message }</code>. Với <code>BOOKMARK</code>, <code>object</code> chỉ có <code>rv</code>. Với <code>DELETED</code>, <code>object</code> có <code>ten</code> và <code>rv</code>.</p>
+<p>Luật chơi:</p>
+<ul>
+<li><code>chay</code> không bao giờ kết thúc và không để lỗi lọt ra ngoài.</li>
+<li>List một lần, rồi watch từ mốc của list. Sau đó mốc là <code>rv</code> của sự kiện cuối, kể cả bookmark.</li>
+<li>Luồng đóng bình thường (vòng <code>for await</code> tự hết): watch lại ngay.</li>
+<li><code>list</code> hoặc <code>watch</code> ném lỗi: chờ rồi thử lại. Chờ đúng 800 ms, rồi 1600, 3200…, trần 30000, <b>không cộng ngẫu nhiên</b> (bài kiểm cần con số chính xác). Đứt khi đang watch thì watch lại từ mốc cũ.</li>
+<li>Đếm lại từ 800 sau mỗi lần list xong hoặc nhận được một sự kiện không phải <code>ERROR</code>.</li>
+<li><code>ERROR</code> mã 410: list lại. Mã khác: coi như lỗi ném ra. (client-go khác ở chỗ này: đa số lỗi nó list lại.)</li>
+<li><code>bao("them")</code> khi tên chưa có trong <code>kho</code>, <code>"sua"</code> khi <code>rv</code> khác, <code>"xoa"</code> khi tên biến mất, kể cả biến mất lúc đang mù. Cùng tên cùng <code>rv</code>, hoặc xóa thứ không có: im lặng.</li>
+</ul>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý 1: một biến là đủ</summary>
+<p>Giữ <code>rv</code>. <code>null</code> nghĩa là phải list. Cả vòng lặp là: nếu <code>rv</code> là <code>null</code> thì list, rồi watch từ <code>rv</code>, mọi thứ bọc trong <code>try</code>.</p></details>
+<details class="hint"><summary>Gợi ý 2: list lại</summary>
+<p>Trước hết báo xóa những tên có trong <code>kho</code> mà không có trong <code>items</code>, rồi áp từng item như một sự kiện. Đừng <code>kho.clear()</code>.</p></details>
+<details class="hint"><summary>Gợi ý 3: chờ dài dần</summary>
+<p>Giữ <code>cho</code>, sau mỗi lần ngủ thì <code>cho = Math.min(cho * 2, 30000)</code>. Đặt lại ở hai chỗ.</p></details>
+<h3>Làm lại trên cụm thật</h3>
+<p>Cần một cụm bất kỳ và <code>kubectl</code>. Các lệnh sau đã chạy trên cụm thử, trong namespace riêng:</p>
+<pre>kubectl create namespace thu-<span class="s">4</span>-<span class="s">4</span>
+kubectl -n thu-<span class="s">4</span>-<span class="s">4</span> create deployment web --image=nginx:<span class="s">1.29</span> --replicas=<span class="s">3</span>
+kubectl -n thu-<span class="s">4</span>-<span class="s">4</span> rollout status deployment/web --timeout=90s
+
+<span class="c"># list rồi watch: -v=6 in ra hai URL</span>
+kubectl -n thu-<span class="s">4</span>-<span class="s">4</span> get pods -w --output-watch-events -v=<span class="s">6</span> <span class="s">2</span>&gt;v.log &gt;w.log &amp; W=$!
+sleep <span class="s">2</span>
+kubectl -n thu-<span class="s">4</span>-<span class="s">4</span> delete pod $(kubectl -n thu-<span class="s">4</span>-<span class="s">4</span> get pod -o name | head -<span class="s">1</span> | cut -d/ -f2)
+sleep <span class="s">3</span>; kill $W
+grep -o <span class="s">'url="[^"]*"\|GET https://[^ ]*'</span> v.log | grep pods
+cat w.log
+
+<span class="c"># watch bằng tay, từ một mốc</span>
+RV=$(kubectl get --raw /api/v1/namespaces/thu-<span class="s">4</span>-<span class="s">4</span>/pods | grep -o <span class="s">'"resourceVersion":"[0-9]*"'</span> | head -<span class="s">1</span> | grep -o <span class="s">'[0-9]*'</span>)
+kubectl -n thu-<span class="s">4</span>-<span class="s">4</span> scale deployment web --replicas=<span class="s">4</span>
+kubectl get --raw <span class="s">"/api/v1/namespaces/thu-4-4/pods?watch=1&amp;resourceVersion=$RV&amp;timeoutSeconds=5&amp;allowWatchBookmarks=true"</span> | cut -c1-<span class="s">100</span>
+
+<span class="c"># streaming list: dòng cuối phần đầu là BOOKMARK initial-events-end</span>
+kubectl get --raw <span class="s">"/api/v1/namespaces/thu-4-4/pods?watch=1&amp;sendInitialEvents=true&amp;resourceVersionMatch=NotOlderThan&amp;allowWatchBookmarks=true&amp;timeoutSeconds=3"</span> | tail -<span class="s">1</span>
+
+<span class="c"># metric của watch cache (cần quyền đọc /metrics)</span>
+kubectl get --raw /metrics | grep <span class="s">'^apiserver_watch_cache_events_dispatched_total{.*resource="pods"'</span>
+kubectl delete namespace thu-<span class="s">4</span>-<span class="s">4</span> --timeout=60s
+rm -f v.log w.log</pre>
+<p>Trên cụm thử, hai dòng URL là:</p>
+<div class="file">đo trên Kubernetes v1.37.4</div>
+<pre>url="https://127.0.0.1:6443/api/v1/namespaces/thu-4-4/pods?<b>limit=500</b>"
+url="https://127.0.0.1:6443/api/v1/namespaces/thu-4-4/pods?resourceVersion=326&amp;<b>watch=true</b>"</pre>
+<p>Phép thử 410 cần khởi động lại API server, không làm trên cụm dùng chung. Muốn thử thì dùng cụm kind của riêng bạn (phần này chưa chạy với kind).</p>
+
+<h2><span class="no">⑥</span>Code</h2>
+<p>Một informer tí hon bằng Python, chỉ dùng thư viện chuẩn. Chạy <code>kubectl proxy --port=8001</code> ở một cửa sổ để khỏi phải cầm token, đổi <code>shop</code> thành namespace của bạn.</p>
+<div class="file">informer.py</div>
+<pre>import json, random, time, urllib.request, urllib.error
+
+DUONG = "http://127.0.0.1:8001/api/v1/namespaces/shop/pods"   # qua kubectl proxy
+kho, rv = {}, ""                      # bộ đệm: tên -&gt; object
+cho = 0.8                             # giây chờ sau lỗi
+
+class QuaCu(Exception):               # 410 Gone
+    pass
+
+def bao(viec, ten):
+    print(f"{time.strftime('%H:%M:%S')} {viec:5} {ten}  (kho: {len(kho)})", flush=True)
+
+def liet_ke():
+    global kho, rv
+    with urllib.request.urlopen(DUONG) as r:
+        ds = json.load(r)
+    moi = {o["metadata"]["name"]: o for o in ds["items"]}
+    cu, kho, rv = kho, moi, ds["metadata"]["resourceVersion"]
+    bao("list", "rv=" + rv)
+    for ten in cu.keys() - moi.keys():
+        bao("xóa", ten)               # mất trong lúc không nhìn thấy
+    for ten in moi.keys() - cu.keys():
+        bao("thêm", ten)
+
+def theo_doi():
+    global rv, cho
+    q = (f"?watch=1&amp;allowWatchBookmarks=true&amp;resourceVersion={rv}"
+         f"&amp;timeoutSeconds={random.randint(300, 600)}")
+    with urllib.request.urlopen(DUONG + q, timeout=660) as dong:
+        for d in dong:
+            loai, o = (e := json.loads(d))["type"], e["object"]
+            if loai == "ERROR":
+                if o.get("code") == 410:
+                    raise QuaCu(o["message"])
+                raise RuntimeError(o.get("message"))
+            meta = o["metadata"]
+            if loai == "DELETED":
+                kho.pop(meta["name"], None)
+                bao("xóa", meta["name"])
+            elif loai != "BOOKMARK":
+                moi_thay = meta["name"] not in kho
+                kho[meta["name"]] = o
+                if moi_thay:
+                    bao("thêm", meta["name"])
+            rv = meta["resourceVersion"]   # bookmark chỉ đẩy mốc này
+            cho = 0.8
+
+def chay():
+    global cho
+    can_list = True
+    while True:
+        try:
+            if can_list:
+                liet_ke()
+                can_list, cho = False, 0.8
+            theo_doi()
+            cho = 0.8
+        except QuaCu as x:
+            print(f"410: {x} -&gt; list lại", flush=True)
+            can_list = True
+        except Exception as x:
+            if getattr(x, "code", None) == 410:   # 410 trả thẳng bằng mã HTTP
+                can_list = True
+            print(f"lỗi: {x}; chờ khoảng {cho:.1f} s", flush=True)
+            time.sleep(cho * (1 + random.random()))
+            cho = min(cho * 2, 30)
+
+if __name__ == "__main__":
+    chay()</pre>
+<p>Tôi chạy đúng file này, rồi cắt kết nối, xóa một pod và khởi động lại API server:</p>
+<div class="file">đo trên Kubernetes v1.37.4, kubelet giả lập</div>
+<pre>lỗi: &lt;urlopen error [Errno 111] Connection refused&gt;; chờ khoảng 0.8 s
+lỗi: &lt;urlopen error [Errno 111] Connection refused&gt;; chờ khoảng 1.6 s
+lỗi: &lt;urlopen error [Errno 111] Connection refused&gt;; chờ khoảng 3.2 s
+lỗi: &lt;urlopen error [Errno 111] Connection refused&gt;; chờ khoảng 6.4 s
+410: too old resource version: 552 (574) -&gt; list lại
+14:18:12 list  rv=599  (kho: 3)
+14:18:12 xóa   web-689b9bdbdd-5vl9r  (kho: 3)
+14:18:12 thêm  web-689b9bdbdd-t99ps  (kho: 3)</pre>
+<p>Đọc từ trên xuống: server chưa lên thì chờ dài dần; nối lại được thì mốc đã quá cũ; list lại và phát hiện một pod đã mất cùng một pod mới. Bản này thiếu nhiều thứ so với client-go: không giới hạn tốc độ, không chia trang, không có hàng đợi.</p>
+<div class="callout"><b>Nhớ ba điều.</b> List một lần rồi watch từ <code>resourceVersion</code>: chỉ thay đổi đi qua mạng. Đứt thì nối từ mốc cuối, 410 thì list lại và tự tìm thứ đã mất. Bộ đệm luôn đi sau server một chút, đừng coi nó là sự thật tức thời.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf" data-page="220" data-vi="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.mono.pdf">Kubernetes: Up and Running, tr. 220–222</a><span class="why">Vì sao hỏi theo chu kỳ tốn, và watch từ code. Sách chưa nói bookmark, 410 hay streaming list.</span></li>
+<li><a class="book" data-file="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf" data-page="16" data-vi="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.mono.pdf">Kubernetes: Up and Running, tr. 16</a><span class="why">Xem danh sách địa chỉ đổi theo thời gian thực bằng --watch. Sách dùng Endpoints, nay là EndpointSlice.</span></li>
+<li><a class="book" data-file="Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf" data-page="142" data-vi="Cloud Native DevOps with Kubernetes (Arundel, Domingus).vi.mono.pdf">Cloud Native DevOps with Kubernetes, tr. 142</a><span class="why">kubectl get pods --watch.</span></li>
+<li><a class="book" data-file="Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf" data-page="84" data-vi="Cloud Native DevOps with Kubernetes (Arundel, Domingus).vi.mono.pdf">Cloud Native DevOps with Kubernetes, tr. 84–86</a><span class="why">Vòng reconcile, nơi dùng tới watch.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../../thuc-chien/assets/tc-core.js"></script>
+<script src="../assets/ct-tang.js"></script>
+<script src="../../thuc-chien/assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const khoi = [
+  ["k1", 0, 130, 62, 124, 38, "kubelet 1", "Agent trên node-1. Chỉ cần biết pod của node mình.", "khien"],
+  ["k2", 0, 290, 62, 124, 38, "kubelet 2", "Agent trên node-2.", "khien"],
+  ["k3", 0, 450, 62, 124, 38, "kubelet 3", "Agent trên node-3.", "khien"],
+  ["ctl", 0, 660, 62, 136, 38, "controller", "Vòng lặp cần biết mọi thay đổi của loại object nó lo.", "rang"],
+  ["sc", 0, 860, 62, 130, 38, "script", "Script theo dõi tự viết.", "lenh"],
+  ["rf", 0, 130, 62, 140, 38, "Reflector", "Phần của client-go: list, watch, nhớ resourceVersion, nối lại.", "rang"],
+  ["ff", 0, 340, 62, 136, 38, "hàng đợi", "RealFIFO trong client-go 1.37: giữ sự kiện đúng thứ tự tới khi được xử lý.", "so"],
+  ["ix", 0, 550, 94, 136, 38, "Indexer", "Bộ đệm trong RAM của client: tên object tới object.", "tru"],
+  ["hd", 0, 550, 30, 136, 38, "handler", "Hàm của bạn: OnAdd, OnUpdate, OnDelete.", "thoi"],
+  ["wq", 0, 830, 30, 150, 38, "workqueue", "Hàng đợi tên cần xử lý, khử trùng.", "so"],
+  ["wk", 0, 830, 94, 130, 38, "worker", "Lấy một tên, đọc bộ đệm, rồi làm việc.", "rang"],
+  ["api", 1, 330, 35, 164, 40, "API server", "Cửa duy nhất. Client chỉ nói chuyện với nó.", "luc"],
+  ["wc", 1, 640, 35, 176, 40, "watch cache", "Bộ đệm trong RAM của API server, mỗi loại tài nguyên một cái.", "so"],
+  ["kho", 2, 640, 32, 120, 40, "etcd", "Kho dữ liệu của cụm.", "tru"],
+];
+const duong = {
+  "k1>api": {}, "k2>api": { xa: 8, xb: -20 }, "k3>api": { xa: -8, xb: 20 }, "ctl>api": { xb: 46, l: -12 }, "sc>api": { xb: 70, l: 12 },
+  "api>wc": {}, "wc>kho": {},
+  "rf>api": {}, "rf>ff": {}, "ff>ix": {}, "ff>hd": {}, "hd>wq": {}, "wk>wq": {}, "wk>ix": {}, "wk>api": { xb: 40 },
+};
+const TREN = ["k1", "k2", "k3", "ctl", "sc"], TRONG = ["rf", "ff", "ix", "hd", "wq", "wk"];
+const bang = (ten, h) => ({ ten, h });
+CT.scene({
+  el: "#demo", cao: 560,
+  tang: [
+    { ten: "Client", d: 122, o: [[20, 980]], nhan: [14, 16] },
+    { ten: "Máy chủ", d: 70, o: [[20, 980]], nhan: [880, 35] },
+    { ten: "Kho", d: 64, o: [[20, 980]], nhan: [880, 32] },
+  ],
+  khoi, pod: [], duong,
+  modes: [
+    { ten: "Hỏi liên tục", phu: "poll mỗi giây", mau: "coban", hinh: "thu", steps: [
+      { t: "Script hỏi: có những pod nào?", n: "Câu trả lời là toàn bộ danh sách. API server phải lấy đủ 200 object, mã hóa thành JSON rồi gửi.", mat: [...TRONG, "k1", "k2", "k3", "ctl"], d: [["sc>api", "list", { o: .22 }], ["api>wc"], ["sc>api", "0,76 MB", { ve: 1, o: .75 }]], bang: bang("Một lần hỏi", [["số pod", "200"], ["JSON", "757.884 byte"], ["protobuf", "442.238 byte"]]) },
+      { t: "Một giây sau, hỏi y hệt", n: "Không có gì đổi, nhưng cả danh sách vẫn đi qua mạng lần nữa. API server không biết client đang cầm sẵn những gì.", mat: [...TRONG, "k1", "k2", "k3", "ctl"], mau: "vang", d: [["sc>api", "list lại", { o: .22 }], ["sc>api", "y như cũ", { ve: 1, o: .75 }]], mauK: { sc: "vang" }, bang: bang("Sau 30 lần", [["tổng JSON", "22,8 MB", "loi"], ["số lần đổi", "5"]]) },
+      { t: "Thêm người cùng hỏi", n: "Ba kubelet, một controller cũng hỏi kiểu này thì chi phí nhân lên theo số người hỏi, nhân tiếp theo số object.", mat: TRONG, mau: "do", d: [["k1>api", ""], ["k2>api", "", { ss: 1 }], ["k3>api", "", { ss: 1 }], ["ctl>api", "", { ss: 1 }], ["sc>api", "", { ss: 1 }]], mauK: { api: "do" }, bang: bang("Tính, không đo", [["5.000 pod, 1 lần", "19 MB", "loi"], ["1.000 client", "×1.000", "loi"]]) },
+      { t: "Vẫn lỡ: tạo rồi xóa giữa hai lần", n: "Pod sống 0,3 giây giữa hai lần hỏi thì không lần nào thấy nó. Hỏi dày hơn thì tốn hơn, mà vẫn còn khe.", mat: [...TRONG, "k1", "k2", "k3", "ctl"], mau: "do", d: [["api>wc", "tạo, xóa"], ["sc>api", "không thấy", { ve: 1, loi: 1 }]], bang: bang("Ví dụ", [["lần hỏi n", "không có pod"], ["ở giữa", "tạo rồi xóa"], ["lần hỏi n+1", "không có pod", "loi"]]) },
+    ] },
+    { ten: "List rồi watch", phu: "chỉ thay đổi chảy", mau: "coban", hinh: "thu", steps: [
+      { t: "List đúng một lần", n: "Client lấy toàn bộ danh sách kèm resourceVersion. Đó là mốc: từ đây về trước nó đã biết.", mat: [...TRONG, "sc"], d: [["ctl>api", "list", { o: .22 }], ["api>wc"], ["ctl>api", "rv=323", { ve: 1, o: .75 }]], bang: bang("Client đang giữ", [["pod", "2"], ["mốc", "323", "duoc"]]) },
+      { t: "Mở watch từ mốc đó", n: "Một GET không đóng. API server giữ kết nối và chỉ viết vào đó khi có thay đổi sau mốc 323.", mat: [...TRONG, "sc"], d: [["ctl>api", "watch 323"], ["api>wc", "chờ"]], sang: ["ctl"], bang: bang("Kết nối", [["trạng thái", "đang mở"], ["byte đang chảy", "0"]]) },
+      { t: "Một watch tới etcd cho mọi client", n: "Watch cache của API server tự watch etcd một lần cho loại pods, giữ trong RAM rồi phát lại cho từng client.", mat: [...TRONG, "sc"], d: [["wc>kho", "1 watch", { ve: 1 }], ["api>wc", "", { ve: 1 }], ["k1>api", "", { ve: 1, ss: 1 }], ["k2>api", "", { ve: 1, ss: 1 }], ["k3>api", "", { ve: 1, ss: 1 }], ["ctl>api", "", { ve: 1, ss: 1 }]], bang: bang("Đo: mở 50 watch pods", [["watcher ở etcd", ["62", "62"], "duoc"], ["watch ở API", ["5", "55"]]]) },
+      { t: "Pod đổi: chỉ đẩy phần đổi", n: "Một sự kiện MODIFIED khoảng 4 KB JSON, mang object mới. Không ai phải tải lại 200 pod.", mat: [...TRONG, "sc"], mau: "xanh", d: [["wc>kho", "sự kiện", { ve: 1 }], ["api>wc", "", { ve: 1 }], ["ctl>api", "MODIFIED", { ve: 1 }]], mauK: { ctl: "xanh" }, bang: bang("200 pod, 5 thay đổi", [["list + watch", "0,78 MB", "duoc"], ["poll 30 lần", "22,8 MB", "loi"]]) },
+      { t: "Kubelet chỉ xin pod của mình", n: "Watch kèm bộ lọc trên trường spec.nodeName, giá trị node-1. API server lọc trước khi gửi, nên pod của node khác không đi tới kubelet này.", mat: [...TRONG, "sc", "ctl"], d: [["api>wc", "3 pod mới", { ve: 1 }], ["k1>api", "1 pod", { ve: 1 }]], sang: ["k1"], mauK: { k1: "xanh" }, bang: bang("Ba pod, ba node", [["không lọc", "6 sự kiện"], ["lọc node-1", "2 sự kiện", "duoc"]]) },
+    ] },
+    { ten: "Đứt và 410", phu: "nối lại từ đâu", mau: "coban", hinh: "thu", steps: [
+      { t: "Đang watch, mốc là 337", n: "Mỗi sự kiện mang resourceVersion. Client nhớ cái cuối cùng nó đã xử lý.", mat: [...TRONG, "sc", "k1", "k2", "k3"], d: [["ctl>api", "DELETED", { ve: 1 }]], bang: bang("Client", [["sự kiện cuối", "DELETED tam"], ["mốc", "337"]]) },
+      { t: "Kết nối đứt", n: "Trong lúc không ai watch, pod mu-1 được tạo rồi xóa. Client chưa biết gì.", mat: [...TRONG, "sc", "k1", "k2", "k3"], mau: "do", d: [["wc>kho", "mu-1", { ve: 1 }], ["ctl>api", "đứt", { ve: 1, loi: 1 }]], mauK: { ctl: "do" }, bang: bang("Lúc mù", [["mu-1", "tạo, rồi xóa", "loi"], ["mốc client", "337"]]) },
+      { t: "Watch lại từ 337: đủ", n: "Watch cache còn giữ lịch sử, nên phát đủ sáu sự kiện của mu-1, từ ADDED tới DELETED. Không cần list.", mat: [...TRONG, "sc", "k1", "k2", "k3"], mau: "xanh", d: [["ctl>api", "từ 337", { o: .18 }], ["api>wc"], ["ctl>api", "rv 338..350", { ve: 1, o: .75 }]], mauK: { ctl: "xanh" }, bang: bang("Đo trên cụm thử", [["sự kiện nhận lại", "6"], ["lỡ", "0", "duoc"]]) },
+      { t: "API server khởi động lại", n: "Watch cache nằm trong RAM nên bắt đầu lại từ hiện tại. Nó không còn lịch sử trước mốc 452.", mat: [...TRONG, "sc", "k1", "k2", "k3"], mau: "vang", d: [["wc>kho", "nạp lại", { ve: 1 }]], mauK: { wc: "vang", api: "vang" }, bang: bang("Watch cache", [["lịch sử cũ", "mất", "loi"], ["bắt đầu từ", "452"]]) },
+      { t: "Mốc quá cũ: 410 Gone", n: "Server trả HTTP 200 rồi gửi một sự kiện ERROR mang code 410. Nó không thể nói đã có gì giữa 439 và 452.", mat: [...TRONG, "sc", "k1", "k2", "k3"], mau: "do", d: [["ctl>api", "từ 439", { o: .2 }], ["ctl>api", "ERROR 410", { ve: 1, o: .75 }]], mauK: { ctl: "do" }, bang: bang("Nguyên văn", [["message", "too old resource..."], ["reason", "Expired"], ["code", "410", "loi"]]) },
+      { t: "List lại rồi so với bộ đệm", n: "Danh sách mới không nói cái gì đã mất. Client tự so: tên có trong bộ đệm mà không có trong danh sách là đã bị xóa.", mat: [...TRONG, "sc", "k1", "k2", "k3"], mau: "xanh", d: [["ctl>api", "list", { o: .2 }], ["ctl>api", "3 pod", { ve: 1, o: .75 }], ["ctl>api", ""]], mauK: { ctl: "xanh" }, bang: bang("So hai danh sách", [["trong đệm, mất", "báo xóa"], ["mới xuất hiện", "báo thêm", "duoc"]]) },
+    ] },
+    { ten: "Bên trong informer", phu: "client-go", mau: "coban", hinh: "thu", tenTam: { "0.0": "Trong một client" }, steps: [
+      { t: "Reflector nạp dữ liệu", n: "client-go 1.37 mặc định xin streaming list: một watch gửi ADDED cho mọi object, rồi một BOOKMARK đánh dấu hết.", mat: [...TREN, "wk"], d: [["rf>api", "watch", { o: .2 }], ["api>wc"], ["rf>api", "ADDED…", { ve: 1, o: .75 }], ["rf>ff"]], bang: bang("Cuối phần đầu", [["sự kiện", "BOOKMARK"], ["annotation", "initial-events-end"]]) },
+      { t: "Hàng đợi đưa vào bộ đệm", n: "Sự kiện được lấy ra đúng thứ tự. Indexer cập nhật trước, rồi handler mới được gọi, nên handler đọc đệm thấy bản mới.", mat: TREN, d: [["ff>ix", "cập nhật", { o: .62 }], ["ff>hd", "OnAdd", { o: .62 }]], sang: ["ix"], mauK: { ix: "xanh" }, bang: bang("Một informer", [["Indexer", "bản mới nhất"], ["handler", "được gọi sau"]]) },
+      { t: "Handler chỉ ghi lại tên", n: "Handler phải nhanh, nên chỉ bỏ khóa namespace/tên vào workqueue. Cùng tên tới ba lần khi chưa ai lấy thì vẫn là một mục.", mat: TREN, d: [["hd>wq", "×3"], ["hd>wq", ""], ["hd>wq", ""]], mauK: { wq: "xanh" }, bang: bang("workqueue", [["sự kiện vào", "3"], ["mục đang chờ", "1", "duoc"]]) },
+      { t: "Worker đọc bộ đệm, không hỏi API", n: "Worker lấy tên, đọc object từ Indexer rồi làm việc. Nghìn lần đọc cũng không tốn request nào.", mat: TREN, d: [["wk>wq", "lấy tên"], ["wk>ix", "đọc"]], mauK: { wk: "xanh" }, bang: bang("Đọc", [["từ", "RAM của client"], ["request tới API", "0", "duoc"]]) },
+      { t: "Bẫy: ghi xong đọc đệm ngay", n: "Lệnh ghi đi thẳng tới API server. Đệm chỉ đổi khi sự kiện chạy về tới nơi, nên trong khoảng đó đọc ra bản cũ.", mat: TREN, mau: "do", d: [["wk>api", "PATCH"], ["wk>ix", "đọc ngay", { loi: 1 }]], mauK: { ix: "do", wk: "do" }, bang: bang("Đo: 200 lần", [["thấy bản cũ", "19/200", "loi"], ["trễ lâu nhất", "1,3 ms"]]) },
+    ] },
+  ],
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// api.list()      -> Promise<{ items: [{ ten, rv }], rv }>
+// api.watch(rv)   -> dòng sự kiện { type, object }, đọc bằng for await
+// api.sleep(ms)   -> chờ (đồng hồ ảo)
+// kho: Map tên -> object.  bao("them" | "sua" | "xoa", object)
+async function chay(api, kho, bao) {
+  const ds = await api.list();
+  for (const o of ds.items) { kho.set(o.ten, o); bao("them", o); }
+  while (true) {
+    for await (const e of api.watch(ds.rv)) {     // nối lại từ đâu cho đúng?
+      if (e.type === "DELETED") kho.delete(e.object.ten);
+      else kho.set(e.object.ten, e.object);
+      bao(e.type === "DELETED" ? "xoa" : "them", e.object);
+    }
+  }
+}
+`;
+const LAB_SOL = `// api.list()      -> Promise<{ items: [{ ten, rv }], rv }>
+// api.watch(rv)   -> dòng sự kiện { type, object }, đọc bằng for await
+// api.sleep(ms)   -> chờ (đồng hồ ảo)
+// kho: Map tên -> object.  bao("them" | "sua" | "xoa", object)
+async function chay(api, kho, bao) {
+  let rv = null, cho = 800;                 // rv === null: cần list
+  while (true) {
+    try {
+      if (rv === null) {
+        const ds = await api.list();
+        dongBo(kho, ds.items, bao);
+        rv = ds.rv;
+        cho = 800;
+      }
+      for await (const e of api.watch(rv)) {
+        if (e.type === "ERROR") {
+          if (e.object.code === 410) { rv = null; break; }
+          throw new Error(e.object.message);
+        }
+        rv = e.object.rv;                   // kể cả BOOKMARK
+        cho = 800;
+        if (e.type === "DELETED") xoa(kho, e.object.ten, bao);
+        else if (e.type !== "BOOKMARK") ghi(kho, e.object, bao);
+      }
+    } catch (x) {
+      await api.sleep(cho);
+      cho = Math.min(cho * 2, 30000);
+    }
+  }
+}
+
+function ghi(kho, o, bao) {
+  const cu = kho.get(o.ten);
+  if (cu && cu.rv === o.rv) return;         // đã biết rồi
+  kho.set(o.ten, o);
+  bao(cu ? "sua" : "them", o);
+}
+
+function xoa(kho, ten, bao) {
+  const cu = kho.get(ten);
+  if (!cu) return;
+  kho.delete(ten);
+  bao("xoa", cu);
+}
+
+function dongBo(kho, items, bao) {          // list lại: so với bộ đệm cũ
+  const con = new Set(items.map(o => o.ten));
+  for (const ten of [...kho.keys()]) if (!con.has(ten)) xoa(kho, ten, bao);
+  for (const o of items) ghi(kho, o, bao);
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "ct-lab-4-4", file: "informer.js", ntests: 12, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+// API server giả: object, lịch sử sự kiện, mốc đã nén
+function may() {
+  let so = 0, nen = 0, dot = 0, hongDen = -1, goi = 0;
+  const obj = new Map(), su = [], lan = [];          // lan: các lời gọi
+  const v = n => "r" + n;
+  const phat = (type, o) => su.push({ n: so, type, object: o });
+  const s = {
+    lan,
+    them(ten) { so++; const o = { ten, rv: v(so) }; obj.set(ten, o); phat("ADDED", { ...o }); },
+    sua(ten) { so++; const o = { ten, rv: v(so) }; obj.set(ten, o); phat("MODIFIED", { ...o }); },
+    xoa(ten) { so++; obj.delete(ten); phat("DELETED", { ten, rv: v(so) }); },
+    lap() { const e = su[su.length - 1]; su.push({ ...e }); },     // gửi lại sự kiện cuối
+    khac(k = 5) { so += k; },                        // người khác ghi: RV tăng, không có sự kiện
+    bookmark() { phat("BOOKMARK", { rv: v(so) }); },
+    nen() { nen = so; su.length = 0; dot++; },       // cắt kết nối, bỏ lịch sử
+    dut() { dot++; },                                // cắt kết nối
+    dong() { dot += 1000000; },                      // server đóng luồng bình thường
+    hong(ms) { hongDen = now() + ms; dot++; },       // server chết trong ms
+    loi(code) { su.push({ n: so + 0.5, type: "ERROR", object: { code, message: "lỗi " + code }, mot: true }); },
+    rv: () => v(so),
+    ten: () => [...obj.keys()].sort().join(","),
+  };
+  const vao = async (ten, rv) => {
+    if (++goi > 1500) await new Promise(() => {});   // gọi dồn dập: treo
+    lan.push({ ten, rv, luc: now() });
+    await sleep(1);
+    if (now() < hongDen) throw new Error("connection refused");
+  };
+  s.api = {
+    sleep,
+    async list() { await vao("list"); return { items: [...obj.values()].map(o => ({ ...o })), rv: v(so) }; },
+    async *watch(rv) {
+      const d = dot;
+      await vao("watch", rv);
+      ok(typeof rv === "string" && /^r\d+$/.test(rv), `watch(${JSON.stringify(rv)}): phải truyền đúng chuỗi resourceVersion đã nhận.`);
+      let n = +rv.slice(1);
+      if (n < nen) { yield { type: "ERROR", object: { code: 410, message: "too old resource version" } }; return; }
+      let i = su.findIndex(e => e.n > n); if (i < 0) i = su.length;
+      while (true) {
+        if (dot !== d) { if (dot - d >= 1000000) return; throw new Error("unexpected EOF"); }
+        if (i < su.length) {
+          const e = su[i];
+          if (e.type === "ERROR") { su.splice(i, 1); yield { type: e.type, object: { ...e.object } }; return; }
+          i++;
+          yield { type: e.type, object: { ...e.object } };
+        } else await sleep(20);
+      }
+    },
+  };
+  return s;
+}
+
+function makeEnv(code) {
+  const f = load(code, ["chay"]); ok(f.chay, "Chưa có hàm chay.");
+  const dung = () => {
+    const s = may(), kho = new Map(), tin = [];
+    let vo = null;
+    const chay = () => Promise.resolve(f.chay(s.api, kho, (l, o) => tin.push(l + " " + (o && o.ten)))).then(
+      () => { vo = "hàm chay đã kết thúc; nó phải chạy mãi"; }, e => { vo = "hàm chay văng lỗi: " + (e && e.message || JSON.stringify(e)); });
+    const cho = async (ms = 100) => { await sleep(ms); if (vo) ok(false, vo + "."); };
+    const bang = (ctx) => { const c = [...kho.keys()].sort().join(","); ok(c === s.ten(), `${ctx}: server có [${s.ten()}], bộ đệm có [${c}].`); };
+    const moi = () => tin.splice(0).join("; ");
+    const dem = t => s.lan.filter(x => x.ten === t).length;
+    const rvCuoi = () => s.lan.filter(x => x.ten === "watch").pop()?.rv;
+    return { s, kho, tin, chay, cho, bang, moi, dem, rvCuoi };
+  };
+  return { dung };
+}
+const metaOf = () => "";
+const la = (nhan, can, ctx) => ok(nhan === can, `${ctx}: cần báo "${can}", nhận "${nhan}".`);
+async function khoiDong(e) { const m = e.dung(); m.s.them("a"); m.s.them("b"); m.chay(); await m.cho(); m.bang("Sau khi khởi động"); return m; }
+const TESTS = [
+  { name: "List một lần rồi watch", desc: "Bộ đệm đúng, watch bắt đầu từ RV của list.", async run(e) {
+    const m = await khoiDong(e); la(m.moi(), "them a; them b", "Server có sẵn a, b"); ok(m.dem("list") === 1, `Cần 1 lần list, có ${m.dem("list")}.`);
+    ok(m.rvCuoi() === "r2", `list trả rv r2, watch lại nhận ${m.rvCuoi()}.`); await m.cho(60000); ok(m.dem("list") === 1 && m.dem("watch") === 1, `Không có gì đổi mà sau 60 s đã gọi ${m.dem("list")} list, ${m.dem("watch")} watch.`); } },
+  { name: "Áp ADDED, MODIFIED, DELETED", desc: "Mỗi thay đổi báo đúng một lần, đúng loại.", async run(e) {
+    const m = await khoiDong(e); m.moi(); m.s.them("c"); m.s.sua("a"); m.s.xoa("b"); await m.cho(); la(m.moi(), "them c; sua a; xoa b", "Thêm c, sửa a, xóa b"); m.bang("Sau ba sự kiện"); ok(m.kho.get("a").rv === "r4", `a phải là bản rv r4, đang giữ ${m.kho.get("a").rv}.`); } },
+  { name: "Server đóng luồng thì nối lại ngay", desc: "Watch tiếp từ sự kiện cuối, không list, không chờ.", async run(e) {
+    const m = await khoiDong(e); m.s.them("c"); await m.cho(); m.moi(); m.s.dong(); await m.cho(100); ok(m.dem("watch") === 2, `Sau khi luồng đóng 100 ms phải có lần watch thứ hai, đang có ${m.dem("watch")}.`);
+    ok(m.rvCuoi() === "r3", `Sự kiện cuối là r3, watch lại từ ${m.rvCuoi()}.`); ok(m.dem("list") === 1, "Đóng luồng bình thường thì không list lại."); la(m.moi(), "", "Không có gì đổi"); } },
+  { name: "Đứt kết nối, không lỡ sự kiện", desc: "Thay đổi lúc mất kết nối vẫn tới, mỗi cái một lần.", async run(e) {
+    const m = await khoiDong(e); m.s.them("c"); await m.cho(); m.moi(); m.s.dut(); m.s.them("d"); m.s.xoa("a"); await m.cho(3000); la(m.moi(), "them d; xoa a", "Trong lúc đứt: thêm d, xóa a"); m.bang("Sau khi nối lại"); ok(m.dem("list") === 1, "Đứt kết nối chưa phải lý do để list lại: cứ watch từ RV cuối."); ok(m.rvCuoi() === "r3", `Phải watch lại từ r3, nhận ${m.rvCuoi()}.`); } },
+  { name: "Bookmark giữ mốc", desc: "Bookmark chỉ đẩy RV, không phải object; nhờ nó mà khỏi list lại.", async run(e) {
+    const m = await khoiDong(e); m.moi(); m.s.khac(50); m.s.bookmark(); await m.cho(); la(m.moi(), "", "Nhận BOOKMARK"); m.bang("Sau bookmark");
+    m.s.nen(); await m.cho(3000); ok(m.dem("list") === 1, `Server đã bỏ lịch sử trước r52. Watch từ mốc của bookmark thì được, bạn lại phải list ${m.dem("list")} lần.`); ok(m.rvCuoi() === "r52", `Phải watch từ r52, nhận ${m.rvCuoi()}.`); } },
+  { name: "410 thì list lại", desc: "Mốc quá cũ: bỏ mốc, list, watch từ RV mới.", async run(e) {
+    const m = await khoiDong(e); m.moi(); m.s.hong(100); m.s.them("c"); m.s.khac(); m.s.nen(); await m.cho(5000); ok(m.dem("list") === 2, `Nhận 410 thì list đúng một lần nữa, tổng 2; đang có ${m.dem("list")}.`); m.bang("Sau 410"); ok(m.rvCuoi() === m.s.rv(), `Sau khi list lại phải watch từ ${m.s.rv()}, nhận ${m.rvCuoi()}.`); m.s.them("d"); await m.cho(); m.bang("Sự kiện sau khi list lại"); } },
+  { name: "List lại phải báo cả thứ đã mất", desc: "So với bộ đệm cũ: xóa, thêm, sửa; thứ không đổi thì im.", async run(e) {
+    const m = e.dung(); for (const t of ["a", "b", "c"]) m.s.them(t); m.chay(); await m.cho(); m.moi(); m.s.hong(100); m.s.xoa("a"); m.s.sua("b"); m.s.them("d"); m.s.nen(); await m.cho(5000);
+    const t = m.moi().split("; ").sort().join("; "); la(t, "sua b; them d; xoa a", "Lúc mù: xóa a, sửa b, thêm d, c giữ nguyên"); m.bang("Sau khi list lại"); } },
+  { name: "Server chết: chờ dài dần", desc: "800 ms gấp đôi, trần 30 s.", async run(e) {
+    const m = await khoiDong(e); const t0 = now(); m.s.hong(200000); await sleep(190000); const t = [t0, ...m.s.lan.slice(2).map(x => x.luc)], k = t.slice(1).map((x, i) => x - t[i]);
+    ok(t.length <= 16, `Trong 190 s server chết bạn gọi ${t.length} lần. Phải giãn ra, cỡ 12 lần.`); ok(t.length >= 8, `Chỉ gọi ${t.length} lần trong 190 s: chờ quá lâu hoặc đã bỏ cuộc.`);
+    ok(k.every(x => x <= 30100), `Có lần chờ ${Math.max(...k)} ms, trần là 30000.`); ok(k[0] >= 800 && k[0] <= 900 && k[1] >= 1600 && k[1] <= 1700, `Hai khoảng đầu phải là 800 rồi 1600 ms, nhận ${k[0]}, ${k[1]}.`); await m.cho(60000); m.s.them("z"); await m.cho(); m.bang("Server sống lại"); } },
+  { name: "Khỏe lại thì đếm lại từ đầu", desc: "Sau một sự kiện nhận được, lần đứt sau chỉ chờ 800 ms.", async run(e) {
+    const m = await khoiDong(e); for (let i = 0; i < 4; i++) { m.s.dut(); await m.cho(40000); m.s.them("x" + i); await m.cho(); } const truoc = m.dem("watch"); m.s.dut(); await m.cho(1000); ok(m.dem("watch") === truoc + 1, "Đã nhận sự kiện bình thường rồi, đứt lần nữa phải watch lại sau khoảng 800 ms, không phải vài giây."); } },
+  { name: "ERROR khác 410", desc: "Lỗi 500: chờ rồi watch lại từ mốc cũ, không list.", async run(e) {
+    const m = await khoiDong(e); m.s.loi(500); await m.cho(400); ok(m.dem("watch") === 1, "Gặp lỗi 500 mà nối lại ngay, không chờ 800 ms."); await m.cho(2000); ok(m.dem("watch") === 2 && m.dem("list") === 1, `Cần thêm 1 watch và không list, đang có ${m.dem("watch")} watch, ${m.dem("list")} list.`); ok(m.rvCuoi() === "r2", `Phải watch từ r2, nhận ${m.rvCuoi()}.`); m.s.them("c"); await m.cho(); m.bang("Sau lỗi 500"); } },
+  { name: "List đầu tiên hỏng", desc: "API server chưa lên: thử lại, không chết.", async run(e) {
+    const m = e.dung(); m.s.them("a"); m.s.hong(2000); m.chay(); await m.cho(5000); m.bang("Sau khi server lên"); la(m.moi(), "them a", "Khởi động"); } },
+  { name: "Tin lặp và tin thừa", desc: "Cùng tên cùng RV thì im; xóa thứ không có cũng im.", async run(e) {
+    const m = await khoiDong(e); m.moi(); m.s.sua("a"); m.s.lap(); await m.cho(); la(m.moi(), "sua a", "MODIFIED của a tới hai lần"); m.s.xoa("ma"); await m.cho(); la(m.moi(), "", "DELETED của object bộ đệm không có"); } },
+];
+  },
+});
+</script>
+</body>
+</html>

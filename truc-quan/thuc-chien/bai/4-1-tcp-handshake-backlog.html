@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.1 Bắt tay TCP và hàng đợi accept · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="4.1">
+<main>
+<div class="crumb">Phần 4 · Mạng bên dưới HTTP · Bài 1</div>
+<h1>Bắt tay TCP, hàng đợi SYN và accept: kernel làm gì trước khi <code>accept()</code> trả về</h1>
+<p class="lede">Trong đợt tải cao, một số request mất đúng 1 giây, 3 giây, hoặc 7 giây, trong khi server báo xử lý mỗi request chỉ 5 ms. Những con số tròn trịa đó là thời gian chờ gửi lại gói SYN của client. Kết nối chưa bao giờ tới được code của bạn.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một dịch vụ Node.js nhận webhook. Khi đối tác gửi dồn hàng nghìn sự kiện cùng lúc, phía đối tác báo timeout, còn log của dịch vụ không có lỗi nào và thời gian xử lý vẫn đẹp. Phân bố độ trễ đo từ phía client có những “bậc” rất lạ:</p>
+<pre>  ≤ 50 ms      ███████████████████████  91%
+  1,0–1,1 s    ███                       6%     ← bậc 1 giây
+  3,0–3,1 s    █                         2%     ← bậc 3 giây
+  7,0–7,1 s    ▏                       0,5%</pre>
+<p>Trên server:</p>
+<pre>$ ss -lnt 'sport = :8080'
+State   Recv-Q  Send-Q   Local Address:Port
+LISTEN  <b>512</b>     <b>511</b>      0.0.0.0:8080          ← hàng đợi accept đầy (Linux nhận tới backlog + 1)
+$ nstat -az | grep -i listen
+TcpExtListenOverflows   <b>18342</b>
+TcpExtListenDrops       <b>18342</b></pre>
+<p>Kernel hoàn tất bắt tay TCP <em>trước khi</em> ứng dụng biết có kết nối mới. Kết nối đã bắt tay xong nằm trong <b>hàng đợi accept</b>, chờ ứng dụng gọi <code>accept()</code>. Event loop của Node bận xử lý đợt dữ liệu lớn, gọi <code>accept()</code> chậm. Hàng đợi đầy, kernel lặng lẽ <b>bỏ</b> gói SYN mới. Client không nhận được gì, chờ 1 giây rồi gửi lại SYN, rồi 2 giây nữa (tổng 3), rồi 4 giây nữa (tổng 7). Đó chính là các bậc trong biểu đồ.</p>
+
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: hàng đợi đủ lớn, và accept nhanh</h2>
+<ol>
+<li><b>Xem đúng chỗ:</b> <code>ss -lnt</code> cho socket đang LISTEN: <code>Recv-Q</code> là số kết nối đang chờ accept, <code>Send-Q</code> là kích thước hàng đợi. <code>nstat</code> / <code>netstat -s</code>: <code>ListenOverflows</code> tăng là bằng chứng.</li>
+<li><b>Tăng backlog:</b> kích thước thật là <code>min(backlog truyền cho listen(), net.core.somaxconn)</code>. <code>somaxconn</code> mặc định là 128 trước Linux 5.4, 4096 từ 5.4. Nhiều framework truyền số nhỏ: Node mặc định 511, Python <code>socketserver</code> 5, Go dùng đúng <code>somaxconn</code>.
+<pre>sysctl -w net.core.somaxconn=8192
+server.listen({ port: 8080, backlog: 8192 })   // Node</pre></li>
+<li><b>Accept nhanh:</b> luồng hoặc vòng lặp gọi <code>accept()</code> không được làm việc nặng. Với event loop: đừng chặn nó (bài 3.5). Với mô hình nhiều tiến trình: thêm worker hoặc dùng <code>SO_REUSEPORT</code> (mục ③).</li>
+</ol>
+<div class="callout"><b>Đừng tăng vô hạn.</b> Hàng đợi accept cũng là một hàng đợi: kết nối nằm trong đó càng lâu thì độ trễ càng lớn. Nếu server không theo kịp, 10.000 kết nối chờ trong hàng đợi chỉ biến lỗi nhanh thành timeout chậm. Đặt đủ lớn để hấp thụ đợt tăng ngắn, và dùng giới hạn tải ở tầng trên (bài về backpressure, Phần 9).</div>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. <code>SO_REUSEPORT</code>: mỗi worker một hàng đợi</h3>
+<p>Nhiều tiến trình cùng <code>bind</code> một cổng với <code>SO_REUSEPORT</code>: kernel tạo nhiều socket lắng nghe, mỗi cái một hàng đợi accept, và chia kết nối mới theo băm của địa chỉ. Không còn tranh nhau một hàng đợi, không còn “bầy đàn” thức dậy cùng lúc. Nginx bật bằng <code>listen 80 reuseport</code>. Nhược điểm: một worker bị kẹt thì phần kết nối chia cho nó vẫn kẹt theo.</p>
+<h3>b. SYN flood và SYN cookie</h3>
+<p>Kẻ tấn công gửi hàng triệu SYN với địa chỉ giả, không bao giờ gửi ACK. Hàng đợi SYN (kết nối nửa mở) đầy, khách thật không vào được. Với <code>net.ipv4.tcp_syncookies = 1</code> (mặc định trên Linux), khi hàng đợi SYN đầy, kernel không lưu trạng thái nữa mà <em>mã hóa</em> thông tin cần thiết (địa chỉ, cổng, MSS, thời điểm) vào số thứ tự ban đầu của gói SYN-ACK. Client thật trả ACK mang số đó cộng một; kernel giải mã, kiểm tra, rồi tạo kết nối thẳng vào hàng đợi accept. Đổi lại, một vài tùy chọn TCP bị mất hoặc rút gọn.</p>
+<h3>c. Các núm vặn khác</h3>
+<table>
+<tr><th>Tùy chọn</th><th>Tác dụng</th></tr>
+<tr><td><code>tcp_max_syn_backlog</code></td><td>Kích thước hàng đợi SYN</td></tr>
+<tr><td><code>tcp_synack_retries</code></td><td>Số lần gửi lại SYN-ACK (mặc định 5, khoảng 63 s) trước khi bỏ kết nối nửa mở</td></tr>
+<tr><td><code>tcp_abort_on_overflow</code></td><td>1: khi hàng đợi accept đầy, gửi RST thay vì bỏ im lặng. Client lỗi ngay thay vì treo</td></tr>
+<tr><td><code>TCP_DEFER_ACCEPT</code></td><td>Chỉ đưa kết nối lên hàng đợi accept khi đã có dữ liệu đầu tiên: ứng dụng không bị đánh thức vì kết nối chưa gửi gì</td></tr>
+<tr><td>TCP Fast Open</td><td>Gửi dữ liệu ngay trong gói SYN với client đã từng kết nối, tiết kiệm một vòng mạng</td></tr>
+</table>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Hai hàng đợi của một socket LISTEN</h3>
+<ol>
+<li><b>SYN tới:</b> kernel tạo một <code>request_sock</code> nhỏ (kết nối nửa mở) trong <b>hàng đợi SYN</b>, gửi SYN-ACK. Ứng dụng chưa biết gì.</li>
+<li><b>ACK tới:</b> kernel tìm thấy request_sock tương ứng, tạo socket đầy đủ ở trạng thái ESTABLISHED, chuyển nó sang <b>hàng đợi accept</b>.</li>
+<li><b><code>accept()</code>:</b> lấy socket đầu hàng đợi accept, cấp fd mới (bài 3.2). Không có gì trong hàng đợi thì chặn, hoặc trả <code>EAGAIN</code> nếu non-blocking.</li>
+</ol>
+<h3>Khi hàng đợi accept đầy (Linux)</h3>
+<ul>
+<li><b>SYN mới bị bỏ</b> (không trả lời). Client gửi lại SYN theo thời gian chờ tăng dần: 1 s, 2 s, 4 s… (<code>tcp_syn_retries</code>, mặc định 6 lần, khoảng 127 s tổng).</li>
+<li><b>ACK của kết nối đang bắt tay bị bỏ</b>, request_sock vẫn nằm trong hàng đợi SYN. Server gửi lại SYN-ACK, client gửi lại ACK; khi hàng đợi accept có chỗ, kết nối được chuyển sang. Phía client lúc đó đã tưởng kết nối xong và có thể đã gửi request: dữ liệu nằm chờ.</li>
+<li>Mỗi lần bỏ như vậy, <code>ListenOverflows</code> và <code>ListenDrops</code> tăng.</li>
+</ul>
+
+<h2><span class="no">⑤</span>Lab: viết hai hàng đợi của socket lắng nghe</h2>
+<p>Bạn sẽ viết <code>makeListener({ backlog, synBacklog, syncookies })</code> trả về đối tượng xử lý sự kiện mạng. Đây là mô hình đơn giản hóa: hàng đợi accept coi là đầy khi đạt đúng <code>backlog</code> (Linux thật nhận thêm một), và SYN cookie được kiểm bằng một danh sách thay vì giải mã.</p>
+<table class="api">
+<tr><th>Hàm</th><th>Quy tắc</th></tr>
+<tr><td><code>onSyn(id)</code></td><td>Hàng đợi accept đầy (<code>≥ backlog</code>) → <code>"drop"</code>, <code>overflows++</code>. Ngược lại, hàng đợi SYN đầy (<code>≥ synBacklog</code>) → <code>"cookie"</code> nếu bật syncookies (ghi nhớ id đã cấp cookie), không thì <code>"drop"</code>. Còn lại: thêm vào hàng đợi SYN → <code>"syn-ack"</code></td></tr>
+<tr><td><code>onAck(id)</code></td><td>id có trong hàng đợi SYN: hàng đợi accept đầy → <code>"drop"</code> (giữ nguyên trong hàng đợi SYN, <code>overflows++</code>); còn chỗ → chuyển sang hàng đợi accept, <code>"established"</code>. id không có trong hàng đợi SYN nhưng đã được cấp cookie: còn chỗ → <code>"established"</code> (bỏ khỏi danh sách cookie), đầy → <code>"drop"</code>, <code>overflows++</code>. Không biết id → <code>"drop"</code></td></tr>
+<tr><td><code>accept()</code></td><td>Lấy id đầu hàng đợi accept (FIFO), hoặc <code>null</code></td></tr>
+<tr><td><code>stats()</code></td><td><code>{ syn, accept, overflows, drops }</code>: kích thước hai hàng đợi, số lần bỏ vì hàng đợi accept đầy, và tổng số lần trả <code>"drop"</code></td></tr>
+</table>
+
+<div id="ide"></div>
+
+<details class="hint"><summary>Gợi ý: cấu trúc dữ liệu</summary>
+<p>Hàng đợi SYN: <code>Set</code> (cần tra cứu theo id). Hàng đợi accept: mảng (FIFO). Danh sách cookie: <code>Set</code>. Viết một hàm nhỏ <code>drop(full)</code> tăng <code>drops</code>, tăng <code>overflows</code> nếu lý do là hàng đợi accept đầy, rồi trả <code>"drop"</code>.</p></details>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Server Python tối giản: <code>s.listen(4)</code> rồi <code>time.sleep(3600)</code> (không bao giờ accept). Từ máy khác: <code>for i in $(seq 10); do curl -m 10 -s -o /dev/null -w "%{time_connect}\n" http://server:9000 &amp; done</code>.</li>
+<li>Xem <code>ss -lnt</code> (Recv-Q tối đa là backlog + 1) và <code>nstat -az TcpExtListenOverflows</code>.</li>
+<li><code>tcpdump -ni any 'tcp[tcpflags] &amp; tcp-syn != 0 and port 9000'</code>: thấy SYN gửi lại sau 1 s, 3 s, 7 s.</li>
+<li>Bật <code>sysctl -w net.ipv4.tcp_abort_on_overflow=1</code> và lặp lại: client nhận <code>Connection reset</code> ngay.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">server.go · đọc kích thước hàng đợi và theo dõi tràn</div>
+<pre><span class="c">// Go dùng somaxconn làm backlog. Kiểm tra giá trị thật đang có hiệu lực:</span>
+b, _ := os.<span class="f">ReadFile</span>(<span class="s">"/proc/sys/net/core/somaxconn"</span>)
+log.<span class="f">Printf</span>(<span class="s">"somaxconn=%s"</span>, bytes.<span class="f">TrimSpace</span>(b))
+
+<span class="c">// Xuất số lần tràn hàng đợi accept thành metric</span>
+<span class="kw">func</span> <span class="f">listenOverflows</span>() (<span class="kw">uint64</span>, <span class="kw">error</span>) {
+    f, err := os.<span class="f">ReadFile</span>(<span class="s">"/proc/net/netstat"</span>)
+    <span class="kw">if</span> err != <span class="kw">nil</span> { <span class="kw">return</span> <span class="s">0</span>, err }
+    lines := strings.<span class="f">Split</span>(<span class="f">string</span>(f), <span class="s">"\n"</span>)
+    <span class="kw">for</span> i := <span class="s">0</span>; i+<span class="s">1</span> &lt; <span class="f">len</span>(lines); i += <span class="s">2</span> {            <span class="c">// cặp dòng: tên cột / giá trị</span>
+        k, v := strings.<span class="f">Fields</span>(lines[i]), strings.<span class="f">Fields</span>(lines[i+<span class="s">1</span>])
+        <span class="kw">for</span> j := <span class="kw">range</span> k {
+            <span class="kw">if</span> k[j] == <span class="s">"ListenOverflows"</span> { <span class="kw">return</span> strconv.<span class="f">ParseUint</span>(v[j], <span class="s">10</span>, <span class="s">64</span>) }
+        }
+    }
+    <span class="kw">return</span> <span class="s">0</span>, errors.<span class="f">New</span>(<span class="s">"not found"</span>)
+}</pre>
+<div class="file">nginx.conf · mỗi worker một hàng đợi accept</div>
+<pre><span class="kw">server</span> {
+    <span class="kw">listen</span> 443 ssl reuseport backlog=8192;      <span class="c"># backlog vẫn bị giới hạn bởi somaxconn</span>
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="UNIX Network Programming Vol 1 3rd Ed (Stevens, Fenner, Rudoff).pdf" data-page="140">UNP Vol 1 · 4.5 listen và 4.6 accept</a><span class="why">Hai hàng đợi của socket lắng nghe, ý nghĩa thật của tham số backlog qua các hệ điều hành.</span></li>
+<li><a class="book" data-file="Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.pdf" data-page="352" data-vi="Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.vi.mono.pdf">TCP/IP Illustrated Vol 1 · Chương 18: Connection Establishment and Termination</a><span class="why">Bắt tay ba bước từng gói, thời gian chờ khi thiết lập kết nối (18.3).</span></li>
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="32" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · Three-Way Handshake</a><span class="why">Chi phí một vòng mạng của mỗi kết nối mới, và TCP Fast Open.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="1200" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">TLPI · 56.5 listen() và accept()</a><span class="why">API socket phía server trên Linux, và giới hạn somaxconn.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: client, hàng đợi SYN, hàng đợi accept, ứng dụng ---------- */
+const CL = { x: 16, w: 120 }, SQ = { x: 250, w: 170 }, AQ = { x: 470, w: 170 }, AP = { x: 690, w: 194 };
+const RY = i => 70 + i * 44, RH = 34, T = (t, c) => [t, c];
+function queue(g, Q, title, items, more, st) {
+  g.text(Q.x + Q.w / 2, 26, title, { anchor: "middle", size: 15, weight: 700 });
+  g.box(Q.x, 46, Q.w, 236, { state: st || "ghost", fill: "none", key: "Q" + title + st });
+  (items || []).forEach(([t, s], i) => g.box(Q.x + 10, RY(i) - 8, Q.w - 20, RH, { title: t, state: s, ts: 13.5, key: title + i + t + s }));
+  if (more) g.text(Q.x + Q.w / 2, 272, more, { anchor: "middle", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu" });
+}
+function draw(g, S) {
+  g.text(CL.x + CL.w / 2, 26, "Client", { anchor: "middle", size: 15, weight: 700 });
+  (S.cl || []).forEach(([t, s], i) => t && g.box(CL.x, RY(i) - 8, CL.w, RH, { title: t, state: s, ts: 13.5, key: "c" + i + t + s }));
+  queue(g, SQ, "Hàng đợi SYN", S.syn, S.synMore, S.synSt);
+  queue(g, AQ, "Hàng đợi accept", S.acc, S.accMore, S.accSt);
+  g.text(AP.x + AP.w / 2, 26, "Ứng dụng", { anchor: "middle", size: 15, weight: 700 });
+  g.box(AP.x, 62, AP.w, 66, { title: S.app ? S.app[0] : "accept()", sub: S.app ? S.app[1] : "chờ", state: S.app ? S.app[2] : "", key: "app" + (S.app || []).join() });
+  for (const [a, b, lab, o] of S.ar || []) g.arrow(a, b, lab, o || {});
+  if (S.verdict) g.text(450, 318, S.verdict, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const toSyn = i => [[CL.x + CL.w, RY(i) + 9], [SQ.x, RY(i) + 9]], back = i => [[SQ.x, RY(i) + 9], [CL.x + CL.w, RY(i) + 9]];
+const synToAcc = (i, j) => [[SQ.x + SQ.w, RY(i) + 9], [AQ.x, RY(j) + 9]], accToApp = i => [[AQ.x + AQ.w, RY(i) + 9], [AP.x, 95]];
+TC.stepper({
+  el: "#demo", vb: [900, 336], aria: "Bắt tay TCP, hàng đợi SYN, hàng đợi accept, SYN flood",
+  legend: [["hl", "đang xử lý"], ["warn", "nửa mở"], ["ok", "đã bắt tay"], ["fail", "bị bỏ"]],
+  term: true,
+  modes: [
+    { name: "Bắt tay bình thường", sub: "SYN → ACK → accept", steps: [
+      { cl: [["client A", "hl"]], syn: [["A · nửa mở", "warn"]], ar: [[...toSyn(0), "SYN"]],
+        term: [T("A → S  Flags [S], seq 1730042", "p")],
+        n: "Client A gọi connect(): gửi gói SYN. Kernel phía server tạo một mục nhỏ (request_sock) trong hàng đợi SYN: kết nối nửa mở. Ứng dụng chưa hề biết." },
+      { cl: [["client A", "hl"]], syn: [["A · nửa mở", "warn"]], ar: [[...back(0), "SYN-ACK", { ok: 1 }]],
+        term: [T("S → A  Flags [S.], seq 90211, ack 1730043", "p")],
+        n: "Kernel trả SYN-ACK ngay, không cần ứng dụng làm gì. Mục trong hàng đợi SYN chờ ACK cuối cùng, và sẽ được gửi lại SYN-ACK nếu ACK không tới." },
+      { cl: [["client A", "ok"]], acc: [["A · xong", "ok"]], ar: [[...toSyn(0), "ACK"], [...synToAcc(0, 0), "lên"]],
+        term: [T("A → S  Flags [.], ack 90212", "p")],
+        n: "ACK tới: kernel tạo socket đầy đủ ở trạng thái ESTABLISHED và chuyển nó sang hàng đợi accept. Với client, connect() đã trả về thành công từ lúc này, dù ứng dụng phía server vẫn chưa gọi accept()." },
+      { cl: [["client A", "ok"]], app: ["accept() = 7", "nhận kết nối A", "ok"], ar: [[...accToApp(0), "lấy", { ok: 1 }]],
+        term: [T("accept4(3, …) = 7", "ok")], verdict: "Bắt tay xong trước khi ứng dụng biết: 1 vòng mạng, kernel tự làm", good: 1,
+        n: "Ứng dụng gọi accept(): lấy socket đầu hàng đợi, nhận fd mới. Toàn bộ bắt tay ba bước diễn ra trong kernel; ứng dụng chỉ thấy một kết nối đã sẵn sàng." },
+    ] },
+    { name: "Hàng đợi accept đầy", sub: "ứng dụng accept chậm", steps: [
+      { cl: [["", ""], ["", ""], ["", ""], ["", ""], ["client E", "hl"]], acc: [["conn 1", "ok"], ["conn 2", "ok"], ["conn 3", "ok"], ["conn 4", "ok"]], accMore: "đầy: 512/511", accSt: "bad",
+        app: ["event loop kẹt", "chưa gọi accept", "bad"],
+        n: "Event loop đang bận xử lý một đợt dữ liệu lớn, không gọi accept() suốt vài giây. Các kết nối đã bắt tay xong cứ dồn vào hàng đợi accept cho tới khi đầy (Linux nhận tới backlog + 1, tức 512 với backlog 511)." },
+      { cl: [["", ""], ["", ""], ["", ""], ["", ""], ["client E", "bad"]], acc: [["conn 1", "ok"], ["conn 2", "ok"], ["conn 3", "ok"], ["conn 4", "ok"]], accMore: "đầy: 512/511", accSt: "bad",
+        app: ["event loop kẹt", "chưa gọi accept", "bad"], ar: [[...toSyn(4), "SYN", { bad: 1 }]],
+        term: [T("t=0,000  E → S  Flags [S]   (bị bỏ: hàng đợi accept đầy)", "err"), T("TcpExtListenOverflows +1", "err")],
+        n: "Client E gửi SYN. Hàng đợi accept đầy, nên Linux bỏ luôn gói SYN, không trả lời gì, không gửi RST. Với client E, gói tin như rơi vào hố đen." },
+      { cl: [["", ""], ["", ""], ["", ""], ["", ""], ["client E", "warn"]], acc: [["conn 1", "ok"], ["conn 2", "ok"], ["conn 3", "ok"], ["conn 4", "ok"]], accMore: "đầy: 512/511", accSt: "bad",
+        app: ["event loop kẹt", "chưa gọi accept", "bad"], ar: [[...toSyn(4), "SYN", { bad: 1 }]],
+        term: [T("t=1,000  E → S  Flags [S]   gửi lại lần 1 (bị bỏ)", "err"), T("t=3,000  E → S  Flags [S]   gửi lại lần 2", "warn")],
+        n: "Không nhận được SYN-ACK, client chờ 1 giây rồi gửi lại SYN; vẫn bị bỏ. Lần tiếp theo chờ gấp đôi: 2 giây nữa, tức t = 3 s. Thời gian chờ nhân đôi sau mỗi lần: đó là các bậc 1 s, 3 s, 7 s trong biểu đồ độ trễ." },
+      { cl: [["", ""], ["", ""], ["", ""], ["", ""], ["client E", "ok"]], syn: [["", ""], ["", ""], ["", ""], ["", ""], ["E · nửa mở", "warn"]], acc: [["conn 4", "ok"], ["…", ""]], accMore: "đã có chỗ",
+        app: ["accept() × 510", "event loop rảnh", "ok"], ar: [[...toSyn(4), "SYN", { ok: 1 }]],
+        verdict: "connect() của E mất 3,0 s · server ghi nhận request chỉ 5 ms",
+        n: "Event loop rảnh trở lại, gọi accept() liên tục, hàng đợi có chỗ. SYN lần thứ 3 của E (t = 3 s) được nhận. Request của E được xử lý trong 5 ms, nhưng client đã chờ 3 giây; log của server không thấy gì bất thường." },
+    ] },
+    { name: "SYN flood và cookie", sub: "hàng đợi SYN đầy", steps: [
+      { cl: [["tấn công", "bad"], ["", ""], ["", ""], ["", ""], ["client F", "hl"]], syn: [["giả 1", "bad"], ["giả 2", "bad"], ["giả 3", "bad"], ["giả 4", "bad"]], synMore: "4096/4096 đầy", synSt: "bad",
+        ar: [[...toSyn(0), "SYN×N", { bad: 1 }], [...toSyn(4), "SYN", { bad: 1 }]], verdict: "Không có cookie: khách thật bị bỏ như kẻ tấn công",
+        n: "Kẻ tấn công gửi hàng triệu SYN với địa chỉ nguồn giả và không bao giờ gửi ACK. Hàng đợi SYN đầy kết nối nửa mở. Nếu tắt SYN cookie, SYN của khách thật F cũng bị bỏ." },
+      { cl: [["tấn công", "bad"], ["", ""], ["", ""], ["", ""], ["client F", "hl"]], syn: [["giả 1", "bad"], ["giả 2", "bad"], ["giả 3", "bad"], ["giả 4", "bad"]], synMore: "4096/4096 đầy", synSt: "bad",
+        ar: [[...back(4), "SYN-ACK", { ok: 1 }]], term: [T("S → F  Flags [S.], seq = cookie(địa chỉ, cổng, MSS, thời điểm)", "ok")],
+        n: "Với tcp_syncookies = 1, khi hàng đợi SYN đầy kernel vẫn trả SYN-ACK nhưng không lưu gì: thông tin cần thiết được mã hóa (kèm khóa bí mật) vào số thứ tự ban đầu của gói SYN-ACK. Gọi là SYN cookie." },
+      { cl: [["tấn công", "bad"], ["", ""], ["", ""], ["", ""], ["client F", "ok"]], syn: [["giả 1", "bad"], ["giả 2", "bad"], ["giả 3", "bad"], ["giả 4", "bad"]], synMore: "4096/4096 đầy", synSt: "bad",
+        acc: [["F · xong", "ok"]], ar: [[...toSyn(4), "ACK", { ok: 1 }]], good: 1, verdict: "Cookie hợp lệ → vào thẳng hàng đợi accept, không cần hàng đợi SYN",
+        term: [T("F → S  Flags [.], ack = cookie + 1  → kiểm tra OK, tạo kết nối", "ok")],
+        n: "Client thật trả ACK mang số cookie + 1. Kernel giải mã, kiểm tra khóa và thời điểm, thấy hợp lệ thì tạo kết nối thẳng vào hàng đợi accept. Kẻ tấn công dùng địa chỉ giả nên không bao giờ nhận được cookie để trả lời." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: socket lắng nghe ---------- */
+const LAB_START = `function makeListener({ backlog, synBacklog, syncookies }) {
+  const synQ = new Set(), acceptQ = [], cookies = new Set();
+  let overflows = 0, drops = 0;
+
+  function onSyn(id) {
+    // TODO: accept đầy → drop (overflow) · SYN đầy → cookie/drop · còn lại → syn-ack
+    synQ.add(id);
+    return "syn-ack";
+  }
+  function onAck(id) {
+    // TODO: chuyển từ hàng đợi SYN (hoặc cookie) sang hàng đợi accept nếu còn chỗ
+    acceptQ.push(id);
+    return "established";
+  }
+  function accept() { return acceptQ.length ? acceptQ.shift() : null; }
+  function stats() { return { syn: synQ.size, accept: acceptQ.length, overflows, drops }; }
+  return { onSyn, onAck, accept, stats };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function makeListener({ backlog, synBacklog, syncookies }) {
+  const synQ = new Set(), acceptQ = [], cookies = new Set();
+  let overflows = 0, drops = 0;
+  const drop = full => { drops++; if (full) overflows++; return "drop"; };
+  const accFull = () => acceptQ.length >= backlog;
+
+  function onSyn(id) {
+    if (accFull()) return drop(true);                 // Linux bỏ SYN khi hàng đợi accept đầy
+    if (synQ.size >= synBacklog) {
+      if (syncookies) { cookies.add(id); return "cookie"; }
+      return drop(false);
+    }
+    synQ.add(id);
+    return "syn-ack";
+  }
+  function onAck(id) {
+    if (synQ.has(id)) {
+      if (accFull()) return drop(true);               // giữ lại trong hàng đợi SYN, chờ gửi lại
+      synQ.delete(id); acceptQ.push(id);
+      return "established";
+    }
+    if (cookies.has(id)) {
+      if (accFull()) return drop(true);
+      cookies.delete(id); acceptQ.push(id);
+      return "established";
+    }
+    return drop(false);
+  }
+  function accept() { return acceptQ.length ? acceptQ.shift() : null; }
+  function stats() { return { syn: synQ.size, accept: acceptQ.length, overflows, drops }; }
+  return { onSyn, onAck, accept, stats };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-4-1", file: "listener.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { const { makeListener } = load(code, ["makeListener"]); return { mk: o => makeListener(Object.assign({ backlog: 4, synBacklog: 8, syncookies: false }, o)) }; }
+    // chạy một kịch bản: ["syn","A"], ["ack","A"], ["accept"]; trả về danh sách kết quả
+    function play(L, script) { const out = []; for (const [op, id] of script) out.push(op === "syn" ? L.onSyn(id) : op === "ack" ? L.onAck(id) : L.accept()); return out; }
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const TESTS = [
+      { name: "Bắt tay bình thường", desc: "syn A → syn-ack, ack A → established, accept → A, accept → null.",
+        run(e) { const L = e.mk({}); eq(play(L, [["syn", "A"], ["ack", "A"], ["accept"], ["accept"]]), ["syn-ack", "established", "A", null], "kết quả"); } },
+      { name: "accept theo thứ tự FIFO", desc: "A, B, C bắt tay theo thứ tự ACK là C, A, B → accept trả C, A, B.",
+        run(e) { const L = e.mk({}); play(L, [["syn", "A"], ["syn", "B"], ["syn", "C"], ["ack", "C"], ["ack", "A"], ["ack", "B"]]);
+          eq(play(L, [["accept"], ["accept"], ["accept"]]), ["C", "A", "B"], "accept"); eq(L.stats().syn, 0, "stats().syn"); } },
+      { name: "accept đầy: bỏ SYN", desc: "backlog 2: hai kết nối xong mà chưa accept; syn C → drop, overflows 1.",
+        run(e) { const L = e.mk({ backlog: 2 }); play(L, [["syn", "A"], ["ack", "A"], ["syn", "B"], ["ack", "B"]]);
+          eq(L.onSyn("C"), "drop", "onSyn(C)"); eq(L.stats(), { syn: 0, accept: 2, overflows: 1, drops: 1 }, "stats()"); } },
+      { name: "accept đầy: bỏ ACK rồi thử lại", desc: "backlog 1: syn A, syn B; ack A → established; ack B → drop (B vẫn nửa mở); accept → A; ack B lần nữa → established.",
+        run(e) { const L = e.mk({ backlog: 1 });
+          eq(play(L, [["syn", "A"], ["syn", "B"], ["ack", "A"], ["ack", "B"]]), ["syn-ack", "syn-ack", "established", "drop"], "4 sự kiện đầu");
+          eq(L.stats().syn, 1, "stats().syn sau khi bỏ ACK của B");
+          eq(play(L, [["accept"], ["ack", "B"], ["accept"]]), ["A", "established", "B"], "sau khi accept A"); } },
+      { name: "Hàng đợi SYN đầy, không cookie", desc: "synBacklog 2: syn A, B → syn-ack; syn C → drop (không tính overflow).",
+        run(e) { const L = e.mk({ synBacklog: 2 }); eq(play(L, [["syn", "A"], ["syn", "B"], ["syn", "C"]]), ["syn-ack", "syn-ack", "drop"], "kết quả");
+          eq(L.stats(), { syn: 2, accept: 0, overflows: 0, drops: 1 }, "stats()"); } },
+      { name: "SYN cookie", desc: "synBacklog 2, syncookies: syn C → cookie; ack C → established; ack X (lạ) → drop; ack C lần nữa → drop.",
+        run(e) { const L = e.mk({ synBacklog: 2, syncookies: true });
+          eq(play(L, [["syn", "A"], ["syn", "B"], ["syn", "C"], ["ack", "C"], ["ack", "X"], ["ack", "C"], ["accept"]]), ["syn-ack", "syn-ack", "cookie", "established", "drop", "drop", "C"], "kết quả"); } },
+      { name: "Đợt tải dồn", desc: "backlog 3: 6 client bắt tay liên tiếp, ứng dụng không accept → 3 established, 3 SYN bị bỏ; overflows 3.",
+        run(e) { const L = e.mk({ backlog: 3 }); const r = [];
+          for (const id of ["a", "b", "c", "d", "e", "f"]) { const s = L.onSyn(id); r.push(s === "syn-ack" ? L.onAck(id) : s); }
+          eq(r, ["established", "established", "established", "drop", "drop", "drop"], "kết quả"); eq(L.stats(), { syn: 0, accept: 3, overflows: 3, drops: 3 }, "stats()"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

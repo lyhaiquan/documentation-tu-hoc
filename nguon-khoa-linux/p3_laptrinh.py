@@ -1,0 +1,336 @@
+# -*- coding: utf-8 -*-
+# Phần 3: Lập trình hệ thống — The Linux Programming Interface (TLPI, Kerrisk 2010). Trang = trang PDF.
+# Không xếp lịch (để tra/mở rộng): ch.16–17 (xattr, ACL), ch.40 (utmp), ch.45–48 (System V IPC), ch.62, 64 (terminal, pty).
+MAN7 = ('man7.org: trang man Linux do chính tác giả TLPI duy trì', 'https://man7.org/linux/man-pages/index.html')
+TLPI_SRC = ('Mã nguồn ví dụ của TLPI (tải tlpi-dist)', 'https://man7.org/tlpi/code/')
+TLPI_ERR = ('Errata của TLPI (đọc khi thấy ví dụ lạ)', 'https://man7.org/tlpi/errata/')
+
+PART = dict(
+    so=3, ten='Lập trình hệ thống', sach=['TLPI'],
+    gioi_thieu='Phần 2 quan sát chương trình từ bên ngoài (strace, lsof, cgroup). Phần 3 tự viết chúng: chương trình C nói chuyện trực tiếp với kernel qua system call. Thứ tự đi theo TLPI nhưng gom thành mạch: khái niệm → file I/O → tiến trình và bộ nhớ → danh tính, thời gian, giới hạn → bộ đệm và hệ thống file → tín hiệu và bộ hẹn giờ → tạo và chạy tiến trình → thread → phiên, nhóm tiến trình, daemon, bảo mật → thư viện dùng chung → IPC (ống, mmap, POSIX IPC, khoá file) → socket → I/O đa kênh (epoll). Mỗi bài dùng kiến thức bài trước để thêm một tính năng cho cùng một chương trình, giống cách các khoá lập trình hệ thống ở đại học tổ chức lab tăng dần.',
+    dau_vao='Xong Phần 1 (shell) và Phần 2 (biết strace, systemd). Biết C ở mức con trỏ, struct, cấp phát động, biên dịch nhiều file với make. Làm trong máy ảo srv1 hoặc một máy ảo dev riêng: `sudo apt install build-essential gdb strace ltrace valgrind man-db manpages-dev manpages-posix-dev`. Tải mã nguồn ví dụ của TLPI (`tlpi-dist`) và `make` trong thư mục lib để có `libtlpi.a` và `tlpi_hdr.h`.',
+    du_an=dict(
+        ten='kvd — daemon key-value viết bằng C',
+        mo_ta='Bắt đầu từ chương trình đọc/ghi một file log (3.2), lớn dần thành daemon thật: ghi bền với fsync (3.7), xử lý tín hiệu và nạp lại cấu hình bằng SIGHUP (3.10–3.12), chỉ chạy một bản nhờ khoá file (3.22), phục vụ nhiều client qua Unix socket rồi TCP (3.23–3.25), mỗi kết nối một thread có đồng bộ đúng (3.15–3.16), bỏ quyền root và chỉ giữ capability cần thiết (3.18), thống kê qua bộ nhớ chia sẻ POSIX (3.21), thư viện client `libkv.so` có phiên bản (3.19), và cuối cùng một vòng lặp epoll một thread (3.26). Song song là `vsh`, một shell mini có điều khiển job (3.13–3.17). Ở Phần 4, giao thức của kvd được dựng lại bên trong kernel; ở Phần 5, cả hai bản được đo hiệu năng.',
+        dat=['`kvd` chạy dưới systemd, `kvctl set k v` / `get k` / `del k` / `stats` hoạt động qua Unix socket và TCP; dữ liệu còn sau `kill -9` và khởi động lại (log + fsync).',
+             'Chịu được 1.000 kết nối đồng thời (bản epoll) mà không lỗi; `valgrind --leak-check=full` sạch; `-fsanitize=address,undefined` sạch qua bộ test.',
+             'Biên dịch với `-Wall -Wextra -Werror`; mọi system call đều kiểm lỗi; có Makefile và bộ test shell tự chạy được.']),
+)
+
+LESSONS = [
+ dict(id='3.1', gio='3', t='Khái niệm nền và lập trình hệ thống: system call, thư viện C, xử lý lỗi',
+  noi='Ở bài 2.7 bạn đã dùng strace để xem system call của một chương trình. Bài mở đầu Phần 3 giải thích system call là gì, khác hàm thư viện ở đâu, và quy tắc viết chương trình hệ thống: luôn kiểm lỗi.',
+  mt=['Ôn nhanh các khái niệm trung tâm của Unix/Linux theo cách TLPI định nghĩa.', 'Giải thích đường đi của một system call từ chương trình vào kernel và quay về.', 'Xử lý lỗi bằng errno/perror/strerror; dựng khung dự án kvd với Makefile và hàm báo lỗi.'],
+  doc=[('TLPI', 'Ch.2: Fundamental Concepts (đọc lướt phần đã quen)', 65, 86), ('TLPI', 'Ch.3: System Programming Concepts', 87, 112)],
+  kt=[('Khái niệm nền', [
+        ('Kernel là phần lõi quản lý tài nguyên; chế độ kernel và chế độ người dùng; shell chỉ là một chương trình.', 'TLPI 65; TLPI 68'),
+        ('Mô hình file I/O phổ quát, chương trình và tiến trình, ánh xạ bộ nhớ, thư viện tĩnh và động, IPC, tín hiệu, thread.', 'TLPI 73; TLPI 74; TLPI 75; TLPI 79; TLPI 80; TLPI 81; TLPI 82'),
+        ('Nhóm tiến trình, phiên, terminal điều khiển, pseudoterminal, thời gian, client–server, realtime, /proc.', 'TLPI 82; TLPI 83; TLPI 84; TLPI 85; TLPI 86')]),
+      ('System call và hàm thư viện', [
+        ('System call là điểm vào có kiểm soát vào kernel: wrapper của glibc đặt số syscall vào thanh ghi, thực hiện lệnh bẫy, kernel tra bảng syscall, chạy hàm xử lý rồi trả kết quả và errno.', 'TLPI 87'),
+        ('Hàm thư viện có thể không gọi syscall nào (strlen), hoặc bọc một syscall (fopen dùng open); glibc là thư viện C chuẩn trên Linux.', 'TLPI 90; TLPI 91')]),
+      ('Xử lý lỗi và tính khả chuyển', [
+        ('Syscall báo lỗi bằng giá trị trả về (thường -1) và đặt errno; phải kiểm mọi lần gọi; errno chỉ có nghĩa ngay sau lời gọi thất bại.', 'TLPI 92'),
+        ('Các hàm báo lỗi trong ví dụ của sách (errExit, fatal, usageErr) và cách phân tích đối số.', 'TLPI 94'),
+        ('Macro kiểm tra tính năng (_GNU_SOURCE, _POSIX_C_SOURCE), kiểu dữ liệu hệ thống (pid_t, off_t, size_t) và in chúng đúng cách.', 'TLPI 105')])],
+  hd=['`strace -c true` và `strace -c ls /` so sánh số syscall.', 'Viết `hello.c` dùng `write(1, ...)` thay printf, strace nó.', 'Gọi `open("/khongco", O_RDONLY)` và in errno, `strerror(errno)`, `perror`.', '`man 2 open` vs `man 3 fopen`; đọc mục RETURN VALUE và ERRORS.', 'Biên dịch một ví dụ của TLPI với libtlpi: `cc -I lib ... lib/libtlpi.a`.'],
+  lab=dict(ten='Khung dự án kvd',
+           buoc=['Tạo repo `kvd` với `src/`, `tests/`, Makefile có các target `all`, `test`, `asan`, `clean`; cờ `-std=c17 -Wall -Wextra -Werror -g`.', 'Viết `src/loi.h/.c`: `die(const char *fmt, ...)` in thông báo, `strerror(errno)` và thoát 1; `warnx` không thoát.', 'Viết `kvctl` đầu tiên: nhận lệnh `set|get|del` và in lại, báo lỗi đúng định dạng khi sai đối số (exit 2).', 'Chạy `strace -f ./kvctl set a 1` và ghi vào `NHATKY.md` các syscall mà chính bạn không gọi (của bộ nạp động, glibc).']),
+  dat=['`make` và `make asan` không cảnh báo; `./kvctl` sai cú pháp trả mã 2 và in hướng dẫn ra stderr.', 'Giải thích được trong NHATKY vì sao có `mmap`, `openat` của libc.so trước khi main chạy.'],
+  hoi=[('Vì sao không được kiểm errno khi syscall trả thành công?', 'Hàm thành công không đặt lại errno; giá trị cũ từ lần lỗi trước vẫn còn.'),
+       ('getpid() có bao giờ lỗi không và có cần kiểm?', 'Không, getpid luôn thành công (man ghi rõ); một số ít syscall như vậy không cần kiểm.')],
+  tk=[MAN7, TLPI_SRC],
+  sau='Đã biết gọi syscall và kiểm lỗi. Bài sau là nhóm syscall quan trọng nhất: open, read, write, close, lseek — mô hình I/O phổ quát cho mọi loại file.'),
+
+ dict(id='3.2', gio='3', t='File I/O: mô hình phổ quát — open, read, write, close, lseek',
+  noi='Bài 3.1 dựng khung. Câu “mọi thứ là file” ở Phần 1 giờ thành mã: cùng bốn syscall dùng cho file thường, terminal, ống, socket, thiết bị.',
+  mt=['Dùng open với cờ và mode đúng; đọc/ghi với xử lý đọc/ghi thiếu.', 'Di chuyển offset bằng lseek; giải thích lỗ (hole) trong file.', 'Viết cp tối giản và lưu kvd xuống file log nối thêm.'],
+  doc=[('TLPI', 'Ch.4: File I/O: The Universal I/O Model', 113, 132)],
+  kt=[('Mô hình', [
+        ('Bốn syscall chính: open, read, write, close; file descriptor là số nguyên nhỏ; 0, 1, 2 là stdin, stdout, stderr.', 'TLPI 113'),
+        ('Cùng các lời gọi đó áp dụng cho mọi loại file — đó là tính phổ quát của I/O; ioctl cho phần không vừa mô hình.', 'TLPI 116; TLPI 130')]),
+      ('open', [
+        ('Cờ truy cập O_RDONLY/O_WRONLY/O_RDWR; cờ tạo O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_CLOEXEC; đối số mode khi tạo (bị umask che).', 'TLPI 116'),
+        ('Lỗi thường gặp của open và creat().', 'TLPI 116')]),
+      ('read, write, close, lseek', [
+        ('read trả số byte đọc được, có thể ít hơn yêu cầu; 0 là hết file; không tự thêm \\0.', 'TLPI 123'),
+        ('write có thể ghi thiếu; close giải phóng fd và phải kiểm lỗi.', 'TLPI 124'),
+        ('lseek đặt offset (SEEK_SET/CUR/END); đọc qua cuối trả 0; ghi xa qua cuối tạo lỗ chưa cấp phát khối.', 'TLPI 125')])],
+  hd=['Gõ lại `copy.c` (Listing 4-1) và chạy với file lớn.', '`strace ./copy a b` để thấy chuỗi read/write.', 'Viết chương trình lseek tới 1 GB rồi ghi 1 byte; so `ls -l` và `du -h`.', 'Mở file với O_CREAT|O_EXCL hai lần để thấy EEXIST.'],
+  lab=dict(ten='Lưu trữ đầu tiên của kvd',
+           buoc=['Viết `writen()`/`readn()` lặp tới khi đủ byte hoặc lỗi (xử lý EINTR).', 'Định nghĩa định dạng bản ghi log: `op(1B) | klen(u32) | vlen(u32) | key | value`.', '`kvctl set` mở `kv.log` với O_WRONLY|O_CREAT|O_APPEND, 0600, ghi một bản ghi; `kvctl get` đọc tuần tự từ đầu, bản ghi sau thắng bản ghi trước, `del` ghi bản ghi xoá.', 'Viết `tests/t_luutru.sh`: 1.000 set ngẫu nhiên rồi get kiểm từng khoá.', 'Thêm `tools/kvdump` in mọi bản ghi để gỡ lỗi.']),
+  dat=['Test 1.000 khoá đạt; khoá có byte 0 và khoá rỗng được xử lý đúng.', 'Không dùng stdio cho file dữ liệu (chỉ syscall).'],
+  hoi=[('read() trả 0 trên một ống nghĩa là gì?', 'Đầu ghi đã đóng hết; đó là hết dữ liệu (EOF).'),
+       ('Vì sao phải lặp quanh write với socket/ống mà ít khi gặp với file thường?', 'Với file thường trên đĩa, write thường ghi đủ trừ khi hết chỗ hoặc bị tín hiệu; với ống/socket bộ đệm có hạn nên ghi thiếu là bình thường.')],
+  tk=[MAN7],
+  sau='kvd đã ghi được, nhưng nếu hai tiến trình cùng ghi thì sao? Bài sau: tính nguyên tử, quan hệ giữa fd và file đang mở, dup, pread/pwrite và I/O không chặn.'),
+
+ dict(id='3.3', gio='3', t='File I/O chi tiết: nguyên tử, fcntl, bảng file mở, dup, pread, readv, file tạm',
+  noi='Bài 3.2 giả định chỉ một tiến trình ghi kv.log. Thực tế kvctl có thể chạy song song; bài này cho công cụ để nói chắc điều gì nguyên tử và điều gì không.',
+  mt=['Nhận diện điều kiện tranh chấp và dùng O_EXCL, O_APPEND để tránh.', 'Giải thích ba bảng: bảng fd của tiến trình, bảng file mở hệ thống, bảng inode; dup và kế thừa.', 'Dùng fcntl, pread/pwrite, readv/writev, truncate, I/O không chặn, mkstemp.'],
+  doc=[('TLPI', 'Ch.5: File I/O: Further Details', 133, 156)],
+  kt=[('Nguyên tử và tranh chấp', [
+        ('Kiểm tồn tại rồi tạo là hai bước có tranh chấp; O_CREAT|O_EXCL làm nó nguyên tử. lseek rồi write cũng tranh chấp; O_APPEND làm việc nối thêm nguyên tử.', 'TLPI 134')]),
+      ('fcntl và trạng thái file mở', [
+        ('fcntl đọc/đặt cờ trạng thái (F_GETFL/F_SETFL), ví dụ bật O_NONBLOCK hay O_APPEND sau khi mở.', 'TLPI 136; TLPI 137')]),
+      ('Ba bảng', [
+        ('fd trỏ tới mục trong bảng file mở (giữ offset, cờ), mục đó trỏ tới inode; dup và fork chia sẻ cùng mục nên chung offset.', 'TLPI 138'),
+        ('dup, dup2, dup3, F_DUPFD — cơ chế đằng sau `2>&1` của shell.', 'TLPI 140')]),
+      ('Các biến thể I/O', [
+        ('pread/pwrite đọc ghi tại offset mà không đổi offset hiện tại (an toàn cho thread).', 'TLPI 142'),
+        ('readv/writev (scatter–gather) ghi nhiều vùng nhớ trong một syscall nguyên tử.', 'TLPI 143'),
+        ('truncate/ftruncate; I/O không chặn; file lớn (off_t 64 bit); /dev/fd; mkstemp và tmpfile.', 'TLPI 147; TLPI 148; TLPI 151; TLPI 152')])],
+  hd=['Chạy hai tiến trình cùng lseek(END)+write vào một file 10.000 lần và đếm số dòng bị mất; làm lại với O_APPEND.', 'Mở file, dup, ghi qua fd mới, lseek trên fd cũ và quan sát offset chung.', 'Xem `ls -l /proc/self/fd` và `/proc/self/fdinfo/1`.', 'Viết bản ghi kvd bằng một writev (header + key + value).'],
+  lab=dict(ten='Ghi đồng thời an toàn cho kvd',
+           buoc=['Chuyển ghi bản ghi sang một lời gọi writev duy nhất trên fd O_APPEND.', 'Test: 8 tiến trình kvctl chạy song song, mỗi cái 2.000 set khoá riêng; sau đó kvdump phải đọc được mọi bản ghi, không bản ghi nào bị xen.', 'Thêm `kvctl compact`: ghi bản thu gọn vào file tạm (mkstemp trong cùng thư mục), fsync tạm thời bỏ qua, rồi rename đè kv.log.', 'Ghi vào NHATKY: rename nguyên tử nhưng còn thiếu điều gì để an toàn khi mất điện (trả lời ở bài 3.7).']),
+  dat=['Test song song đạt 16.000 bản ghi nguyên vẹn qua 5 lần chạy.', 'compact giữ đúng giá trị cuối của mọi khoá và loại bỏ khoá đã xoá.'],
+  hoi=[('Sau fork, cha và con cùng ghi vào fd kế thừa có đè nhau không?', 'Không đè: hai fd trỏ cùng một mục file mở nên chung offset, các lần ghi nối nhau.'),
+       ('Vì sao writev tốt hơn ba lần write cho một bản ghi?', 'Một syscall nên ít chi phí hơn, và với O_APPEND cả bản ghi được ghi nguyên tử, không bị tiến trình khác xen vào giữa.')],
+  sau='I/O đã ổn. Câu hỏi tiếp: chương trình kvd khi chạy trông thế nào trong bộ nhớ — bố cục tiến trình, ngăn xếp, đối số, môi trường, và cấp phát động.'),
+
+ dict(id='3.4', gio='3–4', t='Tiến trình và cấp phát bộ nhớ: bố cục bộ nhớ, bộ nhớ ảo, stack, môi trường, malloc',
+  noi='Đến giờ kvd chỉ đọc/ghi file. Để viết các phần sau (thread, mmap, chia sẻ bộ nhớ) cần hình dung một tiến trình nằm trong bộ nhớ ra sao, và malloc thực sự làm gì.',
+  mt=['Vẽ bố cục bộ nhớ của tiến trình: text, data, bss, heap, stack, mmap.', 'Giải thích bộ nhớ ảo, trang, locality; đọc argv và environ; setjmp/longjmp.', 'Giải thích brk/sbrk, cách malloc/free quản lý heap, alloca; dò lỗi bộ nhớ.'],
+  doc=[('TLPI', 'Ch.6: Processes', 157, 182), ('TLPI', 'Ch.7: Memory Allocation', 183, 196)],
+  kt=[('Tiến trình', [
+        ('Chương trình là file; tiến trình là thực thể kernel cấp tài nguyên để chạy chương trình; PID, PPID.', 'TLPI 157; TLPI 158'),
+        ('Bố cục: text (chỉ đọc, chia sẻ), data khởi tạo, bss, heap, stack; biến etext, edata, end.', 'TLPI 159'),
+        ('Bộ nhớ ảo: mỗi tiến trình có bảng trang riêng, chỉ trang đang dùng mới cần ở RAM; lợi ích về cô lập và chia sẻ.', 'TLPI 162'),
+        ('Stack frame cho mỗi lời gọi hàm; argv/argc; danh sách môi trường environ, getenv/setenv.', 'TLPI 165; TLPI 166; TLPI 169'),
+        ('setjmp/longjmp nhảy không cục bộ và các hạn chế của nó.', 'TLPI 175')]),
+      ('Cấp phát', [
+        ('Heap lớn lên bằng brk/sbrk (program break); malloc/free quản lý danh sách khối trống, không trả bộ nhớ ngay cho kernel.', 'TLPI 183'),
+        ('Lỗi thường gặp: dùng sau free, free hai lần, ghi tràn; công cụ: mtrace, MALLOC_CHECK_, valgrind.', 'TLPI 183'),
+        ('calloc, realloc, memalign/posix_memalign; alloca cấp phát trên stack.', 'TLPI 183; TLPI 194')])],
+  hd=['`cat /proc/self/maps` và tìm heap, stack, vdso, thư viện.', 'In địa chỉ của một biến toàn cục, biến static, biến cục bộ, hàm, và vùng malloc; đối chiếu với maps.', 'Gõ lại `free_and_sbrk.c` (Listing 7-1) và quan sát program break.', 'Chạy một chương trình có lỗi dùng-sau-free với `valgrind` và với `-fsanitize=address`.'],
+  lab=dict(ten='Chỉ mục trong bộ nhớ cho kvd',
+           buoc=['Thay việc đọc lại toàn bộ log ở mỗi get bằng bảng băm trong bộ nhớ (khoá → offset của bản ghi mới nhất), dựng một lần khi khởi động.', 'Tự viết bảng băm (mở rộng khi tải > 0.75), quản lý bộ nhớ cẩn thận.', 'Thêm `kvctl --env`: đọc đường dẫn dữ liệu từ biến môi trường KVD_DIR, mặc định ./data.', 'Chạy bộ test dưới valgrind và ASan; sửa tới khi sạch.', 'Ghi vào NHATKY kích thước heap (`/proc/<pid>/status` VmData) khi nạp 100.000 khoá.']),
+  dat=['`valgrind --leak-check=full` báo 0 lỗi, 0 byte rò rỉ chắc chắn.', 'get với 100.000 khoá nhanh hơn bản đọc tuần tự ít nhất 100 lần (đo bằng `time`).'],
+  hoi=[('Vì sao sau free, RSS của tiến trình thường không giảm?', 'malloc giữ khối trống để dùng lại; chỉ khi đỉnh heap trống đủ lớn (hoặc khối lớn cấp bằng mmap) mới trả lại kernel.'),
+       ('Trả về con trỏ tới biến cục bộ của hàm thì sao?', 'Stack frame bị giải phóng khi hàm trả về; con trỏ trỏ tới vùng sẽ bị ghi đè — hành vi không xác định.')],
+  sau='kvd đã có cấu trúc trong bộ nhớ. Trước khi biến nó thành dịch vụ, cần hiểu nó chạy với danh tính của ai: người dùng, nhóm, và các loại UID của tiến trình.'),
+
+ dict(id='3.5', gio='3', t='Người dùng, nhóm và danh tính tiến trình',
+  noi='Ở Phần 1 bài 1.7 bạn đặt quyền bằng chmod và chạy sudo. Bài này nhìn từ bên trong một chương trình: nó đọc thông tin người dùng thế nào, và các loại ID (thực, hiệu lực, lưu, filesystem) quyết định quyền ra sao.',
+  mt=['Đọc /etc/passwd, /etc/group, /etc/shadow qua API (getpwnam, getgrnam, getspnam).', 'Giải thích real/effective/saved set-user-ID và filesystem ID; supplementary groups.', 'Viết chương trình setuid an toàn: hạ và nâng quyền đúng thời điểm.'],
+  doc=[('TLPI', 'Ch.8: Users and Groups', 197, 210), ('TLPI', 'Ch.9: Process Credentials', 211, 228)],
+  kt=[('Người dùng và nhóm', [
+        ('Các trường của /etc/passwd, /etc/shadow, /etc/group.', 'TLPI 197; TLPI 199'),
+        ('getpwnam/getpwuid, getgrnam/getgrgid, duyệt bằng getpwent; mã hoá mật khẩu bằng crypt và xác thực người dùng.', 'TLPI 201; TLPI 206')]),
+      ('Danh tính tiến trình', [
+        ('Real UID/GID: ai sở hữu tiến trình. Effective UID/GID: dùng để kiểm quyền.', 'TLPI 211; TLPI 212'),
+        ('Chương trình set-user-ID nhận effective UID của chủ file; saved set-user-ID cho phép tạm bỏ rồi lấy lại quyền.', 'TLPI 212; TLPI 214'),
+        ('Filesystem UID (riêng Linux) và nhóm phụ.', 'TLPI 215; TLPI 216'),
+        ('getuid/geteuid, setuid/seteuid/setreuid/setresuid và các quy tắc thay đổi, kèm bảng tóm tắt.', 'TLPI 216')])],
+  hd=['Viết `ai.c` in mọi loại ID (getresuid, getresgid, getgroups).', 'Biên dịch, `sudo chown root ai && sudo chmod u+s ai`, chạy bằng người thường; so sánh.', 'Gọi `getpwnam("notes")` và in thư mục home và shell.', '`grep ^Uid /proc/self/status`.'],
+  lab=dict(ten='kvd biết chạy dưới người dùng riêng',
+           buoc=['Thêm tuỳ chọn `kvd -u <user>`: khi chạy bằng root, tra người dùng bằng getpwnam, gọi initgroups/setgid/setuid theo đúng thứ tự, rồi kiểm không lấy lại root được (setuid(0) phải thất bại).', 'Tạo người dùng hệ thống `kvd` và thư mục dữ liệu của nó.', 'Test: chạy `sudo ./kvd -u kvd`, kiểm `ps -o user,ruser,euser` và /proc/<pid>/status; thử ghi /root phải bị từ chối.', 'Ghi vào NHATKY vì sao thứ tự phải là setgid trước setuid.']),
+  dat=['Sau khi hạ quyền, cả real, effective, saved UID đều là kvd.', 'Chương trình từ chối chạy bằng root nếu không có `-u`.'],
+  hoi=[('Vì sao phải setgid trước setuid khi hạ quyền?', 'Sau khi setuid sang người thường, tiến trình không còn quyền đổi GID.'),
+       ('seteuid(user) rồi seteuid(0) được không? Còn setuid(user) khi đang là root?', 'seteuid được vì saved UID vẫn là 0; setuid khi là root đổi cả ba ID nên không lấy lại root được.')],
+  sau='kvd đã có danh tính. Những thứ nữa một daemon cần biết về môi trường của nó: thời gian, giới hạn hệ thống, và thông tin trong /proc.'),
+
+ dict(id='3.6', gio='3', t='Thời gian, giới hạn hệ thống, /proc và thông tin hệ thống',
+  noi='kvd cần đóng dấu thời gian cho bản ghi, biết giới hạn (độ dài tên file, số fd tối đa) và tự đọc trạng thái của mình. Ba chương ngắn của TLPI gom lại cho việc đó.',
+  mt=['Phân biệt thời gian lịch, thời gian tiến trình, đồng hồ đơn điệu; chuyển đổi và định dạng có múi giờ, locale.', 'Truy vấn giới hạn bằng sysconf/pathconf và xử lý giới hạn không xác định.', 'Đọc /proc để lấy thông tin tiến trình và hệ thống; dùng uname.'],
+  doc=[('TLPI', 'Ch.10: Time', 229, 254), ('TLPI', 'Ch.11: System Limits and Options', 255, 266), ('TLPI', 'Ch.12: System and Process Information', 267, 276)],
+  kt=[('Thời gian', [
+        ('Thời gian lịch (epoch), gettimeofday/time; chuyển đổi time_t ↔ struct tm ↔ chuỗi (localtime, strftime, strptime).', 'TLPI 230; TLPI 231'),
+        ('Múi giờ (TZ) và locale ảnh hưởng tới định dạng.', 'TLPI 241; TLPI 244'),
+        ('Đặt đồng hồ hệ thống, jiffies, thời gian tiến trình (times, clock): CPU người dùng và hệ thống.', 'TLPI 248; TLPI 249; TLPI 250')]),
+      ('Giới hạn', [
+        ('Giới hạn SUSv3 tối thiểu vs giới hạn thật; sysconf, pathconf/fpathconf; giới hạn không xác định.', 'TLPI 256; TLPI 259; TLPI 261; TLPI 263'),
+        ('Tuỳ chọn hệ thống (_POSIX_THREADS...) kiểm lúc biên dịch và lúc chạy.', 'TLPI 263')]),
+      ('/proc và uname', [
+        ('/proc/PID/status, cmdline, fd, maps, task; /proc/sys để đọc/ghi tham số kernel.', 'TLPI 267'),
+        ('uname() lấy tên hệ thống, phiên bản kernel, kiến trúc.', 'TLPI 273')])],
+  hd=['In thời gian hiện tại dạng ISO 8601 UTC và giờ Việt Nam (TZ=Asia/Ho_Chi_Minh).', 'So `clock_gettime(CLOCK_REALTIME)` và `CLOCK_MONOTONIC` trước và sau khi đổi giờ hệ thống trong máy ảo.', '`getconf -a | grep -E "OPEN_MAX|PATH_MAX|PAGE"` và gọi sysconf tương ứng.', 'Đọc /proc/self/status bằng C, in VmRSS và Threads.'],
+  lab=dict(ten='Dấu thời gian và lệnh stats cho kvd',
+           buoc=['Thêm trường thời gian (u64 nano giây CLOCK_REALTIME) vào bản ghi; kvdump in dạng ISO 8601.', 'Đo thời gian xử lý bằng CLOCK_MONOTONIC (không bị đổi giờ ảnh hưởng).', 'Thêm `kvctl stats`: số khoá, kích thước log, thời gian chạy, VmRSS (đọc /proc/self/status), giới hạn fd (sysconf(_SC_OPEN_MAX)), kernel (uname).', 'Test: đổi giờ hệ thống lùi 1 giờ giữa hai lần đo; số đo thời gian xử lý vẫn dương.']),
+  dat=['`kvctl stats` in đủ các trường, đúng với `ps` và `ulimit -n`.', 'Giải thích trong NHATKY vì sao không đo khoảng thời gian bằng CLOCK_REALTIME.'],
+  hoi=[('Vì sao localtime() không an toàn trong chương trình nhiều thread?', 'Nó trả con trỏ tới bộ đệm tĩnh dùng chung; dùng localtime_r.'),
+       ('PATH_MAX có phải giới hạn thật về độ dài đường dẫn không?', 'Không chắc chắn: nó có thể không xác định hoặc chỉ áp cho một số lời gọi; chương trình nên xử lý đường dẫn dài hơn một cách động.')],
+  sau='kvd ghi dữ liệu nhưng chưa biết dữ liệu đã thực sự xuống đĩa chưa. Bài sau mở lớp bộ đệm giữa write và đĩa — và cái giá của sự bền vững.'),
+
+ dict(id='3.7', gio='3', t='Bộ đệm I/O: bộ đệm kernel, stdio, fsync, O_DIRECT',
+  noi='Câu hỏi bỏ ngỏ ở bài 3.3: rename nguyên tử nhưng mất điện thì sao? Câu trả lời nằm ở hai tầng bộ đệm — của stdio và của kernel — và các lời gọi đẩy dữ liệu xuống đĩa.',
+  mt=['Mô tả bộ đệm của kernel (page cache) và ảnh hưởng của kích thước bộ đệm lên hiệu năng.', 'Điều khiển bộ đệm stdio (setvbuf, fflush) và bộ đệm kernel (fsync, fdatasync, O_SYNC).', 'Dùng posix_fadvise, O_DIRECT; biết hệ quả của việc trộn stdio với syscall.'],
+  doc=[('TLPI', 'Ch.13: File I/O Buffering', 277, 294)],
+  kt=[('Hai tầng bộ đệm', [
+        ('write chỉ chép vào bộ đệm kernel rồi trả về; kernel ghi xuống đĩa sau. Kích thước bộ đệm read/write ảnh hưởng mạnh tới thời gian (bảng đo trong sách).', 'TLPI 277'),
+        ('stdio thêm một tầng bộ đệm trong tiến trình: đầy đủ, theo dòng, không đệm; setvbuf, fflush.', 'TLPI 281')]),
+      ('Điều khiển bộ đệm kernel', [
+        ('Toàn vẹn dữ liệu đồng bộ và toàn vẹn file đồng bộ; fsync, fdatasync, sync; O_SYNC, O_DSYNC; cái giá về hiệu năng.', 'TLPI 283'),
+        ('Tóm tắt luồng dữ liệu qua các bộ đệm (hình 13-1).', 'TLPI 287'),
+        ('posix_fadvise gợi ý kiểu truy cập; O_DIRECT bỏ qua page cache với yêu cầu căn lề.', 'TLPI 288; TLPI 290'),
+        ('Trộn stdio và syscall trên cùng file cần fflush hoặc fileno cẩn thận.', 'TLPI 292')])],
+  hd=['Đo `time` chép file 100 MB với bộ đệm 1, 64, 4096, 65536 byte.', 'Đo 10.000 lần write nhỏ có và không có fsync sau mỗi lần.', '`printf` không xuống dòng rồi fork: vì sao chữ in hai lần? (bộ đệm stdio bị nhân đôi).', 'Đọc `/proc/meminfo` Dirty và Writeback trước và sau khi ghi lớn.'],
+  lab=dict(ten='Chế độ bền cho kvd',
+           buoc=['Thêm tuỳ chọn `durability=none|batch|always`: always gọi fdatasync sau mỗi set; batch gọi mỗi 10 ms hoặc mỗi 100 bản ghi.', 'Sửa compact: ghi tạm → fsync file tạm → rename → fsync thư mục cha (mở thư mục với O_RDONLY rồi fsync).', 'Đo số set/giây ở ba chế độ (1 tiến trình, 100.000 set), ghi bảng vào NHATKY.', 'Thử mất điện: chạy set liên tục trong máy ảo, `virsh destroy` (rút điện), khởi động lại; với always không mất bản ghi đã báo thành công; bản ghi cuối dở dang được phát hiện bằng checksum (thêm CRC32 vào bản ghi) và bỏ qua.']),
+  dat=['Bảng đo có ba chế độ, chênh lệch hợp lý (always chậm nhất nhiều lần).', 'Sau rút điện, kvd khởi động lại không lỗi và không trả dữ liệu hỏng.'],
+  hoi=[('fsync file đã rename chưa đủ an toàn, thiếu gì?', 'Mục thư mục (tên mới) cũng nằm trong bộ đệm; phải fsync thư mục chứa nó.'),
+       ('Khác nhau giữa fsync và fdatasync?', 'fdatasync bỏ qua cập nhật siêu dữ liệu không cần để đọc lại dữ liệu (như thời gian truy cập), nên thường nhanh hơn.')],
+  tk=[('Bài “Files are hard” về độ bền dữ liệu trên Linux (Dan Luu)', 'https://danluu.com/file-consistency/')],
+  sau='Dữ liệu đã bền. Kế tiếp nhìn xuống chính hệ thống file mà dữ liệu nằm trên đó: inode, VFS, mount, và thuộc tính của file.'),
+
+ dict(id='3.8', gio='3–4', t='Hệ thống file và thuộc tính file: inode, VFS, mount, stat, quyền',
+  noi='Phần 2 bài 2.2–2.3 làm việc với hệ thống file bằng lệnh. Bài này là góc nhìn lập trình của cùng các khái niệm: inode, VFS, mount(2), stat(2), quyền và cờ inode.',
+  mt=['Giải thích file thiết bị, inode, VFS, journaling, mount namespace cơ bản.', 'Gọi mount/umount và statvfs từ C; dùng tmpfs.', 'Đọc và đổi thuộc tính file: stat, dấu thời gian, chủ sở hữu, quyền, umask, access, cờ inode.'],
+  doc=[('TLPI', 'Ch.14: File Systems', 295, 322), ('TLPI', 'Ch.15: File Attributes', 323, 354)],
+  kt=[('Hệ thống file', [
+        ('File thiết bị (major/minor), đĩa và phân vùng, cấu trúc hệ thống file ext2.', 'TLPI 296; TLPI 297; TLPI 298'),
+        ('Inode và con trỏ khối (trực tiếp, gián tiếp đơn, đôi, ba).', 'TLPI 300'),
+        ('VFS là tầng trừu tượng chung cho mọi hệ thống file; journaling chống hỏng khi sập.', 'TLPI 303; TLPI 304'),
+        ('mount(2)/umount2(2), cờ mount, bind mount, mount đệ quy, tmpfs, statvfs.', 'TLPI 306; TLPI 315; TLPI 318; TLPI 320')]),
+      ('Thuộc tính file', [
+        ('stat/lstat/fstat và các trường của struct stat.', 'TLPI 323'),
+        ('Dấu thời gian atime, mtime, ctime; đổi bằng utimensat; tuỳ chọn relatime/noatime.', 'TLPI 329'),
+        ('Chủ sở hữu và nhóm của file mới; chown.', 'TLPI 335'),
+        ('Quyền trên file và thư mục, thuật toán kiểm quyền, access(), set-user-ID/set-group-ID/sticky, umask, chmod.', 'TLPI 338'),
+        ('Cờ inode của ext (chattr: immutable, append-only).', 'TLPI 348')])],
+  hd=['Gõ lại `t_stat.c` (Listing 15-1) và chạy trên file thường, thư mục, /dev/null, symlink.', 'Gọi statvfs("/") và in dung lượng trống, đối chiếu df.', 'Viết chương trình mount tmpfs vào /mnt/t (chạy root trong máy ảo), ghi file, umount.', '`sudo chattr +a kv.log` rồi thử ghi đè và nối thêm.'],
+  lab=dict(ten='kvd kiểm tra môi trường lưu trữ',
+           buoc=['Khi khởi động, kvd stat thư mục dữ liệu: phải là thư mục, thuộc người dùng kvd, quyền không cho người khác ghi; nếu sai thì từ chối chạy với thông báo rõ ràng.', 'Dùng statvfs: từ chối nhận set khi hệ thống file còn dưới 5% chỗ hoặc dưới 1% inode, trả lỗi ENOSPC cho client.', 'Thêm vào stats: loại hệ thống file (f_type hoặc đọc /proc/self/mountinfo), tuỳ chọn mount.', 'Test với một tmpfs 2 MB: lấp đầy và xác nhận kvd từ chối đúng lúc mà không hỏng log.']),
+  dat=['kvd không chạy khi thư mục dữ liệu có quyền 777.', 'Test tmpfs đầy: client nhận lỗi rõ ràng, log vẫn đọc lại được.'],
+  hoi=[('mtime và ctime khác nhau thế nào? chmod đổi cái nào?', 'mtime đổi khi nội dung đổi; ctime đổi khi inode đổi (quyền, chủ, liên kết, và cả khi nội dung đổi). chmod chỉ đổi ctime.'),
+       ('Vì sao root vẫn bị “Operation not permitted” khi ghi file có cờ immutable?', 'Cờ inode được kiểm độc lập với quyền thường; chỉ tiến trình có CAP_LINUX_IMMUTABLE mới gỡ được cờ, và phải gỡ trước khi ghi.')],
+  mr=['TLPI ch.16 Extended Attributes (tr.355) và ch.17 Access Control Lists (tr.363): đọc khi cần quyền chi tiết hơn rwx.'],
+  sau='Đã hiểu từng file. Bài sau làm việc với nhiều file: thư mục, liên kết, duyệt cây, và theo dõi thay đổi bằng inotify.'),
+
+ dict(id='3.9', gio='3', t='Thư mục, liên kết và theo dõi sự kiện file (inotify)',
+  noi='Bài 3.8 dừng ở một inode. Thư mục nối các inode thành cây; bài này viết các thao tác trên cây đó và học cách để kernel báo khi cây thay đổi — kvd sẽ dùng để tự nạp lại cấu hình.',
+  mt=['Tạo, xoá, đổi tên, liên kết; đọc thư mục; duyệt cây bằng nftw.', 'Dùng các hàm *at() và đường dẫn tương đối với fd thư mục; chroot; realpath.', 'Theo dõi sự kiện file bằng inotify và biết giới hạn của nó.'],
+  doc=[('TLPI', 'Ch.18: Directories and Links', 383, 418), ('TLPI', 'Ch.19: Monitoring File Events', 419, 430)],
+  kt=[('Thư mục và liên kết', [
+        ('Thư mục là bảng tên → inode; liên kết cứng và mềm.', 'TLPI 383; TLPI 386'),
+        ('link, unlink, rename (nguyên tử, đè đích), symlink/readlink, mkdir/rmdir, remove.', 'TLPI 388; TLPI 392; TLPI 393; TLPI 394; TLPI 396'),
+        ('opendir/readdir/closedir; nftw duyệt cây.', 'TLPI 396; TLPI 402'),
+        ('Thư mục làm việc, các hàm *at() tương đối với fd thư mục (tránh tranh chấp đường dẫn), chroot, realpath, dirname/basename.', 'TLPI 407; TLPI 409; TLPI 411; TLPI 413; TLPI 414')]),
+      ('inotify', [
+        ('inotify_init, inotify_add_watch; đọc struct inotify_event từ fd.', 'TLPI 420'),
+        ('Các loại sự kiện (IN_CREATE, IN_MODIFY, IN_CLOSE_WRITE, IN_MOVED_TO...).', 'TLPI 422'),
+        ('Đọc sự kiện có độ dài thay đổi; giới hạn hàng đợi trong /proc/sys/fs/inotify.', 'TLPI 423; TLPI 429')])],
+  hd=['Viết `ls -R` tối giản bằng nftw.', 'Thử unlink một file đang mở rồi tiếp tục đọc nó.', 'Gõ lại `demo_inotify.c` và theo dõi một thư mục trong khi chạy touch, echo >>, mv.', 'Xem `/proc/sys/fs/inotify/max_user_watches`.'],
+  lab=dict(ten='Cấu hình tự nạp lại cho kvd',
+           buoc=['Thêm file cấu hình `kvd.conf` (dạng `khoa = giatri`): thư mục dữ liệu, chế độ bền, đường dẫn socket, cổng TCP.', 'Theo dõi thư mục chứa kvd.conf bằng inotify (IN_CLOSE_WRITE, IN_MOVED_TO); khi đổi, phân tích file mới, nếu hợp lệ thì áp dụng phần áp dụng được ngay (chế độ bền), nếu lỗi thì giữ cấu hình cũ và ghi cảnh báo.', 'Giải thích trong NHATKY vì sao theo dõi thư mục thay vì file (trình soạn thảo thường ghi file tạm rồi rename).', 'Thêm `kvctl backup <thư mục>`: tạo liên kết cứng của log hiện tại vào thư mục sao lưu (cùng hệ thống file) — sao lưu tức thì.']),
+  dat=['Sửa kvd.conf bằng vim (ghi kiểu rename) vẫn được nhận.', 'File cấu hình hỏng không làm kvd dừng.'],
+  hoi=[('rename(a, b) khi b đã tồn tại có an toàn trước sập máy không?', 'rename thay thế nguyên tử: luôn thấy hoặc b cũ hoặc b mới; vẫn cần fsync thư mục để tên mới bền.'),
+       ('Vì sao các hàm *at() quan trọng với chương trình chạy quyền cao?', 'Chúng làm việc tương đối với một fd thư mục đã mở, tránh tranh chấp khi kẻ khác đổi một thành phần đường dẫn giữa hai lần gọi.')],
+  sau='kvd phản ứng được với thay đổi file. Còn một loại sự kiện quan trọng hơn: tín hiệu — Ctrl-C, kill, SIGHUP. Bài sau là phần nền của tín hiệu.'),
+
+ dict(id='3.10', gio='3–4', t='Tín hiệu: khái niệm, loại, xử lý, gửi, mặt nạ, tín hiệu chờ',
+  noi='Phần 1 bài 1.8 gửi tín hiệu bằng kill; Phần 2 bài 2.5 thấy systemd gửi SIGTERM khi dừng dịch vụ. Bây giờ là phía nhận: chương trình xử lý tín hiệu thế nào.',
+  mt=['Liệt kê các loại tín hiệu và hành động mặc định.', 'Cài trình xử lý bằng sigaction (không dùng signal()); gửi tín hiệu bằng kill/raise/killpg.', 'Dùng tập tín hiệu, mặt nạ chặn, tín hiệu chờ; biết tín hiệu chuẩn không xếp hàng.'],
+  doc=[('TLPI', 'Ch.20: Signals: Fundamental Concepts', 431, 464)],
+  kt=[('Khái niệm', [
+        ('Tín hiệu là thông báo bất đồng bộ tới tiến trình; được sinh, chờ (pending), rồi chuyển giao; mỗi tín hiệu có hành động mặc định: kết thúc, core dump, bỏ qua, dừng, tiếp tục.', 'TLPI 432'),
+        ('Bảng các tín hiệu chuẩn (SIGINT, SIGTERM, SIGKILL, SIGHUP, SIGCHLD, SIGPIPE, SIGSEGV, SIGSTOP...).', 'TLPI 434')]),
+      ('Xử lý và gửi', [
+        ('signal() có ngữ nghĩa không khả chuyển; giới thiệu trình xử lý tín hiệu.', 'TLPI 441; TLPI 442'),
+        ('kill(pid, sig) với các giá trị pid đặc biệt; kill(pid, 0) để kiểm tiến trình còn tồn tại; raise, killpg; strsignal.', 'TLPI 445; TLPI 447; TLPI 448; TLPI 450')]),
+      ('Mặt nạ và tín hiệu chờ', [
+        ('sigset_t và các hàm sigemptyset/sigaddset...; sigprocmask chặn tín hiệu.', 'TLPI 450; TLPI 454'),
+        ('sigpending; tín hiệu chuẩn không xếp hàng: nhiều lần gửi khi đang chặn chỉ được nhận một lần.', 'TLPI 455; TLPI 456'),
+        ('sigaction là cách đúng để đặt trình xử lý (sa_mask, sa_flags); pause() chờ tín hiệu.', 'TLPI 460; TLPI 462')])],
+  hd=['`kill -l` và đối chiếu với bảng trong sách.', 'Cài trình xử lý SIGINT bằng sigaction, đếm số lần Ctrl-C.', 'Chặn SIGINT 5 giây bằng sigprocmask, nhấn Ctrl-C ba lần, bỏ chặn: nhận mấy lần?', 'Gõ lại `sig_sender.c` và `sig_receiver.c` để thấy tín hiệu không xếp hàng.'],
+  lab=dict(ten='kvd dừng êm',
+           buoc=['Biến kvd thành tiến trình chạy liên tục (vòng lặp chính tạm thời đọc lệnh từ một FIFO, sẽ đổi sang socket ở bài 3.23).', 'Cài trình xử lý SIGTERM và SIGINT chỉ đặt cờ `volatile sig_atomic_t dung = 1`; vòng lặp chính kiểm cờ, fsync, đóng file, xoá file pid, thoát mã 0.', 'Bỏ qua SIGPIPE (sẽ cần khi ghi vào socket client đã đóng).', 'Test: `systemctl stop` (hoặc `kill -TERM`) trong lúc đang ghi 100.000 bản ghi; khởi động lại và kiểm log không có bản ghi dở.']),
+  dat=['Dừng bằng TERM luôn thoát mã 0 và log sạch.', 'Trình xử lý không gọi hàm nào ngoài các thao tác an toàn với tín hiệu (chỉ ghi cờ).'],
+  hoi=[('Vì sao không gọi printf hay malloc trong trình xử lý tín hiệu?', 'Chúng không async-signal-safe: tín hiệu có thể ngắt chính printf/malloc đang giữ khoá hoặc cấu trúc dở dang, gọi lại sẽ hỏng dữ liệu hoặc treo.'),
+       ('SIGKILL và SIGSTOP có bắt được không?', 'Không, không bắt, không chặn, không bỏ qua được.')],
+  sau='Tín hiệu cơ bản đã xong, nhưng còn nhiều chỗ tinh tế: hàm nào gọi được trong trình xử lý, lời gọi bị ngắt, core dump, tín hiệu realtime, và cách nhận tín hiệu đồng bộ bằng signalfd.'),
+
+ dict(id='3.11', gio='4', t='Trình xử lý tín hiệu và tín hiệu nâng cao: reentrancy, EINTR, realtime, signalfd',
+  noi='Bài 3.10 chỉ cho trình xử lý đặt một cờ — cách an toàn nhất. Bài này giải thích vì sao, và đưa ra cách tốt hơn cho chương trình lớn: nhận tín hiệu như một sự kiện đọc được từ fd.',
+  mt=['Thiết kế trình xử lý an toàn: reentrant, async-signal-safe, errno, biến toàn cục.', 'Xử lý lời gọi bị ngắt (EINTR, SA_RESTART); hiểu core dump, tín hiệu phần cứng, trạng thái ngủ không ngắt được.', 'Dùng tín hiệu realtime, sigsuspend, sigwaitinfo, signalfd.'],
+  doc=[('TLPI', 'Ch.21: Signals: Signal Handlers', 465, 490), ('TLPI', 'Ch.22: Signals: Advanced Features', 491, 522)],
+  kt=[('Thiết kế trình xử lý', [
+        ('Hàm reentrant và danh sách hàm async-signal-safe; lưu và khôi phục errno; biến sig_atomic_t.', 'TLPI 466'),
+        ('Các cách kết thúc trình xử lý: _exit, siglongjmp, abort.', 'TLPI 472'),
+        ('Ngăn xếp tín hiệu riêng (sigaltstack) để bắt tràn stack; SA_SIGINFO cho thông tin người gửi.', 'TLPI 478; TLPI 481'),
+        ('Lời gọi hệ thống bị ngắt trả EINTR; SA_RESTART tự khởi động lại một số lời gọi.', 'TLPI 486')]),
+      ('Nâng cao', [
+        ('Core dump và cách bật; trường hợp đặc biệt của SIGKILL/SIGSTOP/SIGCONT; trạng thái TASK_INTERRUPTIBLE và UNINTERRUPTIBLE.', 'TLPI 492; TLPI 494; TLPI 495'),
+        ('Tín hiệu do phần cứng sinh (SIGSEGV, SIGFPE) và đồng bộ/bất đồng bộ; thời điểm và thứ tự chuyển giao.', 'TLPI 496; TLPI 497'),
+        ('Tín hiệu realtime xếp hàng và mang dữ liệu (sigqueue).', 'TLPI 500'),
+        ('sigsuspend chờ tín hiệu không tranh chấp; sigwaitinfo nhận đồng bộ; signalfd biến tín hiệu thành dữ liệu đọc từ fd.', 'TLPI 508; TLPI 512; TLPI 515')])],
+  hd=['Gõ lại `nonreentrant.c` (gọi crypt trong trình xử lý) và quan sát kết quả sai.', 'read() từ terminal, gửi tín hiệu có và không có SA_RESTART; quan sát EINTR.', '`ulimit -c unlimited`, gây SIGSEGV, mở core bằng gdb (`coredumpctl gdb` trên systemd).', 'Gửi 5 tín hiệu SIGRTMIN bằng sigqueue khi đang chặn: nhận đủ 5.'],
+  lab=dict(ten='kvd nhận tín hiệu qua signalfd; SIGHUP để mở lại log',
+           buoc=['Chặn SIGTERM, SIGINT, SIGHUP, SIGUSR1 bằng sigprocmask ngay đầu main; tạo signalfd cho chúng.', 'Vòng lặp chính dùng poll() trên hai fd: kênh lệnh và signalfd (tiền thân của epoll ở bài 3.26).', 'SIGHUP: đóng và mở lại file log hoạt động (logrotate-friendly) và đọc lại kvd.conf; SIGUSR1: in stats vào stderr.', 'Sửa mọi vòng lặp read/write để xử lý EINTR đúng.', 'Test: gửi 1.000 SIGHUP liên tiếp trong lúc ghi; không có bản ghi hỏng, không treo.']),
+  dat=['Không còn trình xử lý tín hiệu kiểu bất đồng bộ nào trong mã.', 'Test 1.000 SIGHUP đạt; `logrotate` thử với copytruncate và với create + SIGHUP đều hoạt động.'],
+  hoi=[('Vì sao phải chặn tín hiệu trước khi tạo signalfd?', 'Nếu không chặn, tín hiệu sẽ được chuyển giao theo cách thường (mặc định là kết thúc tiến trình) trước khi kịp đọc từ fd.'),
+       ('pause() có thể chờ mãi mãi dù tín hiệu đã tới, vì sao, và sigsuspend sửa thế nào?', 'Tín hiệu có thể tới giữa lúc bỏ chặn và gọi pause; sigsuspend đổi mặt nạ và chờ trong một bước nguyên tử.')],
+  sau='Tín hiệu đã trở thành sự kiện bình thường. Một nguồn sự kiện nữa mà kvd cần: thời gian — bộ hẹn giờ, timeout, và ngủ chính xác.'),
+
+ dict(id='3.12', gio='3', t='Bộ hẹn giờ và ngủ: itimer, nanosleep, đồng hồ POSIX, timerfd',
+  noi='Ở bài 3.7, chế độ bền batch cần “mỗi 10 ms”. Bài này cung cấp các công cụ cho việc đó và cho timeout của client chậm.',
+  mt=['Dùng setitimer/alarm và hiểu độ chính xác của bộ hẹn giờ.', 'Đặt timeout cho lời gọi chặn; ngủ bằng nanosleep/clock_nanosleep.', 'Dùng đồng hồ POSIX, bộ hẹn giờ POSIX và timerfd.'],
+  doc=[('TLPI', 'Ch.23: Timers and Sleeping', 523, 556)],
+  kt=[('Bộ hẹn giờ cổ điển', [
+        ('setitimer với ITIMER_REAL/VIRTUAL/PROF; alarm() đơn giản hơn.', 'TLPI 523'),
+        ('Lịch và độ chính xác phụ thuộc vào jiffy và bộ hẹn giờ độ phân giải cao.', 'TLPI 529'),
+        ('Timeout cho lời gọi chặn bằng alarm + tín hiệu (có tranh chấp).', 'TLPI 530')]),
+      ('Ngủ và đồng hồ', [
+        ('sleep, nanosleep (có thể bị ngắt, trả thời gian còn lại).', 'TLPI 531'),
+        ('Đồng hồ POSIX: CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID; clock_nanosleep với thời điểm tuyệt đối.', 'TLPI 535')]),
+      ('Bộ hẹn giờ POSIX và timerfd', [
+        ('timer_create/timer_settime, nhiều bộ hẹn giờ mỗi tiến trình, thông báo bằng tín hiệu hoặc thread; overrun.', 'TLPI 539'),
+        ('timerfd_create: bộ hẹn giờ thông báo qua fd, đọc được số lần hết hạn; hợp với poll/epoll.', 'TLPI 551')])],
+  hd=['Đo độ lệch của nanosleep(1 ms) 1.000 lần.', 'So sánh ngủ tương đối và clock_nanosleep TIMER_ABSTIME trong vòng lặp tuần hoàn 10 ms.', 'Gõ lại `demo_timerfd.c`.', 'Dùng alarm để timeout một read() trên terminal.'],
+  lab=dict(ten='Chế độ bền batch đúng nghĩa',
+           buoc=['Thêm timerfd 10 ms vào vòng poll của kvd; khi hết hạn và có bản ghi chưa đồng bộ thì fdatasync.', 'Thêm timeout ngắt kết nối client im lặng quá 30 giây (chuẩn bị cho bài socket).', 'Đo lại số set/giây ở chế độ batch so với bảng của bài 3.7, và độ trễ tối đa từ set tới khi bền.', 'Đảm bảo timerfd không gây thức dậy khi không có việc (tắt khi không có ghi mới).']),
+  dat=['Batch đạt gần thông lượng của none nhưng mọi bản ghi bền trong ≤ 20 ms.', 'Khi rảnh, kvd không thức dậy (kiểm bằng `strace -c` 10 giây: không có lời gọi nào).'],
+  hoi=[('Vì sao vòng lặp tuần hoàn dùng ngủ tương đối bị trôi dần?', 'Thời gian xử lý và độ trễ thức dậy cộng dồn qua mỗi vòng; ngủ tới thời điểm tuyệt đối tránh được.'),
+       ('Lợi ích của timerfd so với bộ hẹn giờ gửi tín hiệu?', 'Không cần trình xử lý tín hiệu, gộp được vào cùng vòng poll/epoll với các fd khác, đọc được số lần hết hạn bị lỡ.')],
+  sau='kvd là một tiến trình đơn. Để hiểu daemon, shell và server đa tiến trình, cần nắm cách tiến trình sinh ra, kết thúc, và cha chờ con — bộ ba fork, exit, wait.'),
+
+ dict(id='3.13', gio='4', t='Tạo, kết thúc và theo dõi tiến trình con: fork, exit, wait, SIGCHLD',
+  noi='Phần 1 bài 1.8 thấy cây tiến trình và zombie. Bài này tạo ra cây đó bằng mã: fork, kết thúc đúng cách, và chờ con mà không để lại zombie.',
+  mt=['Dùng fork và hiểu những gì con kế thừa (bộ nhớ copy-on-write, fd chung).', 'Kết thúc bằng exit/_exit, dùng trình thoát atexit; tránh tranh chấp sau fork.', 'Chờ con bằng wait/waitpid/waitid; xử lý zombie và trẻ mồ côi; dùng SIGCHLD.'],
+  doc=[('TLPI', 'Ch.24: Process Creation', 557, 574), ('TLPI', 'Ch.25: Process Termination', 575, 584), ('TLPI', 'Ch.26: Monitoring Child Processes', 585, 606)],
+  kt=[('fork', [
+        ('Tổng quan fork, exit, wait, execve (hình 24-1).', 'TLPI 557'),
+        ('fork trả hai lần; con có bản sao (copy-on-write) bộ nhớ và chia sẻ file mở với cha.', 'TLPI 559'),
+        ('vfork (lịch sử); tranh chấp sau fork: không biết ai chạy trước; đồng bộ bằng tín hiệu.', 'TLPI 566; TLPI 569; TLPI 571')]),
+      ('Kết thúc', [
+        ('_exit là syscall; exit gọi trình thoát và xả bộ đệm stdio.', 'TLPI 575; TLPI 577'),
+        ('atexit/on_exit; bộ đệm stdio bị nhân đôi qua fork (gọi _exit trong con).', 'TLPI 577; TLPI 581')]),
+      ('Theo dõi con', [
+        ('wait, waitpid (WNOHANG, WUNTRACED), giá trị trạng thái và macro WIFEXITED/WEXITSTATUS/WIFSIGNALED.', 'TLPI 585'),
+        ('Trẻ mồ côi được init (hoặc subreaper) nhận; zombie tồn tại tới khi cha wait.', 'TLPI 597'),
+        ('SIGCHLD: trình xử lý phải lặp waitpid WNOHANG vì tín hiệu không xếp hàng.', 'TLPI 599')])],
+  hd=['Gõ lại `t_fork.c`, in PID/PPID ở cha và con.', '`fork_whos_on_first.c`: chạy 1.000 lần và đếm ai chạy trước.', 'Tạo zombie và nhìn trong ps; sửa bằng waitpid.', 'Cài SIGCHLD bằng sigaction và lặp waitpid(-1, &st, WNOHANG).'],
+  lab=dict(ten='vsh bước 1 và chế độ tiền fork cho kvd',
+           buoc=['Bắt đầu repo con `vsh` (shell mini): đọc dòng, tách từ, fork, con gọi một hàm giả, cha waitpid và in mã thoát dạng `[exit 0]` hoặc `[signal 9]`.', 'Trong kvd thêm `kvctl bench --procs N`: fork N tiến trình con, mỗi con ghi M bản ghi, cha thu trạng thái từng con và in tổng hợp; không để lại zombie (kiểm bằng ps trong lúc chạy).', 'Viết test: con bị kill -9 giữa chừng thì cha báo đúng tín hiệu.']),
+  dat=['vsh in đúng mã thoát/tín hiệu của con.', 'bench không có zombie và tổng số bản ghi khớp.'],
+  hoi=[('Vì sao con sau fork nên gọi _exit thay vì exit khi không exec?', 'exit sẽ chạy trình thoát và xả bộ đệm stdio đã được sao chép từ cha, gây in trùng hoặc chạy dọn dẹp hai lần.'),
+       ('Trình xử lý SIGCHLD chỉ gọi waitpid một lần thì sao?', 'Nhiều con chết gần nhau chỉ sinh một SIGCHLD; những con còn lại thành zombie.')],
+  sau='Tiến trình con hiện chỉ là bản sao của cha. Để chạy một chương trình khác — như shell làm — cần exec. Bài sau: exec, system(), và clone, nền móng của thread và container.'),
+
+ dict(id='3.14', gio='4', t='Thực thi chương trình: execve, script thông dịch, fd và exec, system(), clone',
+  noi='Bài 3.13 tạo được con; bài này thay chương trình bên trong con bằng chương trình khác. Cặp fork + exec là cách mọi lệnh trong shell của bạn được chạy, và clone là cách thread và container ra đời.',
+  mt=['Dùng execve và họ exec của thư viện; giải thích shebang.', 'Kiểm soát fd qua exec (FD_CLOEXEC) và tín hiệu qua exec; tự viết system().', 'Giải thích clone và các cờ của nó; kế toán tiến trình; chi phí tạo tiến trình.'],
+  doc=[('TLPI', 'Ch.27: Program Execution', 607, 634), ('TLPI', 'Ch.28: Process Creation and Program Execution in More Detail', 635, 660)],
+  kt=[('exec', [
+        ('execve thay toàn bộ ảnh tiến trình; chỉ trả về khi lỗi.', 'TLPI 607'),
+        ('Họ exec: execl/execv/execlp/execvp/execle; tìm theo PATH, truyền môi trường.', 'TLPI 611'),
+        ('Script thông dịch: kernel đọc dòng `#!` và chạy trình thông dịch.', 'TLPI 616'),
+        ('fd mặc định còn mở qua exec; FD_CLOEXEC/O_CLOEXEC đóng tự động. Trình xử lý tín hiệu bị đặt về mặc định qua exec, mặt nạ thì giữ.', 'TLPI 619; TLPI 622')]),
+      ('system()', [
+        ('system() chạy lệnh qua sh -c; cài đặt đúng phải xử lý SIGINT, SIGQUIT, SIGCHLD.', 'TLPI 623; TLPI 626')]),
+      ('Chi tiết hơn', [
+        ('Kế toán tiến trình (acct).', 'TLPI 635'),
+        ('clone(): chia sẻ có chọn lọc bộ nhớ, fd, tín hiệu... — thread chính là clone với CLONE_VM|CLONE_FILES|...; namespace cũng bắt đầu từ cờ clone.', 'TLPI 642'),
+        ('Tốc độ tạo tiến trình: fork vs vfork vs clone.', 'TLPI 654'),
+        ('Thuộc tính nào giữ, thuộc tính nào mất qua fork và exec (bảng 28-4).', 'TLPI 656')])],
+  hd=['Viết `chay.c`: fork, exec `ls -l`, cha wait.', 'Script có shebang trỏ tới một chương trình C in argv; xem argv nhận được.', 'Mở một file không có O_CLOEXEC rồi exec `ls -l /proc/self/fd`.', 'Gõ lại `t_clone.c`.', 'Đo thời gian 10.000 lần fork+exit với tiến trình 1 GB heap (copy-on-write).'],
+  lab=dict(ten='vsh bước 2: chạy lệnh thật, chuyển hướng, ống',
+           buoc=['vsh dùng execvp để chạy lệnh; báo `vsh: lệnh không tồn tại` khi lỗi ENOENT (exit 127).', 'Hỗ trợ `<`, `>`, `>>`, `2>` bằng open + dup2 trong con trước exec.', 'Hỗ trợ ống nhiều tầng `a | b | c` (pipe, dup2, đóng đầu thừa — xem trước TLPI 943 nếu cần).', 'Mọi fd nội bộ của vsh mở với O_CLOEXEC; kiểm bằng `vsh -c "ls -l /proc/self/fd"`.', 'Builtin `cd`, `exit`.']),
+  dat=['`cat /etc/passwd | grep -v nologin | wc -l > n.txt` cho kết quả giống bash.', 'Lệnh con không thừa kế fd nào ngoài 0, 1, 2.'],
+  hoi=[('Vì sao `cd` phải là builtin của shell?', 'Thư mục làm việc là thuộc tính của từng tiến trình; con đổi thì cha không đổi.'),
+       ('Quên đóng đầu ghi của ống trong cha thì lệnh đọc cuối ống bị gì?', 'Nó không bao giờ nhận EOF vì vẫn còn một đầu ghi mở, nên treo.')],
+  sau='Tiến trình là đơn vị cách ly tốt nhưng đắt. Khi cần nhiều luồng chạy cùng chung bộ nhớ — như phục vụ nhiều client của kvd — ta dùng thread. Bài sau bắt đầu Pthreads.'),
+]
+
+from p3b_laptrinh import LESSONS as _B
+LESSONS = LESSONS + _B

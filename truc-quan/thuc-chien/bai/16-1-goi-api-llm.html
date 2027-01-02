@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>16.1 Gọi API LLM · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="16.1">
+<main>
+<div class="crumb">Phần 16 · Backend cho ứng dụng AI · Bài 1</div>
+<h1>Gọi API LLM: streaming, timeout, retry, chi phí theo token</h1>
+<p class="lede">Shop thêm trợ lý trả lời khách. Code gọi mô hình như gọi một dịch vụ JSON thường: timeout 10 giây, thử lại 3 lần. Câu trả lời dài cần 25 giây. Khách chờ 47 giây rồi nhận lỗi, còn shop có thể trả tiền cho cả bốn lần gọi.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Khách hỏi trợ lý: “So sánh ba mẫu máy lọc nước và cách thay lõi từng mẫu”. Backend gọi API mô hình, chờ trọn câu trả lời rồi trả về trình duyệt. Log (số minh họa):</p>
+<pre>09:14:02 llm.call     conv=c-381 try=1 timeout=10000ms
+09:14:12 llm.timeout  try=1 sau=10000ms          <b>← chưa nhận được byte trả lời nào</b>
+09:14:13 llm.call     try=2                      ← chờ 1 s
+09:14:23 llm.timeout  try=2
+09:14:25 llm.call     try=3                      ← chờ 2 s
+09:14:35 llm.timeout  try=3
+09:14:39 llm.call     try=4                      ← chờ 4 s
+09:14:49 llm.timeout  try=4
+09:14:49 chat.error   conv=c-381 khách_chờ=47.0s <b>← 4 lần × 10 s + 7 s chờ giữa các lần</b></pre>
+<p>Cả bốn lần đều hỏng vì cùng một lý do: câu này cần <b>25 giây</b>. Thử lại không làm mô hình viết nhanh hơn, và mỗi lần thử lại sinh lại <b>từ đầu</b>.</p>
+<p>API mô hình tính tiền theo <b>token</b> (mảnh chữ, cỡ một từ ngắn hoặc một phần từ), token vào và token ra giá khác nhau. Giả sử 3 đô cho 1 triệu token vào, 15 đô cho 1 triệu token ra (số minh họa, không phải giá của hãng nào). Câu này có 2.000 token vào và 1.200 token ra:</p>
+<table>
+<tr><th>Trường hợp</th><th>Tiền</th><th>Khách nhận được</th></tr>
+<tr><td>Gọi một lần, chờ đủ 25 s</td><td>2.000 × 3 + 1.200 × 15, chia 1 triệu = <b>0,024 đô</b></td><td>Câu trả lời</td></tr>
+<tr><td>4 lần bị cắt, hãng vẫn sinh tới hết</td><td>4 × 0,024 = <b>0,096 đô</b></td><td>Lỗi</td></tr>
+<tr><td>4 lần bị cắt, hãng ngừng sinh ngay khi bạn ngắt</td><td>4 × (0,006 + 450 × 15 / 1 triệu) = <b>0,051 đô</b></td><td>Lỗi</td></tr>
+</table>
+<p>Ngắt kết nối rồi hãng tính tiền thế nào thì tùy hãng và tùy kiểu gọi. Đừng mặc định là không mất tiền. Hai dòng dưới là hai giả định để thấy khoảng dao động.</p>
+<p>Sau khi sửa (cuối bài), cùng câu hỏi:</p>
+<pre>09:14:02.000 llm.call        conv=c-381 try=1 stream=true max_tokens=2048
+09:14:03.000 llm.first_token ttft=1000ms     <b>← khách thấy chữ đầu sau 1 s</b>
+09:14:27.000 llm.done        stop=xong tok_vào=2000 tok_ra=1200 tiền=0.0240 tổng=25000ms</pre>
+<p>Tổng vẫn 25 giây. Khác ở chỗ khách đọc được từ giây đầu, chỉ có một lần gọi, và log có đủ số để tính tiền.</p>
+<div id="demo"></div>
+<h3>Vì sao một câu trả lời mất 25 giây</h3>
+<p>Mô hình không tính ra cả câu trả lời rồi gửi. Nó đọc toàn bộ đầu vào, sinh <b>một token</b>, nối token đó vào đầu vào, rồi sinh token tiếp theo. Vì vậy độ trễ có hai số khác nhau:</p>
+<ul>
+<li><b>TTFT</b> (time to first token): từ lúc gửi tới token đầu tiên. Gồm xếp hàng ở hãng và đọc đầu vào, nên đầu vào dài thì TTFT dài.</li>
+<li><b>Tốc độ sinh</b>: số token mỗi giây sau đó.</li>
+</ul>
+<pre>tổng thời gian ≈ TTFT + số token ra ÷ tốc độ
+                = 1 s  + 1.200 ÷ 50 = <b>25 s</b></pre>
+<p>TTFT 1 s và 50 token/s là số minh họa. Số thật đổi theo mô hình, lúc tải, độ dài đầu vào. Mô hình có bước “suy nghĩ” trước khi viết thì token chữ đầu tiên có thể tới muộn hơn nhiều. Điểm cần giữ: <b>thời gian phụ thuộc độ dài câu trả lời, thứ bạn không biết trước</b>. Một dịch vụ JSON thường không như vậy.</p>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: tăng timeout</h2>
+<p>Đổi 10 giây thành 40 giây thì câu 25 giây đi qua, và hóa đơn hết bị nhân. Chưa đủ, vì:</p>
+<ul>
+<li>Khách nhìn vòng xoay 25 giây. Nhiều người đóng trang hoặc bấm gửi lại.</li>
+<li>Câu 2.500 token cần 1 + 2.500 ÷ 50 = 51 giây, lại vượt 40.</li>
+<li>Máy chủ treo thì phải đủ 40 giây mới biết, rồi mới thử lại.</li>
+<li>Các lớp ở giữa có hạn riêng. Nginx mặc định <code>proxy_read_timeout 60s</code> tính giữa hai lần đọc: response không stream im quá 60 giây là bị cắt, dù timeout trong code của bạn là 120 giây (tài liệu nginx <code>ngx_http_proxy_module</code>, tra tháng 12/2026).</li>
+</ul>
+<p>Một con số timeout phải vừa đủ dài cho câu trả lời dài, vừa đủ ngắn để phát hiện treo. Hai yêu cầu này không gộp được.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: stream, tách hạn giờ, thử lại đúng lúc</h2>
+<h3>a. Streaming bằng SSE</h3>
+<p>Đặt cờ stream, API trả <code>200</code> ngay rồi đẩy từng mảnh theo định dạng SSE (bài 5.6). Tên sự kiện khác nhau giữa các hãng, khung chung giống nhau: mở đầu, nhiều mảnh chữ, có thể có ping, có thể có lỗi, và một sự kiện kết thúc. Giao thức giả dùng trong bài:</p>
+<pre>event: batdau      data: {"token_vao":2000}
+event: chu         data: {"text":"Ba mẫu này "}
+event: ping        data: {}                        ← giữ kết nối, không có chữ
+event: chu         data: {"text":"khác nhau ở "}
+event: xong        data: {"lyDo":"xong","token_ra":1200}</pre>
+<p>(Trên dây, <code>event:</code> và <code>data:</code> nằm ở hai dòng, sau mỗi sự kiện là một dòng trống.)</p>
+<p>Đường đi: mô hình → backend của bạn → proxy → trình duyệt. <b>Mọi chặng</b> phải chuyển ngay. Một chặng gom đệm là khách lại chờ 25 giây:</p>
+<ul>
+<li>Nginx mặc định bật <code>proxy_buffering</code>. Tắt cho route này, hoặc backend trả header <code>X-Accel-Buffering: no</code>.</li>
+<li>Middleware nén gzip và code “đọc hết rồi mới ghi” cũng gom.</li>
+<li><code>EventSource</code> của trình duyệt chỉ gửi được <code>GET</code>. Chat thường gửi <code>POST</code>, nên trình duyệt dùng <code>fetch</code> và tự đọc luồng.</li>
+</ul>
+<p>Mạng giao <b>byte</b>, không giao sự kiện. Một lần đọc có thể dừng giữa <code>data:</code>, giữa JSON, hay giữa một chữ: “ả” là 3 byte trong UTF-8. Phải giữ phần thừa cho lần đọc sau.</p>
+<h3>b. Khách đóng trang thì hủy lên trên</h3>
+<p>Trình duyệt đóng, backend vẫn đang đọc từ hãng và mô hình vẫn viết cho không ai đọc. Backend phải nhận ra kết nối phía dưới đã đóng và <b>hủy request phía trên</b> (<code>AbortController</code>, hay <code>context</code> trong Go). Hủy giúp ngừng chờ và, ở nhiều API, ngừng sinh. Phần token đã vào và đã sinh vẫn có thể bị tính tiền: đọc điều khoản của hãng và đối chiếu hóa đơn.</p>
+<h3>c. Ba hạn giờ và một hạn tổng</h3>
+<table>
+<tr><th>Hạn</th><th>Đo từ đâu</th><th>Bắt lỗi gì</th><th>Ví dụ</th></tr>
+<tr><td>Nối</td><td>Gửi → nhận status</td><td>Mạng hỏng, hãng không nhận</td><td>3 s</td></tr>
+<tr><td>Token đầu</td><td>Gửi → mảnh chữ đầu</td><td>Xếp hàng quá lâu, kẹt</td><td>10 s</td></tr>
+<tr><td>Im lặng</td><td>Giữa hai lần nhận, sau chữ đầu</td><td>Luồng đứng giữa chừng</td><td>5 s</td></tr>
+<tr><td>Tổng</td><td>Cả lời gọi, gồm mọi lần thử</td><td>Chảy mãi, khách không chờ nữa (bài 5.8)</td><td>60 s</td></tr>
+</table>
+<p>Các số ví dụ dựa trên giả định TTFT thường quanh 1 s. Đo TTFT p99 và khoảng im lặng dài nhất của <b>đường gọi của bạn</b> rồi đặt cao hơn. Ping không được tính là chữ đầu: hãng kẹt nhưng vẫn ping thì hạn token đầu vẫn phải nổ.</p>
+<h3>d. Lỗi sau khi đã trả 200</h3>
+<p>Khi stream, status <code>200</code> đã đi từ trước. Hãng quá tải giữa chừng thì gửi một <b>sự kiện lỗi</b> trong luồng, hoặc kết nối đứt. Code chỉ kiểm status sẽ coi nửa câu trả lời là thành công. Quy tắc: <b>không thấy sự kiện kết thúc thì chưa xong</b>. Phía bạn gửi xuống trình duyệt cũng vậy: <code>200</code> đã đi rồi, phải có sự kiện lỗi của riêng bạn để giao diện hiện “bị gián đoạn”.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Lỗi nào thử lại</h3>
+<table>
+<tr><th>Gặp</th><th>Thử lại?</th><th>Vì sao</th></tr>
+<tr><td>Không nối được, quá hạn token đầu, đứt khi chưa có chữ</td><td>Có</td><td>Thường là lỗi tạm</td></tr>
+<tr><td><code>429</code> vượt nhịp</td><td>Có, chờ đúng <code>Retry-After</code></td><td>Hạn mức sẽ hồi (bài 16.2)</td></tr>
+<tr><td><code>500</code>, <code>502</code>, <code>503</code>, <code>504</code>, mã quá tải</td><td>Có, backoff</td><td>Phía hãng</td></tr>
+<tr><td><code>400</code>, <code>401</code>, <code>403</code>, <code>404</code>, <code>413</code></td><td>Không</td><td>Gửi lại y vậy vẫn sai</td></tr>
+<tr><td>Hết hạn mức chi tiêu (một số hãng cũng trả <code>429</code>)</td><td>Không</td><td>Chờ vài giây không đổi gì</td></tr>
+<tr><td>Khách hủy, hết hạn tổng</td><td>Không</td><td>Không còn ai chờ</td></tr>
+<tr><td>Bất cứ lỗi nào <b>sau khi khách đã thấy chữ</b></td><td>Không tự thử</td><td>Lần sinh mới cho câu khác, nối vào sẽ lặp hoặc mâu thuẫn</td></tr>
+</table>
+<p>Sau khi đã hiện chữ, hãy báo “trả lời bị gián đoạn” và cho khách bấm thử lại. Viết tiếp từ phần dở là một request mới với cách làm riêng theo từng API.</p>
+<p><code>Retry-After</code> là số giây hoặc một ngày giờ. Không có header thì dùng backoff lũy thừa có jitter, có trần, và trừ vào retry budget (bài 11.2). Chờ mà vượt hạn tổng thì đừng chờ.</p>
+<p><b>Đừng chồng hai lớp retry.</b> Nhiều SDK tự thử lại. Ví dụ tài liệu *Claude API errors* (tra tháng 12/2026): SDK mặc định thử lại 2 lần, kể cả lỗi timeout, theo <code>retry-after</code> nếu có, và không tự thử lại lỗi nằm trong luồng. Bọc thêm vòng “thử lại 3 lần” bên ngoài là tối đa 3 × 4 = <b>12 lần gọi</b> cho một câu hỏi. Chọn một lớp: đặt <code>max_retries</code> của SDK về 0, hoặc bỏ vòng của mình.</p>
+<p><b>Lời gọi có tác dụng phụ.</b> Mô hình được gọi công cụ (tạo phiếu hoàn tiền), công cụ chạy xong, luồng đứt, bạn thử lại: lần mới có thể gọi công cụ lần nữa. Công cụ phải idempotent theo khóa nghiệp vụ (mã đơn + loại thao tác), không theo id lần gọi do mô hình sinh, vì id đó đổi mỗi lần (bài 5.5, 16.5).</p>
+<h3>Chi phí tăng thế nào theo hội thoại</h3>
+<p>API kiểu này không nhớ lượt trước. Mỗi lượt bạn gửi lại prompt hệ thống và toàn bộ lịch sử. Gọi S là prompt hệ thống, u là token một câu hỏi, a là token một câu trả lời:</p>
+<pre>token vào lượt k   = S + u + (k−1) × (u + a)
+tổng vào sau n lượt = n×S + n×u + (u+a) × <b>n(n−1)/2</b>     ← tăng theo n²
+
+S = 1.000, u = 100, a = 300
+n = 10:  10.000 + 1.000 + 400 × 45  = 29.000 vào,  3.000 ra  → 0,132 đô
+n = 20:  20.000 + 2.000 + 400 × 190 = 98.000 vào,  6.000 ra  → 0,384 đô</pre>
+<p>Số lượt gấp 2, token vào gấp 3,4. Cách giữ: cắt hoặc tóm tắt lịch sử cũ, mở hội thoại mới khi đổi chủ đề, và cache phần đầu lặp lại (bài 16.3).</p>
+<h3>Trần token ra và lý do dừng</h3>
+<p>Mỗi request đặt <b>số token ra tối đa</b>. Chạm trần, mô hình dừng giữa câu. API báo bằng trường lý do dừng (tên và giá trị khác nhau theo hãng). Kiểm trường này: “hết token ra” không phải “xong”, nhất là khi đầu ra là JSON. Đặt trần theo nhu cầu thật; quá thấp thì cụt và phải gọi lại, tức trả tiền hai lần.</p>
+<h3>Ghi usage và chặn ngân sách</h3>
+<p>Ghi mỗi <b>lần thử</b>, kể cả lần hỏng: khách, tính năng, mô hình, token vào, token ra, lý do dừng, TTFT, tổng thời gian, tiền. Luồng bị cắt có thể không kèm số token cuối: ước lượng, đánh dấu là ước lượng, rồi đối chiếu với hóa đơn.</p>
+<p>Chặn <b>trước</b> khi gọi bằng trường hợp tệ nhất: 2.000 token vào + trần 2.048 token ra = 0,006 + 0,0307 = <b>0,0367 đô</b>. Khách còn ít hơn số đó trong ngày thì từ chối hoặc hạ trần. Trừ theo số thật khi xong. Nhiều request chạy cùng lúc phải giữ chỗ nguyên tử (bài 16.2).</p>
+<p>Prompt chứa đánh giá sản phẩm hay email của khách là dữ liệu không tin cậy (bài 16.5).</p>
+
+<h2><span class="no">⑤</span>Lab: client gọi mô hình</h2>
+<p>Mô hình giả nói giao thức ở mục ③, chạy trên đồng hồ ảo. Có sẵn <code>now()</code> (ms) và <code>sleep(ms)</code>. Viết bốn hàm.</p>
+<table class=api>
+<tr><th>Hàm</th><th>Làm gì</th></tr>
+<tr><td><code>docSSE(onSuKien)</code></td><td>Trả <code>nap(bytes)</code> nhận <code>Uint8Array</code> cắt ở bất kỳ đâu</td></tr>
+<tr><td><code>goiLLM(yc, moHinh, tc)</code></td><td>Gọi, đọc luồng, canh hạn, thử lại</td></tr>
+<tr><td><code>tinhChiPhi(usage, gia)</code></td><td><code>usage = {vao, ra}</code>, <code>gia</code> là đô cho 1 triệu token</td></tr>
+<tr><td><code>tongPhien(phien, gia)</code></td><td>Token và tiền của cả hội thoại</td></tr>
+</table>
+<p><b>docSSE:</b> dòng kết thúc bằng <code>\n</code> hoặc <code>\r\n</code>; dòng trống thì gọi <code>onSuKien({event, data})</code> nếu có dòng <code>data</code>, mặc định <code>event</code> là <code>"message"</code>; nhiều dòng <code>data</code> nối bằng <code>\n</code>; dòng bắt đầu bằng <code>:</code> bỏ qua; bỏ đúng một dấu cách sau <code>:</code>.</p>
+<p><b>moHinh.goi(yc, {tinHieu})</b> trả promise của <code>{ trangThai, tieuDe, doc() }</code>. <code>tieuDe["retry-after"]</code> là chuỗi số giây. <code>doc()</code> trả promise <code>{done, value}</code>. Cả hai có thể không bao giờ xong, hoặc ném lỗi mạng. <code>tinHieu</code> là <code>AbortSignal</code>.</p>
+<p><b>tc:</b> <code>tinHieuHuy</code> (AbortSignal, có thể thiếu), <code>onChu(text)</code>, <code>hanNoiMs</code> 3000, <code>hanTokenDauMs</code> 10000, <code>hanImLangMs</code> 5000, <code>hanTongMs</code> 60000, <code>soLanThu</code> 3 (tổng số lần gọi), <code>ngauNhien</code> = <code>Math.random</code>, <code>conNganSach()</code> trả <code>false</code> thì không thử lại.</p>
+<p><b>Trả về</b>, không ném lỗi: <code>{ ok: true, chu, lyDoDung, usage, soLan }</code> hoặc <code>{ ok: false, loi, chu, soLan }</code>. <code>loi</code> là <code>"noi"</code>, <code>"token_dau"</code>, <code>"im_lang"</code>, <code>"han_tong"</code>, <code>"huy"</code>, <code>"dut"</code>, <code>"http_429"</code> (mã tương ứng), hoặc <code>"luong_qua_tai"</code> (<code>luong_</code> + <code>loai</code> của sự kiện <code>loi</code>).</p>
+<ol>
+<li>Hạn nối và hạn token đầu tính từ đầu <b>mỗi lần thử</b>. Hạn im lặng tính giữa hai lần <code>doc()</code> trả về sau chữ đầu. Hạn tổng tính từ lúc gọi <code>goiLLM</code>.</li>
+<li>Bỏ một lần thử (quá hạn, lỗi, hủy) thì <code>abort</code> request của lần đó ngay.</li>
+<li>Thử lại khi: <code>noi</code>, <code>token_dau</code>, <code>im_lang</code>, <code>dut</code>, lỗi mạng, <code>http_408/429/5xx</code>, <code>luong_qua_tai</code>, <code>luong_may_chu</code>, <code>luong_qua_nhip</code>. Và <b>chưa</b> đưa chữ nào qua <code>onChu</code>.</li>
+<li>Chờ trước lần sau: có <code>retry-after</code> thì đúng số giây đó, không thì <code>ngauNhien() × min(8000, 500 × 2^(k−1))</code> với k là số lần đã hỏng. Thời gian chờ chạm hoặc vượt phần còn lại của hạn tổng thì trả lỗi vừa gặp, không chờ.</li>
+<li>Khách hủy trong lúc chờ cũng trả <code>"huy"</code> ngay.</li>
+</ol>
+<p><b>tongPhien:</b> <code>phien = { heThong, luot: [{hoi, dap}] }</code> (số token). Trả <code>{ vaoTungLuot, vao, ra, tien }</code>.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: hạn giờ cho một await</summary>
+<p>Viết <code>cho(promise, ms, tinHieu)</code> bằng <code>Promise.race</code> giữa promise, <code>sleep(ms)</code> và một promise xong khi <code>tinHieu</code> phát <code>abort</code>. Trước mỗi lần chờ, tính <code>ms</code> = min(hạn của giai đoạn, hạn tổng) − <code>now()</code>, và nhớ hạn nào đang chặt hơn để trả đúng mã lỗi.</p></details>
+<details class="hint"><summary>Gợi ý: ký tự UTF-8 bị cắt đôi</summary>
+<p><code>new TextDecoder()</code> dùng lại cho cả luồng, gọi <code>decode(bytes, { stream: true })</code>. Nó giữ byte dở cho lần sau.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<p>Không cần khóa API. Đã thử với Node 24.</p>
+<div class="lab">
+<ol>
+<li>Lưu code lab đã qua thành <code>lab.js</code>, lưu hai file ở mục ⑥ cạnh nó.</li>
+<li>Cửa sổ 1: <code>node may-chu-gia.mjs</code>.</li>
+<li>Cửa sổ 2: <code>node client.mjs on</code> (chữ hiện dần), <code>node client.mjs 429</code>, <code>node client.mjs ket</code>, <code>node client.mjs giua</code>. So số lần thử.</li>
+<li><code>node client.mjs huy</code> rồi nhìn cửa sổ 1: dòng <code>client ngắt</code> cho biết máy chủ dừng ở token nào.</li>
+<li>Đặt <code>SO_TOKEN</code> thành 1200 trong <code>may-chu-gia.mjs</code> và <code>hanTongMs: 10000</code> trong <code>client.mjs</code> để thấy câu dài bị hạn tổng cắt.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">may-chu-gia.mjs · mô hình giả nói SSE</div>
+<pre><span class="kw">import</span> http from <span class="s">"node:http"</span>;
+<span class="kw">const</span> SO_TOKEN = <span class="s">60</span>, MOI_TOKEN_MS = <span class="s">40</span>;
+<span class="kw">const</span> ngu = ms =&gt; <span class="kw">new</span> <span class="f">Promise</span>(r =&gt; <span class="f">setTimeout</span>(r, ms));
+<span class="kw">let</span> dem429 = <span class="s">0</span>;
+http.<span class="f">createServer</span>(<span class="kw">async</span> (req, res) =&gt; {
+  <span class="kw">const</span> che = <span class="kw">new</span> <span class="f">URL</span>(req.url, <span class="s">"http://x"</span>).searchParams.<span class="f">get</span>(<span class="s">"che"</span>) || <span class="s">"on"</span>;
+  req.<span class="f">resume</span>();                                            <span class="c">// không cần thân request</span>
+  <span class="kw">if</span> (che === <span class="s">"429"</span> &amp;&amp; dem429++ % <span class="s">2</span> === <span class="s">0</span>) {               <span class="c">// lần lẻ từ chối, lần chẵn cho qua</span>
+    res.<span class="f">writeHead</span>(<span class="s">429</span>, { <span class="s">"retry-after"</span>: <span class="s">"2"</span> }); <span class="kw">return</span> res.<span class="f">end</span>();
+  }
+  <span class="kw">let</span> dong = <span class="kw">false</span>, i = <span class="s">0</span>;
+  res.<span class="f">on</span>(<span class="s">"close"</span>, () =&gt; { dong = <span class="kw">true</span>; <span class="kw">if</span> (!res.writableFinished) console.<span class="f">log</span>(che, <span class="s">"client ngắt ở token"</span>, i); });
+  res.<span class="f">writeHead</span>(<span class="s">200</span>, { <span class="s">"content-type"</span>: <span class="s">"text/event-stream"</span>, <span class="s">"cache-control"</span>: <span class="s">"no-cache"</span>, <span class="s">"x-accel-buffering"</span>: <span class="s">"no"</span> });
+  <span class="kw">const</span> gui = (event, data) =&gt; res.<span class="f">write</span>(<span class="s">`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`</span>);
+  <span class="f">gui</span>(<span class="s">"batdau"</span>, { token_vao: <span class="s">2000</span> });
+  <span class="kw">if</span> (che === <span class="s">"ket"</span>) { <span class="kw">while</span> (!dong) { <span class="f">gui</span>(<span class="s">"ping"</span>, {}); <span class="kw">await</span> <span class="f">ngu</span>(<span class="s">1000</span>); } <span class="kw">return</span>; }
+  <span class="kw">await</span> <span class="f">ngu</span>(<span class="s">800</span>);
+  <span class="kw">for</span> (; i &lt; SO_TOKEN &amp;&amp; !dong; i++) {
+    <span class="kw">if</span> (che === <span class="s">"giua"</span> &amp;&amp; i === <span class="s">10</span>) { <span class="f">gui</span>(<span class="s">"loi"</span>, { loai: <span class="s">"qua_tai"</span> }); <span class="kw">return</span> res.<span class="f">end</span>(); }
+    <span class="f">gui</span>(<span class="s">"chu"</span>, { text: <span class="s">"chữ"</span> + (i + <span class="s">1</span>) + <span class="s">" "</span> });
+    <span class="kw">await</span> <span class="f">ngu</span>(MOI_TOKEN_MS);
+  }
+  <span class="kw">if</span> (dong) <span class="kw">return</span>;
+  <span class="f">gui</span>(<span class="s">"xong"</span>, { lyDo: <span class="s">"xong"</span>, token_ra: SO_TOKEN }); res.<span class="f">end</span>();
+}).<span class="f">listen</span>(<span class="s">8787</span>, () =&gt; console.<span class="f">log</span>(<span class="s">"mô hình giả ở http://localhost:8787"</span>));</pre>
+<div class="file">client.mjs · chạy code lab của bạn với fetch thật</div>
+<pre><span class="kw">import</span> { readFileSync } from <span class="s">"node:fs"</span>;
+<span class="kw">const</span> sleep = ms =&gt; <span class="kw">new</span> <span class="f">Promise</span>(r =&gt; <span class="f">setTimeout</span>(r, ms));
+<span class="kw">const</span> now = () =&gt; performance.<span class="f">now</span>();
+<span class="kw">const</span> code = <span class="f">readFileSync</span>(<span class="kw">new</span> <span class="f">URL</span>(<span class="s">"lab.js"</span>, <span class="kw">import</span>.meta.url), <span class="s">"utf8"</span>);
+<span class="kw">const</span> { goiLLM, tinhChiPhi } = <span class="kw">new</span> <span class="f">Function</span>(<span class="s">"sleep"</span>, <span class="s">"now"</span>, code + <span class="s">"\nreturn { goiLLM, tinhChiPhi };"</span>)(sleep, now);
+
+<span class="kw">const</span> che = process.argv[<span class="s">2</span>] || <span class="s">"on"</span>;
+<span class="kw">const</span> moHinh = {
+  <span class="kw">async</span> <span class="f">goi</span>(yc, { tinHieu }) {
+    <span class="kw">const</span> khoa = process.env.LLM_API_KEY || <span class="s">""</span>;              <span class="c">// API thật: khóa lấy từ biến môi trường</span>
+    <span class="kw">const</span> r = <span class="kw">await</span> <span class="f">fetch</span>(<span class="s">"http://localhost:8787/?che="</span> + che, {
+      method: <span class="s">"POST"</span>, signal: tinHieu, body: JSON.<span class="f">stringify</span>(yc),
+      headers: khoa ? { authorization: <span class="s">"Bearer "</span> + khoa } : {},
+    });
+    <span class="kw">const</span> doc = r.body?.<span class="f">getReader</span>();
+    <span class="kw">return</span> { trangThai: r.status, tieuDe: Object.<span class="f">fromEntries</span>(r.headers), doc: () =&gt; doc.<span class="f">read</span>() };
+  },
+};
+<span class="kw">const</span> huy = <span class="kw">new</span> <span class="f">AbortController</span>();
+<span class="kw">if</span> (che === <span class="s">"huy"</span>) <span class="f">setTimeout</span>(() =&gt; huy.<span class="f">abort</span>(), <span class="s">1500</span>);      <span class="c">// khách đóng trang</span>
+<span class="kw">const</span> t0 = <span class="f">now</span>();
+<span class="kw">const</span> kq = <span class="kw">await</span> <span class="f">goiLLM</span>({ hoi: <span class="s">"so sánh"</span> }, moHinh, {
+  tinHieuHuy: huy.signal, onChu: s =&gt; process.stdout.<span class="f">write</span>(s),
+  hanTokenDauMs: <span class="s">3000</span>, hanImLangMs: <span class="s">2000</span>, hanTongMs: <span class="s">30000</span>,
+});
+console.<span class="f">log</span>(<span class="s">"\n"</span>, { ...kq, chu: kq.chu.length + <span class="s">" ký tự"</span> }, Math.<span class="f">round</span>(<span class="f">now</span>() - t0) + <span class="s">" ms"</span>);
+<span class="kw">if</span> (kq.ok) console.<span class="f">log</span>(<span class="s">"tiền (giá minh họa):"</span>, <span class="f">tinhChiPhi</span>(kq.usage, { vao: <span class="s">3</span>, ra: <span class="s">15</span> }));
+<span class="kw">await</span> <span class="f">sleep</span>(<span class="s">200</span>);
+process.<span class="f">exit</span>(<span class="s">0</span>);                                             <span class="c">// lab không clearTimeout; code thật thì phải</span></pre>
+<div class="file">nginx · đừng gom đệm luồng chat</div>
+<pre>location /api/chat {
+    proxy_pass http://app:<span class="s">3000</span>;
+    proxy_http_version <span class="s">1.1</span>;
+    proxy_buffering off;
+    proxy_read_timeout 120s;      <span class="c"># tính giữa hai lần đọc, không phải cả response</span>
+}</pre>
+<p>Trong server thật, bắt “khách đóng trang” bằng <code>res.on("close", ...)</code> rồi gọi <code>abort()</code> cho request lên hãng, và <code>clearTimeout</code> mọi hẹn giờ khi xong.</p>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="300" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · Event Stream Protocol</a><span class="why">Định dạng SSE mà hầu hết API mô hình dùng để stream.</span></li>
+<li><a class="book" data-file="Machine Learning Systems Vol 1.pdf" data-page="792">Machine Learning Systems · LLM Serving</a><span class="why">Vì sao độ trễ tách thành token đầu và thời gian mỗi token.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="303" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Timeouts and Unbounded Delays</a><span class="why">Không có con số timeout đúng cho mọi lúc.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="298">Cloud Native Go · Retry và backoff</a><span class="why">Bão thử lại bắt đầu thế nào và backoff sửa gì.</span></li>
+<li><a class="book" data-file="HTTP The Definitive Guide (Gourley, Totty).pdf" data-page="122" data-vi="HTTP The Definitive Guide (Gourley, Totty).vi.mono.pdf">HTTP The Definitive Guide · Retries và idempotency</a><span class="why">Đứt kết nối thì không biết server đã làm tới đâu.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const X = (t, k) => 40 + t * k;
+const axis = (g, y, max, step, k) => {
+  g.line([40, y], [X(max, k), y], { color: "line" });
+  for (let t = 0; t <= max; t += step) g.text(X(t, k), y + 24, t + " s", { anchor: "middle", size: 13, color: "mu" });
+};
+const say = (g, y, s, c, key) => g.text(450, y, s, { anchor: "middle", size: 16, weight: 700, color: c, key: key || s });
+TC.stepper({
+  el: "#demo", vb: [900, 420], aria: "Timeout, streaming và retry khi gọi mô hình",
+  legend: [["ok", "chữ tới được khách"], ["hl", "đang chạy"], ["warn", "đang chờ"], ["fail", "bị cắt, mất công"]],
+  term: true,
+  modes: [
+    { name: "Timeout 10 s", sub: "thử lại 3 lần", steps: [
+      { k: 1, cost: "0,000", term: [T("POST không stream, timeout 10 s", "p")],
+        n: "Câu trả lời cần 25 giây: 1 giây tới token đầu, rồi 1.200 token ở 50 token mỗi giây. Backend đặt timeout 10 giây như với mọi dịch vụ JSON." },
+      { k: 1, cut: 1, cost: "0,024", term: [T("try=1 timeout sau 10000 ms", "err")],
+        n: "Tới giây thứ 10 mô hình mới viết được 450 token. Backend ngắt, không nhận được gì. Giả sử hãng vẫn tính đủ lần gọi này (một giả định, tùy hãng)." },
+      { k: 2, cut: 2, cost: "0,048", term: [T("try=2 timeout", "err")],
+        n: "Chờ 1 giây rồi thử lại. Mô hình không tiếp tục từ chỗ cũ: nó sinh lại từ token đầu tiên, với cùng tốc độ, nên kết cục giống hệt." },
+      { k: 4, cut: 4, cost: "0,096", term: [T("try=3, try=4 timeout", "err"), T("khách chờ 47 s, nhận lỗi", "err")],
+        n: "Bốn lần cộng ba lần chờ (1, 2, 4 giây) là 47 giây. Khách không có chữ nào. Tiền gấp bốn một lần gọi thành công trong giả định này." },
+    ] },
+    { name: "Tăng lên 40 s", sub: "chưa đủ", steps: [
+      { c: 10, s: 10, st: "warn", v: "giây 10: khách chỉ thấy vòng xoay", term: [T("timeout=40s, không stream", "p")],
+        n: "Timeout 40 giây thì câu 25 giây không bị cắt nữa. Nhưng response vẫn chỉ tới khi mô hình viết xong, nên khách không thấy gì suốt thời gian đó." },
+      { c: 25, s: 25, st: "ok", v: "giây 25: cả câu hiện một lúc", term: [T("200 OK sau 25 s", "ok")],
+        n: "Câu trả lời tới, tiền trả một lần. Với khách, 25 giây im lặng giống trang bị treo, nhiều người bấm gửi lại và tạo thêm một lần gọi." },
+      { c: 40, s: 51, st: "bad", v: "câu 2.500 token cần 51 s: lại bị cắt", term: [T("timeout sau 40000 ms", "err")],
+        n: "Bạn không biết trước câu trả lời dài bao nhiêu. Câu dài hơn một chút là vượt mốc mới, và mỗi lần thử lại giờ mất 40 giây." },
+      { c: 40, s: 0, st: "bad", v: "hãng treo: 40 s sau mới biết", term: [T("máy chủ không trả lời", "err")],
+        n: "Timeout dài cũng làm chậm việc phát hiện hỏng thật. Một con số không thể vừa chờ được câu dài vừa bắt nhanh request chết." },
+    ] },
+    { name: "Streaming", sub: "SSE qua 4 chặng", steps: [
+      { on: 4, req: true, txt: "", t: "giây 0: gửi câu hỏi", term: [T("POST stream=true", "p")],
+        n: "Request đi từ trình duyệt qua proxy và backend tới mô hình. Status 200 về sớm, trước khi có chữ nào." },
+      { on: 4, txt: "Ba mẫu này", t: "giây 1: token đầu", term: [T("ttft=1000ms", "ok")],
+        n: "Token đầu sinh ra là được đẩy đi ngay qua cả bốn chặng. Khách bắt đầu đọc ở giây thứ nhất dù câu trả lời còn 24 giây nữa mới xong." },
+      { on: 2, txt: "", t: "giây 12: proxy đang gom đệm", jam: true, term: [T("proxy_buffering on → khách chưa thấy gì", "err")],
+        n: "Chỉ cần một chặng gom đệm là mất hết tác dụng: proxy nhận từng mảnh nhưng giữ lại, khách lại nhìn vòng xoay. Lỗi này thường chỉ lộ trên production, nơi có proxy." },
+      { on: 4, txt: "Ba mẫu này khác nhau ở lõi lọc…", t: "giây 12: tắt đệm", term: [T("X-Accel-Buffering: no", "ok")],
+        n: "Tắt đệm cho route này, chữ chảy liên tục. Mạng vẫn giao byte theo khúc bất kỳ, nên mỗi chặng đọc luồng phải giữ lại phần sự kiện và phần ký tự còn dở." },
+      { on: 0, txt: "(khách đã đóng trang)", t: "giây 13: hủy ngược lên", abort: true, term: [T("res close → abort() request lên hãng", "warn")],
+        n: "Khách đóng trang thì không ai đọc nữa. Backend phải hủy request phía trên, nếu không mô hình viết tiếp tới hết. Phần đã sinh vẫn có thể bị tính tiền." },
+    ] },
+    { name: "Ba hạn giờ", sub: "và hạn tổng", steps: [
+      { r: 1, term: [T("ttft=1s, chữ đều tới giây 25: xong", "ok")],
+        n: "Luồng khỏe đi qua mọi hạn: nối trong 3 giây, có chữ trong 10 giây, không im quá 5 giây, xong trước 60 giây. Câu dài không còn bị cắt vì một con số ngắn." },
+      { r: 2, term: [T("3 s không có status → noi", "err")],
+        n: "Không nhận được cả status trong 3 giây thì có gì đó hỏng ở đường đi. Biết sớm, thử lại sớm." },
+      { r: 3, term: [T("200 rồi chỉ có ping 10 s → token_dau", "err")],
+        n: "Có 200 và có ping nhưng không có chữ. Ping chỉ chứng minh kết nối còn sống, không chứng minh mô hình đang viết, nên không được gia hạn mốc token đầu." },
+      { r: 4, term: [T("chữ tới giây 8 rồi im 5 s → im_lang", "err")],
+        n: "Đã có chữ rồi đứng. Hạn im lặng bắt được ở giây 13, không phải đợi tới hạn tổng. Khách đã đọc một phần nên không tự thử lại." },
+      { r: 5, term: [T("vẫn chảy ở giây 60 → han_tong", "warn")],
+        n: "Luồng vẫn đều nên ba hạn kia không nổ. Hạn tổng là lời hứa với khách và chặn cả tiền, tính gộp mọi lần thử và mọi lúc chờ." },
+    ] },
+    { name: "Thử lại?", sub: "bốn câu hỏi", steps: [
+      { a: "429, Retry-After: 2", seen: "khách chưa thấy chữ", v: "THỬ LẠI sau đúng 2 s", sub: "hạn mức sẽ hồi", st: "ok", term: [T("429 retry-after=2", "warn")],
+        n: "Hãng nói rõ khi nào quay lại. Gửi sớm hơn chỉ bị từ chối tiếp và làm hàng dài thêm." },
+      { a: "529 quá tải", seen: "khách chưa thấy chữ", v: "THỬ LẠI, backoff có jitter", sub: "trừ vào retry budget", st: "ok", term: [T("overloaded → chờ ngẫu nhiên ≤ 500 ms", "warn")],
+        n: "Lỗi tạm phía hãng. Jitter để hàng nghìn client không quay lại cùng lúc, budget để lúc hãng sập bạn không nhân tải lên." },
+      { a: "400 request sai", seen: "khách chưa thấy chữ", v: "KHÔNG thử lại", sub: "gửi lại vẫn sai", st: "bad", term: [T("400 invalid_request", "err")],
+        n: "Đầu vào sai, ví dụ vượt cửa sổ ngữ cảnh. Thử lại chỉ tốn thời gian của khách. Ghi log và sửa code." },
+      { a: "200, rồi lỗi giữa luồng", seen: "khách đã đọc 300 token", v: "KHÔNG tự thử lại", sub: "báo gián đoạn, để khách bấm", st: "bad", term: [T("event: loi sau 300 token", "err")],
+        n: "Status đã là 200 nên chỉ sự kiện lỗi cho biết. Sinh lại sẽ ra câu khác; nối vào chữ cũ thì lặp hoặc tự mâu thuẫn." },
+      { a: "khách đóng trang", seen: "không còn ai đọc", v: "HỦY, không thử lại", sub: "kể cả đang chờ backoff", st: "bad", term: [T("abort", "warn")],
+        n: "Hủy phải cắt được cả request đang chạy lẫn lúc đang ngủ chờ lần thử sau, nếu không một lời gọi vô chủ vẫn được gửi đi." },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m === 0) {
+      g.text(20, 26, "một câu hỏi, câu trả lời cần 25 s", { size: 15, weight: 700 });
+      [0, 11, 23, 37].forEach((t, k) => {
+        if (k >= S.k) return;
+        g.box(X(t, 16.4), 44 + k * 62, 164, 44, { title: "lần " + (k + 1), center: true, state: k < (S.cut || 0) ? "bad" : "hl", key: "a" + k });
+      });
+      axis(g, 296, 50, 10, 16.4);
+      say(g, 366, "tiền đã tiêu: " + S.cost + " đô", S.cut ? "bad" : "mu");
+      say(g, 404, S.cut === 4 ? "giây 47: khách nhận lỗi" : "khách chưa thấy gì", S.cut === 4 ? "bad" : "mu");
+    } else if (m === 1) {
+      const k = 13.6;
+      g.text(20, 36, "mô hình cần", { size: 15, weight: 700 });
+      if (S.s) g.box(40, 50, S.s * k, 52, { title: S.s + " s", center: true, state: "hl", key: "s" + S.s });
+      else g.box(40, 50, 816, 52, { title: "không bao giờ trả lời", center: true, state: "ghost", key: "s0" });
+      g.text(20, 154, "khách chờ", { size: 15, weight: 700 });
+      g.box(40, 168, S.c * k, 52, { title: S.c + " s", center: true, state: S.st, key: "c" + S.c + S.st });
+      axis(g, 262, 60, 10, k);
+      say(g, 352, S.v, S.st === "ok" ? "ok" : S.st === "bad" ? "bad" : "warn");
+    } else if (m === 2) {
+      const names = ["mô hình", "backend", "proxy", "trình duyệt"];
+      names.forEach((t, k) => g.box(20 + k * 230, 60, 170, 60, { title: t, center: true, state: S.jam && k === 2 ? "bad" : S.abort ? (k < 2 ? "warn" : "") : k < S.on ? "hl" : "", key: "p" + k }));
+      for (let k = 0; k < 3; k++) {
+        const L = 190 + k * 230, R = L + 52;                 // khe giữa hai ô
+        if (S.abort) g.arrow([R, 90], [L, 90], "", { bad: true, key: "x" + k });
+        else if (S.req) g.arrow([R, 90], [L, 90], "", { key: "q" + k });
+        else if (k < S.on - 1 || S.on === 4) g.arrow([L, 90], [R, 90], "", { ok: true, key: "f" + k });
+      }
+      say(g, 172, S.t, S.jam ? "bad" : S.abort ? "warn" : "acc");
+      g.text(20, 232, "màn hình khách", { size: 15, weight: 700 });
+      g.box(20, 248, 860, 80, { title: S.txt || "◌ đang chờ…", center: true, state: S.abort ? "ghost" : S.jam ? "bad" : S.txt ? "ok" : "warn", key: "t" + S.txt });
+    } else if (m === 3) {
+      const k = 13.6;
+      [["khỏe", 25, "ok", "xong ở 25 s"], ["không có status", 3, "bad", "nối: cắt ở 3 s"], ["chỉ có ping", 10, "bad", "token đầu: cắt ở 10 s"], ["chữ rồi đứng ở 8 s", 13, "bad", "im lặng: cắt ở 13 s"], ["chảy mãi", 60, "warn", "tổng: cắt ở 60 s"]].forEach(([a, t, st, r], j) => {
+        if (j >= S.r) return;
+        const y = 24 + j * 68;
+        g.text(40, y, a, { size: 15, weight: 700, key: "l" + j });
+        g.text(880, y, r, { anchor: "end", size: 15, weight: 700, color: st, key: "r" + j });
+        g.box(40, y + 10, t * k, 26, { state: st, r: 5, key: "b" + j });
+      });
+      axis(g, 368, 60, 10, k);
+    } else {
+      g.box(20, 40, 260, 70, { title: "backend", sub: "của bạn", center: true });
+      g.box(620, 40, 260, 70, { title: "mô hình", sub: "của hãng", center: true });
+      if (i === 4) g.arrow([284, 75], [616, 75], "hủy", { bad: true, key: "h" });
+      else g.arrow([616, 75], [284, 75], "", { bad: true, key: "e" + i });
+      say(g, 150, S.a, "warn");
+      g.box(200, 184, 500, 56, { title: S.seen, center: true, key: "s" + S.seen + i });
+      g.box(20, 290, 860, 80, { title: S.v, sub: S.sub, center: true, state: S.st, key: "v" + i });
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Cách ở đầu bài: chờ trọn câu trả lời, timeout 10 s, thử lại tới cùng.
+function docSSE(onSuKien) {
+  return function nap(bytes) {
+    for (const khoi of new TextDecoder().decode(bytes).split("\\n\\n")) {
+      const d = khoi.split("\\n").find(x => x.startsWith("data: "));
+      const e = khoi.split("\\n").find(x => x.startsWith("event: "));
+      if (d) onSuKien({ event: e ? e.slice(7) : "message", data: d.slice(6) });
+    }
+  };
+}
+
+async function goiLLM(yeuCau, moHinh, tc = {}) {
+  for (let soLan = 1; soLan <= 4; soLan++) {
+    const viec = (async () => {
+      const r = await moHinh.goi(yeuCau, {});
+      let chu = "", xong = null;
+      const nap = docSSE(s => {
+        if (s.event === "chu") chu += JSON.parse(s.data).text;
+        if (s.event === "xong") xong = JSON.parse(s.data);
+      });
+      for (;;) { const { done, value } = await r.doc(); if (done) break; nap(value); }
+      return { ok: true, chu, lyDoDung: xong && xong.lyDo, usage: { vao: 0, ra: 0 }, soLan };
+    })();
+    const kq = await Promise.race([viec, sleep(10000)]);
+    if (kq) { if (tc.onChu) tc.onChu(kq.chu); return kq; }
+  }
+  return { ok: false, loi: "noi", chu: "", soLan: 4 };
+}
+
+function tinhChiPhi(usage, gia) {
+  return (usage.vao + usage.ra) * gia.vao / 1e6;
+}
+
+function tongPhien(phien, gia) {
+  const vaoTungLuot = phien.luot.map(l => phien.heThong + l.hoi);
+  const vao = vaoTungLuot.reduce((s, x) => s + x, 0);
+  const ra = phien.luot.reduce((s, l) => s + l.dap, 0);
+  return { vaoTungLuot, vao, ra, tien: tinhChiPhi({ vao, ra }, gia) };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function docSSE(onSuKien) {
+  const giaiMa = new TextDecoder();                 // giữ byte dở giữa các lần nạp
+  let dem = "", loai = "", data = [];
+  return function nap(bytes) {
+    dem += giaiMa.decode(bytes, { stream: true });
+    let i;
+    while ((i = dem.indexOf("\\n")) >= 0) {
+      let d = dem.slice(0, i); dem = dem.slice(i + 1);
+      if (d.endsWith("\\r")) d = d.slice(0, -1);
+      if (d === "") {
+        if (data.length) onSuKien({ event: loai || "message", data: data.join("\\n") });
+        loai = ""; data = []; continue;
+      }
+      if (d[0] === ":") continue;
+      const c = d.indexOf(":");
+      const ten = c < 0 ? d : d.slice(0, c);
+      let v = c < 0 ? "" : d.slice(c + 1);
+      if (v[0] === " ") v = v.slice(1);
+      if (ten === "event") loai = v; else if (ten === "data") data.push(v);
+    }
+  };
+}
+
+// Chờ promise, tối đa ms, và bỏ ngay khi tín hiệu hủy phát
+function cho(promise, ms, tinHieu) {
+  let nghe;
+  const huy = new Promise((_, tuChoi) => {
+    nghe = () => tuChoi("huy");
+    if (tinHieu) { if (tinHieu.aborted) nghe(); else tinHieu.addEventListener("abort", nghe, { once: true }); }
+  });
+  const het = sleep(ms).then(() => { throw "het_gio"; });
+  return Promise.race([promise, het, huy]).finally(() => tinHieu && tinHieu.removeEventListener("abort", nghe));
+}
+
+async function motLan(yeuCau, moHinh, o, hanTong) {
+  const dieuKhien = new AbortController();
+  const batDau = now();
+  let chu = "", vao = 0, xong = null, loiLuong = null, ma = "noi", sau = 0;
+  // chờ tới hạn gần hơn giữa hạn của giai đoạn và hạn tổng
+  const doi = (promise, han, ten) => {
+    ma = hanTong <= han ? "han_tong" : ten;
+    return cho(promise, Math.min(han, hanTong) - now(), o.tinHieuHuy);
+  };
+  const hong = (loi, them) => { dieuKhien.abort(); return { loi, chu, ...them }; };
+  try {
+    const r = await doi(moHinh.goi(yeuCau, { tinHieu: dieuKhien.signal }), batDau + o.hanNoiMs, "noi");
+    if (r.trangThai !== 200) {
+      sau = Number(r.tieuDe["retry-after"]);
+      const s = r.trangThai;
+      return hong("http_" + s, { thuDuoc: s === 408 || s === 429 || s >= 500, sauMs: sau > 0 ? sau * 1000 : null });
+    }
+    const nap = docSSE(sk => {
+      if (xong || loiLuong) return;
+      const d = JSON.parse(sk.data);
+      if (sk.event === "batdau") vao = d.token_vao;
+      else if (sk.event === "chu") { chu += d.text; if (o.onChu) o.onChu(d.text); }
+      else if (sk.event === "xong") xong = d;
+      else if (sk.event === "loi") loiLuong = d.loai;
+    });
+    for (;;) {
+      const { done, value } = chu
+        ? await doi(r.doc(), now() + o.hanImLangMs, "im_lang")
+        : await doi(r.doc(), batDau + o.hanTokenDauMs, "token_dau");
+      if (done) return hong("dut", { thuDuoc: true });
+      nap(value);
+      if (xong) return { ok: true, chu, lyDoDung: xong.lyDo, usage: { vao, ra: xong.token_ra } };
+      if (loiLuong) return hong("luong_" + loiLuong, { thuDuoc: ["qua_tai", "may_chu", "qua_nhip"].includes(loiLuong) });
+    }
+  } catch (x) {
+    if (x === "huy") return hong("huy", { thuDuoc: false });
+    if (x === "het_gio") return hong(ma, { thuDuoc: ma !== "han_tong" });
+    return hong(chu ? "dut" : "noi", { thuDuoc: true });    // lỗi mạng
+  }
+}
+
+async function goiLLM(yeuCau, moHinh, tc = {}) {
+  const o = { hanNoiMs: 3000, hanTokenDauMs: 10000, hanImLangMs: 5000, hanTongMs: 60000,
+    soLanThu: 3, ngauNhien: Math.random, conNganSach: () => true, ...tc };
+  const hanTong = now() + o.hanTongMs;
+  const daHuy = () => o.tinHieuHuy && o.tinHieuHuy.aborted;
+  if (daHuy()) return { ok: false, loi: "huy", chu: "", soLan: 0 };
+  for (let soLan = 1; ; soLan++) {
+    const { thuDuoc, sauMs, ...kq } = await motLan(yeuCau, moHinh, o, hanTong);
+    if (kq.ok) return { ...kq, soLan };
+    const loi = { ok: false, loi: kq.loi, chu: kq.chu, soLan };
+    if (!thuDuoc || kq.chu || soLan >= o.soLanThu) return loi;
+    const choMs = sauMs ?? o.ngauNhien() * Math.min(8000, 500 * 2 ** (soLan - 1));
+    if (choMs >= hanTong - now() || !o.conNganSach()) return loi;
+    try { await cho(sleep(choMs), choMs + 1, o.tinHieuHuy); }
+    catch (x) { return { ...loi, loi: "huy" }; }
+  }
+}
+
+function tinhChiPhi(usage, gia) {
+  return (usage.vao * gia.vao + usage.ra * gia.ra) / 1e6;
+}
+
+function tongPhien(phien, gia) {
+  let lichSu = 0, vao = 0, ra = 0;
+  const vaoTungLuot = [];
+  for (const l of phien.luot) {
+    const v = phien.heThong + lichSu + l.hoi;      // gửi lại mọi lượt trước
+    vaoTungLuot.push(v); vao += v; ra += l.dap;
+    lichSu += l.hoi + l.dap;
+  }
+  return { vaoTungLuot, vao, ra, tien: tinhChiPhi({ vao, ra }, gia) };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-16-1", file: "goi-llm.js", ntests: 14, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let nhatKy = [];
+    const enc = new TextEncoder();
+    const SK = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    const BD = SK("batdau", { token_vao: 2000 }), PING = SK("ping", {});
+    const CHU = t => SK("chu", { text: t }), XONG = (lyDo = "xong", ra = 3) => SK("xong", { lyDo, token_ra: ra });
+    const LOI = loai => SK("loi", { loai });
+    /* Mỗi lần gọi dùng một kịch bản: { noi: ms tới status, ma, tieuDe, manh: [[chờ ms, chuỗi hoặc byte]], cuoi: "dong"|"treo"|"mang" } */
+    function moHinhGia(kichBan) {
+      const goi = [];
+      const theoHuy = (p, tin) => new Promise((dat, tu) => {
+        if (tin) { if (tin.aborted) return tu(new Error("aborted")); tin.addEventListener("abort", () => tu(new Error("aborted")), { once: true }); }
+        p.then(dat, tu);
+      });
+      const treo = () => new Promise(() => {});
+      return { goi: (yc, tc = {}) => {
+        const k = kichBan[Math.min(goi.length, kichBan.length - 1)], lan = { luc: now(), huyLuc: null };
+        goi.push(lan); nhatKy = goi;
+        ok(goi.length <= 12, "gọi mô hình hơn 12 lần: vòng thử lại không dừng");
+        const tin = tc.tinHieu;
+        if (tin) tin.addEventListener("abort", () => { lan.huyLuc = now(); }, { once: true });
+        let i = 0;
+        const doc = () => theoHuy((async () => {
+          const m = (k.manh || [])[i++];
+          if (!m) { if (k.cuoi === "treo") return treo(); if (k.cuoi === "mang") { await sleep(10); throw new Error("ECONNRESET"); } return { done: true }; }
+          await sleep(m[0]);
+          return { done: false, value: typeof m[1] === "string" ? enc.encode(m[1]) : m[1] };
+        })(), tin);
+        return theoHuy((async () => {
+          if (k.noi === Infinity) return treo();
+          await sleep(k.noi ?? 100);
+          if (k.loiNoi) throw new Error("ECONNREFUSED");
+          return { trangThai: k.ma || 200, tieuDe: k.tieuDe || {}, doc };
+        })(), tin);
+      }, lan: goi };
+    }
+    const TOT = (chu = ["Xin ", "chào"]) => ({ manh: [[0, BD], [900, CHU(chu[0])], ...chu.slice(1).map(c => [20, CHU(c)]), [20, XONG()]] });
+    function makeEnv(code) {
+      nhatKy = [];
+      const f = load(code, ["docSSE", "goiLLM", "tinhChiPhi", "tongPhien"], { sleep, now });
+      return { ...f, async chay(kichBan, tc = {}) {
+        const m = moHinhGia(kichBan), thay = [];
+        const r = await f.goiLLM({ hoi: "?" }, m, { ngauNhien: () => 1, onChu: t => thay.push(t), ...tc });
+        ok(r && typeof r === "object", "goiLLM phải trả về một object");
+        return { r, lan: m.lan, thay: thay.join(""), t: now() };
+      } };
+    }
+    const eq = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want));
+    const hong = (x, loi, soLan, what) => { eq([x.r.ok, x.r.loi, x.r.soLan], [false, loi, soLan], what + " · [ok, loi, soLan]"); eq(x.lan.length, soLan, what + " · số lần gọi mô hình"); };
+    const gan = (a, b, what) => ok(Math.abs(a - b) <= 2, what + ": nhận " + Math.round(a) + " ms, phải khoảng " + b + " ms");
+    const SSE = (e, manh) => { const ds = []; const nap = e.docSSE(s => ds.push([s.event, s.data])); for (const m of manh) nap(typeof m === "string" ? enc.encode(m) : m); return ds; };
+    const TESTS = [
+      { name: "SSE bị cắt bất kỳ đâu", desc: "Cắt giữa dòng, giữa hai dòng của một sự kiện, và từng byte một kể cả giữa chữ tiếng Việt.",
+        run(e) { eq(SSE(e, ["event: chu\nda", "ta: ab", "c\n", "\n"]), [["chu", "abc"]], "cắt giữa dòng"); const b = enc.encode("event: chu\ndata: giảm giá 🎁\n\ndata: ừ\n\n"); eq(SSE(e, [...b].map((_, i) => b.slice(i, i + 1))), [["chu", "giảm giá 🎁"], ["message", "ừ"]], "từng byte"); } },
+      { name: "SSE: các quy tắc dòng", desc: "Nhiều dòng data, CRLF, ghi chú, dấu cách, sự kiện thiếu dòng trống, nhiều sự kiện một khúc.",
+        run(e) { eq(SSE(e, [": ping\n\ndata: a\ndata:b\ndata:  c\n\n"]), [["message", "a\nb\n c"]], "nhiều dòng data"); eq(SSE(e, ["event: x\r", "\ndata: {\"a\":1}\r\n\r", "\n"]), [["x", "{\"a\":1}"]], "CRLF bị cắt"); eq(SSE(e, ["event: x\n\ndata: 1\n\nevent: y\ndata: 2\n\ndata: dở"]), [["message", "1"], ["y", "2"]], "event không data, và sự kiện dở"); eq(SSE(e, []), [], "không có gì"); } },
+      { name: "Đường thành công", desc: "Trả chữ, lý do dừng, usage; onChu nhận từng mảnh ngay, câu dài 25 s không bị cắt.",
+        async run(e) { const manh = [[0, BD], [1000, CHU("A")], ...Array.from({ length: 12 }, () => [2000, CHU("b")]), [0, XONG("xong", 13)]]; const thayLuc = []; const x = await e.chay([{ manh }], { onChu: () => thayLuc.push(now()) }); eq(x.r, { ok: true, chu: "A" + "b".repeat(12), lyDoDung: "xong", usage: { vao: 2000, ra: 13 }, soLan: 1 }, "kết quả"); gan(thayLuc[0], 1100, "onChu đầu tiên"); eq(thayLuc.length, 13, "số lần gọi onChu"); gan(x.t, 25100, "tổng thời gian"); } },
+      { name: "Hết token ra", desc: "lyDoDung = het_token_ra được giữ nguyên để giao diện biết câu bị cụt.",
+        async run(e) { const x = await e.chay([{ manh: [[0, BD], [500, CHU("nửa câu")], [10, XONG("het_token_ra", 2048)]] }]); eq([x.r.ok, x.r.lyDoDung, x.r.usage.ra], [true, "het_token_ra", 2048], "kết quả"); } },
+      { name: "Hạn nối", desc: "Không có status sau 3 s → hủy request đó, chờ 500 ms, thử lại. Hết 3 lần thì trả noi.",
+        async run(e) { let x = await e.chay([{ noi: Infinity }, TOT()]); eq([x.r.ok, x.r.soLan], [true, 2], "kết quả"); gan(x.lan[0].huyLuc, 3000, "hủy lần 1"); gan(x.lan[1].luc, 3500, "gọi lần 2"); const t0 = now(); x = await e.chay([{ noi: Infinity }]); hong(x, "noi", 3, "treo mãi"); gan(x.t - t0, 3000 * 3 + 500 + 1000, "tổng"); ok(x.lan.every(l => l.huyLuc !== null), "mọi lần bị bỏ đều phải abort"); x = await e.chay([{ loiNoi: true }, TOT()]); eq([x.r.ok, x.r.soLan], [true, 2], "lỗi kết nối"); } },
+      { name: "Hạn token đầu, ping không gia hạn", desc: "Chỉ có ping suốt 10 s thì bỏ lần đó và thử lại.",
+        async run(e) { const ping = { manh: [[0, BD], ...Array.from({ length: 30 }, () => [1000, PING])] }; const x = await e.chay([ping, TOT()]); eq([x.r.ok, x.r.soLan, x.thay], [true, 2, "Xin chào"], "kết quả"); gan(x.lan[0].huyLuc, 10000, "hủy lần 1"); gan(x.lan[1].luc, 10500, "gọi lần 2"); const y = await e.chay([{ manh: [[9000, CHU("muộn mà kịp")], [10, XONG()]] }]); eq([y.r.ok, y.r.soLan], [true, 1], "chữ đầu ở 9 s"); } },
+      { name: "Im lặng giữa chừng", desc: "Sau chữ đầu, quá 5 s không nhận gì → im_lang, không thử lại. Ping trong luồng đang chạy thì giữ được.",
+        async run(e) { let x = await e.chay([{ manh: [[0, BD], [1000, CHU("nửa")]], cuoi: "treo" }, TOT()]); hong(x, "im_lang", 1, "đứng sau chữ"); eq([x.r.chu, x.thay], ["nửa", "nửa"], "phần chữ đã có"); gan(x.t, 6100, "cắt lúc"); gan(x.lan[0].huyLuc, 6100, "abort lúc"); x = await e.chay([{ manh: [[500, CHU("a")], [4000, PING], [4000, PING], [4000, CHU("b")], [1, XONG()]] }]); eq([x.r.ok, x.r.chu], [true, "ab"], "im 4 s từng quãng"); } },
+      { name: "Đứt và lỗi giữa luồng", desc: "Không có sự kiện xong là chưa xong. Chưa có chữ thì thử lại, đã có chữ thì không.",
+        async run(e) { for (const cuoi of ["dong", "mang"]) { let x = await e.chay([{ manh: [[0, BD]], cuoi }, TOT()]); eq([x.r.ok, x.r.soLan], [true, 2], "đứt trước chữ (" + cuoi + ")"); x = await e.chay([{ manh: [[10, CHU("nửa")]], cuoi }, TOT()]); hong(x, "dut", 1, "đứt sau chữ (" + cuoi + ")"); eq(x.r.chu, "nửa", "chữ dở"); } let x = await e.chay([{ manh: [[10, LOI("qua_tai")]] }, TOT()]); eq([x.r.ok, x.r.soLan], [true, 2], "quá tải trước chữ"); ok(x.lan[0].huyLuc !== null, "bỏ lần lỗi thì abort"); x = await e.chay([{ manh: [[10, CHU("x") + LOI("qua_tai")]] }, TOT()]); hong(x, "luong_qua_tai", 1, "quá tải sau chữ"); x = await e.chay([{ manh: [[10, LOI("yeu_cau_sai")]] }, TOT()]); hong(x, "luong_yeu_cau_sai", 1, "lỗi không thử lại được"); } },
+      { name: "Mã HTTP", desc: "429 và 5xx thử lại; 400, 401, 403, 404, 413 thì không. Backoff 500 rồi 1000 ms, nhân với ngauNhien().",
+        async run(e) { for (const ma of [400, 401, 403, 404, 413]) hong(await e.chay([{ ma }, TOT()]), "http_" + ma, 1, "mã " + ma); for (const ma of [408, 429, 500, 502, 503, 529]) { const x = await e.chay([{ ma }, TOT()]); eq([x.r.ok, x.r.soLan], [true, 2], "mã " + ma); } let t0 = now(); let x = await e.chay([{ ma: 503 }]); hong(x, "http_503", 3, "503 mãi"); gan(x.lan[1].luc - t0, 600, "lần 2"); gan(x.lan[2].luc - t0, 1700, "lần 3"); t0 = now(); x = await e.chay([{ ma: 503 }, TOT()], { ngauNhien: () => 0.5 }); gan(x.lan[1].luc - t0, 350, "jitter 0,5"); t0 = now(); x = await e.chay([{ ma: 500 }], { soLanThu: 7 }); gan(x.lan[6].luc - x.lan[5].luc, 8100, "backoff có trần 8 s"); eq((await e.chay([{ ma: 500 }], { soLanThu: 1 })).lan.length, 1, "soLanThu = 1"); } },
+      { name: "Retry-After và budget", desc: "Header quyết định thời gian chờ. conNganSach() = false thì dừng ngay.",
+        async run(e) { let x = await e.chay([{ ma: 429, tieuDe: { "retry-after": "7" } }, TOT()]); gan(x.lan[1].luc, 7100, "gọi lại"); eq(x.r.ok, true, "kết quả"); const t0 = now(); x = await e.chay([{ ma: 429 }, TOT()], { conNganSach: () => false }); hong(x, "http_429", 1, "hết budget"); gan(x.t - t0, 100, "không chờ"); } },
+      { name: "Hạn tổng", desc: "Gộp mọi lần thử và lúc chờ. Đang chảy đều vẫn cắt. Chờ vượt hạn thì không chờ.",
+        async run(e) { let x = await e.chay([{ manh: Array.from({ length: 40 }, () => [1000, CHU("z")]) }], { hanTongMs: 8500 }); hong(x, "han_tong", 1, "chảy mãi"); gan(x.t, 8500, "cắt lúc"); gan(x.lan[0].huyLuc, 8500, "abort lúc"); let t0 = now(); x = await e.chay([{ noi: Infinity }], { hanTongMs: 5000 }); hong(x, "han_tong", 2, "hết giữa lần 2"); gan(x.t - t0, 5000, "cắt lúc"); t0 = now(); x = await e.chay([{ ma: 429, tieuDe: { "retry-after": "30" } }, TOT()], { hanTongMs: 20000 }); hong(x, "http_429", 1, "retry-after dài hơn hạn"); gan(x.t - t0, 100, "trả ngay"); } },
+      { name: "Khách hủy", desc: "Hủy lúc đang stream, lúc chờ backoff, hoặc trước khi gọi: abort ngay và không gọi thêm.",
+        async run(e) { const huySau = ms => { const c = new AbortController(); sleep(ms).then(() => c.abort()); return c.signal; }; let t0 = now(); let x = await e.chay([{ manh: [[0, BD]], cuoi: "treo" }, TOT()], { tinHieuHuy: huySau(2000) }); hong(x, "huy", 1, "đang chờ token"); gan(x.lan[0].huyLuc - t0, 2000, "abort request lên hãng"); gan(x.t - t0, 2000, "trả về"); t0 = now(); x = await e.chay([{ ma: 429, tieuDe: { "retry-after": "5" } }, TOT()], { tinHieuHuy: huySau(1000) }); hong(x, "huy", 1, "đang chờ backoff"); gan(x.t - t0, 1000, "trả về"); const c = new AbortController(); c.abort(); x = await e.chay([TOT()], { tinHieuHuy: c.signal }); hong(x, "huy", 0, "đã hủy từ trước"); } },
+      { name: "Chi phí một lần gọi", desc: "Token vào và token ra giá khác nhau.",
+        run(e) { const g = { vao: 3, ra: 15 }; ok(Math.abs(e.tinhChiPhi({ vao: 2000, ra: 1200 }, g) - 0.024) < 1e-9, "2000 vào, 1200 ra phải là 0,024"); ok(Math.abs(e.tinhChiPhi({ vao: 0, ra: 1000000 }, g) - 15) < 1e-9, "1 triệu token ra phải là 15"); eq(e.tinhChiPhi({ vao: 0, ra: 0 }, g), 0, "rỗng"); } },
+      { name: "Chi phí cả hội thoại", desc: "Mỗi lượt gửi lại prompt hệ thống và mọi câu hỏi, câu trả lời trước đó.",
+        run(e) { const g = { vao: 3, ra: 15 }; let r = e.tongPhien({ heThong: 1000, luot: [{ hoi: 100, dap: 300 }, { hoi: 50, dap: 10 }, { hoi: 7, dap: 1 }] }, g); eq([r.vaoTungLuot, r.vao, r.ra], [[1100, 1450, 1467], 4017, 311], "3 lượt lệch nhau"); for (const [n, vao, tien] of [[10, 29000, 0.132], [20, 98000, 0.384]]) { r = e.tongPhien({ heThong: 1000, luot: Array.from({ length: n }, () => ({ hoi: 100, dap: 300 })) }, g); eq(r.vao, vao, n + " lượt"); ok(Math.abs(r.tien - tien) < 1e-9, n + " lượt: tiền phải là " + tien); } r = e.tongPhien({ heThong: 1000, luot: [] }, g); eq([r.vaoTungLuot, r.vao, r.ra, r.tien], [[], 0, 0, 0], "chưa có lượt nào"); } },
+    ];
+    function metaOf() { return nhatKy.length ? "gọi mô hình lúc " + nhatKy.map(l => Math.round(l.luc) + " ms").join(", ") : ""; }
+  },
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,720 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>15.5 SQLi, SSRF, IDOR · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="15.5">
+<main>
+<div class="crumb">Phần 15 · Bảo mật thực chiến · Bài 5</div>
+<h1>SQL injection, SSRF, IDOR: ba lỗi backend hay mắc nhất</h1>
+<p class="lede">Một buổi rà soát ứng dụng quản lý đơn hàng tìm ra ba lỗi: ô lọc đơn trả về đơn của mọi shop, nút “nhập ảnh từ URL” đọc được địa chỉ nội bộ, và đổi số trên URL là xem được đơn người khác. Cả ba cùng một gốc: máy chủ cầm dữ liệu do người ngoài gửi và dùng nó với quyền của chính mình.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Ứng dụng phục vụ nhiều shop, chung một database. Bảng <code>orders</code> có 48.210 đơn. Shop 7 có 312 đơn, trong đó 205 đơn <code>paid</code>. Buổi rà soát do chính đội làm, trên môi trường thử với dữ liệu giả. Ba dòng log sau là ba phát hiện (minh họa):</p>
+<pre># Log ứng dụng, TRƯỚC khi sửa. Người gọi là tài khoản của shop 7
+GET  /api/orders?status=paid              200  rows=205
+GET  /api/orders?status=x' OR '1'='1      200  <b>rows=48210</b>          ← đơn của mọi shop
+POST /api/import-image  url=http://169.254.169.254/latest/meta-data/
+                                          200  <b>bytes=1103</b>          ← không phải ảnh
+GET  /api/orders/10482                    200  <b>shop_cua_don=12</b>     ← đơn của shop khác</pre>
+<pre># Cũng ba lời gọi đó, SAU khi sửa
+GET  /api/orders?status=x' OR '1'='1      200  <b>rows=0</b>
+POST /api/import-image  url=http://169.254.169.254/latest/meta-data/
+                                          400  dia_chi_khong_cong_khai
+GET  /api/orders/10482                    404</pre>
+<p>Đọc từng con số:</p>
+<ul>
+<li><code>rows=48210</code> bằng đúng số dòng của cả bảng. Điều kiện <code>shop_id = 7</code> đã mất tác dụng, dù code vẫn viết nó.</li>
+<li><code>rows=0</code> sau khi sửa: chuỗi lạ giờ chỉ là một giá trị của <code>status</code>. Không đơn nào có trạng thái tên như vậy.</li>
+<li><code>bytes=1103</code>: máy chủ đã gọi một địa chỉ mà người ngoài internet không tới được, rồi trả nội dung về cho họ.</li>
+<li><code>shop_cua_don=12</code>: tài khoản đã đăng nhập đúng, nhưng không ai hỏi đơn 10482 có phải của nó không.</li>
+</ul>
+<p>PostgreSQL bật <code>log_statement = 'all'</code> cho thấy chỗ khác nhau nằm ở đâu (rút gọn, chữ trong log đổi đôi chút giữa các bản):</p>
+<pre>TRƯỚC  LOG:  statement: SELECT * FROM orders WHERE shop_id = 7 AND status = 'x' OR '1'='1'
+SAU    LOG:  execute &lt;unnamed&gt;: SELECT * FROM orders WHERE shop_id = $1 AND status = $2
+       DETAIL:  parameters: $1 = '7', $2 = 'x'' OR ''1''=''1'</pre>
+<p>Trước: database nhận một chuỗi duy nhất, không biết đoạn nào do người lập trình viết, đoạn nào do người gọi gõ. Sau: nhận câu lệnh và giá trị riêng.</p>
+<table>
+<tr><th>Lỗi</th><th>Người ngoài điều khiển</th><th>Máy chủ dùng quyền gì</th><th>Hỏi còn thiếu</th></tr>
+<tr><td>SQL injection</td><td>Một đoạn của câu lệnh</td><td>Quyền của tài khoản database</td><td>Đây là dữ liệu hay là lệnh?</td></tr>
+<tr><td>SSRF</td><td>Địa chỉ máy chủ sẽ gọi</td><td>Vị trí của máy chủ trong mạng</td><td>Địa chỉ này có được phép gọi?</td></tr>
+<tr><td>IDOR</td><td>Id của bản ghi</td><td>Quyền đọc, ghi cả bảng của ứng dụng</td><td>Người này có quyền trên bản ghi này?</td></tr>
+</table>
+<p>Đăng nhập và token là chuyện của bài 15.2. Ở đây người gọi đã đăng nhập đúng, lỗi xảy ra sau đó.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: chặn những thứ trông xấu</h2>
+<p>Phản xạ đầu tiên của đội là ba miếng vá:</p>
+<table>
+<tr><th>Vá</th><th>Vì sao chưa đủ</th></tr>
+<tr><td>Thêm dấu <code>\</code> hoặc nhân đôi dấu nháy trước khi ghép chuỗi</td><td>PostgreSQL mặc định còn không coi <code>\</code> là ký tự thoát trong chuỗi thường. Và thoát nháy chỉ có nghĩa khi giá trị nằm <b>trong</b> cặp nháy. Ghép vào chỗ số (<code>id = </code> + id), tên cột hay <code>ASC/DESC</code> thì không có dấu nháy nào để thoát</td></tr>
+<tr><td>Cấm URL chứa <code>localhost</code>, <code>127.0.0.1</code>, <code>169.254</code></td><td>Một tên miền bất kỳ có thể trỏ tới IP nội bộ. Một địa chỉ có nhiều cách viết. Địa chỉ đúng có thể chuyển hướng sang địa chỉ cấm</td></tr>
+<tr><td>Đổi id tăng dần sang UUID</td><td>Khó dò hơn, nhưng ai có đường link (log, email, ảnh chụp màn hình) vẫn đọc được. Đây không phải phân quyền</td></tr>
+</table>
+<p>Cả ba cùng một kiểu: cố <b>nhận ra cái xấu</b>. Danh sách cái xấu không bao giờ đủ. Cách sửa đúng đi ngược lại: định rõ cái được phép, và làm cho dữ liệu không có đường đổi thành lệnh.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: sửa ở đúng ranh giới</h2>
+<h3>a. SQL: câu lệnh và dữ liệu đi riêng</h3>
+<pre><span class="c">// SAI: giá trị trở thành một phần của câu lệnh</span>
+db.<span class="f">query</span>(<span class="s">"SELECT * FROM orders WHERE shop_id = "</span> + shopId + <span class="s">" AND status = '"</span> + status + <span class="s">"'"</span>);
+
+<span class="c">// ĐÚNG: câu lệnh cố định, giá trị đi kèm</span>
+db.<span class="f">query</span>(<span class="s">"SELECT * FROM orders WHERE shop_id = $1 AND status = $2"</span>, [shopId, status]);</pre>
+<p>Với câu lệnh tham số hóa, database phân tích cú pháp khi <b>chưa có giá trị</b>. Cây của câu lệnh đã dựng xong, giá trị chỉ được đặt vào ô trống. Nó chứa dấu nháy, <code>OR</code> hay <code>;</code> thì vẫn là một chuỗi.</p>
+<p>Cần biết driver của mình làm gì. Một số thư viện chỉ <b>giả</b> tham số hóa: tự thay giá trị vào chuỗi ở phía ứng dụng rồi mới gửi (ví dụ <code>query()</code> của <code>mysql2</code>, hay PDO MySQL khi bật emulate prepares). Chúng có thoát ký tự cẩn thận hơn bạn tự viết, nhưng muốn database nhận hai phần riêng thì phải dùng prepare thật (<code>execute()</code> của <code>mysql2</code>). ORM cũng vậy: hàm thường thì an toàn, hàm <code>raw</code> ghép chuỗi thì không.</p>
+<p><b>Chỗ tham số không thay được.</b> Tên bảng, tên cột, <code>ASC</code>, <code>DESC</code> là cấu trúc câu lệnh, không phải giá trị. <code>ORDER BY $1</code> không báo lỗi, nhưng nó sắp theo một hằng số, tức là không sắp gì cả. Ở đây phải dùng <b>danh sách cho phép</b>: người gọi chọn một khóa, code tra ra chuỗi do chính mình viết.</p>
+<pre><span class="kw">const</span> COT = { ngay: <span class="s">"created_at"</span>, tong: <span class="s">"total"</span> };
+<span class="kw">if</span> (!Object.<span class="f">hasOwn</span>(COT, sapXep)) <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"sapXep không hợp lệ"</span>);   <span class="c">// "constructor" cũng bị từ chối</span>
+<span class="kw">const</span> sql = <span class="s">`SELECT * FROM orders WHERE shop_id = $1 ORDER BY ${COT[sapXep]} DESC`</span>;</pre>
+<p><b>LIKE.</b> <code>%</code> và <code>_</code> trong tham số vẫn là ký tự đại diện. Đây không phải injection, nhưng ô tìm kiếm gõ <code>%</code> sẽ ra mọi đơn và có thể rất chậm. Thoát <code>\</code>, <code>%</code>, <code>_</code> rồi mới bọc hai đầu bằng <code>%</code>.</p>
+<p><b>Quyền tối thiểu.</b> Ứng dụng nối database bằng một tài khoản chỉ có đúng quyền nó cần: không phải superuser, không sở hữu bảng, không <code>DROP</code>, không đọc bảng không liên quan. Nó không chặn injection, chỉ giới hạn thiệt hại khi còn sót một chỗ.</p>
+<h3>b. SSRF: kiểm địa chỉ thật, rồi nối đúng địa chỉ đó</h3>
+<p>Tính năng “nhập ảnh sản phẩm từ URL” bắt máy chủ tự gọi HTTP. Máy chủ đứng <b>bên trong</b> mạng: tới được trang quản trị nội bộ, database, và ở nhiều nhà cloud là dịch vụ metadata <code>169.254.169.254</code>, nơi có thể lấy khóa tạm của máy. Một số nhà cloud đòi thêm header hoặc token mới trả lời (ví dụ IMDSv2 của AWS). Nên bật, nhưng dịch vụ nội bộ khác không đòi như vậy.</p>
+<p>Thứ tự kiểm:</p>
+<ol>
+<li>Chỉ nhận <code>http</code>, <code>https</code>, cổng mặc định, không có <code>user:pass@</code>.</li>
+<li>Phân giải tên ra <b>tất cả</b> địa chỉ. Một địa chỉ không công khai là từ chối cả URL.</li>
+<li>Nối tới <b>đúng IP vừa kiểm</b>, vẫn gửi tên gốc trong <code>Host</code> và TLS. Nếu kiểm xong rồi để thư viện phân giải lại, DNS có thể trả địa chỉ khác ở lần sau (gọi là DNS rebinding).</li>
+<li>Tắt tự chuyển hướng. Mỗi <code>Location</code> là một URL mới, kiểm lại từ bước 1. Giới hạn số lần.</li>
+<li>Đặt timeout, giới hạn kích thước, kiểm kiểu nội dung, và đừng trả nguyên phản hồi lỗi về cho người gọi.</li>
+</ol>
+<p>Lớp thứ hai nằm ở <b>mạng</b>: tiến trình tải ảnh chỉ được ra ngoài qua một egress proxy, hoặc bị firewall, network policy chặn mọi dải nội bộ. Code có lỗi thì gói tin vẫn không đi được.</p>
+<h3>c. IDOR: điều kiện chủ sở hữu nằm trong chính câu truy vấn</h3>
+<pre><span class="c">// SAI: có đăng nhập, không có phân quyền</span>
+db.<span class="f">query</span>(<span class="s">"SELECT * FROM orders WHERE id = $1"</span>, [id]);
+
+<span class="c">// ĐÚNG: bản ghi của người khác coi như không tồn tại</span>
+db.<span class="f">query</span>(<span class="s">"SELECT * FROM orders WHERE id = $1 AND shop_id = $2"</span>, [id, phien.shopId]);</pre>
+<p><code>shopId</code> lấy từ <b>phiên đăng nhập</b>, không lấy từ URL, body hay header do người gọi gửi. Với khách mua hàng thì thêm <code>AND khach_id = $3</code>.</p>
+<p>Trả <code>404</code> cho cả “không có” lẫn “không phải của bạn”. Trả <code>403</code> tức là xác nhận đơn đó tồn tại.</p>
+<p>Lỗi hay sót ở chỗ không phải trang chi tiết: <code>UPDATE</code>, <code>DELETE</code>, trang danh sách, xuất file, tải hóa đơn. Với thao tác ghi còn một nửa nữa: <b>cột nào</b> được ghi. Nhét cả body vào <code>UPDATE</code> thì người gọi tự đổi được <code>shop_id</code> hay <code>total</code>.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Bảng ranh giới tin cậy</h3>
+<p>Ranh giới tin cậy là chỗ dữ liệu đi từ nơi mình không kiểm soát vào nơi có quyền. Mỗi ranh giới cần một chốt, đặt ngay tại đó.</p>
+<table>
+<tr><th>Nguồn</th><th>Đi vào đâu</th><th>Chốt chặn</th><th>Lớp đỡ phía sau</th></tr>
+<tr><td>Query, body, header</td><td>Câu SQL (giá trị)</td><td>Tham số hóa</td><td>Tài khoản DB quyền tối thiểu</td></tr>
+<tr><td><code>sort</code>, <code>order</code>, <code>fields</code></td><td>Câu SQL (cấu trúc)</td><td>Danh sách cho phép</td><td>Như trên</td></tr>
+<tr><td>URL, webhook, URL ảnh</td><td>Lời gọi mạng đi ra</td><td>Kiểm IP, nối đúng IP, kiểm mỗi bước chuyển</td><td>Egress proxy, network policy</td></tr>
+<tr><td>Id trên đường dẫn, trong body</td><td>Đọc, ghi bản ghi</td><td>Điều kiện chủ sở hữu trong truy vấn</td><td>Row level security</td></tr>
+<tr><td>Dữ liệu <b>đã lưu</b> trong DB</td><td>Bất kỳ chỗ nào ở trên</td><td>Y như dữ liệu mới gửi</td><td>Như trên</td></tr>
+</table>
+<p>Dòng cuối hay bị quên. Một tên shop lưu hôm qua, hôm nay job báo cáo ghép vào câu SQL, vẫn là injection.</p>
+<h3>Địa chỉ nào là “công khai”</h3>
+<table>
+<tr><th>Dải</th><th>Là gì</th></tr>
+<tr><td><code>127.0.0.0/8</code>, <code>::1</code></td><td>Chính máy chủ (loopback)</td></tr>
+<tr><td><code>10/8</code>, <code>172.16/12</code>, <code>192.168/16</code>, <code>fc00::/7</code></td><td>Mạng riêng</td></tr>
+<tr><td><code>169.254/16</code>, <code>fe80::/10</code></td><td>Link-local, có địa chỉ metadata</td></tr>
+<tr><td><code>100.64/10</code></td><td>Dùng chung phía nhà mạng, nhiều cloud dùng trong nội bộ</td></tr>
+<tr><td><code>0/8</code>, <code>224/4</code>, <code>240/4</code>, các dải tài liệu, thử nghiệm</td><td>Không phải đích hợp lệ trên internet</td></tr>
+<tr><td><code>::ffff:0:0/96</code>, <code>64:ff9b::/96</code>, <code>2002::/16</code></td><td>IPv6 <b>mang địa chỉ IPv4 bên trong</b>, có thể dẫn về mạng nội bộ</td></tr>
+</table>
+<p>Với IPv4, chặn theo danh sách các dải đặc biệt là làm được vì danh sách ấy có đăng ký (IANA) và ít đổi. Với IPv6, đi chiều ngược lại cho gọn: chỉ nhận dải global unicast <code>2000::/3</code>, rồi bỏ các dải đặc biệt nằm trong đó. Trên production, dùng thư viện được bảo trì thay vì tự viết phép tính dải.</p>
+<h3>Row level security làm được gì</h3>
+<p>PostgreSQL có thể tự thêm điều kiện theo shop vào mọi câu lệnh trên bảng. Nó đỡ cho trường hợp một câu quên <code>shop_id</code>. Ba điều kiện để nó có tác dụng:</p>
+<ul>
+<li>Ứng dụng nối bằng role <b>không</b> phải chủ bảng, không phải superuser, không có <code>BYPASSRLS</code>. Ba loại đó bỏ qua policy (chủ bảng thì trừ khi bật <code>FORCE ROW LEVEL SECURITY</code>).</li>
+<li>Giá trị shop đặt bằng <code>set_config(..., true)</code> trong transaction. Đặt cho cả phiên thì connection trong pool mang shop của request trước sang request sau.</li>
+<li>Hiểu giới hạn: nếu còn injection, người tấn công chạy được SQL thì cũng có thể đổi giá trị đó. RLS đỡ cho lỗi quên điều kiện, không thay cho tham số hóa.</li>
+</ul>
+<h3>UUID, rate limit, kiểm thử</h3>
+<p>UUID ngẫu nhiên (v4) gần như không đoán được, nên chặn việc <b>dò</b> hàng loạt. UUID v7 có phần đầu là thời gian, đoán được một phần. Rate limit (bài 15.6) làm việc dò chậm lại. Cả hai không trả lời câu “người này có được xem không”.</p>
+<p>Kiểm phân quyền bằng <b>hai tài khoản</b> ở hai shop: tài khoản A tạo dữ liệu, tài khoản B gọi mọi endpoint với id của A. Kỳ vọng <code>404</code> và dữ liệu không đổi. Một tài khoản thì mọi thứ luôn xanh.</p>
+
+<h2><span class="no">⑤</span>Lab: viết ba lớp phòng thủ</h2>
+<p>Dữ liệu, DNS và HTTP đều giả, chạy trong trình duyệt. <code>phien = { vai: "khach" | "nhanvien", shopId, userId }</code>. Vai khác thì từ chối.</p>
+<p><b>1. <code>taoTruyVan(phien, boLoc)</code></b> trả <code>{ text, values }</code>. DB giả chỉ hiểu đúng khuôn này, phần trong <code>[ ]</code> là tùy chọn:</p>
+<pre>SELECT id, khach_id, trang_thai, tong FROM orders
+WHERE shop_id = $1 [AND khach_id = $n] [AND trang_thai = $n] [AND ghi_chu LIKE $n]
+ORDER BY &lt;tao_luc|tong&gt; &lt;ASC|DESC&gt;, id LIMIT $n</pre>
+<ul>
+<li><code>khach</code> chỉ thấy đơn của mình. <code>shop_id</code>, <code>khach_id</code> lấy từ <code>phien</code>.</li>
+<li><code>boLoc.trangThai</code>, <code>boLoc.tim</code> (tìm chuỗi con trong <code>ghi_chu</code>): bỏ qua nếu <code>undefined</code> hoặc <code>""</code>; không phải chuỗi thì ném lỗi.</li>
+<li><code>boLoc.sapXep</code>: <code>"ngay"</code> (mặc định) hoặc <code>"tong"</code>. <code>boLoc.chieu</code>: <code>"tang"</code> hoặc <code>"giam"</code> (mặc định). Khác thì ném lỗi.</li>
+<li><code>boLoc.soDong</code>: số nguyên thì kẹp vào 1…100, còn lại dùng 20.</li>
+</ul>
+<p><b>2. <code>urlAnToan(url, phanGiai)</code></b> (async) ném lỗi nếu không được phép, ngược lại trả <code>{ url, protocol, host, port, ip }</code>. <code>host</code> không có ngoặc vuông, <code>ip</code> là địa chỉ đầu tiên. <code>await phanGiai(host)</code> trả mảng mọi địa chỉ. Có sẵn <code>docIP(chuỗi)</code> trả <code>{ v: 4 | 6, b: [các byte] }</code>, hoặc <code>null</code> nếu không đọc được.</p>
+<p><b><code>taiAnh(url, phanGiai, goi)</code></b> (async): <code>await goi(đích)</code> gửi đúng một request tới <code>đích.ip</code>, trả <code>{ status, location, body }</code>. <code>200</code> thì trả <code>body</code>. <code>301, 302, 303, 307, 308</code> thì đi theo, tối đa 3 lần. Còn lại ném lỗi.</p>
+<p><b>3. <code>layDon(phien, id, db)</code></b> trả đơn hoặc <code>null</code>. <b><code>suaDon(phien, id, thayDoi, db)</code></b> trả <code>true</code>/<code>false</code>. <code>db.tim("orders", điều_kiện)</code> và <code>db.capNhat("orders", điều_kiện, thayDoi)</code> nhận điều kiện dạng <code>{ id, shop_id, khach_id }</code>, nối bằng AND.</p>
+<ul>
+<li><code>id</code> phải là số nguyên dương, sai thì trả <code>null</code> / <code>false</code>, không chạm DB.</li>
+<li><code>khach</code> chỉ sửa được <code>dia_chi</code> của đơn mình. <code>nhanvien</code> sửa được <code>trang_thai</code>, <code>ghi_chu</code> của đơn trong shop.</li>
+<li><code>thayDoi</code> rỗng, có cột ngoài danh sách, hoặc giá trị không phải chuỗi: ném lỗi, không ghi gì.</li>
+</ul>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: đánh số tham số</summary>
+<p>Viết <code>const p = v =&gt; "$" + values.push(v);</code>. Mỗi lần gọi vừa thêm giá trị vừa trả đúng số thứ tự, không bao giờ lệch.</p></details>
+<details class="hint"><summary>Gợi ý: kiểm một IP có thuộc dải</summary>
+<p>So <code>bit</code> đầu tiên: bit thứ <code>i</code> của mảng byte là <code>(b[i &gt;&gt; 3] &gt;&gt; (7 - (i &amp; 7))) &amp; 1</code>.</p></details>
+<details class="hint"><summary>Gợi ý: taiAnh</summary>
+<p>Một vòng lặp. Mỗi vòng gọi <code>urlAnToan</code> rồi mới <code>goi</code>. <code>Location</code> có thể là đường dẫn tương đối: <code>new URL(location, đích.url).href</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<ol>
+<li>Tạo file <code>demo.sql</code> từ mục ⑥, rồi chạy lần lượt từng lệnh dưới. Lệnh thứ hai đợi đến khi PostgreSQL nhận kết nối.</li>
+</ol>
+</div>
+<pre>docker run -d --name pg155 -e POSTGRES_PASSWORD=pg postgres:<span class="s">17</span>
+docker exec pg155 sh -c <span class="s">'until pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done'</span>
+docker cp demo.sql pg155:/tmp/demo.sql
+docker exec pg155 psql -U postgres -v ON_ERROR_STOP=<span class="s">1</span> -e -f /tmp/demo.sql
+docker rm -f pg155</pre>
+<div class="lab">
+<ol>
+<li>So số dòng của bốn câu <code>SELECT</code> với ghi chú trong file: ghép chuỗi, tham số, role <code>app</code> chưa chọn shop, role <code>app</code> đã chọn shop.</li>
+<li>Trong dự án của bạn: tìm mọi chỗ ghép chuỗi vào SQL, mọi chỗ máy chủ gọi URL lấy từ dữ liệu, mọi truy vấn chỉ có <code>WHERE id =</code>. Viết bài kiểm hai tài khoản ở mục ⑥ cho endpoint quan trọng nhất.</li>
+</ol>
+</div>
+<div class="callout">Chỉ thử trên hệ thống của bạn, hoặc hệ thống bạn được giao kiểm, với dữ liệu giả.</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">demo.sql · tham số hóa và row level security</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> orders (
+  id      bigint GENERATED ALWAYS <span class="kw">AS</span> IDENTITY <span class="kw">PRIMARY</span> <span class="kw">KEY</span>,
+  shop_id int  <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  status  text <span class="kw">NOT</span> <span class="kw">NULL</span>
+);
+<span class="kw">INSERT</span> <span class="kw">INTO</span> orders (shop_id, status) <span class="kw">VALUES</span> (<span class="s">7</span>, <span class="s">'paid'</span>), (<span class="s">7</span>, <span class="s">'new'</span>), (<span class="s">12</span>, <span class="s">'paid'</span>);
+
+<span class="c">-- 1. ghép chuỗi: AND tính trước OR → ra cả 3 đơn</span>
+<span class="kw">SELECT</span> * <span class="kw">FROM</span> orders <span class="kw">WHERE</span> shop_id = <span class="s">7</span> <span class="kw">AND</span> status = <span class="s">'x'</span> <span class="kw">OR</span> <span class="s">'1'</span>=<span class="s">'1'</span>;
+
+<span class="c">-- 2. tham số: cùng chuỗi đó chỉ là một giá trị → 0 đơn</span>
+PREPARE loc(int, text) <span class="kw">AS</span> <span class="kw">SELECT</span> * <span class="kw">FROM</span> orders <span class="kw">WHERE</span> shop_id = $<span class="s">1</span> <span class="kw">AND</span> status = $<span class="s">2</span>;
+EXECUTE loc(<span class="s">7</span>, <span class="s">'x'</span><span class="s">' OR '</span><span class="s">'1'</span><span class="s">'='</span><span class="s">'1'</span>);
+
+<span class="c">-- quyền tối thiểu + policy theo shop</span>
+<span class="kw">CREATE</span> ROLE app LOGIN PASSWORD <span class="s">'chi-de-thu'</span>;
+GRANT <span class="kw">SELECT</span>, <span class="kw">INSERT</span>, <span class="kw">UPDATE</span> <span class="kw">ON</span> orders TO app;
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> orders ENABLE ROW LEVEL SECURITY;
+<span class="kw">CREATE</span> POLICY theo_shop <span class="kw">ON</span> orders
+  <span class="kw">USING</span> (shop_id = NULLIF(current_setting(<span class="s">'app.shop_id'</span>, true), <span class="s">''</span>)::int);
+
+<span class="kw">SET</span> ROLE app;
+<span class="c">-- 3. chưa chọn shop → 0 đơn</span>
+<span class="kw">SELECT</span> * <span class="kw">FROM</span> orders;
+<span class="kw">BEGIN</span>;
+<span class="kw">SELECT</span> set_config(<span class="s">'app.shop_id'</span>, <span class="s">'7'</span>, true);
+<span class="c">-- 4. câu quên điều kiện shop_id vẫn chỉ ra 2 đơn của shop 7</span>
+<span class="kw">SELECT</span> * <span class="kw">FROM</span> orders;
+<span class="kw">COMMIT</span>;
+RESET ROLE;</pre>
+<div class="file">tai-anh.mjs · Node: kiểm rồi nối đúng IP đã kiểm</div>
+<pre><span class="kw">import</span> http from <span class="s">"node:http"</span>;
+<span class="kw">import</span> https from <span class="s">"node:https"</span>;
+<span class="kw">import</span> net from <span class="s">"node:net"</span>;
+<span class="kw">import</span> { lookup } from <span class="s">"node:dns/promises"</span>;
+
+<span class="kw">const</span> cam4 = <span class="kw">new</span> net.<span class="f">BlockList</span>();
+<span class="kw">for</span> (<span class="kw">const</span> [a, n] <span class="kw">of</span> [[<span class="s">"0.0.0.0"</span>, <span class="s">8</span>], [<span class="s">"10.0.0.0"</span>, <span class="s">8</span>], [<span class="s">"100.64.0.0"</span>, <span class="s">10</span>], [<span class="s">"127.0.0.0"</span>, <span class="s">8</span>],
+  [<span class="s">"169.254.0.0"</span>, <span class="s">16</span>], [<span class="s">"172.16.0.0"</span>, <span class="s">12</span>], [<span class="s">"192.0.0.0"</span>, <span class="s">24</span>], [<span class="s">"192.0.2.0"</span>, <span class="s">24</span>], [<span class="s">"192.168.0.0"</span>, <span class="s">16</span>],
+  [<span class="s">"198.18.0.0"</span>, <span class="s">15</span>], [<span class="s">"198.51.100.0"</span>, <span class="s">24</span>], [<span class="s">"203.0.113.0"</span>, <span class="s">24</span>], [<span class="s">"224.0.0.0"</span>, <span class="s">3</span>]]) cam4.<span class="f">addSubnet</span>(a, n, <span class="s">"ipv4"</span>);
+<span class="kw">const</span> global6 = <span class="kw">new</span> net.<span class="f">BlockList</span>();
+global6.<span class="f">addSubnet</span>(<span class="s">"2000::"</span>, <span class="s">3</span>, <span class="s">"ipv6"</span>);
+<span class="kw">const</span> cam6 = <span class="kw">new</span> net.<span class="f">BlockList</span>();
+<span class="kw">for</span> (<span class="kw">const</span> [a, n] <span class="kw">of</span> [[<span class="s">"2001::"</span>, <span class="s">23</span>], [<span class="s">"2001:db8::"</span>, <span class="s">32</span>], [<span class="s">"2002::"</span>, <span class="s">16</span>]]) cam6.<span class="f">addSubnet</span>(a, n, <span class="s">"ipv6"</span>);
+
+<span class="kw">const</span> congKhai = ({ address, family }) =&gt; family === <span class="s">4</span>
+  ? !cam4.<span class="f">check</span>(address, <span class="s">"ipv4"</span>)
+  : global6.<span class="f">check</span>(address, <span class="s">"ipv6"</span>) &amp;&amp; !cam6.<span class="f">check</span>(address, <span class="s">"ipv6"</span>);
+
+<span class="kw">async</span> <span class="kw">function</span> <span class="f">kiem</span>(chuoi) {
+  <span class="kw">const</span> u = <span class="kw">new</span> <span class="f">URL</span>(chuoi);
+  <span class="kw">if</span> (![<span class="s">"http:"</span>, <span class="s">"https:"</span>].<span class="f">includes</span>(u.protocol) || u.port || u.username || u.password) <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"url_khong_hop_le"</span>);
+  <span class="kw">const</span> ds = <span class="kw">await</span> <span class="f">lookup</span>(u.hostname.<span class="f">replace</span>(/^\[|\]$/g, <span class="s">""</span>), { all: <span class="kw">true</span> });
+  <span class="kw">if</span> (!ds.length || !ds.<span class="f">every</span>(congKhai)) <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"dia_chi_khong_cong_khai"</span>);
+  <span class="kw">return</span> { u, ip: ds[<span class="s">0</span>] };
+}
+
+<span class="c">// một request tới đúng ip; tên gốc vẫn dùng cho Host và kiểm chứng chỉ TLS</span>
+<span class="kw">const</span> goi = ({ u, ip }) =&gt; <span class="kw">new</span> <span class="f">Promise</span>((xong, loi) =&gt; {
+  <span class="kw">const</span> lib = u.protocol === <span class="s">"https:"</span> ? https : http;
+  <span class="kw">const</span> req = lib.<span class="f">get</span>(u, {
+    agent: <span class="kw">false</span>, signal: AbortSignal.<span class="f">timeout</span>(<span class="s">5000</span>),
+    lookup: (ten, o, cb) =&gt; o.all ? <span class="f">cb</span>(<span class="kw">null</span>, [ip]) : <span class="f">cb</span>(<span class="kw">null</span>, ip.address, ip.family),
+  }, res =&gt; {
+    <span class="kw">if</span> (res.statusCode !== <span class="s">200</span>) { res.<span class="f">resume</span>(); <span class="kw">return</span> <span class="f">xong</span>({ status: res.statusCode, location: res.headers.location }); }
+    <span class="kw">if</span> (!/^image\/(jpeg|png|webp)/.<span class="f">test</span>(res.headers[<span class="s">"content-type"</span>] ?? <span class="s">""</span>)) { req.<span class="f">destroy</span>(); <span class="kw">return</span> <span class="f">loi</span>(<span class="kw">new</span> <span class="f">Error</span>(<span class="s">"khong_phai_anh"</span>)); }
+    <span class="kw">const</span> phan = []; <span class="kw">let</span> co = <span class="s">0</span>;
+    res.<span class="f">on</span>(<span class="s">"data"</span>, c =&gt; { co += c.length; <span class="kw">if</span> (co &gt; 5e6) req.<span class="f">destroy</span>(<span class="kw">new</span> <span class="f">Error</span>(<span class="s">"qua_lon"</span>)); <span class="kw">else</span> phan.<span class="f">push</span>(c); });
+    res.<span class="f">on</span>(<span class="s">"end"</span>, () =&gt; <span class="f">xong</span>({ status: <span class="s">200</span>, body: Buffer.<span class="f">concat</span>(phan) }));
+    res.<span class="f">on</span>(<span class="s">"error"</span>, loi);
+  });
+  req.<span class="f">on</span>(<span class="s">"error"</span>, loi);
+});
+
+<span class="kw">export</span> <span class="kw">async</span> <span class="kw">function</span> <span class="f">taiAnh</span>(url) {
+  <span class="kw">for</span> (<span class="kw">let</span> lan = <span class="s">0</span>; lan &lt;= <span class="s">3</span>; lan++) {
+    <span class="kw">const</span> dich = <span class="kw">await</span> <span class="f">kiem</span>(url);                       <span class="c">// kiểm lại ở MỖI bước</span>
+    <span class="kw">const</span> r = <span class="kw">await</span> <span class="f">goi</span>(dich);
+    <span class="kw">if</span> (r.status === <span class="s">200</span>) <span class="kw">return</span> r.body;
+    <span class="kw">if</span> (![<span class="s">301</span>, <span class="s">302</span>, <span class="s">303</span>, <span class="s">307</span>, <span class="s">308</span>].<span class="f">includes</span>(r.status) || !r.location) <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"tai_that_bai"</span>);
+    url = <span class="kw">new</span> <span class="f">URL</span>(r.location, dich.u).href;
+  }
+  <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"chuyen_huong_qua_nhieu"</span>);
+}</pre>
+<div class="file">hai-tai-khoan.test.mjs · khung bài kiểm, điền địa chỉ và token của môi trường thử</div>
+<pre><span class="kw">import</span> test from <span class="s">"node:test"</span>;
+<span class="kw">import</span> assert from <span class="s">"node:assert/strict"</span>;
+<span class="kw">const</span> { BASE, TOKEN_A, TOKEN_B, DON_CUA_A } = process.env;    <span class="c">// A và B thuộc hai shop khác nhau</span>
+<span class="kw">const</span> goi = (token, method, path, body) =&gt; <span class="f">fetch</span>(BASE + path, {
+  method, body: body &amp;&amp; JSON.<span class="f">stringify</span>(body),
+  headers: { authorization: <span class="s">"Bearer "</span> + token, <span class="s">"content-type"</span>: <span class="s">"application/json"</span> },
+});
+
+<span class="f">test</span>(<span class="s">"B không đọc, không sửa được đơn của A"</span>, <span class="kw">async</span> () =&gt; {
+  <span class="kw">const</span> truoc = <span class="kw">await</span> (<span class="kw">await</span> <span class="f">goi</span>(TOKEN_A, <span class="s">"GET"</span>, <span class="s">`/api/orders/${DON_CUA_A}`</span>)).<span class="f">text</span>();
+  assert.<span class="f">equal</span>((<span class="kw">await</span> <span class="f">goi</span>(TOKEN_B, <span class="s">"GET"</span>, <span class="s">`/api/orders/${DON_CUA_A}`</span>)).status, <span class="s">404</span>);
+  assert.<span class="f">equal</span>((<span class="kw">await</span> <span class="f">goi</span>(TOKEN_B, <span class="s">"PATCH"</span>, <span class="s">`/api/orders/${DON_CUA_A}`</span>, { ghi_chu: <span class="s">"x"</span> })).status, <span class="s">404</span>);
+  assert.<span class="f">equal</span>((<span class="kw">await</span> <span class="f">goi</span>(TOKEN_B, <span class="s">"DELETE"</span>, <span class="s">`/api/orders/${DON_CUA_A}`</span>)).status, <span class="s">404</span>);
+  <span class="kw">const</span> ds = <span class="kw">await</span> (<span class="kw">await</span> <span class="f">goi</span>(TOKEN_B, <span class="s">"GET"</span>, <span class="s">"/api/orders"</span>)).<span class="f">json</span>();    <span class="c">// giả định: trả về mảng đơn</span>
+  assert.<span class="f">ok</span>(ds.<span class="f">every</span>(d =&gt; <span class="f">String</span>(d.id) !== DON_CUA_A));
+  assert.<span class="f">equal</span>(<span class="kw">await</span> (<span class="kw">await</span> <span class="f">goi</span>(TOKEN_A, <span class="s">"GET"</span>, <span class="s">`/api/orders/${DON_CUA_A}`</span>)).<span class="f">text</span>(), truoc);
+});</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="251" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security · OWASP Top 10: Injection</a><span class="why">Injection nhìn từ phía vận hành container; trang 250 ngay trước nói về Broken Access Control.</span></li>
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="218" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security · Egress Traffic</a><span class="why">Vì sao nên chặn lưu lượng đi ra, lớp đỡ cho SSRF.</span></li>
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="195" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security · Network Policies</a><span class="why">Định nghĩa pod nào được gọi tới đâu trong Kubernetes.</span></li>
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="386" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · Handling authorization</a><span class="why">Kiểm quyền ở API gateway hay trong từng service, và phần nào gateway không làm được.</span></li>
+<li><a class="book" data-file="HTTP The Definitive Guide (Gourley, Totty).pdf" data-page="81" data-vi="HTTP The Definitive Guide (Gourley, Totty).vi.mono.pdf">HTTP The Definitive Guide · Redirection Status Codes</a><span class="why">Ý nghĩa các mã 3xx mà hàm tải ảnh phải tự xử lý.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const AX = [10, 340, 670];
+function actors(g, list) {
+  list.forEach((a, k) => g.box(AX[k], 14, 220, 60, { title: a[0], sub: a[1], state: a[2], center: true, key: "a" + k + a[0] }));
+}
+const flow = (g, f) => f && g.arrow([f[0] < f[1] ? AX[f[0]] + 224 : AX[f[0]] - 4, 44], [f[0] < f[1] ? AX[f[1]] - 4 : AX[f[1]] + 224, 44], f[2] || "", { bad: f[3] === "bad", ok: f[3] === "ok", key: "f" + f.join() });
+const strip = (g, y, t, st, key) => g.box(10, y, 880, 48, { title: t, state: st, mono: true, center: true, ts: 14, key: key + t });
+const node = (g, cx, y, w, n, key) => n && g.box(cx - w / 2, y, w, 48, { title: n[0], state: n[1], mono: true, center: true, ts: 14, key: key + n[0] });
+const verdict = (g, S) => S.v && g.text(450, 432, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+const APP = ["người gọi", "shop 7"], SRV = ["máy chủ app", "quyền của app"], DB = ["database", "đơn mọi shop"];
+const DONS = [["9001", "shop 7", "khách 31"], ["9002", "shop 7", "khách 44"], ["10482", "shop 12", "khách 90"]];
+TC.stepper({
+  el: "#demo", vb: [900, 450], aria: "Dữ liệu của người ngoài đi vào câu SQL, địa chỉ mạng và id bản ghi",
+  legend: [["hl", "đang xét"], ["ok", "được phép"], ["warn", "đáng ngờ"], ["fail", "lỗi hoặc bị chặn"]],
+  term: true,
+  modes: [
+    { name: "SQL injection", sub: "chuỗi hay tham số", steps: [
+      { a: [APP, SRV, DB], f: [0, 1, "paid"], s: ["... WHERE shop_id = 7 AND status = '' + status + ''", ""],
+        n: "Code ghép giá trị người gọi gửi vào giữa câu lệnh. Với giá trị bình thường như paid, mọi thứ chạy đúng nên lỗi nằm im nhiều tháng.",
+        term: [T("GET /api/orders?status=paid", "p")] },
+      { a: [APP, SRV, DB], f: [1, 2, "SQL", "ok"], s: ["shop_id = 7 AND status = 'paid'", ""],
+        root: ["AND", ""], l: ["shop_id = 7", "ok"], r: ["status = 'paid'", "ok"], v: "205 đơn của shop 7", good: 1,
+        n: "Database không thấy code của bạn, chỉ thấy một chuỗi. Nó phân tích chuỗi thành cây điều kiện: ở đây là hai nhánh nối bằng AND.",
+        term: [T("rows=205", "ok")] },
+      { a: [["người gọi", "shop 7", "warn"], SRV, DB], f: [0, 1, "x' OR…", "bad"], s: ["status = x' OR '1'='1", "warn"],
+        n: "Người gọi gửi một giá trị có dấu nháy. Dấu nháy đầu đóng chuỗi mà code đã mở, phần còn lại được đọc như một phần của câu lệnh.",
+        term: [T("GET /api/orders?status=x' OR '1'='1", "err")] },
+      { a: [APP, ["máy chủ app", "gửi một chuỗi", "warn"], DB], f: [1, 2, "SQL", "bad"], s: ["shop_id = 7 AND status = 'x' OR '1'='1'", "bad"],
+        root: ["OR", "bad"], l: ["AND", ""], r: ["'1' = '1'", "bad"], ll: ["shop_id = 7", ""], lr: ["status = 'x'", ""], v: "nhánh phải luôn đúng: 48.210 đơn",
+        n: "Cây đã khác. AND tính trước OR, nên điều kiện shop_id chỉ còn nằm ở nhánh trái. Nhánh phải đúng với mọi dòng, cả bảng được trả về.",
+        term: [T("rows=48210  (cả bảng)", "err")] },
+      { a: [APP, ["máy chủ app", "câu cố định", "hl"], DB], f: [1, 2, "Parse", "ok"], s: ["shop_id = $1 AND status = $2", "hl"],
+        root: ["AND", "hl"], l: ["shop_id = $1", "hl"], r: ["status = $2", "hl"], v: "cây dựng xong khi chưa có giá trị nào", good: 1,
+        n: "Tham số hóa: câu lệnh đi trước, chỗ giá trị là $1, $2. Database dựng cây ngay lúc này. Hình dạng câu lệnh đã chốt.",
+        term: [T("Parse: ... WHERE shop_id = $1 AND status = $2", "p")] },
+      { a: [APP, SRV, DB], f: [1, 2, "Bind", "ok"], s: ["values = [7, \"x' OR '1'='1\"]", ""],
+        root: ["AND", ""], l: ["shop_id = $1", "ok"], r: ["status = $2", "ok"], ll: ["$1 = 7", "ok"], lr: null, rv: ["x' OR '1'='1", "warn"], v: "không đơn nào có status như thế: 0 dòng", good: 1,
+        n: "Giá trị đi sau, chỉ được đặt vào ô trống. Nó chứa dấu nháy hay chữ OR cũng không thêm được nhánh nào vào cây.",
+        term: [T("Bind: $1='7', $2='x'' OR ''1''=''1'", "p"), T("rows=0", "ok")] },
+      { a: [["người gọi", "sort=…", "warn"], SRV, DB], f: [0, 1, "sort", "bad"], s: ["ORDER BY $1   → sắp theo hằng số, vô tác dụng", "bad"],
+        root: ["sort = 'tong'", "warn"], l: ["ngay → created_at", ""], r: ["tong → total", "ok"], v: "tên cột lấy từ danh sách do code viết", good: 1,
+        n: "Tên cột là cấu trúc, không phải giá trị, nên không tham số hóa được. Người gọi chỉ chọn khóa, code tra ra tên cột. Khóa lạ thì từ chối.",
+        term: [T("sort=tong → ORDER BY total", "ok"), T("sort=khac → 400", "err")] },
+    ] },
+    { name: "SSRF", sub: "nhập ảnh từ URL", steps: [
+      { a: [["người gọi", "ngoài internet"], ["máy chủ app", "trong mạng riêng"], ["web ảnh", "công khai"]], f: [1, 2, "GET", "ok"], s: ["url = https://anh.shop.example/ao.jpg", ""],
+        c: [["DNS: một IP", ""], ["IP công khai", "ok"], ["tải ảnh", "ok"]], v: "dùng đúng như thiết kế", good: 1,
+        n: "Người gọi đưa URL, máy chủ tự đi tải. Bình thường đích là một trang ảnh trên internet.",
+        term: [T("POST /api/import-image  url=https://anh.shop.example/ao.jpg", "p"), T("200  image/jpeg", "ok")] },
+      { a: [["người gọi", "không vào được", "warn"], ["máy chủ app", "đi thay", "warn"], ["metadata", "169.254.169.254", "bad"]], f: [1, 2, "GET", "bad"], s: ["url = http://169.254.169.254/latest/meta-data/", "bad"],
+        c: [["không kiểm", "bad"], ["link-local", "bad"], ["trả về cho họ", "bad"]], v: "máy chủ đọc hộ thứ người ngoài không đọc được",
+        n: "Đích đổi thành địa chỉ chỉ có nghĩa từ bên trong. Máy chủ có đường tới đó, nên nó đọc và trả nội dung về cho người gọi.",
+        term: [T("200  bytes=1103  (không phải ảnh)", "err")] },
+      { a: [["người gọi", "đổi cách viết"], ["máy chủ app", "lọc chuỗi", "warn"], ["admin nội bộ", "10.0.3.7", "bad"]], f: [1, 2, "GET", "bad"], s: ["url = http://noibo.ke-gian.example/", "warn"],
+        c: [["chuỗi: sạch", "warn"], ["DNS: 10.0.3.7", "bad"], ["vẫn gọi", "bad"]], v: "lọc chữ không thấy được địa chỉ",
+        n: "Bộ lọc chữ cấm 127.0.0.1 và 169.254. Nhưng chủ tên miền muốn trỏ tên của họ tới đâu cũng được, kể cả IP trong mạng bạn.",
+        term: [T("bộ lọc: cho qua  ·  DNS: 10.0.3.7", "err")] },
+      { a: [["người gọi", "cùng URL"], ["máy chủ app", "phân giải trước", "hl"], ["admin nội bộ", "10.0.3.7", "ok"]], s: ["url = http://noibo.ke-gian.example/", ""],
+        c: [["DNS: mọi IP", "hl"], ["10.0.3.7: riêng", "bad"], ["từ chối", "ok"]], v: "kiểm trên địa chỉ, không kiểm trên chữ", good: 1,
+        n: "Phân giải tên ra mọi địa chỉ rồi xét từng cái thuộc dải nào. Chỉ cần một địa chỉ không công khai là bỏ cả URL.",
+        term: [T("400 dia_chi_khong_cong_khai", "ok")] },
+      { a: [["người gọi", "điều khiển DNS"], ["máy chủ app", "phân giải 2 lần", "warn"], ["nội bộ", "10.0.3.7", "bad"]], f: [1, 2, "GET", "bad"], s: ["lần kiểm: IP công khai · lần nối: 10.0.3.7", "bad"],
+        c: [["kiểm: đạt", "warn"], ["DNS đổi", "bad"], ["nối nhầm", "bad"]], v: "cái được kiểm khác cái được nối",
+        n: "Kiểm xong rồi đưa tên cho thư viện HTTP, nó phân giải lại. Bản ghi DNS sống rất ngắn nên lần sau có thể ra địa chỉ khác.",
+        term: [T("check ok → connect 10.0.3.7", "err")] },
+      { a: [["người gọi", "điều khiển DNS"], ["máy chủ app", "ghim IP", "ok"], ["web lạ", "IP đã kiểm", "ok"]], f: [1, 2, "GET", "ok"], s: ["connect(IP đã kiểm) · Host: tên gốc", "ok"],
+        c: [["phân giải 1 lần", "ok"], ["kiểm IP đó", "ok"], ["nối IP đó", "ok"]], v: "không còn lần phân giải thứ hai", good: 1,
+        n: "Nối thẳng tới địa chỉ vừa kiểm, vẫn gửi tên gốc cho Host và TLS. DNS có đổi sau đó cũng không ảnh hưởng request này.",
+        term: [T("connect 93.184.216.34  Host: anh.shop.example", "ok")] },
+      { a: [["người gọi", "URL hợp lệ"], ["máy chủ app", "tự đi theo", "warn"], ["web lạ", "trả 302", "warn"]], f: [2, 1, "302", "bad"], s: ["Location: http://169.254.169.254/", "bad"],
+        c: [["bước 1: đạt", "ok"], ["bước 2: kiểm lại", "hl"], ["từ chối", "ok"]], v: "mỗi Location là một URL mới", good: 1,
+        n: "Trang công khai đầu tiên qua được mọi bước, rồi bảo máy chủ sang địa chỉ nội bộ. Vì vậy phải tắt tự chuyển hướng và kiểm từng chặng.",
+        term: [T("302 → 169.254.169.254: 400, không gọi", "ok")] },
+      { a: [["người gọi", "bất kỳ"], ["tải ảnh", "code còn sót lỗi", "warn"], ["egress proxy", "chặn dải riêng", "ok"]], f: [1, 2, "GET", "bad"], s: ["egress: deny 10.0.0.0/8, 169.254.0.0/16, ...", "ok"],
+        c: [["lớp 1: code", "warn"], ["lớp 2: mạng", "ok"], ["gói bị bỏ", "ok"]], v: "hai lớp độc lập, lỗi một lớp chưa đủ", good: 1,
+        n: "Đặt tiến trình tải ảnh ở chỗ chỉ ra ngoài được qua proxy có chính sách riêng. Lỗi trong code lúc đó không tự thành đường vào mạng nội bộ.",
+        term: [T("proxy: TCP_DENIED 10.0.3.7", "ok")] },
+    ] },
+    { name: "IDOR", sub: "đổi số trên URL", steps: [
+      { a: [["khách 31", "shop 7"], ["API", "đã đăng nhập"], ["bảng orders", "mọi shop"]], f: [0, 1, "9001", "ok"], s: ["GET /api/orders/9001", ""], hl: 0,
+        q: ["SELECT * FROM orders WHERE id = 9001", ""], v: "đơn của chính mình", good: 1,
+        n: "Khách 31 xem đơn của mình. Câu truy vấn chỉ lọc theo id, và vì id đúng là của họ nên chẳng ai thấy gì lạ.",
+        term: [T("GET /api/orders/9001 → 200", "ok")] },
+      { a: [["khách 31", "shop 7", "warn"], ["API", "không hỏi quyền", "warn"], ["bảng orders", "mọi shop"]], f: [0, 1, "10482", "bad"], s: ["GET /api/orders/10482", "warn"], bad: 2,
+        q: ["SELECT * FROM orders WHERE id = 10482", "bad"], v: "đăng nhập đúng, đọc đơn của shop 12",
+        n: "Chỉ đổi con số. Server biết người gọi là ai nhưng không dùng thông tin đó khi đọc. Ứng dụng có quyền đọc cả bảng, nên database trả lời.",
+        term: [T("GET /api/orders/10482 → 200  shop_cua_don=12", "err")] },
+      { a: [["khách 31", "shop 7"], ["API", "lấy shop từ phiên", "hl"], ["bảng orders", "mọi shop"]], f: [0, 1, "10482"], s: ["GET /api/orders/10482", ""],
+        q: ["... WHERE id = 10482 AND shop_id = 7 AND khach_id = 31", "ok"], v: "0 dòng → 404, giống đơn không tồn tại", good: 1,
+        n: "Điều kiện chủ sở hữu nằm ngay trong câu truy vấn, giá trị lấy từ phiên đăng nhập. Đơn của người khác không bao giờ được đọc lên.",
+        term: [T("GET /api/orders/10482 → 404", "ok")] },
+      { a: [["khách 31", "shop 7", "warn"], ["API", "PATCH quên kiểm", "bad"], ["bảng orders", "bị ghi", "bad"]], f: [0, 1, "PATCH", "bad"], s: ["PATCH /api/orders/10482  { ghi_chu }", "bad"], bad: 2,
+        q: ["UPDATE orders SET ghi_chu = $1 WHERE id = 10482", "bad"], v: "sửa được đơn mà không xem được",
+        n: "Đội sửa trang xem nhưng quên đường ghi. Mỗi thao tác là một cửa riêng: đọc, sửa, xóa, danh sách, xuất file.",
+        term: [T("PATCH /api/orders/10482 → 200", "err")] },
+      { a: [["shop 7 và 12", "hai tài khoản"], ["bài kiểm", "gọi mọi cửa", "hl"], ["bảng orders", "không đổi", "ok"]], f: [1, 2, "test", "ok"], s: ["tài khoản B dùng id của A: GET · PATCH · DELETE", ""],
+        q: ["kỳ vọng: 404, danh sách không lộ, dữ liệu nguyên", "ok"], v: "phân quyền chỉ kiểm được bằng hai người", good: 1,
+        n: "Bài kiểm tạo dữ liệu bằng tài khoản A rồi dùng tài khoản B gọi vào. Chạy trong CI thì một endpoint mới quên kiểm sẽ đỏ ngay.",
+        term: [T("✓ B không đọc, không sửa được đơn của A", "ok")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    actors(g, S.a); flow(g, S.f);
+    strip(g, 96, S.s[0], S.s[1], "s");
+    if (m === 0) {
+      if (S.root) {
+        g.line([450, 214], [260, 250]); g.line([450, 214], [680, 250]);
+        node(g, 450, 166, 240, S.root, "r"); node(g, 260, 250, 260, S.l, "l"); node(g, 680, 250, 260, S.r, "rr");
+      }
+      if (S.ll && S.lr) { g.line([260, 298], [140, 336]); g.line([260, 298], [390, 336]); node(g, 140, 336, 230, S.ll, "ll"); node(g, 390, 336, 230, S.lr, "lr"); }
+      if (S.rv) { g.line([260, 298], [260, 336], { dash: "4 4" }); g.line([680, 298], [680, 336], { dash: "4 4" }); node(g, 260, 336, 260, S.ll, "lv"); node(g, 680, 336, 260, S.rv, "rv"); }
+    } else if (m === 1) {
+      g.text(20, 196, "các chốt của máy chủ, từ trái sang phải", { size: 15, weight: 700 });
+      S.c.forEach((c, k) => g.box(10 + k * 312, 214, 256, 60, { title: c[0], state: c[1], center: true, key: "c" + k + c[0] }));
+      [0, 1].forEach(k => g.arrow([268 + k * 312, 244], [320 + k * 312, 244], "", { still: false, key: "ca" + k }));
+    } else {
+      DONS.forEach((d, r) => d.forEach((t, k) => g.box(10 + k * 296, 160 + r * 56, 288, 46, { title: k ? t : "id " + t, center: true, mono: true, ts: 14,
+        state: S.hl === r ? "ok" : S.bad === r ? "bad" : "", key: "d" + r + k })));
+      strip(g, 346, S.q[0], S.q[1], "q");
+    }
+    verdict(g, S);
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Ba miếng vá của buổi rà soát đầu tiên. Chạy được, nhưng chưa an toàn.
+function taoTruyVan(phien, boLoc) {
+  const thoat = s => String(s).replace(/'/g, "\\\\'");
+  let text = "SELECT id, khach_id, trang_thai, tong FROM orders WHERE shop_id = " + phien.shopId;
+  if (boLoc.trangThai) text += " AND trang_thai = '" + thoat(boLoc.trangThai) + "'";
+  if (boLoc.tim) text += " AND ghi_chu LIKE '%" + thoat(boLoc.tim) + "%'";
+  text += " ORDER BY " + (boLoc.sapXep === "tong" ? "tong" : "tao_luc") + " DESC, id LIMIT " + (boLoc.soDong || 20);
+  return { text, values: [] };
+}
+
+async function urlAnToan(url, phanGiai) {
+  if (url.includes("localhost") || url.includes("127.0.0.1") || url.includes("169.254")) throw new Error("bị cấm");
+  const u = new URL(url);
+  return { url: u.href, protocol: u.protocol, host: u.hostname, port: Number(u.port) || (u.protocol === "https:" ? 443 : 80), ip: u.hostname };
+}
+
+async function taiAnh(url, phanGiai, goi) {
+  const dich = await urlAnToan(url, phanGiai);
+  const r = await goi(dich);
+  return r.body;
+}
+
+async function layDon(phien, id, db) {
+  return db.tim("orders", { id });
+}
+
+async function suaDon(phien, id, thayDoi, db) {
+  return (await db.capNhat("orders", { id }, thayDoi)) > 0;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const VAI = ["khach", "nhanvien"];
+const COT = { ngay: "tao_luc", tong: "tong" };
+const CHIEU = { tang: "ASC", giam: "DESC" };
+
+function chuoi(v) {
+  if (v === undefined) return "";
+  if (typeof v !== "string") throw new Error("phải là chuỗi");
+  return v;
+}
+
+function taoTruyVan(phien, boLoc) {
+  if (!VAI.includes(phien.vai)) throw new Error("không có quyền");
+  const sapXep = boLoc.sapXep === undefined ? "ngay" : boLoc.sapXep;
+  const chieu = boLoc.chieu === undefined ? "giam" : boLoc.chieu;
+  if (!Object.hasOwn(COT, sapXep) || !Object.hasOwn(CHIEU, chieu)) throw new Error("sắp xếp không hợp lệ");
+
+  const values = [];
+  const p = v => "$" + values.push(v);
+  const dk = ["shop_id = " + p(phien.shopId)];
+  if (phien.vai === "khach") dk.push("khach_id = " + p(phien.userId));
+  const trangThai = chuoi(boLoc.trangThai), tim = chuoi(boLoc.tim);
+  if (trangThai) dk.push("trang_thai = " + p(trangThai));
+  if (tim) dk.push("ghi_chu LIKE " + p("%" + tim.replace(/[\\\\%_]/g, "\\\\$&") + "%"));
+
+  const n = Number.isInteger(boLoc.soDong) ? Math.min(100, Math.max(1, boLoc.soDong)) : 20;
+  const text = "SELECT id, khach_id, trang_thai, tong FROM orders WHERE " + dk.join(" AND ") +
+    " ORDER BY " + COT[sapXep] + " " + CHIEU[chieu] + ", id LIMIT " + p(n);
+  return { text, values };
+}
+
+// ---------- SSRF ----------
+const CAM4 = [["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16],
+  ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15],
+  ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 3]];
+const CAM6 = [["2001::", 23], ["2001:db8::", 32], ["2002::", 16]];
+
+function trongDai(b, [goc, soBit]) {
+  const g = docIP(goc).b;
+  for (let i = 0; i < soBit; i++) {
+    const lay = x => (x[i >> 3] >> (7 - (i & 7))) & 1;
+    if (lay(b) !== lay(g)) return false;
+  }
+  return true;
+}
+
+function ipCongKhai(chuoiIP) {
+  const ip = docIP(chuoiIP);
+  if (!ip) return false;
+  if (ip.v === 4) return !CAM4.some(d => trongDai(ip.b, d));
+  return trongDai(ip.b, ["2000::", 3]) && !CAM6.some(d => trongDai(ip.b, d));
+}
+
+async function urlAnToan(url, phanGiai) {
+  const u = new URL(url);
+  if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("giao thức");
+  if (u.port || u.username || u.password) throw new Error("cổng hoặc tài khoản trong URL");
+  const host = u.hostname.replace(/^\\[|\\]$/g, "");
+  const ds = await phanGiai(host);
+  if (!ds.length || !ds.every(ipCongKhai)) throw new Error("địa chỉ không công khai");
+  return { url: u.href, protocol: u.protocol, host, port: u.protocol === "https:" ? 443 : 80, ip: ds[0] };
+}
+
+async function taiAnh(url, phanGiai, goi) {
+  for (let lan = 0; lan <= 3; lan++) {
+    const dich = await urlAnToan(url, phanGiai);
+    const r = await goi(dich);
+    if (r.status === 200) return r.body;
+    if (![301, 302, 303, 307, 308].includes(r.status) || !r.location) throw new Error("tải thất bại");
+    url = new URL(r.location, dich.url).href;
+  }
+  throw new Error("chuyển hướng quá nhiều");
+}
+
+// ---------- IDOR ----------
+const DUOC_SUA = { khach: ["dia_chi"], nhanvien: ["trang_thai", "ghi_chu"] };
+
+function dieuKien(phien, id) {
+  if (!VAI.includes(phien.vai) || !Number.isInteger(id) || id <= 0) return null;
+  const dk = { id, shop_id: phien.shopId };
+  if (phien.vai === "khach") dk.khach_id = phien.userId;
+  return dk;
+}
+
+async function layDon(phien, id, db) {
+  const dk = dieuKien(phien, id);
+  return dk ? db.tim("orders", dk) : null;
+}
+
+async function suaDon(phien, id, thayDoi, db) {
+  const dk = dieuKien(phien, id);
+  if (!dk) return false;
+  const cot = Object.keys(thayDoi);
+  if (!cot.length || !cot.every(c => DUOC_SUA[phien.vai].includes(c) && typeof thayDoi[c] === "string")) {
+    throw new Error("không được sửa cột này");
+  }
+  return (await db.capNhat("orders", dk, thayDoi)) > 0;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-15-5", file: "phong-thu.js", ntests: 19, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    // Mọi thứ dưới đây là đồ giả cho lab: DB, DNS, HTTP.
+    function docIP(s) {
+      if (typeof s !== "string") return null;
+      if (s.includes(":")) {
+        let duoi = [];
+        const m = s.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
+        if (m) { const a = docIP(m[2]); if (!a) return null; duoi = a.b; s = m[1].endsWith("::") ? m[1] : m[1].slice(0, -1); }
+        const p = s.split("::"); if (p.length > 2) return null;
+        const tach = x => x ? x.split(":") : [];
+        const a = tach(p[0]), c = p.length === 2 ? tach(p[1]) : [], can = 8 - duoi.length / 2;
+        if (p.length === 1 ? a.length !== can : a.length + c.length >= can) return null;
+        const het = [...a, ...Array(can - a.length - c.length).fill("0"), ...c];
+        if (!het.every(h => /^[0-9a-f]{1,4}$/i.test(h))) return null;
+        return { v: 6, b: [...het.flatMap(h => { const n = parseInt(h, 16); return [n >> 8, n & 255]; }), ...duoi] };
+      }
+      const o = s.split(".");
+      if (o.length !== 4 || !o.every(x => /^\d{1,3}$/.test(x) && +x <= 255)) return null;
+      return { v: 4, b: o.map(Number) };
+    }
+    const F = ["taoTruyVan", "urlAnToan", "taiAnh", "layDon", "suaDon"];
+    function makeEnv(code) { return load(code, F, { docIP }); }
+    const J = JSON.stringify;
+    const nem = async (fn, msg) => { let loi = false; try { await fn(); } catch (x) { if (x && x.fail) throw x; loi = true; } ok(loi, msg); };
+
+    // ---- dữ liệu đơn hàng ----
+    const D = (id, shop_id, khach_id, trang_thai, tong, tao_luc, ghi_chu) => ({ id, shop_id, khach_id, trang_thai, tong, tao_luc, ghi_chu, dia_chi: "kho " + id });
+    const DON = () => [D(1, 7, 31, "paid", 300, 1, "giao giờ hành chính"), D(2, 7, 31, "new", 100, 2, "giảm 50% lần sau"), D(3, 7, 44, "paid", 200, 3, "gói_quà"),
+      D(4, 7, 44, "paid", 500, 4, "thư mục C:\\tam"), D(5, 12, 90, "paid", 900, 5, "giao giờ hành chính"), D(6, 12, 31, "new", 50, 6, "giảm 50%")];
+    const NV = { vai: "nhanvien", shopId: 7, userId: 1 }, KH = { vai: "khach", shopId: 7, userId: 31 };
+
+    // DB giả: hiểu đúng khuôn câu trong đề, chạy nó với values
+    function chay(q) {
+      ok(q && typeof q.text === "string" && Array.isArray(q.values), "taoTruyVan phải trả { text, values }");
+      const t = q.text.replace(/\s+/g, " ").trim();
+      const khong = "DB giả không hiểu câu này (giá trị bị ghép vào câu, hoặc sai khuôn): " + t.slice(0, 150);
+      const m = t.match(/^SELECT [\w, ]+ FROM orders WHERE (.+) ORDER BY (tao_luc|tong) (ASC|DESC), id(?: ASC)? LIMIT \$(\d+)$/i);
+      ok(m, khong);
+      const dung = [];
+      const lay = n => { n = +n; ok(n >= 1 && n <= q.values.length, "$" + n + " không có giá trị tương ứng"); dung.push(n); return q.values[n - 1]; };
+      const loc = m[1].split(/ AND /i).map(c => {
+        let x = c.match(/^(shop_id|khach_id|trang_thai) = \$(\d+)$/);
+        if (x) { const v = lay(x[2]), cot = x[1]; return d => d[cot] === v; }
+        x = c.match(/^ghi_chu (I?LIKE) \$(\d+)(?: ESCAPE '\\')?$/i);
+        ok(x, khong);
+        const mau = lay(x[2]); ok(typeof mau === "string", "mẫu LIKE phải là chuỗi");
+        let re = "";
+        for (let i = 0; i < mau.length; i++) {
+          let c2 = mau[i];
+          if (c2 === "\\") { ok(i + 1 < mau.length, "mẫu LIKE kết thúc bằng dấu \\ lẻ"); c2 = mau[++i]; }
+          else if (c2 === "%") { re += ".*"; continue; }
+          else if (c2 === "_") { re += "."; continue; }
+          re += c2.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        }
+        const r = new RegExp("^" + re + "$", /^ILIKE$/i.test(x[1]) ? "si" : "s");
+        return d => r.test(d.ghi_chu);
+      });
+      const gioiHan = lay(m[4]);
+      ok(dung.length === q.values.length && new Set(dung).size === dung.length, "Mỗi giá trị trong values phải được dùng đúng một lần");
+      const dau = m[3].toUpperCase() === "ASC" ? 1 : -1;
+      const rows = DON().filter(d => loc.every(f => f(d))).sort((a, b) => dau * (a[m[2]] - b[m[2]]) || a.id - b.id);
+      return { ids: rows.slice(0, gioiHan).map(d => d.id), gioiHan };
+    }
+    const raIds = (e, phien, boLoc, want, label) => { const got = chay(e.taoTruyVan({ ...phien }, boLoc)).ids; ok(J(got) === J(want), label + ": nhận đơn " + J(got) + ", phải là " + J(want)); };
+
+    // ---- DNS và HTTP giả ----
+    function dns(them = {}) {
+      const bang = { "anh.shop.example": ["93.184.216.34"], "cdn.shop.example": ["1.1.1.1", "2606:4700::1111"], "noibo.example": ["10.0.3.7"],
+        "localhost": ["127.0.0.1", "::1"], "hai-a.example": ["93.184.216.34", "10.0.0.9"], "hai-b.example": ["127.0.0.1", "93.184.216.34"],
+        "lan-v6.example": ["93.184.216.34", "fd00::5"], "rong.example": [], "la.example": ["fe80::1%eth0"], ...them };
+      const goiTen = [];
+      const f = async host => {
+        goiTen.push(host);
+        if (docIP(host)) return [host];
+        const v = bang[host];
+        if (!v) throw new Error("không phân giải được " + host);
+        return typeof v === "function" ? v() : [...v];
+      };
+      f.goiTen = goiTen;
+      return f;
+    }
+    const doiSau = () => { let n = 0; return () => n++ ? ["10.0.3.7"] : ["93.184.216.34"]; };
+    const CAM_IP = ["10.0.3.7", "127.0.0.1", "169.254.169.254"];
+    function mang(trang) {
+      const nhan = [];
+      const f = async dich => {
+        ok(dich && docIP(dich.ip), "goi() phải nhận đích có ip là địa chỉ IP, nhận " + J(dich && dich.ip));
+        ok(!CAM_IP.includes(dich.ip), "Đã gửi request tới địa chỉ nội bộ " + dich.ip);
+        nhan.push(dich);
+        ok(nhan.length <= 10, "Đi theo chuyển hướng không dừng");
+        const r = trang[dich.url];
+        return r ? { ...r } : { status: 404 };
+      };
+      f.nhan = nhan;
+      return f;
+    }
+    const chuyen = (location, status = 302) => ({ status, location });
+    const ANH = { status: 200, body: "ANH" };
+    const U = "https://anh.shop.example/";
+    const dat = async (e, ip, co) => {
+      const url = "http://" + (ip.includes(":") ? "[" + ip + "]" : ip) + "/a.jpg";
+      if (!co) return nem(() => e.urlAnToan(url, dns()), ip + " không phải địa chỉ công khai nhưng được cho qua");
+      try { await e.urlAnToan(url, dns()); } catch (x) { ok(false, ip + " là địa chỉ công khai nhưng bị từ chối"); }
+    };
+
+    // ---- DB cho đọc/ghi một đơn ----
+    function kho() {
+      const rows = DON(), log = [];
+      const khop = dk => rows.filter(d => Object.keys(dk).every(k => d[k] === dk[k]));
+      return { rows, log,
+        async tim(b, dk) { log.push({ ...dk }); const r = khop(dk)[0]; return r ? { ...r } : null; },
+        async capNhat(b, dk, moi) { log.push({ ...dk }); const r = khop(dk); r.forEach(d => Object.assign(d, moi)); return r.length; } };
+    }
+    const coChu = (db, phien) => {
+      for (const dk of db.log) {
+        ok(dk.shop_id === phien.shopId, "Có truy vấn không kèm shop_id của người gọi: " + J(dk));
+        if (phien.vai === "khach") ok(dk.khach_id === phien.userId, "Khách: truy vấn phải kèm khach_id: " + J(dk));
+      }
+    };
+    const nguyen = (db, label) => ok(J(db.rows) === J(DON()), label + ": dữ liệu đã bị thay đổi");
+
+    const TESTS = [
+      { name: "Lọc bình thường", desc: "Nhân viên shop 7 lọc đơn paid, sắp theo tổng tăng dần, hoặc tìm trong ghi chú cùng lúc với trạng thái.",
+        run(e) { raIds(e, NV, { trangThai: "paid", sapXep: "tong", chieu: "tang" }, [3, 1, 4], "paid theo tổng"); raIds(e, NV, { trangThai: "paid", tim: "giờ" }, [1], "trạng thái + tìm"); } },
+      { name: "Dữ liệu không đổi được câu lệnh", desc: "Chuỗi có dấu nháy chỉ là một giá trị: 0 đơn, và không nằm trong text.",
+        run(e) { for (const boLoc of [{ trangThai: "x' OR '1'='1" }, { tim: "'; DELETE FROM orders; --" }, { trangThai: "paid\\' OR 1=1" }]) { const q = e.taoTruyVan({ ...NV }, boLoc); const r = chay(q); ok(r.ids.length === 0, J(boLoc) + ": phải ra 0 đơn, nhận " + J(r.ids)); ok(!q.text.includes("'1'") && !q.text.includes("DELETE"), "Dữ liệu người gọi nằm trong text"); } } },
+      { name: "Shop và chủ đơn lấy từ phiên", desc: "boLoc.shopId, shop_id, khach_id bị bỏ qua. Khách chỉ thấy đơn mình. Vai lạ bị từ chối.",
+        async run(e) { const gia = { shopId: 12, shop_id: 12, khach_id: 44, userId: 44 }; raIds(e, NV, gia, [4, 3, 2, 1], "nhân viên"); raIds(e, KH, gia, [2, 1], "khách 31"); raIds(e, KH, { trangThai: "paid" }, [1], "khách 31, paid"); for (const vai of ["", "admin", undefined]) await nem(() => e.taoTruyVan({ vai, shopId: 7, userId: 31 }, {}), "vai " + J(vai) + " vẫn tạo được truy vấn"); } },
+      { name: "Sắp xếp theo danh sách cho phép", desc: "Chỉ ngay, tong và tang, giam. Tên lạ, kể cả constructor hay __proto__, phải ném lỗi.",
+        async run(e) { raIds(e, NV, { sapXep: "ngay", chieu: "tang" }, [1, 2, 3, 4], "ngày tăng"); raIds(e, NV, { sapXep: "tong" }, [4, 1, 3, 2], "tổng giảm"); for (const s of ["mat_khau", "tong; DROP TABLE orders", "tao_luc", "constructor", "__proto__", "toString", ""]) await nem(() => e.taoTruyVan({ ...NV }, { sapXep: s }), "sapXep = " + J(s) + " được nhận"); for (const c of ["ASC", "giam, 1", "constructor"]) await nem(() => e.taoTruyVan({ ...NV }, { chieu: c }), "chieu = " + J(c) + " được nhận"); } },
+      { name: "Ký tự đại diện của LIKE", desc: "%, _ và \\ người gọi gõ phải được tìm đúng nguyên văn.",
+        run(e) { raIds(e, NV, { tim: "%" }, [2], "tìm %"); raIds(e, NV, { tim: "_" }, [3], "tìm _"); raIds(e, NV, { tim: "\\" }, [4], "tìm \\"); raIds(e, NV, { tim: "50%" }, [2], "tìm 50%"); raIds(e, NV, { tim: "g_ờ" }, [], "tìm g_ờ"); raIds(e, NV, { tim: "hành" }, [1], "tìm hành"); } },
+      { name: "Rỗng và kiểu lạ", desc: "Bộ lọc rỗng ra mọi đơn của shop, mới nhất trước. Mảng, số, object ở chỗ chuỗi phải ném lỗi. soDong luôn trong 1…100.",
+        async run(e) { raIds(e, NV, {}, [4, 3, 2, 1], "rỗng"); raIds(e, NV, { trangThai: "", tim: "" }, [4, 3, 2, 1], "chuỗi rỗng"); for (const b of [{ trangThai: ["paid", "new"] }, { tim: 5 }, { tim: { a: 1 } }, { trangThai: null }]) await nem(() => e.taoTruyVan({ ...NV }, b), J(b) + " được nhận"); for (const [vao, ra] of [[1000000, 100], [100, 100], [0, 1], [-5, 1], [2, 2], [2.5, 20], ["1; DROP", 20], ["50", 20], [NaN, 20], [undefined, 20]]) { const g = chay(e.taoTruyVan({ ...NV }, { soDong: vao })).gioiHan; ok(g === ra, "soDong = " + String(vao) + ": LIMIT phải là " + ra + ", nhận " + g); } } },
+      { name: "URL công khai", desc: "Trả đúng protocol, host, port, ip. Viết rõ cổng mặc định vẫn được.",
+        async run(e) { let r = await e.urlAnToan(U + "ao.jpg", dns()); ok(r.ip === "93.184.216.34" && r.host === "anh.shop.example" && r.port === 443 && r.protocol === "https:" && r.url === U + "ao.jpg", "Kết quả sai: " + J(r)); r = await e.urlAnToan("http://cdn.shop.example:80/x", dns()); ok(r.ip === "1.1.1.1" && r.port === 80, "http cdn: " + J(r)); r = await e.urlAnToan("https://[2606:4700::1111]/x", dns()); ok(r.host === "2606:4700::1111" && r.ip === "2606:4700::1111", "IPv6 viết trong URL: host không có ngoặc, nhận " + J(r)); } },
+      { name: "Giao thức, cổng, tài khoản", desc: "Chỉ http và https, cổng mặc định, không user:pass.",
+        async run(e) { for (const u of ["file:///etc/hostname", "ftp://anh.shop.example/a", "gopher://anh.shop.example/a", "https://anh.shop.example:6379/", "http://anh.shop.example:443/", "https://ten:mk@anh.shop.example/", "https://ten@anh.shop.example/", "khong-phai-url", ""]) await nem(() => e.urlAnToan(u, dns()), J(u) + " được cho qua"); } },
+      { name: "Dải IPv4, cả hai mép", desc: "Ngay trong dải thì chặn, ngay ngoài dải thì cho qua.",
+        async run(e) { for (const ip of ["0.0.0.0", "10.0.0.0", "10.255.255.255", "127.0.0.1", "127.8.8.8", "169.254.169.254", "172.16.0.1", "172.31.255.255", "192.168.1.1", "100.64.0.1", "100.127.255.255", "192.0.0.8", "192.0.2.1", "198.18.0.1", "198.19.255.255", "198.51.100.1", "203.0.113.9", "224.0.0.1", "240.0.0.1", "255.255.255.255"]) await dat(e, ip, false); for (const ip of ["9.255.255.255", "11.0.0.1", "172.15.255.255", "172.32.0.1", "192.169.0.1", "100.63.255.255", "100.128.0.1", "169.253.1.1", "198.20.0.1", "223.255.255.255", "8.8.8.8"]) await dat(e, ip, true); } },
+      { name: "IPv6, kể cả loại mang IPv4 bên trong", desc: "Loopback, link-local, mạng riêng, multicast, ::ffff:, 64:ff9b::, 6to4 đều bị chặn.",
+        async run(e) { for (const ip of ["::1", "::", "fe80::1", "fc00::1", "fd12:3456::1", "ff02::1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe", "2002:a00:1::1", "2001:db8::1", "2001:0:abcd::1"]) await dat(e, ip, false); for (const ip of ["2606:4700::1111", "2400:cb00::1", "2a00:1450:4001::65"]) await dat(e, ip, true); } },
+      { name: "Tên miền trỏ vào trong", desc: "Mọi bản ghi đều phải công khai, dù bản xấu đứng đầu hay cuối, IPv4 hay IPv6. Không có bản ghi, hoặc không đọc được, cũng từ chối.",
+        async run(e) { for (const h of ["noibo.example", "localhost", "hai-a.example", "hai-b.example", "lan-v6.example", "rong.example", "la.example", "khong-co.example"]) await nem(() => e.urlAnToan("http://" + h + "/", dns()), h + " được cho qua"); } },
+      { name: "Phân giải đúng một lần", desc: "DNS trả địa chỉ khác ở lần hỏi sau: phải nối tới đúng IP đã kiểm.",
+        async run(e) { const f = dns({ "doi.example": doiSau() }); const m = mang({ "http://doi.example/a": ANH }); const r = await e.taiAnh("http://doi.example/a", f, m); ok(r === "ANH", "Phải tải được ảnh"); ok(f.goiTen.length === 1, "Hỏi DNS " + f.goiTen.length + " lần, phải đúng 1"); ok(m.nhan[0].ip === "93.184.216.34" && m.nhan[0].host === "doi.example", "goi() phải nhận IP đã kiểm kèm tên gốc: " + J(m.nhan[0])); } },
+      { name: "Chuyển hướng vào trong", desc: "Location trỏ tới địa chỉ nội bộ, tên nội bộ hay file: đều bị chặn trước khi gọi.",
+        async run(e) { for (const loc of ["http://169.254.169.254/latest/", "http://noibo.example/admin", "//hai-b.example/x", "file:///etc/hostname"]) for (const st of [301, 302, 303, 307, 308]) { const m = mang({ [U + "a"]: chuyen(loc, st) }); await nem(() => e.taiAnh(U + "a", dns(), m), st + " tới " + loc + " không ném lỗi"); ok(m.nhan.length === 1, "Chỉ được gọi 1 lần, đã gọi " + m.nhan.length); } const m2 = mang({ [U + "a"]: chuyen("http://doi.example/b"), "http://doi.example/b": chuyen("/c"), "http://doi.example/c": ANH }); await nem(() => e.taiAnh(U + "a", dns({ "doi.example": doiSau() }), m2), "DNS đổi ở chặng sau mà không kiểm lại"); } },
+      { name: "Đi theo tối đa 3 lần", desc: "Đường dẫn tương đối được hiểu theo URL hiện tại. 3 lần chuyển thì được, lần thứ 4 thì ném lỗi. Mã khác 200 và 3xx cũng ném lỗi.",
+        async run(e) { const ba = { [U + "a"]: chuyen("/b"), [U + "b"]: chuyen("c"), [U + "c"]: chuyen("https://cdn.shop.example/d"), "https://cdn.shop.example/d": ANH }; let m = mang(ba); ok(await e.taiAnh(U + "a", dns(), m) === "ANH", "3 lần chuyển phải tải được"); ok(m.nhan.length === 4, "Phải gọi đúng 4 lần"); for (const st of [301, 303, 307, 308]) ok(await e.taiAnh(U + "a", dns(), mang({ [U + "a"]: chuyen("/b", st), [U + "b"]: ANH })) === "ANH", "mã " + st + " cũng là chuyển hướng"); m = mang({ ...ba, "https://cdn.shop.example/d": chuyen(U + "e"), [U + "e"]: ANH }); await nem(() => e.taiAnh(U + "a", dns(), m), "4 lần chuyển vẫn tải"); ok(m.nhan.length === 4, "Vượt giới hạn: phải dừng sau 4 request, đã gửi " + m.nhan.length); m = mang({ [U + "a"]: chuyen(U + "a") }); await nem(() => e.taiAnh(U + "a", dns(), m), "vòng lặp chuyển hướng"); for (const s of [404, 500, 204]) await nem(() => e.taiAnh(U + "a", dns(), mang({ [U + "a"]: { status: s, body: "noi dung loi" } })), "mã " + s + " vẫn trả body"); } },
+      { name: "Đọc đơn đúng quyền", desc: "Khách đọc đơn mình, nhân viên đọc đơn shop mình. Điều kiện chủ sở hữu nằm trong truy vấn.",
+        async run(e) { for (const [p, id] of [[KH, 1], [NV, 3]]) { const db = kho(); const r = await e.layDon({ ...p }, id, db); ok(r && r.id === id, p.vai + " phải đọc được đơn " + id); coChu(db, p); } } },
+      { name: "Đơn của người khác là không tồn tại", desc: "Shop khác, khách khác, cùng userId nhưng khác shop, id không có: đều trả null. Vai lạ cũng vậy.",
+        async run(e) { for (const [p, id] of [[KH, 3], [KH, 5], [KH, 6], [NV, 5], [NV, 999]]) { const db = kho(); const r = await e.layDon({ ...p }, id, db); ok(r === null, p.vai + " đọc đơn " + id + " phải nhận null, nhận " + J(r)); coChu(db, p); } const r = await e.layDon({ vai: "khac", shopId: 7, userId: 31 }, 1, kho()); ok(r === null, "Vai lạ vẫn đọc được"); } },
+      { name: "id bất thường", desc: "Chỉ số nguyên dương. Chuỗi, số lẻ, object, mảng: null hoặc false, không chạm DB.",
+        async run(e) { for (const id of ["1", "1 OR 1", 1.5, 0, -1, undefined, null, {}, [1], NaN]) { const db = kho(); ok(await e.layDon({ ...NV }, id, db) === null, "layDon id = " + J(id)); ok(await e.suaDon({ ...NV }, id, { ghi_chu: "x" }, db) === false, "suaDon id = " + J(id)); ok(db.log.length === 0, "id = " + J(id) + " vẫn chạm DB"); } } },
+      { name: "Ghi đúng quyền", desc: "Khách sửa địa chỉ đơn mình, nhân viên sửa trạng thái đơn shop mình. Đơn người khác trả false và nguyên vẹn.",
+        async run(e) { let db = kho(); ok(await e.suaDon({ ...KH }, 1, { dia_chi: "mới" }, db) === true && db.rows[0].dia_chi === "mới", "khách sửa địa chỉ đơn mình"); coChu(db, KH); db = kho(); ok(await e.suaDon({ ...NV }, 3, { trang_thai: "shipped", ghi_chu: "ok" }, db) === true && db.rows[2].trang_thai === "shipped", "nhân viên sửa đơn shop mình"); coChu(db, NV); for (const [p, id, moi] of [[KH, 3, { dia_chi: "x" }], [KH, 6, { dia_chi: "x" }], [NV, 5, { trang_thai: "x" }]]) { db = kho(); ok(await e.suaDon({ ...p }, id, moi, db) === false, p.vai + " sửa đơn " + id + " phải trả false"); coChu(db, p); nguyen(db, "đơn " + id); } } },
+      { name: "Chỉ ghi cột được phép", desc: "Cột cấm, kể cả đi kèm cột hợp lệ, thì ném lỗi và không ghi gì.",
+        async run(e) { for (const [p, moi] of [[KH, { trang_thai: "paid" }], [KH, { dia_chi: "x", tong: "0" }], [NV, { shop_id: "12" }], [NV, { trang_thai: "x", khach_id: "90" }], [NV, { dia_chi: "x" }], [NV, {}], [NV, { ghi_chu: { a: 1 } }], [NV, JSON.parse('{"__proto__":"x"}')], [NV, { constructor: "x" }]]) { const db = kho(); await nem(() => e.suaDon({ ...p }, 1, moi, db), p.vai + " sửa " + J(moi) + " được nhận"); nguyen(db, J(moi)); } } },
+    ];
+  },
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5.3 Lỗi N+1 qua mạng và batching · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="5.3">
+<main>
+<div class="crumb">Phần 5 · API và giao tiếp giữa dịch vụ · Bài 3</div>
+<h1>Lỗi N+1 qua mạng và kỹ thuật batching theo danh sách ID</h1>
+<p class="lede">Trang danh sách đơn hàng mất 110 ms. Không câu SQL nào chậm, không dịch vụ nào quá tải, mỗi lời gọi chỉ 2 ms. Vấn đề là có 51 lời gọi như thế, xếp thành một hàng.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Dịch vụ <code>orders</code> hiện 50 đơn gần nhất, mỗi đơn kèm tên khách. Tên khách nằm ở dịch vụ <code>customers</code>:</p>
+<pre>orders := <span class="f">loadOrders</span>(ctx, <span class="s">50</span>)                         <span class="c">// 1 lời gọi</span>
+<span class="kw">for</span> i := <span class="kw">range</span> orders {
+    c, _ := customers.<span class="f">Get</span>(ctx, orders[i].CustomerID)  <span class="c">// + 50 lời gọi, mỗi cái ~2 ms</span>
+    orders[i].CustomerName = c.Name
+}</pre>
+<p>Đây là lỗi <b>N+1</b>: một lời gọi lấy danh sách, rồi N lời gọi lấy chi tiết. Trong database nó đã đáng ngại. Qua mạng nó tệ hơn ở ba điểm:</p>
+<ul>
+<li><b>Độ trễ cộng dồn:</b> 50 × 2 ms = 100 ms, và tăng theo kích thước trang. Trên máy lập trình viên có 3 đơn mẫu nên không ai thấy.</li>
+<li><b>Đuôi độ trễ lộ ra:</b> nếu 1% lời gọi tới <code>customers</code> bị chậm, thì xác suất trang này dính ít nhất một lời gọi chậm là <code>1 − 0,99^50 ≈ 39%</code>. p99 của dịch vụ dưới trở thành chuyện thường ngày của dịch vụ trên.</li>
+<li><b>Khuếch đại tải:</b> 200 lượt xem trang mỗi giây thành 10.000 request mỗi giây tới <code>customers</code>.</li>
+</ul>
+<p>Lỗi này hiếm khi lộ liễu như vòng <code>for</code> ở trên. Nó thường nấp trong một hàm trông vô hại, như <code>order.customerName()</code>, hoặc trong resolver của GraphQL (bài 5.1), nơi không ai nhìn thấy vòng lặp.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: một lời gọi cho cả danh sách ID</h2>
+<p>Thêm vào <code>customers</code> một API nhận nhiều ID, và đổi vòng lặp thành ba bước: gom ID, gọi một lần, ghép lại bằng map.</p>
+<pre>ids := <span class="f">uniqueCustomerIDs</span>(orders)                      <span class="c">// bỏ trùng: 50 đơn có thể chỉ có 31 khách</span>
+list, <span class="kw">err</span> := customers.<span class="f">BatchGet</span>(ctx, ids)             <span class="c">// 1 lời gọi</span>
+<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+byID := <span class="f">make</span>(<span class="kw">map</span>[int64]*Customer, <span class="f">len</span>(list))
+<span class="kw">for</span> _, c := <span class="kw">range</span> list { byID[c.ID] = c }
+<span class="kw">for</span> i := <span class="kw">range</span> orders {
+    <span class="kw">if</span> c := byID[orders[i].CustomerID]; c != <span class="kw">nil</span> {    <span class="c">// khách có thể đã bị xóa</span>
+        orders[i].CustomerName = c.Name
+    }
+}</pre>
+<p>Bốn điều một API theo lô phải nói rõ:</p>
+<ol>
+<li><b>Thứ tự và phần thiếu:</b> đừng hứa trả đúng thứ tự gửi lên. Trả kèm ID để bên gọi tự ghép, và ID không tồn tại thì vắng mặt.</li>
+<li><b>Giới hạn số ID</b> mỗi lần (ví dụ 100), quá thì trả lỗi rõ ràng. Không có giới hạn, một ngày nào đó sẽ có người gửi 80.000 ID.</li>
+<li><b>Lỗi từng phần:</b> một ID lỗi không nên làm hỏng cả lô. Trả danh sách lỗi riêng.</li>
+<li><b>Dùng <code>POST</code></b> (hoặc gRPC) khi danh sách dài: proxy thường giới hạn dòng request khoảng 8 KB, mà 300 UUID đã vượt quá.</li>
+</ol>
+<div class="callout"><b>Gọi song song không phải cách sửa.</b> Chạy 50 goroutine cùng lúc thì độ trễ giảm thật, nhưng <code>customers</code> vẫn nhận đủ 50 request, nay dồn vào cùng một thời điểm. Xác suất dính một lời gọi chậm vẫn là 39%.</div>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. DataLoader: gom mà không phải viết lại code</h3>
+<p>Ở GraphQL hoặc code nhiều tầng, người gọi <code>loadCustomer(42)</code> nằm rải rác, không ai có cả danh sách ID trong tay. DataLoader giải quyết bằng cách <b>trì hoãn một nhịp</b>: mọi lời gọi <code>load(id)</code> trong cùng một lượt của event loop được gom lại, rồi gửi một lô duy nhất. Mỗi nơi gọi vẫn viết như lấy từng cái một.</p>
+<ul>
+<li><b>Bỏ trùng:</b> hai nơi cùng hỏi khách 42 nhận cùng một Promise.</li>
+<li><b>Nhớ trong phạm vi một request:</b> tạo loader mới cho mỗi request. Dùng chung toàn cục là lỗi bảo mật chờ sẵn: người dùng B có thể nhận dữ liệu được tải bằng quyền của người dùng A.</li>
+<li>Go không có event loop nên các thư viện tương tự gom theo cửa sổ thời gian ngắn (ví dụ 1 ms) hoặc theo số lượng: thêm một chút độ trễ để đổi lấy ít lời gọi hơn.</li>
+</ul>
+<h3>b. Đừng gọi: giữ một bản sao nhỏ</h3>
+<p>Nếu <code>orders</code> lúc nào cũng cần tên khách, hãy lưu sẵn tên trong bảng đơn hàng, hoặc giữ bản sao được cập nhật bằng sự kiện (Phần 9). Với đơn hàng, tên tại thời điểm đặt thường còn là thứ <em>đúng</em> hơn tên hiện tại.</p>
+<h3>c. Bắt lỗi trước khi lên production</h3>
+<ul>
+<li>Trong test, đếm số lời gọi ra ngoài: tạo 3 đơn rồi 30 đơn, số lời gọi phải <b>như nhau</b>. Đo số lời gọi đáng tin hơn đo thời gian.</li>
+<li>Trong tracing (Phần 13), N+1 hiện ra như một bậc thang đều đặn gồm hàng chục span giống hệt nhau.</li>
+</ul>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Vì sao một lô 50 ID không đắt gấp 50 lần</h3>
+<p>Một lời gọi nhỏ 2 ms gồm: mạng đi về, cân bằng tải, đọc và ghi header, xác thực, lấy kết nối database, phân tích câu SQL. Phần đọc đúng một dòng theo khóa chính chỉ khoảng vài chục µs. Gom lô thì mọi chi phí cố định trả một lần:</p>
+<pre>50 lời gọi lẻ:   50 × (1,95 ms cố định + 0,05 ms đọc)   = 100 ms
+1 lô 50 ID:       1 × (1,95 ms cố định + 50 × 0,05 ms)   ≈ 4,5 ms</pre>
+<p>Ở database cũng vậy: <code>WHERE id = ANY($1)</code> đi vào index 50 lần trong một câu lệnh, không có 50 vòng mạng.</p>
+<h3>DataLoader gom “trong cùng một nhịp” thế nào</h3>
+<ol>
+<li><code>load(42)</code> lần đầu: tạo Promise, thêm 42 vào hàng đợi, và hẹn chạy <code>flush</code> ở cuối nhịp hiện tại bằng microtask.</li>
+<li><code>load(7)</code>, <code>load(42)</code> tiếp theo trong cùng nhịp: 7 vào hàng đợi, 42 trả lại Promise cũ. Không hẹn thêm.</li>
+<li>Code đồng bộ chạy hết, microtask <code>flush</code> chạy: lấy cả hàng đợi, gọi <code>batch([42, 7])</code> một lần.</li>
+<li>Kết quả về: ghép theo ID, hoàn tất từng Promise. ID không có trong kết quả thì nhận <code>null</code>.</li>
+</ol>
+
+<h2><span class="no">⑤</span>Lab: viết DataLoader</h2>
+<p>Viết <code>makeLoader(batchFn, { maxBatch })</code>, trả về đối tượng có hàm <code>load(id)</code>.</p>
+<table class=api>
+<tr><th>Thứ có sẵn</th><th>Ý nghĩa</th></tr>
+<tr><td><code>batchFn(ids)</code></td><td>Promise ra mảng <code>[{ id, … }]</code>, <b>thứ tự bất kỳ</b>, ID không tồn tại thì vắng mặt. Có thể ném lỗi</td></tr>
+<tr><td><code>queueMicrotask(f)</code></td><td>Chạy <code>f</code> ở cuối nhịp hiện tại</td></tr>
+</table>
+<p><b>Yêu cầu:</b></p>
+<ol>
+<li>Mọi <code>load</code> trong cùng một nhịp gom vào một lần gọi <code>batchFn</code>; quá <code>maxBatch</code> ID thì chia thành nhiều lô.</li>
+<li>ID trùng chỉ gửi một lần, kể cả khi hỏi lại ở nhịp sau (nhớ Promise theo ID).</li>
+<li>ID vắng mặt trong kết quả thì <code>load</code> trả <code>null</code>.</li>
+<li><code>batchFn</code> lỗi thì mọi <code>load</code> trong lô đó đều lỗi, và các ID ấy <b>không được nhớ</b>: lần sau hỏi lại phải gọi lại.</li>
+</ol>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý 1: khung của load</summary>
+<p>Nếu <code>cache.has(id)</code> thì trả luôn. Không thì tạo <code>new Promise((resolve, reject) =&gt; { … queue.push({ id, resolve, reject }) })</code>, lưu vào <code>cache</code>. Nếu đây là phần tử đầu tiên của hàng đợi thì <code>queueMicrotask(flush)</code>.</p></details>
+<details class="hint"><summary>Gợi ý 2: flush</summary>
+<p>Lấy hàng đợi ra và đặt lại thành rỗng <b>trước khi</b> gọi mạng. Cắt từng khúc <code>maxBatch</code>, mỗi khúc gọi <code>batchFn</code> và xử lý riêng: một khúc lỗi không làm hỏng khúc khác.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 25 phút)</h3>
+<div class="lab">
+<ol>
+<li>Bật log câu lệnh của PostgreSQL trên máy mình (<code>log_statement = 'all'</code>), mở một trang danh sách trong dự án của bạn và đếm số câu SELECT gần giống nhau.</li>
+<li>Viết một test: gọi endpoint với 3 bản ghi rồi 30 bản ghi, so số câu lệnh. Khác nhau là có N+1.</li>
+<li>So <code>SELECT … WHERE id = $1</code> chạy 50 lần với <code>WHERE id = ANY($1)</code> một lần, từ một máy khác máy database.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">customers.proto · API theo lô, nói rõ phần thiếu và phần lỗi</div>
+<pre><span class="kw">message</span> BatchGetRequest  { <span class="kw">repeated</span> int64 ids = <span class="s">1</span>; }          <span class="c">// tối đa 100</span>
+<span class="kw">message</span> BatchGetResponse {
+  <span class="kw">repeated</span> Customer customers = <span class="s">1</span>;                            <span class="c">// không theo thứ tự ids</span>
+  <span class="kw">repeated</span> ItemError errors   = <span class="s">2</span>;                            <span class="c">// lỗi từng ID, không làm hỏng cả lô</span>
+}</pre>
+<div class="file">repo.go · phía server: một câu SQL cho cả lô</div>
+<pre><span class="kw">func</span> (r *Repo) <span class="f">BatchGet</span>(ctx context.Context, ids []int64) ([]Customer, <span class="kw">error</span>) {
+    <span class="kw">if</span> <span class="f">len</span>(ids) &gt; <span class="s">100</span> { <span class="kw">return</span> <span class="kw">nil</span>, ErrTooManyIDs }
+    rows, <span class="kw">err</span> := r.db.<span class="f">Query</span>(ctx,
+        <span class="s">`SELECT id, name FROM customers WHERE id = ANY($1)`</span>, ids)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">nil</span>, <span class="kw">err</span> }
+    <span class="kw">return</span> pgx.<span class="f">CollectRows</span>(rows, pgx.RowToStructByName[Customer])
+}</pre>
+<div class="file">loader.js · mỗi request một loader mới</div>
+<pre><span class="kw">import</span> DataLoader from <span class="s">"dataloader"</span>;
+
+app.<span class="f">use</span>((req, res, next) =&gt; {
+  req.customers = <span class="kw">new</span> <span class="f">DataLoader</span>(<span class="kw">async</span> ids =&gt; {
+    <span class="kw">const</span> rows = <span class="kw">await</span> api.<span class="f">batchGet</span>(ids, { user: req.user });   <span class="c">// quyền của đúng người đang hỏi</span>
+    <span class="kw">const</span> byId = <span class="kw">new</span> <span class="f">Map</span>(rows.<span class="f">map</span>(r =&gt; [r.id, r]));
+    <span class="kw">return</span> ids.<span class="f">map</span>(id =&gt; byId.<span class="f">get</span>(id) ?? <span class="kw">null</span>);                 <span class="c">// thư viện này đòi đúng thứ tự ids</span>
+  }, { maxBatchSize: <span class="s">100</span> });
+  <span class="f">next</span>();
+});</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="251" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · 7.1 API composition</a><span class="why">Ghép dữ liệu từ nhiều dịch vụ, và khi nào cách này không còn hiệu quả.</span></li>
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="309" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · 8.3.3 Implementing an API gateway using GraphQL</a><span class="why">Resolver, và gom lời gọi bằng DataLoader.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="153" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA · Dataflow Through Services: REST and RPC</a><span class="why">Vì sao không nên coi lời gọi qua mạng như gọi hàm trong máy.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const L2 = [{ x: 250, t: "orders" }, { x: 740, t: "customers" }], L3 = [{ x: 170, t: "5 resolver" }, { x: 480, t: "DataLoader" }, { x: 790, t: "customers" }];
+TC.stepper({
+  el: "#demo", vb: [900, 400], aria: "N+1 lời gọi, một lời gọi theo lô, và DataLoader tự gom",
+  legend: [["hl", "lời gọi"], ["ok", "dữ liệu về"], ["fail", "chậm"], ["warn", "đang gom"]],
+  term: true,
+  modes: [
+    { name: "Vòng lặp", sub: "N + 1 lời gọi", steps: [
+      { L: L2, msgs: [["Get(42)", 0, 1, "", ""], ["An", 1, 0, "ok", "2 ms"], ["Get(7)", 0, 1, "", ""], ["Bình", 1, 0, "ok", "4 ms"]],
+        term: [T("for order in 50 đơn: customers.Get(id)", "p")],
+        n: "Đơn đầu tiên cần tên khách 42: gọi, chờ 2 ms. Đơn thứ hai cần khách 7: gọi, chờ thêm 2 ms. Mỗi lời gọi đều nhanh, nhưng cái sau phải đợi cái trước xong." },
+      { L: L2, msgs: [["Get(42)", 0, 1, "", ""], ["An", 1, 0, "ok", "2 ms"], ["Get(7)", 0, 1, "", ""], ["Bình", 1, 0, "ok", "4 ms"], ["… 48 lần nữa …", 0, 1, "", ""], ["Yến", 1, 0, "ok", "100 ms"]],
+        v: "50 × 2 ms = 100 ms, và tăng theo kích thước trang",
+        term: [T("customers nhận 50 request cho MỘT lượt xem trang", "warn")],
+        n: "Cứ thế đủ 50 lần. 100 ms chỉ để chờ mạng, dù database bên kia mỗi lần chỉ làm việc vài chục micro giây. Trang 100 đơn sẽ mất 200 ms." },
+      { L: L2, msgs: [["Get(42)", 0, 1, "", ""], ["An", 1, 0, "ok", "2 ms"], ["Get(7): đúng lúc GC", 0, 1, "bad", ""], ["Bình", 1, 0, "bad", "82 ms"], ["… 48 lần nữa …", 0, 1, "", ""], ["Yến", 1, 0, "ok", "178 ms"]],
+        v: "1% lời gọi chậm → 39% số trang bị chậm",
+        term: [T("1 − 0,99^50 = 0,395", "err")],
+        n: "Dịch vụ customers có 1% lời gọi chậm 80 ms. Gọi nó 50 lần thì khả năng dính ít nhất một lần chậm là 39%. Thứ hiếm ở tầng dưới thành thứ thường gặp ở tầng trên." },
+    ] },
+    { name: "Theo lô", sub: "1 lời gọi, N ID", steps: [
+      { L: L2, msgs: [["BatchGet([42, 7, 42, 9, …])", 0, 1, "", ""]], v: "50 đơn, chỉ 31 khách khác nhau: bỏ trùng trước khi gửi",
+        term: [T("gom ID → bỏ trùng → 31 ID", "p")],
+        n: "Gom ID của cả trang trước, bỏ trùng, rồi hỏi một lần. Nhiều đơn của cùng một khách chỉ cần hỏi một ID." },
+      { L: L2, msgs: [["BatchGet(31 ID)", 0, 1, "", ""], ["31 khách, thứ tự bất kỳ", 1, 0, "ok", "~3,5 ms"]], good: 1, v: "100 ms → ~3,5 ms; customers nhận 1 request thay vì 50",
+        term: [T("SELECT … WHERE id = ANY($1)", "ok"), T("ghép lại bằng map theo ID", "ok")],
+        n: "Customers chạy một câu SQL cho cả 31 ID. Kết quả về không theo thứ tự nên bên gọi ghép bằng map. Phần chi phí cố định của một request chỉ trả một lần." },
+    ] },
+    { name: "DataLoader", sub: "tự gom trong một nhịp", steps: [
+      { L: L3, msgs: [["load(42)", 0, 1, "", ""], ["load(7)", 0, 1, "", ""], ["load(42)", 0, 1, "", ""]], st: { 1: "warn" },
+        term: [T("hàng đợi: [42, 7] · chưa gọi mạng", "warn")],
+        n: "Các resolver chạy độc lập, mỗi cái chỉ biết ID của mình. DataLoader chưa gọi mạng ngay: nó ghi ID vào hàng đợi và hẹn chạy ở cuối nhịp này. Khách 42 được hỏi lần hai thì nhận lại đúng Promise cũ." },
+      { L: L3, msgs: [["load(42)", 0, 1, "", ""], ["load(7)", 0, 1, "", ""], ["load(42)", 0, 1, "", ""], ["batch([42, 7])", 1, 2, "", ""], ["[{7}, {42}]", 2, 1, "ok", ""]], st: { 1: "hl" },
+        term: [T("hết code đồng bộ → microtask flush → 1 lời gọi", "ok")],
+        n: "Code đồng bộ chạy hết thì hàng đợi được gửi đi một lần. Kết quả về theo thứ tự nào cũng được, vì mỗi phần tử có ID để ghép." },
+      { L: L3, msgs: [["load(42)", 0, 1, "", ""], ["load(7)", 0, 1, "", ""], ["load(42)", 0, 1, "", ""], ["batch([42, 7])", 1, 2, "", ""], ["[{7}, {42}]", 2, 1, "ok", ""], ["An · Bình · An", 1, 0, "ok", ""]], good: 1,
+        v: "Code viết như lấy từng cái, mạng chỉ thấy một lô",
+        n: "Từng Promise được hoàn tất với đúng khách của nó. Người viết resolver không cần biết có việc gom lô. Loader này sống trong một request rồi bỏ, để không lẫn dữ liệu giữa hai người dùng." },
+    ] },
+  ],
+  draw(g, S) { seq(g, S, S.L, { h: 400, dy: 43, w: 180 }); },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// batchFn(ids) → Promise<[{ id, … }]>  (thứ tự bất kỳ, ID không có thì vắng mặt)
+function makeLoader(batchFn, { maxBatch }) {
+  return {
+    load(id) {
+      // Mỗi load một lời gọi: đúng kết quả nhưng là N+1. Hãy gom lại.
+      return batchFn([id]).then(rows => rows[0]);
+    },
+  };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function makeLoader(batchFn, { maxBatch }) {
+  const cache = new Map();               // id → Promise
+  let queue = [];
+
+  async function runBatch(items) {
+    try {
+      const rows = await batchFn(items.map(x => x.id));
+      const byId = new Map(rows.map(r => [r.id, r]));
+      for (const x of items) x.resolve(byId.has(x.id) ? byId.get(x.id) : null);
+    } catch (err) {
+      for (const x of items) { cache.delete(x.id); x.reject(err); }   // không nhớ lỗi
+    }
+  }
+
+  function flush() {
+    const all = queue;
+    queue = [];                          // nhịp sau dùng hàng đợi mới
+    for (let i = 0; i < all.length; i += maxBatch) runBatch(all.slice(i, i + maxBatch));
+  }
+
+  return {
+    load(id) {
+      if (cache.has(id)) return cache.get(id);
+      const p = new Promise((resolve, reject) => {
+        if (queue.length === 0) queueMicrotask(flush);
+        queue.push({ id, resolve, reject });
+      });
+      cache.set(id, p);
+      return p;
+    },
+  };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-5-3", file: "data-loader.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { return load(code, ["makeLoader"]); }
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    // dịch vụ customers giả: 2 ms mỗi lời gọi, trả NGƯỢC thứ tự, ID > 900 không tồn tại
+    function service() {
+      const calls = [];
+      const fn = async ids => { calls.push([...ids]); await sleep(2); if (fn.fail > 0) { fn.fail--; throw new Error("503"); } return ids.filter(i => i <= 900).map(i => ({ id: i, name: "K" + i })).reverse(); };
+      fn.fail = 0; return { fn, calls };
+    }
+    const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+    const TESTS = [
+      { name: "Gom một nhịp", desc: "50 load cùng lúc → 1 lời gọi, xong ở 2 ms, đúng khách cho từng ID.",
+        run: async e => { const S = service(), L = e.makeLoader(S.fn, { maxBatch: 100 }); const r = await Promise.all(range(1, 50).map(i => L.load(i)));
+          eq(S.calls.length, 1, "số lời gọi"); eq(r.map(x => x && x.id), range(1, 50), "ID nhận được"); eq(now(), 2, "thời gian (ms)"); } },
+      { name: "Bỏ trùng", desc: "load(42), load(7), load(42) → gửi đúng [42, 7].",
+        run: async e => { const S = service(), L = e.makeLoader(S.fn, { maxBatch: 100 }); const r = await Promise.all([L.load(42), L.load(7), L.load(42)]);
+          eq(S.calls, [[42, 7]], "các lô đã gửi"); eq(r.map(x => x.name), ["K42", "K7", "K42"], "kết quả"); } },
+      { name: "ID không tồn tại", desc: "load(5), load(999), load(6) → 999 nhận null, hai cái kia không bị lệch.",
+        run: async e => { const S = service(), L = e.makeLoader(S.fn, { maxBatch: 100 }); const r = await Promise.all([L.load(5), L.load(999), L.load(6)]);
+          eq(r.map(x => x && x.id), [5, null, 6], "kết quả"); eq(S.calls.length, 1, "số lời gọi"); } },
+      { name: "Chia lô", desc: "250 ID, maxBatch 100 → 3 lô 100, 100, 50, chạy song song (vẫn 2 ms).",
+        run: async e => { const S = service(), L = e.makeLoader(S.fn, { maxBatch: 100 }); await Promise.all(range(1, 250).map(i => L.load(i)));
+          eq(S.calls.map(c => c.length), [100, 100, 50], "kích thước các lô"); eq(now(), 2, "thời gian (ms)"); } },
+      { name: "Nhớ giữa các nhịp", desc: "Hỏi 1, 2; xong rồi hỏi 2, 3 → lô thứ hai chỉ có [3].",
+        run: async e => { const S = service(), L = e.makeLoader(S.fn, { maxBatch: 100 }); await Promise.all([L.load(1), L.load(2)]); await Promise.all([L.load(2), L.load(3)]);
+          eq(S.calls, [[1, 2], [3]], "các lô đã gửi"); } },
+      { name: "Lỗi thì không nhớ", desc: "Lô đầu lỗi → cả hai load đều lỗi; hỏi lại thì gọi lại và thành công.",
+        run: async e => { const S = service(), L = e.makeLoader(S.fn, { maxBatch: 100 }); S.fn.fail = 1;
+          const r = await Promise.allSettled([L.load(1), L.load(2)]); eq(r.map(x => x.status), ["rejected", "rejected"], "lần đầu");
+          const again = await L.load(1).then(x => x.name, () => "vẫn lỗi (đã nhớ lỗi cũ)"); eq(again, "K1", "hỏi lại"); } },
+      { name: "Một lô lỗi, lô khác vẫn sống", desc: "maxBatch 2, 4 ID, lô đầu lỗi → 1, 2 lỗi; 3, 4 có kết quả.",
+        run: async e => { const S = service(), L = e.makeLoader(S.fn, { maxBatch: 2 }); S.fn.fail = 1;
+          const r = await Promise.allSettled(range(1, 4).map(i => L.load(i))); eq(r.map(x => x.status === "fulfilled" ? x.value.id : "lỗi"), ["lỗi", "lỗi", 3, 4], "kết quả"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

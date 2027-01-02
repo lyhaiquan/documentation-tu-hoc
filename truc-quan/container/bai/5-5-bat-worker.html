@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5.5 Bật một worker · Container và Kubernetes</title>
+<link rel="stylesheet" href="../../thuc-chien/assets/tc.css">
+<link rel="stylesheet" href="../assets/ct.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="5.5" data-course="Container và Kubernetes" data-seen="container-da-doc">
+<main>
+<div class="crumb">Phần 5 · Dựng cụm bằng tay · Bài 5</div>
+<h1>Bật một worker: containerd, CNI, kubelet, kube-proxy</h1>
+<p class="lede">Một máy trống muốn thành node cần bốn chương trình. Bài này lắp từng cái lên một máy ảo, chụp trạng thái sau mỗi bước, rồi cố ý quên từng thứ để xem lỗi hiện ra thế nào.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề <span class="bac">Cơ bản</span></h2>
+<p>Bạn thêm một máy vào cụm. Node đã hiện tên, nhưng đứng ở <code>NotReady</code> mãi:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>$ kubectl get nodes
+NAME     STATUS     ROLES    AGE   VERSION
+node-0   NotReady   &lt;none&gt;   8s    v1.37.4</pre>
+<p>Máy bật, mạng thông, kubelet đang chạy và đã đăng ký được với API server. Thiếu gì? Sửa xong rồi node <code>Ready</code>, pod <code>Running</code>, nhưng pod gọi Service lại không tới. Thiếu gì nữa?</p>
+<p>Cụm thử của bài: máy <code>server</code> chạy etcd, API server, controller-manager, scheduler 1.37.4. Máy <code>node-0</code> là máy ảo, có sẵn nhị phân containerd 2.4.4, runc 1.5.4, CNI plugins 1.9.1, kubelet và kube-proxy 1.37.4, chưa bật cái nào. Máy ảo giả lập CPU nên chậm hơn máy thật nhiều: số giây trong bài chỉ cho biết thứ tự, không phải hiệu năng. Máy cũng không có systemd, khác với Hard Way.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: bốn chương trình, lắp theo thứ tự <span class="bac">Cơ bản</span></h2>
+<table class=api>
+<tr><th>Chương trình</th><th>Lo việc gì</th><th>Hỏi thử bằng</th></tr>
+<tr><td><code>containerd</code></td><td>kéo image, tạo container</td><td><code>ctr version</code>, <code>crictl info</code></td></tr>
+<tr><td>plugin CNI</td><td>cấp IP, nối dây cho pod</td><td><code>ls /etc/cni/net.d /opt/cni/bin</code></td></tr>
+<tr><td><code>kubelet</code></td><td>biến bản ghi Pod thành container</td><td><code>kubectl get node</code>, log</td></tr>
+<tr><td><code>kube-proxy</code></td><td>viết luật cho ClusterIP</td><td><code>nft list tables</code></td></tr>
+</table>
+<p>Plugin CNI không chạy nền. Nó là file thực thi, containerd gọi mỗi khi tạo hoặc xóa một pod (<a href="5-6-plugin-cni.html">bài 5.6</a>).</p>
+<h3>Bước 1: chỉ có kubelet</h3>
+<p>Kubelet không đợi. Nó thử nối tới containerd, không được thì thoát:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>node-0# timeout 100 kubelet --config=/var/lib/kubelet/kubelet-config.yaml … --v=2 &gt;/var/log/kl1.log 2&gt;&amp;1; echo "mã thoát $?"
+mã thoát 1
+node-0# grep -E "^E|command failed|…" /var/log/kl1.log …
+E1231 02:37:54.899575     170 run.go:72] "command failed" err="failed to run Kubelet: validate service connection: validate CRI v1 runtime API for endpoint \"unix:///var/run/containerd/containerd.sock\": rpc error: code = Unavailable desc = … dial unix /var/run/containerd/…</pre>
+<p>Vì vậy unit file của Hard Way đặt <code>Restart=on-failure</code> và <code>RestartSec=5</code>. Trên máy có systemd, bạn sẽ thấy kubelet khởi động lại 5 giây một lần. Ở giai đoạn này <code>kubectl get nodes</code> trả <code>No resources found</code>: node chưa hề tồn tại. Đây là trạng thái khác với <code>NotReady</code>.</p>
+<h3>Bước 2: thêm containerd, chưa có CNI</h3>
+<p>containerd đã sống, nhưng nó tự báo là mạng chưa dùng được:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>node-0# crictl info 2&gt;/dev/null | grep -B1 -A4 -E "\"type\": \"(Runtime|Network)Ready\""
+        "status": true,
+        "type": "RuntimeReady"
+      },
+      {
+        "message": "Network plugin returns error: <b>cni plugin not initialized</b>",
+        "reason": "NetworkPluginNotReady",
+        "status": false,
+        "type": "NetworkReady"</pre>
+<p>Kubelet đăng ký node, rồi chép đúng câu đó vào điều kiện <code>Ready</code>:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>$ kubectl get node node-0 (điều kiện Ready)
+False  KubeletNotReady  [PLEG is not healthy: pleg has yet to be successful, container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: <b>cni plugin not initialized</b>, …</pre>
+<p>Pod tạo ra lúc này nằm <code>Pending</code>. Lý do không nằm trong pod mà ở taint node controller gắn cho node chưa sẵn sàng:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>$ kubectl get node node-0 -o jsonpath taints
+node.kubernetes.io/not-ready:NoSchedule
+…
+khach                  0/1 nodes are available: 1 node(s) had untolerated taint(s). …</pre>
+<h3>Bước 3: đặt file CNI</h3>
+<p>Chép <code>10-bridge.conf</code> và <code>99-loopback.conf</code> vào <code>/etc/cni/net.d/</code>. Không khởi động lại gì:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>node-0# cp /lab/10-bridge.conf /lab/99-loopback.conf /etc/cni/net.d/; ls /etc/cni/net.d
+10-bridge.conf
+99-loopback.conf
+[Ready sau 1 s]
+…
+True  KubeletReady  kubelet is posting ready status</pre>
+<p>PID của kubelet không đổi. containerd theo dõi thư mục này và tự nạp lại; kubelet hỏi trạng thái runtime 5 giây một lần.</p>
+<h3>Bước 4: thêm kube-proxy</h3>
+<p>Chưa có kube-proxy, pod gọi thẳng IP của pod khác thì được, gọi IP của Service thì không:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>$ kubectl exec khach -- wget -q -O /dev/null -T 5 http://10.200.0.3
+-&gt; pod IP: được
+$ kubectl exec khach -- wget -q -O /dev/null -T 5 http://10.32.0.188
+wget: download timed out
+command terminated with exit code 1
+-&gt; ClusterIP mã thoát 1</pre>
+<p>Bật kube-proxy, luật nftables có ClusterIP hiện ra, mà lệnh gọi <b>vẫn hỏng</b>:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>node-0# /lab/bat.sh kube-proxy
+[luật có sau 17 s]
+…
+		elements = { 10.32.0.188 . 6 . 80 : goto service-PFISGYVC-default/web/tcp/,
+…
+$ kubectl exec khach -- wget -q -O /dev/null -T 5 http://10.32.0.188
+<b>wget: download timed out</b></pre>
+<p>Bốn chương trình đã đủ. Thứ thiếu nằm ở kernel.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: chuẩn bị máy trước khi bật <span class="bac">Nâng cao</span></h2>
+<h3>br_netfilter: Service tới pod cùng node</h3>
+<p><code>khach</code> và <code>web</code> cắm chung bridge <code>cni0</code>. Gói đi được đổi đích ở tầng IP, nhưng pod đích trả lời thẳng qua bridge, không ai đổi ngược địa chỉ (cơ chế ở <a href="7-2-service.html">bài 7.2</a>). Nạp module thì xong:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>node-0# modprobe br_netfilter
+…
+net/bridge/bridge-nf-call-iptables = 1
+br_netfilter: 1
+$ kubectl exec khach -- wget -q -O /dev/null -T 5 http://10.32.0.188
+-&gt; ClusterIP mã thoát 0</pre>
+<p>Đo thêm: để module nạp sẵn mà đặt <code>bridge-nf-call-iptables=0</code> thì lỗi trở lại. Kube-proxy ở chế độ nftables vẫn cần công tắc này, dù tên nó có chữ <code>iptables</code>. Hard Way 09 nạp <code>br-netfilter</code> và ghi vào <code>/etc/modules-load.d/</code> để khởi động lại máy vẫn còn.</p>
+<h3>ip_forward: máy khác gọi vào pod</h3>
+<p>Gói từ máy khác tới pod phải được node chuyển từ card mạng sang <code>cni0</code>:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>node-0# sysctl -w net.ipv4.ip_forward=0
+net.ipv4.ip_forward = 0
+$ curl -s -o /dev/null -w %{http_code}\n -m 6 http://10.200.0.3
+000
+-&gt; mã thoát 28</pre>
+<p>Trên máy trống giá trị này là 0, sau pod đầu tiên thành 1. Theo mã nguồn, plugin <code>bridge</code> v1.9.1 bật nó khi cấu hình có <code>isGateway: true</code>. Tắt tay rồi tạo thêm một pod, nó lại về 1. Đừng dựa vào chuyện đó: một lần <code>sysctl --system</code> sau đấy có thể tắt lại trong khi không pod nào được tạo mới. Tài liệu Kubernetes bảo đặt <code>net.ipv4.ip_forward = 1</code> trong <code>/etc/sysctl.d/</code>.</p>
+<h3>Swap</h3>
+<p>Bật một file swap, để kubelet dùng mặc định <code>failSwapOn: true</code>:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>E1230 16:00:56.825977     525 run.go:72] "command failed" err="failed to run Kubelet: running with swap on is not supported, please disable swap or set --fail-swap-on flag to false"</pre>
+<p>Làm theo đúng Hard Way thì bạn không gặp lỗi này, vì file cấu hình kubelet của nó đã đặt <code>failSwapOn: false</code> và <code>NoSwap</code>. Hai đường ra: <code>swapoff -a</code> (rồi bỏ dòng swap trong <code>/etc/fstab</code>), hoặc <code>failSwapOn: false</code>. Đường thứ hai mặc định đi kèm <code>swapBehavior: NoSwap</code>, nghĩa là kubelet chịu máy có swap nhưng container không được dùng. Lời hứa đó có một điều kiện ẩn:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>== kubelet ở cgroup gốc
+node-0# cat /proc/$(pgrep -x kubelet)/cgroup
+0::/
+$ kubectl exec s1 -- cat /sys/fs/cgroup/memory.swap.max
+<b>max</b>
+== kubelet ở cgroup con
+node-0# cat /proc/$(pgrep -x kubelet)/cgroup
+0::/dichvu
+$ kubectl exec s2 -- cat /sys/fs/cgroup/memory.swap.max
+0</pre>
+<p>Trước khi đặt giới hạn swap cho container, kubelet kiểm xem cgroup <b>của chính nó</b> có file <code>memory.swap.max</code> không. Kubelet đứng ở cgroup gốc thì không có file đó, nó kết luận máy không quản được swap và bỏ qua, không báo lỗi. Trên máy có systemd, kubelet nằm trong <code>system.slice</code> nên không dính. Gặp kiểu cài không systemd thì đọc <code>memory.swap.max</code> trong một container mà kiểm. Gate <code>NodeSwap</code> đã GA từ 1.34.</p>
+<table>
+<tr><th>Quên</th><th>Node</th><th>Triệu chứng</th></tr>
+<tr><td><code>br_netfilter</code></td><td>Ready</td><td>Service tới pod cùng node bị treo hoặc lỗi</td></tr>
+<tr><td><code>ip_forward</code></td><td>Ready</td><td>máy khác không tới được pod</td></tr>
+<tr><td>swap (mặc định)</td><td>không đăng ký</td><td>kubelet thoát</td></tr>
+<tr><td><code>SystemdCgroup</code> sai</td><td>không đăng ký</td><td>kubelet thoát</td></tr>
+</table>
+<p>Hai dòng cuối tôi đo trên máy chưa đăng ký lần nào: <code>kubectl get nodes</code> trả <code>No resources found</code>. Hai dòng đầu nguy hiểm hơn: node xanh, không ai báo.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết <span class="bac">Đào sâu</span></h2>
+<h3>Một cái socket giữa hai chương trình</h3>
+<p>Trường <code>containerRuntimeEndpoint</code> trong file cấu hình kubelet là đường dẫn một unix socket, ở đây là <code>unix:///var/run/containerd/containerd.sock</code>. Kubelet nói CRI (một giao thức gRPC) qua socket đó. Nó không gọi <code>runc</code>, không gọi plugin CNI. Muốn biết runtime sống không, hỏi đúng socket ấy: <code>crictl info</code>. Trỏ sai đường dẫn thì lỗi giống hệt bước 1: <code>no such file or directory</code>.</p>
+<p>Thiếu runtime, kubelet thoát ngay khi khởi động. Runtime chết <b>sau</b> đó thì khác: kubelet vẫn chạy và chuyển node sang không sẵn sàng. Tôi tắt containerd lúc node đang <code>Ready</code>: sau 37 giây điều kiện thành <code>False</code>, lý do <code>container runtime is down</code>.</p>
+<h3>Ready được tính từ đâu</h3>
+<p>Cứ 5 giây kubelet gọi <code>Status</code> qua CRI và đọc hai điều kiện: <code>RuntimeReady</code> và <code>NetworkReady</code>. Cái nào sai thì câu lỗi được chép vào điều kiện <code>Ready</code> của node. Thêm một nguồn thứ ba là <b>PLEG</b>, vòng liệt kê container mỗi giây (<a href="4-7-kubelet.html">bài 4.7</a>): lúc mới bật, điều kiện còn ghi <code>pleg has yet to be successful</code> cho tới khi vòng đầu chạy xong.</p>
+<p><code>NetworkReady</code> chỉ có nghĩa là containerd đã <b>đọc được một file cấu hình CNI</b>. Nó không chạy thử plugin nào. Tôi giấu nhị phân <code>bridge</code> khỏi <code>/opt/cni/bin</code>: node vẫn <code>Ready</code>, scheduler vẫn gửi pod tới, và pod đứng ở đó:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>$ kubectl get pod thieu
+NAME    READY   STATUS              RESTARTS   AGE
+thieu   0/1     ContainerCreating   0          26s
+$ ev thieu
+REASON                   MESSAGE
+FailedCreatePodSandBox   Failed to create pod sandbox: … failed to setup network for sandbox "fb7f6333…": plugin type="bridge" name="bridge" failed (add): failed to find plugin "bridge" in path [/opt/cni/bin]</pre>
+<p><code>ev</code> là lệnh tắt của tôi cho <code>kubectl get events</code> lọc theo pod. Trả file về, pod tự chạy sau một lượt thử lại.</p>
+<p>Image <code>pause</code> cũng vậy: nó chỉ cần tới lúc tạo sandbox. Đặt tên image không có trong máy:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>FailedCreatePodSandBox   Failed to create pod sandbox: rpc error: code = Unknown desc = failed to pull image "registry.k8s.io/pause:3.99": … lookup registry.k8s.io …</pre>
+<h3>cgroup driver</h3>
+<p>Lời dặn quen thuộc: <code>cgroupDriver</code> của kubelet phải khớp <code>SystemdCgroup</code> của containerd. Với bản đang dùng, chuyện lệch đã khác. Tôi đặt kubelet <code>systemd</code>, containerd <code>SystemdCgroup = false</code>:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>I1230 15:57:22.748714    2159 server.go:1502] "Using cgroup driver setting received from the CRI runtime" cgroupDriver="cgroupfs"</pre>
+<p>Kubelet hỏi containerd qua lệnh CRI <code>RuntimeConfig</code> và nghe theo, dòng trong file cấu hình bị bỏ qua. Pod chạy bình thường. Chỉ runtime quá cũ (containerd 1.y) mới không trả lời được, khi đó kubelet dùng giá trị trong file.</p>
+<p>Vậy chỗ còn hỏng là phía containerd. <code>SystemdCgroup = true</code> (đúng như file của Hard Way) trên máy không có systemd:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>E1230 15:58:17.939060    2589 kubelet.go:1850] "Failed to start ContainerManager" err="systemd not running on this host, cannot use systemd cgroups manager"</pre>
+<p>Trên máy có systemd thì đặt <code>true</code>: để hai bên cùng quản cgroup sẽ kém ổn định khi máy thiếu tài nguyên (<a href="../../he-thong/bai/8-5-cgroup-v2.html">cgroup v2</a>).</p>
+<h3>Thứ tự kubelet tự kiểm</h3>
+<p>Ba lỗi ở dưới lộ ra theo một thứ tự cố định, vì kubelet khởi động theo từng chặng. Đầu tiên nó nối socket CRI và hỏi runtime vài câu, trong đó có cgroup driver. Sau đó nó dựng bộ quản lý container: đọc <code>/proc/swaps</code>, rồi tạo cgroup <code>kubepods</code> cho mọi pod. Chỉ khi qua hết hai chặng này nó mới đăng ký node và bắt đầu báo trạng thái. Vì vậy mọi lỗi ở hai chặng đầu đều cho cùng một hình ảnh từ phía cụm: node không xuất hiện, hoặc một node cũ đứng im rồi thành <code>NotReady</code>. <code>kubectl</code> không kể được gì thêm. Bạn phải vào máy đọc log, và dòng cần tìm là dòng <code>command failed</code> hoặc dòng <code>E</code> cuối cùng trước khi tiến trình thoát.</p>
+<h3>Kubelet tự ghi tên</h3>
+<p><code>registerNode: true</code> là mặc định. Kubelet tự tạo object Node, tên lấy từ <code>--hostname-override</code> hoặc tên máy. Trong đó nó tự khai:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>NAME     STATUS     ROLES    AGE   VERSION   LABELS
+node-0   NotReady   &lt;none&gt;   10s   v1.37.4   beta.kubernetes.io/arch=amd64,beta.kubernetes.io/os=linux,kubernetes.io/arch=amd64,kubernetes.io/hostname=node-0,kubernetes.io/os=linux
+-- addresses, capacity, số image
+[{"address":"192.168.50.20","type":"InternalIP"},{"address":"node-0","type":"Hostname"}]
+{"cpu":"3","ephemeral-storage":"2505490432",…,"memory":"855844Ki","pods":"16"}
+containerd://2.4.4
+docker.io/library/nginx:1.29-alpine
+docker.io/library/busybox:1.37
+registry.k8s.io/pause:3.10.1</pre>
+<p>Một trường không phải của kubelet: <code>podCIDR</code> do controller-manager cấp sau khi node xuất hiện. File CNI bạn đặt tay phải dùng đúng dải đó, không ai tự điền hộ (<a href="5-7-route-giua-node.html">bài 5.7</a>). Kubelet còn tạo một Lease trong <code>kube-node-lease</code> và gia hạn đều (<a href="4-8-node-chet.html">bài 4.8</a>). Vì sao nó chỉ được sửa object của chính nó: <a href="5-3-node-authorizer.html">bài 5.3</a>.</p>
+<h3>kube-proxy chỉ viết luật</h3>
+<p>kube-proxy đăng nhập API server bằng kubeconfig riêng, theo dõi Service và EndpointSlice, rồi dịch chúng thành luật trong kernel. Trên <code>node-0</code>, sau 17 giây kể từ lúc bật, bảng <code>ip kube-proxy</code> đã có ClusterIP của <code>web</code> và một chain riêng cho Service đó. Gói tin không đi qua tiến trình kube-proxy: kernel tự đổi đích theo luật. Vì thế theo cơ chế này, kube-proxy chết thì luật cũ vẫn còn, Service vẫn chạy cho tới khi danh sách pod phía sau thay đổi mà không ai sửa luật (tôi không đo ca này). Cách kiểm nhanh một node: <code>nft list tables</code> phải có <code>kube-proxy</code>, và ClusterIP mới tạo phải xuất hiện trong đó.</p>
+<h3>Kubelet chết, container còn sống</h3>
+<p>Bài 4.7 nói điều này theo tài liệu. Giờ đo với kubelet thật. Tắt kubelet rồi nhìn trên node:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>node-0# pgrep -x kubelet || echo "kubelet đã tắt"; pgrep -c -f containerd-shim; …
+kubelet đã tắt
+<b>8</b>
+…
+[Unknown sau 52 s]</pre>
+<p>Tiến trình <code>containerd-shim</code> giữ container (<a href="1-9-docker-run-toi-tien-trinh.html">bài 1.9</a>), nên kubelet đi không kéo theo ai. Cùng lý do đó, unit <code>containerd.service</code> của Hard Way đặt <code>KillMode=process</code>: khởi động lại containerd thì systemd chỉ giết đúng tiến trình containerd, để yên các shim. <code>curl</code> từ <code>server</code> vào IP pod vẫn trả 200. Phía API, sau 52 giây không có nhịp, node thành <code>NotReady</code>, còn <code>kubectl get pods</code> <b>vẫn ghi <code>Running</code></b> vì không ai cập nhật trạng thái pod. Bật kubelet lại: cả 8 container giữ nguyên ID. Kubelet đọc danh sách từ containerd rồi nhận lại, không tạo mới.</p>
+<h3>Ba lỗi chồng nhau</h3>
+<p>Tôi dựng một máy có ba lỗi một lúc: containerd tắt, swap bật, không có file CNI. Mỗi lần chỉ thấy đúng một lỗi:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>E1230 16:00:52.741130     423 run.go:72] "command failed" err="failed to run Kubelet: validate service connection: … dial unix /var/run/containerd/containerd.sock: connect: no such file or directory\""</pre>
+<p>Bật containerd, lộ lỗi swap ở trên. Tắt swap, kubelet chạy được và lộ lỗi CNI:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>False  KubeletNotReady  container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized</pre>
+<p>Đặt file CNI: <code>Ready</code>. Cách đọc đúng là đi từ dưới lên: kubelet có sống không (log của nó), rồi điều kiện <code>Ready</code>, rồi Event của pod, cuối cùng mới thử gọi mạng.</p>
+<h3>Chỗ dễ hỏng: file CNI cũ còn sót</h3>
+<p>containerd lấy <b>file đầu tiên theo thứ tự tên</b> trong <code>/etc/cni/net.d</code> và chỉ dùng một mạng đó. Máy từng cài thử một CNI khác hay còn file cũ. Tôi thêm <code>05-cu.conf</code> với dải <code>10.99.0.0/24</code>:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>node-0# ls /etc/cni/net.d
+05-cu.conf
+10-bridge.conf
+99-loopback.conf
+…
+sau                    1/1     Running   0          17s     <b>10.99.0.2</b>    node-0   &lt;none&gt;           &lt;none&gt;
+…
+node-0   Ready    &lt;none&gt;   3m24s   v1.37.4
+$ curl -s -o /dev/null -w %{http_code}\n -m 6 http://10.99.0.2
+000
+-&gt; mã thoát 7
+$ kubectl exec khach -- wget -q -O /dev/null -T 5 http://10.99.0.2
+-&gt; mã thoát 0</pre>
+<p>Không có lỗi nào. File cũ còn khai một bridge riêng (<code>cnicu</code>), và node định tuyến giữa hai bridge, nên pod cùng node vẫn gọi được. Node <code>Ready</code>, pod <code>Running</code>, thử tại chỗ sẽ đạt. Máy khác gọi vào thì không, vì không ai biết đường tới <code>10.99.0.0/24</code>. Pod cũ giữ địa chỉ cũ, pod mới nhận địa chỉ lạ.</p>
+<p>Cách nhận ra: so IP trong <code>kubectl get pods -o wide</code> với <code>kubectl get node -o jsonpath='{..podCIDR}'</code>, và <code>ls /etc/cni/net.d</code> trước khi đưa máy vào cụm.</p>
+
+<h2><span class="no">⑤</span>Lab: chẩn đoán một node</h2>
+<p>Bạn viết hai hàm cho một node giả. <code>quanSat(node)</code> trả về điều người vận hành nhìn thấy. <code>suaTiep(node)</code> trả về <b>một</b> việc sửa cho lỗi đang chặn, hoặc <code>null</code> nếu không còn lỗi.</p>
+<table class=api>
+<tr><th>Trường của node</th><th>Nghĩa</th></tr>
+<tr><td><code>containerd</code>, <code>endpoint</code></td><td>có chạy; socket kubelet trỏ</td></tr>
+<tr><td><code>swap</code>, <code>failSwapOn</code></td><td>hai boolean</td></tr>
+<tr><td><code>systemdCgroup</code>, <code>systemd</code></td><td>cấu hình containerd; máy</td></tr>
+<tr><td><code>cniConf</code></td><td><code>[{ten, plugin, dai}]</code></td></tr>
+<tr><td><code>cniBin</code></td><td>tên plugin có trong <code>bin</code></td></tr>
+<tr><td><code>pause</code></td><td><code>true</code> nếu image đúng</td></tr>
+<tr><td><code>kubeProxy</code>, <code>brNetfilter</code></td><td>hai boolean</td></tr>
+<tr><td><code>ipForward</code>, <code>podCIDR</code></td><td>boolean; dải được cấp</td></tr>
+</table>
+<p><code>quanSat</code> trả <code>{ kubelet, ready, pod, clusterIP, tuNgoai }</code>:</p>
+<ul>
+<li><code>kubelet</code>: <code>"cri"</code> nếu containerd tắt hoặc <code>endpoint</code> khác <code>SOCK</code>; không thì <code>"swap"</code> nếu <code>swap &amp;&amp; failSwapOn</code>; không thì <code>"systemd"</code> nếu <code>systemdCgroup &amp;&amp; !systemd</code>; không thì <code>"chay"</code>.</li>
+<li>Kubelet không chạy: <code>ready</code>, <code>clusterIP</code>, <code>tuNgoai</code> là <code>false</code>, <code>pod</code> là <code>"cho"</code>.</li>
+<li><code>ready</code>: có ít nhất một file trong <code>cniConf</code>. Không Ready thì <code>pod</code> là <code>"cho"</code>.</li>
+<li>Ready rồi: lấy file có <code>ten</code> đứng đầu theo thứ tự chữ. Plugin của nó thiếu trong <code>cniBin</code>, hoặc <code>pause</code> sai, thì <code>pod</code> là <code>"tao"</code>; không thì <code>"chay"</code>.</li>
+<li><code>clusterIP</code>: pod <code>"chay"</code>, có <code>kubeProxy</code> và <code>brNetfilter</code> (lab coi pod gọi và pod đích ở cùng node).</li>
+<li><code>tuNgoai</code>: pod <code>"chay"</code>, có <code>ipForward</code> và <code>dai</code> của file đầu bằng <code>podCIDR</code>.</li>
+</ul>
+<p><code>suaTiep</code> trả một trong: <code>"batContainerd"</code>, <code>"suaEndpoint"</code>, <code>"tatSwap"</code>, <code>"tatSystemdCgroup"</code>, <code>"datFileCNI"</code>, <code>"chepPlugin"</code>, <code>"suaPause"</code>, <code>"xoaFile:&lt;ten&gt;"</code>, <code>"batKubeProxy"</code>, <code>"napBrNetfilter"</code>, <code>"batIpForward"</code>. Thứ tự: theo <code>quanSat</code>, từ kubelet tới mạng. Ở hai tầng cuối: <code>batKubeProxy</code>, <code>napBrNetfilter</code>, rồi <code>batIpForward</code>, rồi file CNI sai dải (xóa file đứng đầu, nếu không còn file nào thì <code>datFileCNI</code>). <code>datFileCNI</code> thêm <code>10-bridge.conf</code> đúng dải.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý 1: dừng ở lỗi đầu tiên</summary>
+<p>Trong <code>quanSat</code>, tính <code>kubelet</code> trước; khác <code>"chay"</code> thì trả luôn.</p></details>
+<details class="hint"><summary>Gợi ý 2: đừng sửa thứ chưa thấy</summary>
+<p><code>suaTiep</code> nên gọi <code>quanSat</code> rồi mới quyết định. Mỗi nhánh ứng với một giá trị quan sát.</p></details>
+<details class="hint"><summary>Gợi ý 3: file nào đang dùng</summary>
+<p>Sắp <code>cniConf</code> theo <code>ten</code> trên một <b>bản sao</b>, lấy phần tử đầu.</p></details>
+<h3>Làm lại trên máy thật</h3>
+<p>Dựng đủ theo <a href="https://github.com/kelseyhightower/kubernetes-the-hard-way">Kubernetes The Hard Way</a>, bài 09, cần bốn máy; tôi <b>chưa chạy</b> đúng các lệnh của nó, cụm ở đây dựng theo cùng cách bằng script riêng. Vài chỗ khác nhau: Hard Way dùng 1.32, cấu hình containerd <code>version = 2</code>, driver <code>systemd</code>, kube-proxy chế độ <code>iptables</code>; tôi dùng 1.37.4, <code>version = 3</code>, <code>cgroupfs</code>, <code>nftables</code>.</p>
+<p>Khối dưới chỉ đọc, chạy bằng root trên một worker bất kỳ. Tôi đã chạy nó trên <code>node-0</code> của cụm thử:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>node-0# sh kiem-node.sh
+swap: 0 vùng
+ip_forward: 1
+bridge-nf-call-iptables: 1
+containerd: chạy
+kubelet: chạy
+kube-proxy: chạy
+        "status": true,
+file CNI đang dùng: 10-bridge.conf
+  "type": "bridge",
+    "type": "host-local",
+    "ranges": …
+bridge host-local loopback</pre>
+<p>Sau đó tập đọc một lỗi mà trạng thái node không báo. Cần root trên worker và <code>kubectl</code> ở máy quản trị. Cất plugin đi, tạo pod, đọc Event, rồi trả lại và xoá pod. Chỉ làm trên node thử, vì trong lúc đó không pod mới nào chạy được trên node này. Tôi đã chạy đúng chuỗi lệnh này trên cụm một worker:</p>
+<div class="file">đo trên Kubernetes v1.37.4, worker là máy ảo</div>
+<pre>node-0# mv /opt/cni/bin/bridge /root/bridge.cat
+$ kubectl run thu --image=nginx:1.29-alpine
+pod/thu created
+$ kubectl get pod thu
+NAME   READY   STATUS              RESTARTS   AGE
+thu    0/1     ContainerCreating   0          20s
+$ kubectl get events --field-selector involvedObject.name=thu
+… failed (add): failed to find plugin "bridge" in path [/opt/cni/bin]
+node-0# mv /root/bridge.cat /opt/cni/bin/bridge
+$ kubectl wait --for=condition=Ready pod/thu --timeout=120s
+pod/thu condition met
+$ kubectl delete pod thu
+pod "thu" deleted from default namespace</pre>
+
+<h2><span class="no">⑥</span>Code</h2>
+<p>Script kiểm một worker trước khi trách Kubernetes:</p>
+<div class="file">kiem-node.sh</div>
+<pre>echo <span class="s">"swap: $(tail -n +2 /proc/swaps | wc -l) vùng"</span>
+echo <span class="s">"ip_forward: $(cat /proc/sys/net/ipv4/ip_forward)"</span>
+echo <span class="s">"bridge-nf-call-iptables: $(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2&gt;/dev/null || echo 'chưa nạp br_netfilter')"</span>
+for p in containerd kubelet kube-proxy; do pgrep -x $p &gt;/dev/null &amp;&amp; echo <span class="s">"$p: chạy"</span> || echo <span class="s">"$p: TẮT"</span>; done
+crictl info <span class="s">2</span>&gt;/dev/null | grep -A0 -B3 <span class="s">'"type": "NetworkReady"'</span> | grep status
+echo <span class="s">"file CNI đang dùng: $(ls /etc/cni/net.d | head -n 1)"</span>
+grep -h <span class="s">'"subnet"\|"type"'</span> /etc/cni/net.d/$(ls /etc/cni/net.d | head -n <span class="s">1</span>)
+ls /opt/cni/bin | grep -x <span class="s">'bridge\|host-local\|loopback'</span> | tr <span class="s">'\n'</span> <span class="s">' '</span>; echo</pre>
+<div class="callout"><b>Nhớ ba điều.</b> <code>NotReady</code> chỉ kể một lỗi mỗi lần. <code>Ready</code> chỉ nói runtime trả lời và có file CNI, không nói mạng dùng được. Kiểm Service và kiểm gọi từ máy khác là hai phép thử riêng.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="47" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security, chương 3, tr. 47–49</a><span class="why">cgroup: controller, subtree_control, đặt giới hạn. Kubelet và runtime làm thay bạn việc này.</span></li>
+<li><a class="book" data-file="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf" data-page="36" data-vi="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.mono.pdf">Kubernetes: Up and Running, tr. 36</a><span class="why">Container Runtime Interface.</span></li>
+<li><a class="book" data-file="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf" data-page="52" data-vi="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.mono.pdf">Kubernetes: Up and Running, tr. 52</a><span class="why">kube-proxy phải có trên mọi node. Sách chạy nó bằng DaemonSet, Hard Way chạy bằng service.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../../thuc-chien/assets/tc-core.js"></script>
+<script src="../assets/ct-tang.js"></script>
+<script src="../../thuc-chien/assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const khoi = [
+  ["api", 0, 250, 36, 150, 36, "API server", "Kho bản ghi: Node, Pod, Service. Kubelet và kube-proxy đều hỏi nó.", "luc"],
+  ["node", 0, 420, 36, 130, 36, "Node node-0", "Object do chính kubelet tạo khi đăng ký.", "tep"],
+  ["khac", 0, 630, 36, 130, 36, "máy khác", "Server hoặc node khác gọi thẳng vào IP pod.", "vien"],
+  ["kl", 1, 200, 38, 120, 36, "kubelet", "Đăng ký node, hỏi containerd qua CRI, tạo pod.", "rang"],
+  ["ctd", 1, 420, 38, 140, 36, "containerd", "Nghe trên unix socket, tạo sandbox và container, gọi plugin CNI.", "rang"],
+  ["kp", 1, 740, 38, 130, 36, "kube-proxy", "Theo dõi Service và viết luật nftables.", "bien"],
+  ["cfg", 2, 340, 38, 160, 36, "10-bridge.conf", "File CNI trong /etc/cni/net.d. containerd lấy file đứng đầu theo tên.", "tep"],
+  ["plg", 2, 520, 38, 130, 36, "plugin bridge", "Nhị phân trong /opt/cni/bin, được gọi mỗi khi tạo pod.", "lenh"],
+  ["swap", 2, 220, 38, 100, 36, "swap", "Vùng swap của máy.", "vat"],
+  ["cni0", 3, 520, 56, 140, 36, "cni0", "Bridge của node; mọi veth của pod cắm vào đây.", "hop"],
+  ["luat", 2, 740, 38, 130, 36, "nftables", "Luật đổi ClusterIP thành IP pod.", "so"],
+  ["brnf", 2, 895, 38, 130, 36, "br_netfilter", "Module cho gói đi qua bridge cũng đi qua luật lọc.", "khien"],
+];
+const pod = [
+  ["khach", 3, 290, 56, "khach", "busybox", "Pod gọi Service."],
+  ["web", 3, 750, 56, "web", "nginx", "Pod đứng sau Service web."],
+];
+const duong = {
+  "kl>api": {}, "kl>node": { l: -6 }, "kl>ctd": {}, "kp>api": { l: 6 }, "kp>luat": {}, "ctd>cfg": { xb: 10 }, "ctd>plg": { l: 6 },
+  "plg>cni0": {}, "cni0>web": {}, "khach>cni0": {}, "luat>cni0": { l: -6 }, "khac>cni0": { cx: 630, xb: 24 },
+};
+const P = ["khach", "web"];
+CT.scene({
+  el: "#demo", cao: 590,
+  tang: [
+    { ten: "Control plane", d: 72, o: [[20, 980]], nhan: [66, 36], can: "center" },
+    { ten: "Dịch vụ", d: 76, o: [[20, 980]], nhan: [66, 38], can: "center" },
+    { ten: "Máy, kernel", d: 76, o: [[20, 980]], nhan: [66, 38], can: "center" },
+    { ten: "Pod", d: 106, o: [[20, 980]], nhan: [66, 56], can: "center" },
+  ],
+  khoi, pod, duong,
+  modes: [
+    { ten: "Lắp từng lớp", phu: "máy trống tới Service", mau: "coban", hinh: "thu", co: [], steps: [
+      { t: "Máy trống", n: "Nhị phân đã nằm trên đĩa nhưng chưa tiến trình nào chạy. API server chưa biết có máy này.", mat: ["node", "khac", "swap", "cni0", "luat", "brnf", "cfg"], an: ["kl", "ctd", "kp", "plg"], d: [], bang: { ten: "kubectl get nodes", h: [["kết quả", "No resources found"]] } },
+      { t: "Chỉ kubelet: thoát", n: "Kubelet nối tới socket của containerd, không có ai nghe, nên thoát mã 1. Node vẫn chưa tồn tại.", mat: ["node", "khac", "swap", "cni0", "luat", "brnf", "cfg"], an: ["ctd", "kp", "plg"], mau: "do", mauK: { kl: "do" }, d: [["kl>ctd", "no such file", { loi: 1 }]], bang: { ten: "Đo", h: [["mã thoát", "1", "loi"], ["Node", "chưa có"]] } },
+      { t: "Thêm containerd: NotReady", n: "Kubelet đăng ký được node. containerd chưa thấy file CNI nên báo NetworkReady=false, node đứng ở NotReady.", mat: ["khac", "swap", "cni0", "luat", "brnf", "cfg"], an: ["kp", "plg"], mau: "vang", mauK: { node: "vang" }, sang: ["node"], d: [["kl>ctd", "Status"], ["kl>node", "đăng ký"]], bang: { ten: "node-0", h: [["Ready", "False", "loi"], ["lý do", "cni chưa có", "loi"]] } },
+      { t: "Đặt file CNI: Ready", n: "containerd tự nạp file mới, không ai khởi động lại. Lần hỏi sau của kubelet thấy mạng đã sẵn sàng.", mat: ["khac", "swap", "cni0", "luat", "brnf"], an: ["kp"], mau: "xanh", mauK: { node: "xanh" }, d: [["ctd>cfg", "đọc"], ["kl>node", "Ready"]], bang: { ten: "node-0", h: [["Ready", ["False", "True"], "duoc"], ["PID kubelet", "không đổi"]] } },
+      { t: "Pod được tạo", n: "Scheduler gửi pod tới. containerd gọi plugin bridge: nó dựng cni0, veth, cấp IP và bật ip_forward.", mat: ["khac", "swap", "luat", "brnf"], an: ["kp"], co: P, sang: ["cni0"], d: [["kl>ctd", "tạo pod"], ["ctd>plg", "ADD"], ["plg>cni0"], ["cni0>web"]], bang: { ten: "Pod", h: [["khach, web", "Running", "duoc"], ["ip_forward", ["0", "1"]]] } },
+      { t: "Thêm kube-proxy: vẫn hỏng", n: "Luật ClusterIP đã có. Nhưng web cùng node trả lời thẳng qua bridge, không ai đổi ngược địa chỉ.", mat: ["khac", "swap", "brnf"], co: P, mau: "do", mauK: { khach: "do" }, sang: ["luat"], d: [["kp>luat", "viết luật"], ["khach>cni0"], ["luat>cni0", "", { ve: 1 }], ["luat>cni0"], ["cni0>web"], ["cni0>web", "", { ve: 1 }], ["khach>cni0", "trả thẳng", { ve: 1, loi: 1 }]], bang: { ten: "khach gọi Service", h: [["kết quả", "không tới", "loi"]] } },
+      { t: "Nạp br_netfilter: tới", n: "Gói đi qua bridge nay cũng qua conntrack, câu trả lời được đổi ngược về ClusterIP.", mat: ["khac", "swap"], co: P, mau: "xanh", mauK: { brnf: "xanh", khach: "xanh" }, d: [["khach>cni0"], ["luat>cni0", "", { ve: 1 }], ["luat>cni0"], ["cni0>web"], ["cni0>web", "", { ve: 1 }], ["khach>cni0", "qua NAT", { ve: 1 }]], bang: { ten: "khach gọi Service", h: [["kết quả", ["không tới", "tới"], "duoc"]] } },
+    ] },
+    { ten: "CNI có vấn đề", phu: "Ready mà vẫn hỏng", mau: "coban", hinh: "thu", giau: [], co: P, steps: [
+      { t: "Mọi thứ chạy", n: "Một file CNI, plugin đủ. containerd đọc file, gọi plugin, pod nhận IP trong dải node được cấp.", mat: ["khac", "swap", "kp", "luat", "brnf"], d: [["ctd>cfg", "đọc"], ["ctd>plg", "ADD"], ["plg>cni0"]], bang: { ten: "node-0", h: [["Ready", "True"], ["dải pod", "10.200.0.0/24"]] } },
+      { t: "Giấu plugin: node vẫn Ready", n: "NetworkReady chỉ nghĩa là đọc được file cấu hình. Scheduler vẫn gửi pod tới và pod kẹt ContainerCreating.", mat: ["khac", "swap", "kp", "luat", "brnf"], an: ["plg"], mau: "do", co: ["khach", "web"], mauK: { web: "do" }, nhan: { web: "kẹt" }, d: [["ctd>plg", "không thấy", { loi: 1 }]], bang: { ten: "Đo", h: [["node", "Ready", "duoc"], ["pod", "ContainerCreating", "loi"], ["Event", "failed to find plugin", "loi"]] } },
+      { t: "Trả plugin: pod tự chạy", n: "Kubelet cứ thử tạo lại sandbox. Lần thử sau khi file trở về thì thành công, không phải xóa pod.", mat: ["khac", "swap", "kp", "luat", "brnf"], mau: "xanh", nhan: { web: "Running" }, d: [["kl>ctd", "thử lại"], ["ctd>plg", "ADD"], ["plg>cni0"], ["cni0>web"]], bang: { ten: "Đo", h: [["pod", "Running", "duoc"]] } },
+      { t: "File cũ 05-cu.conf đứng đầu", n: "containerd lấy file đầu theo tên. Pod mới nhận địa chỉ dải 10.99. Không lỗi nào được ghi ra.", mat: ["khac", "swap", "kp", "luat", "brnf"], mau: "vang", tenK: { cfg: "05-cu.conf", cni0: "cni0, cnicu" }, mauK: { cfg: "do" }, nhan: { web: "10.99.0.2" }, d: [["ctd>cfg", "file đầu"], ["ctd>plg", "ADD"], ["plg>cni0"]], bang: { ten: "Đo", h: [["node", "Ready", "duoc"], ["pod mới", "10.99.0.2", "loi"]] } },
+      { t: "Máy khác không tới được", n: "Server chỉ có đường tới 10.200.0.0/24. Gói tới 10.99.0.2 không có lối vào node.", mat: ["swap", "kp", "luat", "brnf"], mau: "do", tenK: { cfg: "05-cu.conf", cni0: "cni0, cnicu" }, mauK: { cfg: "do", khac: "do" }, nhan: { web: "10.99.0.2" }, d: [["khac>cni0", "không đường", { loi: 1 }], ["khach>cni0"], ["cni0>web", "tới", { mau: "xanh" }]], bang: { ten: "curl 10.99.0.2", h: [["từ pod cùng node", "tới", "duoc"], ["từ server", "không", "loi"]] } },
+    ] },
+    { ten: "Quên mạng của kernel", phu: "ip_forward, br_netfilter", mau: "coban", hinh: "thu", giau: [], co: P, steps: [
+      { t: "Pod IP thì được", n: "Chưa có kube-proxy. Gọi thẳng IP pod cùng node đi qua bridge, không cần luật nào.", mat: ["cfg", "plg", "swap"], an: ["kp", "brnf", "luat"], d: [["khach>cni0"], ["cni0>web", "pod IP"]], bang: { ten: "khach gọi", h: [["pod IP", "tới", "duoc"], ["ClusterIP", "không", "loi"]] } },
+      { t: "ClusterIP cần kube-proxy", n: "ClusterIP không nằm trên card nào. Không có luật đổi đích thì gói không có nơi đến.", mat: ["cfg", "plg", "swap"], an: ["kp", "brnf", "luat"], mau: "do", mauK: { kp: "do" }, d: [["khach>cni0", "10.32.0.x", { loi: 1 }]], bang: { ten: "nft list tables", h: [["bảng kube-proxy", "không có", "loi"]] } },
+      { t: "ip_forward = 0: ngoài vào hỏng", n: "Đặt tay về 0: máy khác gọi IP pod bị treo, vì node không chuyển gói từ card mạng sang cni0.", mat: ["cfg", "plg", "swap"], an: ["kp", "brnf", "luat"], mau: "do", sang: ["khac"], d: [["khac>cni0", "bị bỏ", { loi: 1 }]], bang: { ten: "curl từ server", h: [["ip_forward", ["1", "0"], "loi"], ["mã thoát", "28", "loi"]] } },
+      { t: "Bật lại", n: "Sysctl trở về 1 thì gói đi qua ngay. Ghi vào /etc/sysctl.d để khởi động lại máy không mất.", mat: ["cfg", "plg", "swap"], an: ["kp", "brnf", "luat"], mau: "xanh", d: [["khac>cni0", "200"], ["cni0>web"]], bang: { ten: "curl từ server", h: [["ip_forward", "1", "duoc"], ["HTTP", "200", "duoc"]] } },
+      { t: "bridge-nf = 0: Service treo", bo: ["khac>cni0"], n: "Có kube-proxy, có module, nhưng công tắc tắt. Kết quả giống như chưa nạp br_netfilter.", mat: ["cfg", "plg", "swap"], mau: "do", mauK: { brnf: "do" }, d: [["kp>luat"], ["khach>cni0"], ["luat>cni0", "", { ve: 1 }], ["luat>cni0"], ["cni0>web"], ["cni0>web", "", { ve: 1 }], ["khach>cni0", "trả thẳng", { ve: 1, loi: 1 }]], bang: { ten: "khach gọi Service", h: [["bridge-nf", "0", "loi"], ["kết quả", "timed out", "loi"]] } },
+    ] },
+    { ten: "Ba lỗi chồng nhau", phu: "sửa một, lộ một", mau: "coban", hinh: "thu", giau: ["3.0"], co: [], steps: [
+      { t: "Lỗi 1: containerd tắt", n: "Máy có ba lỗi: containerd tắt, swap bật, không có file CNI. Kubelet chỉ kể lỗi đầu tiên rồi thoát.", mat: ["node", "khac", "cni0", "luat", "brnf", "kp", "plg", "cfg"], an: ["ctd"], mau: "do", mauK: { kl: "do", swap: "vang" }, d: [["kl>ctd", "dial: no file", { loi: 1 }]], bang: { ten: "Lần chạy 1", h: [["kubelet", "thoát", "loi"]] } },
+      { t: "Lỗi 2: swap", n: "Bật containerd xong, kubelet đi xa hơn một bước và gặp swap. Vẫn thoát, chưa đăng ký node.", mat: ["node", "khac", "cni0", "luat", "brnf", "kp", "plg", "cfg"], mau: "do", mauK: { kl: "do", swap: "do" }, d: [["kl>ctd", "nối được"]], bang: { ten: "Lần chạy 2", h: [["kubelet", "thoát", "loi"], ["vì", "swap đang bật", "loi"]] } },
+      { t: "Lỗi 3: chưa có CNI", n: "Tắt swap, kubelet sống và đăng ký. Lúc này lỗi thứ ba mới hiện ra, trong điều kiện Ready.", mat: ["khac", "cni0", "luat", "brnf", "kp", "plg", "cfg", "swap"], mau: "vang", mauK: { node: "vang" }, sang: ["node"], d: [["kl>ctd", "Status"], ["kl>node", "NotReady"]], bang: { ten: "Lần chạy 3", h: [["Ready", "False", "loi"], ["vì", "cni chưa có", "loi"]] } },
+      { t: "Hết lỗi: Ready", n: "Đặt file CNI, vài giây sau node Ready. Ba lỗi cần ba vòng đọc, mỗi vòng một chỗ khác nhau.", mat: ["khac", "cni0", "luat", "brnf", "kp", "swap"], mau: "xanh", mauK: { node: "xanh" }, d: [["ctd>cfg", "đọc"], ["kl>node", "Ready"]], bang: { ten: "Lần 4", h: [["Ready", ["False", "True"], "duoc"]] } },
+    ] },
+  ],
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `const SOCK = "unix:///var/run/containerd/containerd.sock";
+// node: { containerd, endpoint, swap, failSwapOn, systemdCgroup, systemd,
+//         cniConf: [{ ten, plugin, dai }], cniBin: [], pause, kubeProxy, brNetfilter, ipForward, podCIDR }
+function quanSat(node) {
+  // viết vội: chỉ nhìn file CNI và kube-proxy
+  const ready = node.cniConf.length > 0;
+  return { kubelet: "chay", ready, pod: ready ? "chay" : "cho", clusterIP: ready && node.kubeProxy, tuNgoai: ready };
+}
+
+function suaTiep(node) {
+  if (!node.cniConf.length) return "datFileCNI";
+  if (!node.kubeProxy) return "batKubeProxy";
+  return null;
+}
+`;
+const LAB_SOL = `const SOCK = "unix:///var/run/containerd/containerd.sock";
+// node: { containerd, endpoint, swap, failSwapOn, systemdCgroup, systemd,
+//         cniConf: [{ ten, plugin, dai }], cniBin: [], pause, kubeProxy, brNetfilter, ipForward, podCIDR }
+function fileDau(node) {
+  return [...node.cniConf].sort((a, b) => (a.ten < b.ten ? -1 : a.ten > b.ten ? 1 : 0))[0];
+}
+
+function quanSat(node) {
+  let kubelet = "chay";
+  if (!node.containerd || node.endpoint !== SOCK) kubelet = "cri";
+  else if (node.swap && node.failSwapOn) kubelet = "swap";
+  else if (node.systemdCgroup && !node.systemd) kubelet = "systemd";
+  const k = { kubelet, ready: false, pod: "cho", clusterIP: false, tuNgoai: false };
+  if (kubelet !== "chay") return k;
+  const f = fileDau(node);
+  if (!f) return k;
+  k.ready = true;
+  k.pod = node.cniBin.includes(f.plugin) && node.pause ? "chay" : "tao";
+  if (k.pod !== "chay") return k;
+  k.clusterIP = node.kubeProxy && node.brNetfilter;
+  k.tuNgoai = node.ipForward && f.dai === node.podCIDR;
+  return k;
+}
+
+function suaTiep(node) {
+  const k = quanSat(node);
+  if (k.kubelet === "cri") return node.containerd ? "suaEndpoint" : "batContainerd";
+  if (k.kubelet === "swap") return "tatSwap";
+  if (k.kubelet === "systemd") return "tatSystemdCgroup";
+  if (!k.ready) return "datFileCNI";
+  const f = fileDau(node);
+  if (k.pod === "tao") return node.cniBin.includes(f.plugin) ? "suaPause" : "chepPlugin";
+  if (!node.kubeProxy) return "batKubeProxy";
+  if (!node.brNetfilter) return "napBrNetfilter";
+  if (!node.ipForward) return "batIpForward";
+  if (f.dai !== node.podCIDR) return "xoaFile:" + f.ten;
+  return null;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "ct-lab-5-5", file: "node-chan-doan.js", ntests: 10, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+const SOCKET = "unix:///var/run/containerd/containerd.sock";
+const sao = x => JSON.parse(JSON.stringify(x));
+const F = (ten, dai = "10.200.0.0/24", plugin = "bridge") => ({ ten, plugin, dai });
+const TOT = { containerd: true, endpoint: SOCKET, swap: false, failSwapOn: true, systemdCgroup: false, systemd: false, cniConf: [F("10-bridge.conf")], cniBin: ["bridge", "host-local", "loopback"], pause: true, kubeProxy: true, brNetfilter: true, ipForward: true, podCIDR: "10.200.0.0/24" };
+const N = them => sao({ ...TOT, ...them });
+const KQ = (kubelet, ready, pod, clusterIP, tuNgoai) => ({ kubelet, ready, pod, clusterIP, tuNgoai });
+function makeEnv(code) { const f = load(code, ["quanSat", "suaTiep"]); ok(f.quanSat, "Chưa có hàm quanSat."); ok(f.suaTiep, "Chưa có hàm suaTiep."); return f; }
+const metaOf = () => "";
+function thay(f, them, can, ca) {
+  const n = N(them), goc = JSON.stringify(n), k = f.quanSat(n);
+  ok(k && typeof k === "object", `${ca}: quanSat phải trả một object.`);
+  for (const t of Object.keys(can)) ok(k[t] === can[t], `${ca}: ${t} cần ${JSON.stringify(can[t])}, nhận ${JSON.stringify(k[t])}.`);
+  ok(JSON.stringify(n) === goc, `${ca}: quanSat không được sửa node.`);
+}
+function apDung(n, v) {
+  if (v === "batContainerd") n.containerd = true; else if (v === "suaEndpoint") n.endpoint = SOCKET;
+  else if (v === "tatSwap") n.swap = false; else if (v === "tatSystemdCgroup") n.systemdCgroup = false;
+  else if (v === "datFileCNI") n.cniConf.push(F("10-bridge.conf", n.podCIDR));
+  else if (v === "chepPlugin") n.cniBin.push(...n.cniConf.map(c => c.plugin));
+  else if (v === "suaPause") n.pause = true; else if (v === "batKubeProxy") n.kubeProxy = true;
+  else if (v === "napBrNetfilter") n.brNetfilter = true; else if (v === "batIpForward") n.ipForward = true;
+  else if (typeof v === "string" && v.startsWith("xoaFile:")) { const t = v.slice(8), i = n.cniConf.findIndex(c => c.ten === t); ok(i >= 0, `"${v}": không có file ${t}.`); n.cniConf.splice(i, 1); }
+  else ok(false, `Việc sửa không hợp lệ: ${JSON.stringify(v)}.`);
+}
+function sua(f, them, can, ca) {
+  const n = N(them), da = [];
+  for (let i = 0; i < 20; i++) {
+    const goc = JSON.stringify(n), v = f.suaTiep(n);
+    ok(JSON.stringify(n) === goc, `${ca}: suaTiep không được tự sửa node.`);
+    if (v === null) break;
+    apDung(n, v); da.push(v);
+  }
+  ok(JSON.stringify(da) === JSON.stringify(can), `${ca}: cần lần lượt ${JSON.stringify(can)}, nhận ${JSON.stringify(da)}.`);
+}
+const TESTS = [
+  { name: "Node khỏe", desc: "Mọi thứ đúng: chạy, Ready, pod chạy, không còn gì để sửa.", run(f) {
+    thay(f, {}, KQ("chay", true, "chay", true, true), "Node đầy đủ"); sua(f, {}, [], "Node đầy đủ"); } },
+  { name: "Không nối được runtime", desc: "containerd tắt, hoặc endpoint trỏ sai socket.", run(f) {
+    thay(f, { containerd: false }, KQ("cri", false, "cho", false, false), "containerd tắt"); sua(f, { containerd: false }, ["batContainerd"], "containerd tắt");
+    thay(f, { endpoint: "unix:///run/sai.sock" }, KQ("cri", false, "cho", false, false), "endpoint sai"); sua(f, { endpoint: "unix:///run/sai.sock" }, ["suaEndpoint"], "endpoint sai"); } },
+  { name: "Swap", desc: "Chỉ chặn khi swap bật và failSwapOn còn true.", run(f) {
+    thay(f, { swap: true }, KQ("swap", false, "cho", false, false), "swap bật"); sua(f, { swap: true }, ["tatSwap"], "swap bật");
+    thay(f, { swap: true, failSwapOn: false }, KQ("chay", true, "chay", true, true), "swap bật, failSwapOn false"); } },
+  { name: "Driver systemd trên máy không systemd", desc: "Cùng cấu hình đó trên máy có systemd thì không sao.", run(f) {
+    thay(f, { systemdCgroup: true }, KQ("systemd", false, "cho", false, false), "SystemdCgroup, không systemd"); sua(f, { systemdCgroup: true }, ["tatSystemdCgroup"], "SystemdCgroup, không systemd");
+    thay(f, { systemdCgroup: true, systemd: true }, KQ("chay", true, "chay", true, true), "SystemdCgroup, có systemd"); } },
+  { name: "Chưa có file CNI", desc: "NotReady, pod chờ. File đặt vào phải đúng dải.", run(f) {
+    thay(f, { cniConf: [] }, KQ("chay", false, "cho", false, false), "không có file CNI"); sua(f, { cniConf: [] }, ["datFileCNI"], "không có file CNI");
+    sua(f, { cniConf: [], podCIDR: "10.200.1.0/24" }, ["datFileCNI"], "node được cấp 10.200.1.0/24"); } },
+  { name: "Ready mà pod không tạo được", desc: "Thiếu plugin hoặc sai pause: node vẫn Ready.", run(f) {
+    thay(f, { cniBin: ["loopback"] }, KQ("chay", true, "tao", false, false), "thiếu plugin bridge"); sua(f, { cniBin: ["loopback"] }, ["chepPlugin"], "thiếu plugin bridge");
+    thay(f, { pause: false }, KQ("chay", true, "tao", false, false), "sai pause"); sua(f, { pause: false }, ["suaPause"], "sai pause"); } },
+  { name: "ClusterIP cần hai thứ", desc: "kube-proxy và br_netfilter. Thiếu cái nào Service cũng không tới.", run(f) {
+    thay(f, { kubeProxy: false }, KQ("chay", true, "chay", false, true), "chưa kube-proxy");
+    thay(f, { brNetfilter: false }, KQ("chay", true, "chay", false, true), "chưa br_netfilter");
+    sua(f, { kubeProxy: false, brNetfilter: false }, ["batKubeProxy", "napBrNetfilter"], "thiếu cả hai"); } },
+  { name: "Gọi từ máy khác", desc: "Cần ip_forward và dải của file đầu đúng podCIDR.", run(f) {
+    thay(f, { ipForward: false }, KQ("chay", true, "chay", true, false), "ip_forward tắt"); sua(f, { ipForward: false }, ["batIpForward"], "ip_forward tắt"); } },
+  { name: "File CNI cũ đứng đầu", desc: "Thứ tự theo tên, không theo thứ tự trong mảng. Không lỗi nào hiện ra.", run(f) {
+    const hai = { cniConf: [F("10-bridge.conf"), F("05-cu.conf", "10.99.0.0/24")] };
+    thay(f, hai, KQ("chay", true, "chay", true, false), "05-cu.conf đứng trước 10-bridge.conf"); sua(f, hai, ["xoaFile:05-cu.conf"], "05-cu.conf đứng trước");
+    sua(f, { cniConf: [F("05-cu.conf", "10.99.0.0/24")] }, ["xoaFile:05-cu.conf", "datFileCNI"], "chỉ có file sai dải");
+    thay(f, { cniConf: [F("10-bridge.conf"), F("50-cu.conf", "10.99.0.0/24")] }, { tuNgoai: true }, "file cũ đứng sau thì vô hại"); } },
+  { name: "Ba lỗi chồng nhau", desc: "containerd tắt, swap bật, không có file CNI. Sửa đúng thứ tự lộ ra.", run(f) {
+    sua(f, { containerd: false, swap: true, cniConf: [] }, ["batContainerd", "tatSwap", "datFileCNI"], "ba lỗi của bài");
+    sua(f, { endpoint: "x", systemdCgroup: true, cniBin: [], kubeProxy: false, ipForward: false }, ["suaEndpoint", "tatSystemdCgroup", "chepPlugin", "batKubeProxy", "batIpForward"], "năm lỗi"); } },
+];
+  },
+});
+</script>
+</body>
+</html>

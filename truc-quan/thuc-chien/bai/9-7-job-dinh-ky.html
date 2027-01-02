@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>9.7 Job định kỳ · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="9.7">
+<main>
+<div class="crumb">Phần 9 · Hàng đợi và xử lý bất đồng bộ · Bài 7</div>
+<h1>Job định kỳ phân tán: cron chạy hai lần trên hai máy</h1>
+<p class="lede">Job thu phí chạy lúc 02:00 từng ổn suốt một năm. Hôm đội tăng ứng dụng lên hai bản, 12.000 khách bị trừ tiền hai lần. Chuyển cron về một máy thì tới hôm máy đó chết, không ai bị thu cả.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Ứng dụng có một job <code>thu-phi</code>: 02:00 mỗi ngày trừ 49.000 đ của những khách tới hạn. Hôm nay có 12.000 khách, xử lý theo lô 100 khách, mỗi lô 2 giây, tổng cộng 120 lô trong 4 phút. Lịch chạy nằm ngay trong code (<code>node-cron</code>, <code>@Scheduled</code>, <code>robfig/cron</code>…). Đội vừa tăng từ một bản lên hai bản để chịu tải. Sáng hôm sau (log và số liệu minh họa):</p>
+<pre>app-1  02:00:00.004  thu-phi bắt đầu, 12000 khách tới hạn
+app-2  02:00:00.217  thu-phi bắt đầu, 12000 khách tới hạn     <b>← cùng một lượt</b>
+app-1  02:04:00.310  thu-phi xong
+app-2  02:04:00.522  thu-phi xong
+
+SELECT count(*), count(DISTINCT customer_id) FROM charges WHERE scheduled_at = '2026-12-23 02:00+07';
+ count | count
+-------+-------
+ 24000 | 12000                                            <b>← mỗi khách hai dòng</b></pre>
+<ul>
+<li><code>24000</code> là số lần trừ tiền, <code>12000</code> là số khách. Chênh nhau 12.000 lần trừ, tức 588 triệu đồng thu thừa.</li>
+<li>Hai log cách nhau 0,2 giây. Không bản nào lỗi. Mỗi bản có đồng hồ riêng, bộ lên lịch riêng và không biết bản kia tồn tại. Chạy N bản thì job chạy N lần.</li>
+</ul>
+<p>Sau khi sửa theo bài này, cùng job đó, trong một đêm mà <code>app-1</code> đứng hình 90 giây giữa chừng:</p>
+<pre>app-1  02:00:00  nhận lượt 02:00, fence=1
+app-1  02:02:00  xong lô 60/120                           <b>← rồi đứng hình</b>
+app-2  02:02:30  khóa hết hạn, nhận lượt 02:00, fence=2, làm tiếp từ lô 61
+app-1  02:03:30  ghi lô 61: 0 dòng, fence 1 đã cũ, dừng
+app-2  02:04:30  xong lô 120/120
+
+ scheduled_at           | status | fence | cursor_id
+ 2026-12-23 02:00:00+07 | done   |     2 |     12000
+
+ count | count
+ 12000 | 12000</pre>
+<ul>
+<li><code>fence=2</code>: lượt này đã đổi chủ một lần. <code>cursor_id=12000</code>: đã xử lý xong tới khách 12000.</li>
+<li>02:02:30 là 30 giây (hạn khóa) sau lô cuối <code>app-1</code> ghi được. 02:04:30 là 02:02:30 cộng 60 lô còn lại × 2 giây.</li>
+<li>Dòng 02:03:30 là chỗ quan trọng nhất: máy cũ tỉnh lại, vẫn tưởng mình giữ khóa, và bị database từ chối.</li>
+</ul>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: chỉ cho một máy chạy</h2>
+<p>Cách nhanh nhất: chỉ một bản có biến <code>RUN_CRON=true</code>, hoặc đặt <code>crontab</code> trên một máy riêng. Hết chạy đôi. Đổi lại:</p>
+<ul>
+<li>Máy đó chết, đang deploy hay bị khởi động lại đúng 02:00 thì lượt đó <b>mất</b>. <code>cron</code> cổ điển không chạy bù.</li>
+<li>Không ai báo. Job không chạy thì không có lỗi nào để ghi log.</li>
+<li>Máy chết ở lô 60 thì 6.000 khách đã bị trừ, 6.000 khách chưa. Chạy lại từ đầu bằng tay là trừ đôi nửa đầu.</li>
+</ul>
+<p>Cách thứ hai: mọi bản đều có cron, ai lấy được <b>khóa phân tán</b> thì chạy, ví dụ <code>SET thu-phi app-1 NX PX 30000</code> trên Redis. Khóa phải có <b>hạn</b> (lease): không có hạn thì máy giữ khóa chết là khóa kẹt mãi. Máy đang chạy gia hạn khóa đều đặn.</p>
+<p>Lease giải quyết được chuyện máy chết, nhưng kéo theo ba bẫy:</p>
+<table>
+<tr><th>Bẫy</th><th>Chuyện xảy ra</th></tr>
+<tr><td>Job chạy lâu hơn hạn</td><td>Job 4 phút, hạn 30 giây, quên gia hạn: tới giây 30 máy khác nhảy vào khi máy đầu vẫn đang chạy</td></tr>
+<tr><td>Máy đứng hình rồi tỉnh</td><td>GC dừng lâu, máy ảo bị tạm ngưng, ổ đĩa treo. Khóa hết hạn, máy khác nhận. Máy cũ tỉnh lại và chạy tiếp lệnh kế tiếp như chưa có gì</td></tr>
+<tr><td>Job ngắn, đồng hồ lệch</td><td>Khóa chỉ chặn chạy <b>chồng</b>. Job xong trong 1 giây rồi nhả khóa, máy có đồng hồ chậm 3 giây tới giờ, lấy được khóa và chạy lần nữa</td></tr>
+</table>
+<p>Kiểm tra <code>if (còn giữ khóa)</code> trước khi ghi không cứu được bẫy thứ hai. Máy có thể đứng hình đúng giữa lúc kiểm và lúc ghi.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: mỗi lượt chạy là một dòng trong database</h2>
+<p>Ba ý ghép lại:</p>
+<ol>
+<li><b>Mỗi lượt có danh tính</b>: <code>(job, scheduled_at)</code>, với <code>scheduled_at</code> là giờ <b>dự kiến</b> (02:00:00), không phải giờ thực tế lúc chạy. Đặt <code>PRIMARY KEY</code> lên cặp đó. Máy nào cũng được chèn, chỉ một dòng tồn tại.</li>
+<li><b>Nhận lượt bằng lease trên dòng đó</b>, tính theo giờ database. Mỗi lần nhận, số <code>fence</code> (fencing token) tăng một.</li>
+<li><b>Mỗi lần ghi đều kèm <code>fence</code></b> và nằm cùng transaction với tác dụng và tiến độ. Chủ cũ mang số cũ thì không ghi được gì.</li>
+</ol>
+<table>
+<tr><th>Vấn đề</th><th>Cái gì giải quyết</th></tr>
+<tr><td>Hai máy cùng tới giờ</td><td>Khóa chính <code>(job, scheduled_at)</code></td></tr>
+<tr><td>Máy chết sau khi chèn dòng</td><td>Lease hết hạn, máy khác nhận</td></tr>
+<tr><td>Máy chết giữa chừng</td><td><code>cursor_id</code> lưu chỗ làm dở, làm tiếp từ đó (bài 7.3)</td></tr>
+<tr><td>Máy đứng hình rồi tỉnh</td><td><code>fence</code></td></tr>
+<tr><td>Đồng hồ máy lệch</td><td>Mọi mốc giờ lấy <code>now()</code> của database</td></tr>
+</table>
+<div class="callout">Riêng khóa chính chỉ chặn <b>lên lịch</b> trùng. Nếu máy chèn dòng rồi chết và không có lease, dòng nằm <code>pending</code> mãi và lượt đó mất.</div>
+<p>Cách này cũng tách <b>lên lịch</b> (chèn dòng khi tới giờ, vài mili giây) khỏi <b>thực thi</b> (nhận dòng và làm, vài phút). Bảng <code>job_runs</code> chính là một hàng đợi nhỏ. Nếu job cần nhiều worker, bộ lên lịch có thể đẩy tin vào hàng đợi qua outbox (bài 9.2), và consumer phải idempotent (bài 9.1).</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Fencing token: kiểm ở nơi ghi</h3>
+<p>Máy cũ không thể tự biết mình đã mất khóa. Chỉ nơi nhận ghi mới biết. Nên điều kiện phải nằm trong chính lệnh ghi:</p>
+<pre><span class="kw">UPDATE</span> job_runs <span class="kw">SET</span> cursor_id = <span class="s">6100</span>, lease_until = now() + interval <span class="s">'30 seconds'</span>
+<span class="kw">WHERE</span> job = <span class="s">'thu-phi'</span> <span class="kw">AND</span> scheduled_at = <span class="s">'2026-12-23 02:00+07'</span>
+  <span class="kw">AND</span> fence = <span class="s">1</span>;                        <span class="c">-- số mình nhận lúc lấy khóa</span>
+<span class="c">-- 0 dòng: đã có chủ mới. Bỏ cả lô, dừng.</span></pre>
+<p>Lệnh này giữ khóa dòng tới khi transaction kết thúc, nên không ai chen được vào giữa lúc kiểm <code>fence</code> và lúc trừ tiền (khóa dòng: bài 6.6). So số <code>fence</code>, đừng so tên máy: máy khởi động lại vẫn mang tên cũ.</p>
+<p>Máy đứng hình khi transaction đang <b>mở</b> thì vẫn giữ khóa dòng, máy khác chờ theo. Đặt <code>idle_in_transaction_session_timeout</code> để database tự cắt phiên đó.</p>
+<h3>Tác dụng nằm ngoài database</h3>
+<p>Fence chỉ bảo vệ những gì ghi vào database này. Gửi email, gọi cổng thanh toán thì bên kia không biết <code>fence</code> của bạn. Máy có thể gọi xong rồi chết trước khi ghi tiến độ, và chủ mới gọi lại. Cách làm: gửi kèm khóa idempotency cố định theo việc, ví dụ <code>thu-phi/2026-12-23T02:00/khach-6001</code> (bài 5.5). Khóa không được chứa tên máy hay <code>fence</code>, vì hai thứ đó đổi khi đổi chủ. Không có chỗ nào khử trùng thì không hứa được “đúng một lần”.</p>
+<h3>Job idempotent và làm tiếp từ chỗ dở</h3>
+<p>Lưới đỡ thứ hai, rẻ và đáng có: <code>PRIMARY KEY (scheduled_at, customer_id)</code> trên bảng <code>charges</code>. Code sai ở đâu thì database vẫn từ chối dòng trừ tiền thứ hai.</p>
+<p>Chia lô và ghi <code>cursor_id</code> cùng transaction với lô đó. Chủ mới đọc <code>cursor_id</code> và làm tiếp, thay vì quét lại từ đầu. Một khách lỗi mãi thì đừng để cả lượt kẹt: ghi riêng ra, đi tiếp, xử lý sau (bài 9.4).</p>
+<h3>Advisory lock của PostgreSQL</h3>
+<p><code>pg_try_advisory_lock(hashtext('thu-phi'))</code> là khóa theo một con số do ứng dụng tự chọn. Bản cấp phiên gắn với <b>kết nối</b>: còn kết nối thì còn khóa, qua cả <code>COMMIT</code>, chỉ nhả khi gọi unlock hoặc đóng phiên. Bản <code>pg_try_advisory_xact_lock</code> nhả khi transaction kết thúc. Tiện, không cần bảng, nhưng:</p>
+<ul>
+<li>Không có <code>fence</code>. Kết nối đứt (mạng, timeout) thì khóa nhả, còn tiến trình có thể vẫn chạy bằng kết nối khác trong pool.</li>
+<li>Máy mất điện đột ngột thì database chưa biết. Khóa còn đó tới khi kết nối bị phát hiện đã chết, với cấu hình keepalive mặc định có thể rất lâu.</li>
+<li>Qua PgBouncer chế độ transaction, khóa cấp phiên không dùng được: lệnh lock và unlock có thể rơi vào hai kết nối khác nhau.</li>
+<li>Chỉ chặn chạy chồng. Vẫn cần dòng <code>(job, scheduled_at)</code> để biết lượt này đã làm chưa.</li>
+</ul>
+<h3>Lỡ giờ, và lượt trước chưa xong</h3>
+<p>Không có đáp án chung. Quyết cho từng job và viết ra:</p>
+<table>
+<tr><th>Tình huống</th><th>Chính sách</th><th>Hợp với</th></tr>
+<tr><td>Lỡ 3 lượt</td><td>Chạy bù cả 3, cũ trước</td><td>Thu phí, chốt sổ: mỗi kỳ là một việc riêng</td></tr>
+<tr><td>Lỡ 3 lượt</td><td>Chỉ chạy lượt mới nhất</td><td>Làm nóng cache, đồng bộ toàn bộ: lượt mới bao hết lượt cũ</td></tr>
+<tr><td>Tới giờ mà lượt trước chưa xong</td><td>Chờ</td><td>Các kỳ phải theo thứ tự</td></tr>
+<tr><td>Tới giờ mà lượt trước chưa xong</td><td>Bỏ lượt mới</td><td>Dọn dẹp, gửi số liệu</td></tr>
+<tr><td>Tới giờ mà lượt trước chưa xong</td><td>Chạy song song</td><td>Các lượt đụng dữ liệu tách biệt</td></tr>
+</table>
+<p>Chạy bù phải có <b>trần</b>. Hệ thống tắt một tuần rồi bật lại mà bù hết thì job chạy mỗi phút sẽ có 10.080 lượt đổ ra một lúc. Job chạy bù cũng phải tính theo <code>scheduled_at</code>, không theo <code>now()</code>, nếu không lượt bù của hôm kia sẽ tính dữ liệu của hôm nay.</p>
+<h3>Múi giờ, giờ mùa hè, đồng hồ lệch</h3>
+<ul>
+<li>Việt Nam không đổi giờ, nhiều nơi có đổi. Ở <code>America/New_York</code> năm 2027: ngày 14/3 đồng hồ nhảy từ 02:00 lên 03:00 nên 02:30 <b>không tồn tại</b>; ngày 7/11 giờ 01:30 xảy ra <b>hai lần</b>. Mỗi bản cron xử lý một kiểu, đừng đoán.</li>
+<li>Lịch theo khoảng (mỗi giờ) thì đặt theo UTC. Lịch “mỗi ngày làm việc một lần” thì khóa nên là <b>ngày</b> theo múi giờ nghiệp vụ, <code>(job, 2027-11-07)</code>, để một giờ lặp lại không sinh hai lượt.</li>
+<li>Đồng hồ các máy lệch nhau là bình thường, NTP chỉ kéo chúng lại gần. So hạn khóa và tính <code>scheduled_at</code> bằng <code>now()</code> của database, mọi máy chung một đồng hồ.</li>
+</ul>
+<h3>Rải giờ chạy</h3>
+<p>Ai cũng viết <code>0 * * * *</code>, nên mọi job cùng bắn vào giây 0. Nếu mỗi khách hàng doanh nghiệp có một job riêng, hãy lệch mỗi job một khoảng cố định, ví dụ <code>hash(tên job) mod 600</code> giây. Dùng hash thay vì số ngẫu nhiên để mọi máy tính ra cùng một <code>scheduled_at</code> và khóa chính vẫn có tác dụng.</p>
+<h3>Giám sát: không thấy tín hiệu thì báo</h3>
+<p>Cảnh báo “job lỗi” không bắt được job <b>không chạy</b>. Đảo lại: báo khi quá lâu không có lượt thành công.</p>
+<pre><span class="kw">SELECT</span> <span class="s">'thu-phi chưa xong'</span>
+<span class="kw">WHERE</span> <span class="kw">NOT</span> EXISTS (
+  <span class="kw">SELECT</span> <span class="s">1</span> <span class="kw">FROM</span> job_runs
+  <span class="kw">WHERE</span> job = <span class="s">'thu-phi'</span> <span class="kw">AND</span> status = <span class="s">'done'</span>
+    <span class="kw">AND</span> scheduled_at &gt; now() - interval <span class="s">'24 hours 30 minutes'</span>);   <span class="c">-- báo từ 02:30</span></pre>
+<p>30 phút ở đây giả định job thường xong trong khoảng 4 phút và có người xử lý được lúc đó. Trình kiểm phải nằm ngoài hệ thống chạy job (Prometheus, dịch vụ heartbeat), nếu không cả cụm chết thì cảnh báo chết theo.</p>
+<h3>CronJob của Kubernetes</h3>
+<p>Kubernetes lên lịch ở một chỗ (controller) rồi tạo <code>Job</code>, nên số bản ứng dụng không còn ảnh hưởng.</p>
+<table>
+<tr><th>Trường</th><th>Ý nghĩa</th></tr>
+<tr><td><code>concurrencyPolicy</code></td><td><code>Allow</code> (mặc định), <code>Forbid</code> bỏ qua lượt mới khi lượt cũ chưa xong, <code>Replace</code> thay lượt cũ bằng lượt mới</td></tr>
+<tr><td><code>startingDeadlineSeconds</code></td><td>Trễ quá số giây này thì bỏ lượt. Không đặt thì không có hạn. Đặt dưới 10 có thể không được lên lịch</td></tr>
+<tr><td><code>timeZone</code></td><td>Múi giờ để hiểu <code>schedule</code>. Không đặt thì theo giờ của controller</td></tr>
+</table>
+<p>Tài liệu chính thức nói thẳng: có trường hợp <b>hai</b> Job được tạo, hoặc <b>không</b> Job nào, nên job phải idempotent. <code>Forbid</code> chỉ tính các Job của cùng một CronJob, không phải fencing. Nó cũng không chạy bù từng lượt: lỡ nhiều lượt thì nhiều nhất là lượt gần nhất được chạy, các lượt trước bỏ luôn. Cần đủ từng kỳ thì vẫn phải có bảng <code>job_runs</code>.</p>
+
+<h2><span class="no">⑤</span>Lab: viết bộ lên lịch chạy trên nhiều máy</h2>
+<p>Hai máy chạy <b>cùng một code</b> của bạn, lặp: <code>schedule</code>, <code>work</code>, ngủ 5 giây. Lab sẽ giết máy, làm máy đứng hình quá hạn khóa và chỉnh lệch đồng hồ. Mỗi lô của mỗi lượt phải trừ tiền <b>đúng một lần</b>.</p>
+<p>Lab thu nhỏ số liệu của bài: chu kỳ <code>PERIOD</code> là 10 phút thay cho 1 ngày, mỗi lượt <code>BATCHES</code> = 6 lô, mỗi lô chuẩn bị 8 giây (một vài bài đổi các số này). Hạn khóa <code>TTL</code> vẫn là 30 giây.</p>
+<table class=api>
+<tr><th>Gọi</th><th>Ý nghĩa</th></tr>
+<tr><td><code>db.tx(t =&gt; …)</code></td><td>Một transaction nguyên tử. Hàm bên trong không được <code>async</code>. Ném lỗi thì hủy hết</td></tr>
+<tr><td><code>t.now()</code></td><td>Giờ database, mili giây, bắt đầu từ 0</td></tr>
+<tr><td><code>t.insert(slot)</code></td><td>Chèn lượt <code>{ status: "pending", owner: null, leaseUntil: 0, fence: 0, cursor: 0 }</code>. Đã có thì không làm gì</td></tr>
+<tr><td><code>t.get(slot)</code></td><td>Bản sao của dòng, hoặc <code>null</code></td></tr>
+<tr><td><code>t.update(slot, patch)</code></td><td>Ghi đè các trường trong <code>patch</code></td></tr>
+<tr><td><code>t.charge(slot, b)</code></td><td>Trừ tiền lô <code>b</code> của lượt <code>slot</code></td></tr>
+<tr><td><code>m.prepare(slot, b)</code></td><td>Việc chậm trước khi trừ tiền (đọc dữ liệu, tính phí)</td></tr>
+<tr><td><code>m.now()</code>, <code>m.name</code></td><td>Đồng hồ của máy (có thể lệch) và tên máy</td></tr>
+</table>
+<p><b>Yêu cầu:</b></p>
+<ol>
+<li><code>schedule(m, db)</code>: <code>slot</code> là bội của <code>PERIOD</code>, không âm. Bảo đảm <code>KEEP</code> = 3 lượt gần nhất (gồm lượt hiện tại) đã có dòng. Đây là chính sách <b>chạy bù có trần</b>.</li>
+<li><code>work(m, db)</code>: trong <code>KEEP</code> lượt đó, lấy lượt <b>cũ nhất</b> chưa <code>done</code>. Máy khác đang giữ nó (lease còn hạn) thì về, <b>không</b> làm lượt sau.</li>
+<li>Nhận lượt: đặt <code>owner</code>, lease <code>TTL</code>, tăng <code>fence</code>. Rồi làm từng lô từ <code>cursor</code>. Lô cuối xong thì <code>status: "done"</code>.</li>
+</ol>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: nhận lượt</summary>
+<p>Đọc và ghi phải nằm trong cùng một <code>db.tx</code>. Trả ra ngoài ba thứ bạn cần nhớ: <code>slot</code>, <code>fence</code> và <code>cursor</code>.</p></details>
+<details class="hint"><summary>Gợi ý: ghi một lô</summary>
+<p>Một <code>db.tx</code> duy nhất làm ba việc: so <code>fence</code> của dòng với số mình đang nhớ, <code>t.charge</code>, rồi cập nhật <code>cursor</code> và gia hạn lease. Sai <code>fence</code> thì trả <code>false</code> và thoát.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<p>Chạy trong bash hoặc Git Bash, ở thư mục có <code>setup.sql</code> (mục ⑥).</p>
+</div>
+<pre>docker run -d --name pg-job97 -e POSTGRES_PASSWORD=pg postgres:<span class="s">17</span>
+until docker exec pg-job97 pg_isready -h <span class="s">127.0.0.1</span> -U postgres; do sleep <span class="s">1</span>; done
+docker exec -i pg-job97 psql -U postgres &lt; setup.sql
+docker exec -it pg-job97 psql -U postgres      <span class="c"># mở ở hai cửa sổ: A và B</span></pre>
+<ol>
+<li>Cửa sổ A dán <code>claim.sql</code>: nhận được <code>fence = 1</code>. B dán ngay: <code>UPDATE 0</code>.</li>
+<li>Đợi hơn 30 giây rồi B dán lại: <code>fence = 2</code>.</li>
+<li>A (máy “tỉnh lại”) dán <code>batch.sql</code> với <code>fence = 1</code>: <code>UPDATE 0</code>. B đổi thành <code>fence = 2</code> rồi dán: <code>UPDATE 100</code>.</li>
+<li>Thử advisory lock: A và B cùng chạy <code>SELECT pg_try_advisory_lock(hashtext('thu-phi'));</code> (A được <code>t</code>, B được <code>f</code>). Gõ <code>\q</code> ở A rồi chạy lại ở B.</li>
+</ol>
+<pre>docker rm -f pg-job97                          <span class="c"># dọn</span></pre>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">setup.sql · bảng và dữ liệu thử</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> job_runs (
+  job          text        <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  scheduled_at timestamptz <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  status       text        <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> <span class="s">'pending'</span>,   <span class="c">-- pending, running, done, failed</span>
+  owner        text,
+  lease_until  timestamptz <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> <span class="s">'-infinity'</span>,
+  fence        bigint      <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> <span class="s">0</span>,
+  cursor_id    bigint      <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> <span class="s">0</span>,           <span class="c">-- khách cuối cùng đã xử lý</span>
+  <span class="kw">PRIMARY</span> <span class="kw">KEY</span> (job, scheduled_at)
+);
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> customers (id bigint <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, balance bigint <span class="kw">NOT</span> <span class="kw">NULL</span>);
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> charges (
+  scheduled_at timestamptz, customer_id bigint, amount bigint <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  <span class="kw">PRIMARY</span> <span class="kw">KEY</span> (scheduled_at, customer_id)                <span class="c">-- lưới đỡ thứ hai</span>
+);
+<span class="kw">INSERT</span> <span class="kw">INTO</span> customers <span class="kw">SELECT</span> g, <span class="s">100000</span> <span class="kw">FROM</span> generate_series(<span class="s">1</span>, <span class="s">12000</span>) g;
+<span class="c">-- để thử ngay: một lượt có giờ dự kiến là phút hiện tại</span>
+<span class="kw">INSERT</span> <span class="kw">INTO</span> job_runs (job, scheduled_at) <span class="kw">VALUES</span> (<span class="s">'thu-phi'</span>, date_trunc(<span class="s">'minute'</span>, now()));</pre>
+<div class="file">schedule.sql · mọi máy chạy vài giây một lần</div>
+<pre><span class="kw">INSERT</span> <span class="kw">INTO</span> job_runs (job, scheduled_at)
+<span class="kw">SELECT</span> <span class="s">'thu-phi'</span>, d + interval <span class="s">'2 hours'</span>
+<span class="kw">FROM</span> generate_series(
+       date_trunc(<span class="s">'day'</span>, now(), <span class="s">'Asia/Ho_Chi_Minh'</span>) - interval <span class="s">'3 days'</span>,   <span class="c">-- trần chạy bù</span>
+       date_trunc(<span class="s">'day'</span>, now(), <span class="s">'Asia/Ho_Chi_Minh'</span>),
+       interval <span class="s">'1 day'</span>) <span class="kw">AS</span> d
+<span class="c">-- ngày job bắt đầu dùng bảng này: thiếu dòng này thì lần deploy đầu thu lại những ngày cron cũ đã thu</span>
+<span class="kw">WHERE</span> d + interval <span class="s">'2 hours'</span> &gt;= timestamptz <span class="s">'2026-12-23 02:00+07'</span>
+<span class="kw">ON</span> <span class="kw">CONFLICT</span> <span class="kw">DO</span> <span class="kw">NOTHING</span>;                 <span class="c">-- dòng của giờ chưa tới thì claim.sql chưa nhận</span></pre>
+<div class="file">claim.sql · nhận lượt cũ nhất chưa xong</div>
+<pre><span class="kw">UPDATE</span> job_runs
+<span class="kw">SET</span> owner = <span class="s">'app-1'</span>, status = <span class="s">'running'</span>,
+    lease_until = now() + interval <span class="s">'30 seconds'</span>, fence = fence + <span class="s">1</span>
+<span class="kw">WHERE</span> job = <span class="s">'thu-phi'</span>
+  <span class="kw">AND</span> scheduled_at = (<span class="kw">SELECT</span> min(scheduled_at) <span class="kw">FROM</span> job_runs
+                      <span class="kw">WHERE</span> job = <span class="s">'thu-phi'</span> <span class="kw">AND</span> status <span class="kw">IN</span> (<span class="s">'pending'</span>, <span class="s">'running'</span>)
+                        <span class="kw">AND</span> scheduled_at &lt;= now())
+  <span class="kw">AND</span> lease_until &lt;= now()              <span class="c">-- hai máy cùng chạy: máy sau kiểm lại và thấy còn hạn</span>
+<span class="kw">RETURNING</span> scheduled_at, fence, cursor_id;</pre>
+<div class="file">batch.sql · một lô: kiểm fence, trừ tiền, lưu tiến độ trong một lệnh</div>
+<pre><span class="kw">WITH</span> ok <span class="kw">AS</span> (
+  <span class="kw">UPDATE</span> job_runs
+  <span class="kw">SET</span> cursor_id = cursor_id + <span class="s">100</span>, lease_until = now() + interval <span class="s">'30 seconds'</span>
+  <span class="kw">WHERE</span> job = <span class="s">'thu-phi'</span> <span class="kw">AND</span> status = <span class="s">'running'</span> <span class="kw">AND</span> fence = <span class="s">1</span>
+  <span class="kw">RETURNING</span> scheduled_at, cursor_id
+), c <span class="kw">AS</span> (
+  <span class="kw">INSERT</span> <span class="kw">INTO</span> charges (scheduled_at, customer_id, amount)
+  <span class="kw">SELECT</span> ok.scheduled_at, cu.id, <span class="s">49000</span>
+  <span class="kw">FROM</span> ok <span class="kw">JOIN</span> customers cu <span class="kw">ON</span> cu.id &gt; ok.cursor_id - <span class="s">100</span> <span class="kw">AND</span> cu.id &lt;= ok.cursor_id
+  <span class="kw">RETURNING</span> customer_id
+)
+<span class="kw">UPDATE</span> customers <span class="kw">SET</span> balance = balance - <span class="s">49000</span> <span class="kw">WHERE</span> id <span class="kw">IN</span> (<span class="kw">SELECT</span> customer_id <span class="kw">FROM</span> c);</pre>
+<p><code>batch.sql</code> giả định mỗi job chỉ có một lượt đang <code>running</code>, đúng với chính sách “lượt trước chưa xong thì chờ”. Code thật thêm <code>AND scheduled_at = $slot</code> và đổi <code>status</code> thành <code>done</code> khi hết khách.</p>
+<div class="file">cronjob.yaml · nếu để Kubernetes lên lịch</div>
+<pre><span class="kw">apiVersion</span>: batch/v1
+<span class="kw">kind</span>: CronJob
+<span class="kw">metadata</span>:
+  <span class="kw">name</span>: thu-phi
+<span class="kw">spec</span>:
+  <span class="kw">schedule</span>: <span class="s">"0 2 * * *"</span>
+  <span class="kw">timeZone</span>: <span class="s">"Asia/Ho_Chi_Minh"</span>
+  <span class="kw">concurrencyPolicy</span>: Forbid
+  <span class="kw">startingDeadlineSeconds</span>: <span class="s">3600</span>        <span class="c"># trễ quá 1 giờ thì bỏ, chờ cảnh báo</span>
+  <span class="kw">jobTemplate</span>:
+    <span class="kw">spec</span>:
+      <span class="kw">backoffLimit</span>: <span class="s">4</span>
+      <span class="kw">template</span>:
+        <span class="kw">spec</span>:
+          <span class="kw">restartPolicy</span>: Never
+          <span class="kw">containers</span>:
+          - <span class="kw">name</span>: thu-phi
+            <span class="kw">image</span>: registry.example.com/thu-phi:<span class="s">1.0</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="317" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Process Pauses</a><span class="why">Vì sao máy có thể đứng hàng chục giây mà không hề biết, và lease hỏng ra sao.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="325" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Fencing tokens</a><span class="why">Số tăng dần để nơi nhận ghi từ chối chủ khóa cũ.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="310" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Monotonic và time-of-day clocks</a><span class="why">Đồng hồ nào đo khoảng thời gian được, đồng hồ nào có thể nhảy lùi.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="234" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Advisory Locks</a><span class="why">Khóa do ứng dụng đặt, cấp phiên và cấp transaction.</span></li>
+<li><a class="book" data-file="Cloud Native DevOps with Kubernetes (Arundel, Domingus).pdf" data-page="194" data-vi="Cloud Native DevOps with Kubernetes (Arundel, Domingus).vi.mono.pdf">Cloud Native DevOps with Kubernetes · Cronjobs</a><span class="why">Job và CronJob cơ bản. Sách dùng batch/v1beta1, nay dùng batch/v1.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* mỗi bước: t giờ, a/b = [dòng phụ, trạng thái] của hai máy, am/bm = ô "máy đang tin gì", run/cur/pay = ba ô trong database, ar = [[máy, nhãn, "ok"|"bad"]] */
+const S9 = (t, a, am, b, bm, run, cur, pay, ar, v, good, n, term) => ({ t, a, am, b, bm, run, cur, pay, ar, v, good, n, term });
+TC.stepper({
+  el: "#demo", vb: [900, 410], aria: "Hai máy chạy cùng một job định kỳ: cron riêng, khóa có hạn, fencing token và dòng lượt chạy",
+  legend: [["hl", "đang làm"], ["ok", "đúng"], ["warn", "đứng hình hoặc chờ"], ["fail", "sai"]],
+  term: true,
+  modes: [
+    { name: "Cron mỗi máy", sub: "chạy đôi hoặc lỡ", steps: [
+      S9("01:59:59", ["cron 02:00"], ["chờ tới giờ"], ["cron 02:00"], ["chờ tới giờ"], ["chưa có bảng nào"], ["mỗi máy tự nhớ"], ["0 lần"], [], "Hai bản giống hệt nhau, không biết nhau", 1,
+        "Mỗi bản ứng dụng mang theo bộ lên lịch riêng. Không có chỗ nào chung ghi lại rằng lượt 02:00 đã có người nhận.", [T("app-1, app-2: cron '0 2 * * *'", "p")]),
+      S9("02:00:00", ["đang chạy", "hl"], ["tới giờ: làm"], ["đang chạy", "hl"], ["tới giờ: làm"], ["chưa có bảng nào"], ["mỗi máy tự nhớ"], ["đang tăng gấp đôi", "bad"], [["a", "trừ", "bad"], ["b", "trừ", "bad"]], "Cả hai cùng trừ tiền 12.000 khách", 0,
+        "Cả hai đồng hồ đều chỉ 02:00, cả hai đều làm đúng việc được giao. Lỗi không nằm trong code của job mà ở chỗ lịch bị nhân lên theo số bản.", [T("app-1 thu-phi bắt đầu", "warn"), T("app-2 thu-phi bắt đầu", "warn")]),
+      S9("02:04:00", ["xong"], ["xong việc"], ["xong"], ["xong việc"], ["chưa có bảng nào"], ["mỗi máy tự nhớ"], ["24.000 lần", "bad"], [], "12.000 khách bị trừ hai lần: thu thừa 588 triệu", 0,
+        "24.000 lần trừ cho 12.000 khách. Thêm bản thứ ba để chịu tải thì sẽ là ba lần.", [T("charges: 24000 dòng, 12000 khách", "err")]),
+      S9("01:58:00", ["chết", "bad"], ["cron ở đây"], ["không có cron"], ["không biết lịch"], ["chưa có bảng nào"], ["không ai nhớ"], ["0 lần"], [], "Thử sửa: chỉ app-1 có cron. Rồi app-1 chết", 0,
+        "Chỉ để một máy chạy cron thì hết trùng. Nhưng máy đó trở thành điểm chết duy nhất của job.", [T("RUN_CRON=true chỉ ở app-1", "p"), T("app-1: out of memory", "err")]),
+      S9("02:00:00", ["chết", "bad"], ["lỡ giờ"], ["đang rảnh"], ["không biết lịch"], ["chưa có bảng nào"], ["không ai nhớ"], ["0 lần", "bad"], [], "Lượt 02:00 mất, không có lỗi nào được ghi", 0,
+        "Tới giờ mà không ai làm. Job không chạy thì cũng không ném lỗi, nên cảnh báo theo lỗi im lặng. app-1 khởi động lại cũng chờ tới 02:00 ngày mai.", [T("(không có dòng log nào)", "err")]),
+    ] },
+    { name: "Khóa có hạn", sub: "máy đứng hình", steps: [
+      S9("02:00:00", ["giữ khóa", "ok"], ["tôi giữ khóa"], ["xin khóa: thua"], ["chờ"], ["khóa: app-1", "hl"], ["0 / 120 lô"], ["0 khách"], [["a", "giữ", "ok"]], "Một máy lấy được khóa 30 giây", 1,
+        "app-1 lấy khóa có hạn 30 giây và gia hạn sau mỗi lô. Có hạn để nếu app-1 chết thì khóa tự nhả.", [T("SET thu-phi app-1 NX PX 30000 → OK", "ok")]),
+      S9("02:02:00", ["đứng hình", "warn"], ["tôi giữ khóa"], ["chờ khóa"], ["chờ"], ["khóa: app-1"], ["60 / 120 lô"], ["6.000 khách"], [], "app-1 dừng 90 giây ngay sau lô 60", 0,
+        "Máy ảo bị tạm ngưng hoặc GC dừng lâu. Tiến trình không chạy lệnh nào, kể cả lệnh gia hạn, và cũng không biết thời gian đang trôi.", [T("app-1: lô 60/120", "p"), T("app-1: (im lặng)", "warn")]),
+      S9("02:02:30", ["đứng hình", "warn"], ["tôi giữ khóa"], ["giữ khóa", "ok"], ["làm từ lô 61"], ["khóa: app-2", "hl"], ["60 / 120 lô"], ["6.000 khách"], [["b", "giữ", "ok"]], "Khóa hết hạn, app-2 nhận và làm tiếp", 1,
+        "Đúng 30 giây sau lần gia hạn cuối, khóa hết hạn. Từ phía app-2, app-1 đã chết. Nó làm tiếp từ lô 61.", [T("app-2: lấy được khóa, làm tiếp lô 61", "ok")]),
+      S9("02:03:30", ["tỉnh lại", "bad"], ["tôi giữ khóa"], ["đang chạy", "hl"], ["tôi giữ khóa"], ["khóa: app-2"], ["app-2 tới lô 90"], ["9.000 khách"], [["a", "trừ", "bad"], ["b", "trừ", "ok"]], "Hai máy cùng tin mình giữ khóa", 0,
+        "app-1 tỉnh lại và chạy lệnh kế tiếp: trừ lô 61. Không có gì báo cho nó rằng 90 giây đã trôi qua. Database nhận vì lệnh ghi không hỏi ai đang giữ khóa.", [T("app-1: trừ lô 61", "err")]),
+      S9("02:05:30", ["xong"], ["xong việc"], ["xong"], ["xong việc"], ["khóa đã nhả"], ["120 / 120 lô"], ["18.000 lần", "bad"], [], "Lô 61 tới 120 bị trừ hai lần: 6.000 khách", 0,
+        "app-1 làm nốt 60 lô còn lại theo trí nhớ của nó. Khóa vẫn đúng thiết kế mà tiền vẫn bị trừ đôi.", [T("charges: 18000 dòng, 12000 khách", "err")]),
+    ] },
+    { name: "Fencing token", sub: "database từ chối chủ cũ", steps: [
+      S9("02:00:00", ["nhận, fence 1", "ok"], ["số của tôi: 1"], ["còn hạn: về"], ["chờ"], ["app-1, fence 1", "hl"], ["0 / 120 lô"], ["0 khách"], [["a", "giữ", "ok"]], "Mỗi lần nhận, fence tăng một", 1,
+        "Khóa giờ là một dòng trong chính database chứa tiền. Nhận khóa thì fence tăng lên, và máy nhớ số mình được cấp.", [T("UPDATE job_runs SET fence = fence + 1 → 1", "ok")]),
+      S9("02:02:00", ["đứng hình", "warn"], ["số của tôi: 1"], ["chờ"], ["chờ"], ["app-1, fence 1"], ["60 / 120 lô"], ["6.000 khách"], [], "app-1 dừng 90 giây ngay sau lô 60", 0,
+        "Cùng sự cố như trước. Tiến độ 60 lô đã nằm trong database, cùng transaction với tiền đã trừ.", [T("app-1: lô 60, cursor_id = 6000", "p")]),
+      S9("02:02:30", ["đứng hình", "warn"], ["số của tôi: 1"], ["nhận, fence 2", "ok"], ["số của tôi: 2"], ["app-2, fence 2", "hl"], ["60 / 120 lô"], ["6.000 khách"], [["b", "giữ", "ok"]], "Lease hết hạn: chủ mới, số mới", 1,
+        "app-2 nhận lượt, fence thành 2 và đọc cursor_id để làm tiếp. Từ giây này số 1 không còn giá trị.", [T("app-2: fence 2, làm tiếp từ khách 6001", "ok")]),
+      S9("02:03:30", ["ghi bị từ chối", "bad"], ["mất lượt: dừng"], ["đang chạy", "hl"], ["số của tôi: 2"], ["app-2, fence 2", "ok"], ["app-2 tới lô 90"], ["9.000 khách"], [["a", "✕", "bad"], ["b", "trừ", "ok"]], "WHERE fence = 1 khớp 0 dòng, không trừ gì", 1,
+        "app-1 vẫn thử ghi lô 61, nhưng lệnh ghi mang điều kiện fence = 1. Kiểm và trừ tiền nằm trong một transaction nên không có khe hở ở giữa.", [T("app-1: UPDATE ... WHERE fence = 1 → UPDATE 0", "warn")]),
+      S9("02:04:30", ["đã dừng"], ["không giữ gì"], ["xong", "ok"], ["xong việc"], ["done, fence 2", "ok"], ["120 / 120 lô", "ok"], ["12.000 lần", "ok"], [], "Mỗi khách đúng một lần, xong trễ 30 giây", 1,
+        "Cả lượt chỉ trễ đúng bằng hạn khóa. Hạn ngắn thì chuyển chủ nhanh, fence bảo đảm chuyển nhầm cũng không sai dữ liệu.", [T("charges: 12000 dòng, 12000 khách", "ok")]),
+    ] },
+    { name: "Một lượt một dòng", sub: "lệch giờ, chết sớm", steps: [
+      S9("01:59:57", ["đồng hồ đúng"], ["hỏi giờ DB"], ["máy nhanh 3 giây"], ["hỏi giờ DB"], ["chưa tới 02:00"], ["chưa có"], ["0 lần"], [], "Giờ của máy không được dùng để quyết định", 1,
+        "Đồng hồ app-2 chạy trước 3 giây, nó tưởng đã 02:00. Cả hai đều so giờ dự kiến với now() của database nên chưa ai làm gì.", [T("app-2 local: 02:00:00, db now(): 01:59:57", "p")]),
+      S9("02:00:00", ["chèn lượt 02:00", "hl"], ["1 dòng"], ["chèn lượt 02:00", "hl"], ["0 dòng"], ["pending, fence 0", "hl"], ["0 / 120 lô"], ["0 khách"], [["a", "ghi", "ok"], ["b", "ghi", ""]], "Khóa chính (job, giờ dự kiến): chỉ một dòng", 1,
+        "Cả hai cùng chèn. Khóa chính giữ lại một dòng, lệnh kia bị ON CONFLICT DO NOTHING bỏ qua. Không cần bầu ra máy lên lịch.", [T("app-1: INSERT 0 1", "ok"), T("app-2: INSERT 0 0", "p")]),
+      S9("02:00:01", ["nhận rồi chết", "bad"], ["(tắt)"], ["còn hạn: về"], ["chờ"], ["app-1, fence 1", "warn"], ["0 / 120 lô"], ["0 khách"], [], "Dòng còn đó dù máy nhận đã chết", 0,
+        "app-1 chết ngay sau khi nhận. Lượt không mất vì nó là một dòng bền trong database, chưa done thì còn phải làm.", [T("app-1: killed", "err")]),
+      S9("02:00:31", ["chết"], ["(tắt)"], ["nhận, fence 2", "ok"], ["làm từ đầu"], ["app-2, fence 2", "hl"], ["0 / 120 lô"], ["đang trừ"], [["b", "giữ", "ok"]], "Sau 30 giây máy khác nhận", 1,
+        "Lease hết hạn, app-2 nhận. cursor_id còn 0 nên làm từ đầu. Nếu app-1 đã xong vài lô thì bắt đầu từ sau lô đó.", [T("app-2: fence 2, cursor_id 0", "ok")]),
+      S9("02:04:31", ["khởi động lại"], ["thấy done"], ["xong", "ok"], ["xong việc"], ["done, fence 2", "ok"], ["120 / 120 lô", "ok"], ["12.000 lần", "ok"], [], "Máy sống lại thấy done và không làm gì", 1,
+        "app-1 lên lại, chèn lượt 02:00 lần nữa cũng không được, nhận cũng không được vì status đã done.", [T("app-1: INSERT 0 0, UPDATE 0", "p")]),
+    ] },
+  ],
+  draw(g, S) {
+    g.text(450, 28, S.t, { anchor: "middle", size: 20, weight: 700, mono: true, color: "acc", key: "t" + S.t });
+    g.text(125, 70, "máy 1", { anchor: "middle", size: 14, color: "mu" });
+    g.text(450, 70, "database", { anchor: "middle", size: 14, color: "mu" });
+    g.text(775, 70, "máy 2", { anchor: "middle", size: 14, color: "mu" });
+    const two = (x, y, w, title, v, key) => g.box(x, y, w, 62, { title, sub: v[0], state: v[1] || "", center: true, key: key + v[0] });
+    two(10, 84, 230, "app-1", S.a, "a");
+    two(10, 176, 230, "nó đang tin", S.am, "am");
+    two(660, 84, 230, "app-2", S.b, "b");
+    two(660, 176, 230, "nó đang tin", S.bm, "bm");
+    two(310, 84, 280, "lượt 02:00", S.run, "r");
+    two(310, 176, 280, "tiến độ", S.cur, "c");
+    two(310, 268, 280, "đã trừ tiền", S.pay, "p");
+    for (const [w, lab, st] of S.ar) g.arrow(w === "a" ? [242, 115] : [658, 115], w === "a" ? [308, 115] : [592, 115], lab, { ok: st === "ok", bad: st === "bad", key: "ar" + w + lab + S.t });
+    g.text(450, 384, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Cách đang chạy trên production: mỗi máy tự xem giờ của mình rồi chạy.
+// Viết lại để mỗi lô của mỗi lượt được trừ tiền đúng một lần.
+// Có sẵn: PERIOD, TTL, BATCHES, KEEP.
+let last = -1;
+
+async function schedule(m, db) {
+  // chưa lên lịch gì cả
+}
+
+async function work(m, db) {
+  const slot = Math.floor(m.now() / PERIOD) * PERIOD;
+  if (slot === last) return;
+  last = slot;
+  for (let b = 0; b < BATCHES; b++) {
+    await m.prepare(slot, b);
+    await db.tx(t => t.charge(slot, b));
+  }
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function recent(now) {            // KEEP lượt gần nhất, cũ trước
+  const current = Math.floor(now / PERIOD) * PERIOD;
+  const slots = [];
+  for (let s = current - (KEEP - 1) * PERIOD; s <= current; s += PERIOD)
+    if (s >= 0) slots.push(s);
+  return slots;
+}
+
+async function schedule(m, db) {
+  await db.tx(t => recent(t.now()).forEach(s => t.insert(s)));   // giờ database
+}
+
+async function work(m, db) {
+  const run = await db.tx(t => {
+    for (const slot of recent(t.now())) {
+      const r = t.get(slot);
+      if (!r || r.status === "done") continue;
+      if (r.leaseUntil > t.now()) return null;          // lượt cũ nhất đang có chủ
+      const fence = r.fence + 1;
+      t.update(slot, { owner: m.name, leaseUntil: t.now() + TTL, fence });
+      return { slot, fence, cursor: r.cursor };
+    }
+    return null;
+  });
+  if (!run) return;
+
+  for (let b = run.cursor; b < BATCHES; b++) {
+    await m.prepare(run.slot, b);
+    const mine = await db.tx(t => {
+      if (t.get(run.slot).fence !== run.fence) return false;    // đã đổi chủ
+      t.charge(run.slot, b);
+      t.update(run.slot, {
+        cursor: b + 1,
+        leaseUntil: t.now() + TTL,
+        status: b + 1 === BATCHES ? "done" : "running",
+      });
+      return true;
+    });
+    if (!mine) return;
+  }
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-9-7", file: "scheduler.js", ntests: 9, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const S = 1000;
+    let last = "";
+    const never = () => new Promise(() => {});
+    function makeEnv(code) {
+      load(code, ["schedule", "work"], { PERIOD: 600 * S, TTL: 30 * S, BATCHES: 6, KEEP: 3 });
+      return { code };
+    }
+    // Một lần mô phỏng: database chung, mỗi máy nạp code riêng (biến toàn cục không chia sẻ được)
+    function world(e, o = {}) {
+      const PERIOD = o.period || 600 * S, BATCHES = o.batches || 6, work_ms = o.prepare || 8 * S;
+      const base = now(), time = () => now() - base;
+      const rows = new Map(), charges = [], machines = [], writers = new Map();
+      const w = { PERIOD, BATCHES, rows, charges, machines, over: false, error: null, steals: 0 };
+      async function gate(m) {
+        for (;;) {
+          if (w.over || m.dead) return never();
+          if (time() >= m.frozenUntil) return;
+          await sleep(m.frozenUntil - time());
+        }
+      }
+      // điểm gài lỗi: tx "before" = chưa tới database, "after" = đã ghi nhưng máy chưa nhận trả lời
+      function hit(m, kind, n, when) {
+        const f = m.fault;
+        if (!f || f.kind !== kind || f.n !== n || f.when !== when) return;
+        m.fault = null;
+        if (f.die) m.dead = true; else m.frozenUntil = time() + f.freeze;
+      }
+      function apply(m, fn) {
+        const name = m.name, before = new Map(writers), backup = new Map([...rows].map(([k, v]) => [k, { ...v }])), nc = charges.length, steals = w.steals;
+        let open = true;
+        const chk = () => ok(open, "Không dùng t sau khi transaction đã xong");
+        const t = {
+          now: () => { chk(); return time(); },
+          insert: s => { chk(); ok(Number.isFinite(s), "t.insert(slot): slot phải là số"); if (!rows.has(s)) rows.set(s, { slot: s, status: "pending", owner: null, leaseUntil: 0, fence: 0, cursor: 0 }); },
+          get: s => { chk(); return rows.has(s) ? { ...rows.get(s) } : null; },
+          update: (s, patch) => {
+            chk(); const r = rows.get(s); ok(r, "t.update: chưa có lượt " + s);
+            if (r.status !== "done") { if (writers.has(s) && writers.get(s) !== m) w.steals++; writers.set(s, m); }
+            Object.assign(r, patch, { slot: s });
+          },
+          charge: (s, b) => { chk(); charges.push({ slot: s, b, at: time(), by: name }); },
+        };
+        try {
+          const out = fn(t);
+          if (out && typeof out.then === "function") throw new Error("Hàm trong db.tx không được async");
+          return out;
+        } catch (x) {
+          rows.clear(); backup.forEach((v, k) => rows.set(k, v)); charges.length = nc; w.steals = steals; writers.clear(); before.forEach((v, k) => writers.set(k, v)); throw x;
+        } finally { open = false; }
+      }
+      w.boot = (name, c = {}) => {
+        const m = { name, dead: false, frozenUntil: 0, fault: c.fault || null, ntx: 0, nprep: 0 };
+        machines.push(m);
+        const db = { tx: async fn => {
+          const n = ++m.ntx;
+          await gate(m); await sleep(50); hit(m, "tx", n, "before"); await gate(m);
+          const out = apply(m, fn);
+          hit(m, "tx", n, "after"); await sleep(50); await gate(m);
+          return out;
+        } };
+        const api = { name, now: () => time() + (c.skew || 0), prepare: async () => {
+          const n = ++m.nprep;
+          await gate(m); hit(m, "prepare", n, "before"); await sleep(work_ms); await gate(m);
+        } };
+        (async () => {
+          await sleep(c.start || 0); await gate(m);
+          const u = load(e.code, ["schedule", "work"], { PERIOD, TTL: 30 * S, BATCHES, KEEP: 3 });
+          for (;;) { await u.schedule(api, db); await u.work(api, db); await sleep(5 * S); await gate(m); }
+        })().catch(x => { w.error = w.error || x; });
+        return m;
+      };
+      w.run = async ms => {
+        await sleep(ms - time());
+        w.over = true;
+        const x = w.error;
+        ok(!x, x && x.fail ? x.fail : "Code ném lỗi: " + (x && x.message || x));
+      };
+      return w;
+    }
+    const pair = (e, o = {}, a = {}, b = {}) => { const w = world(e, o); w.boot("app-1", a); w.boot("app-2", { start: S, ...b }); return w; };
+    // mỗi lượt trong slots: đủ BATCHES lô, mỗi lô một lần, status done; không có lượt nào khác bị trừ
+    function exact(w, slots, label, upto = Infinity) {
+      const charges = w.charges.filter(c => c.slot <= upto);
+      last = label + ": " + charges.length + " lần trừ, mong " + slots.length * w.BATCHES;
+      const count = new Map();
+      for (const c of charges) {
+        ok(slots.includes(c.slot), label + ": trừ tiền cho lượt " + c.slot / S + "s, lượt này không được chạy");
+        ok(c.at >= c.slot, label + ": lượt " + c.slot / S + "s bị chạy sớm, lúc giờ database mới " + Math.round(c.at / S) + "s");
+        const k = c.slot + "/" + c.b; count.set(k, (count.get(k) || 0) + 1);
+      }
+      for (const s of slots) {
+        for (let b = 0; b < w.BATCHES; b++) {
+          const n = count.get(s + "/" + b) || 0;
+          ok(n === 1, label + ": lượt " + s / S + "s, lô " + (b + 1) + " bị trừ " + n + " lần");
+        }
+        ok(w.rows.get(s) && w.rows.get(s).status === "done", label + ": lượt " + s / S + "s chưa được đánh dấu done");
+      }
+      ok(count.size === slots.length * w.BATCHES, label + ": có lô không tồn tại bị trừ");
+    }
+    const P = 600 * S;
+    const TESTS = [
+      { name: "Hai máy, một lượt", desc: "Hai máy cùng tới giờ: 6 lô của lượt 0 được trừ đúng một lần và lượt được đánh dấu done.",
+        async run(e) { const w = pair(e); await w.run(300 * S); exact(w, [0], "lượt đầu"); } },
+      { name: "Nhiều lượt liên tiếp", desc: "Chạy 25 phút: lượt 0, 600 và 1200 giây, mỗi lượt đúng một lần.",
+        async run(e) { const w = pair(e); await w.run(1500 * S); exact(w, [0, P, 2 * P], "25 phút"); } },
+      { name: "Job lâu hơn hạn khóa", desc: "Một lượt mất khoảng 49 giây, hạn khóa 30 giây. Máy khỏe và có gia hạn thì không ai được giành.",
+        async run(e) { const w = pair(e); await w.run(300 * S); exact(w, [0], "job dài"); ok(w.steals === 0, "Máy đang chạy khỏe bị máy khác giành lượt " + w.steals + " lần: nhớ gia hạn lease sau mỗi lô"); } },
+      { name: "Máy chết ở bất kỳ đâu", desc: "Giết app-1 trước hoặc sau từng transaction, và giữa lúc chuẩn bị. app-2 phải làm tiếp, không trừ lại lô đã xong.",
+        async run(e) {
+          for (let n = 1; n <= 10; n++) for (const when of ["before", "after"]) {
+            const w = pair(e, {}, { fault: { kind: "tx", n, when, die: true } });
+            await w.run(300 * S); exact(w, [0], "chết " + (when === "before" ? "trước" : "sau") + " transaction " + n);
+          }
+          let preps = 0;
+          const w = pair(e, {}, { fault: { kind: "prepare", n: 4, when: "before", die: true } });
+          await w.run(300 * S); exact(w, [0], "chết ở lô 4");
+          preps = w.machines.reduce((s, m) => s + m.nprep, 0);
+          ok(preps <= 7, "Chết ở lô 4 mà phải chuẩn bị " + preps + " lô: chủ mới phải làm tiếp từ cursor, không làm lại từ đầu");
+        } },
+      { name: "Đứng hình rồi tỉnh lại", desc: "app-1 đứng 40 giây hoặc 100 giây ở từng điểm. Khi tỉnh, lúc chủ mới đang làm dở hoặc đã xong, nó không được trừ thêm, kể cả khi chủ mới trùng tên máy.",
+        async run(e) {
+          for (const freeze of [40 * S, 100 * S]) {
+            for (let n = 1; n <= 10; n++) for (const when of ["before", "after"]) {
+              const w = pair(e, {}, { fault: { kind: "tx", n, when, freeze } });
+              await w.run(400 * S); exact(w, [0], "đứng " + freeze / S + "s " + (when === "before" ? "trước" : "sau") + " transaction " + n);
+            }
+            const v = world(e);
+            v.boot("app-1", { fault: { kind: "prepare", n: 2, when: "before", freeze } });
+            v.boot("app-1", { start: 20 * S });
+            await v.run(400 * S); exact(v, [0], "bản thay thế cũng tên app-1, bản cũ đứng " + freeze / S + "s");
+            for (let n = 1; n <= 6; n++) {
+              const w = pair(e, {}, { fault: { kind: "prepare", n, when: "before", freeze } });
+              await w.run(400 * S); exact(w, [0], "đứng " + freeze / S + "s khi chuẩn bị lô " + n);
+            }
+          }
+        } },
+      { name: "Đồng hồ máy lệch", desc: "app-1 chậm 90 giây, app-2 nhanh 90 giây: không lượt nào chạy sớm hay chạy lại, không ai bị giành lượt oan.",
+        async run(e) {
+          const w = pair(e, {}, { skew: -90 * S }, { skew: 90 * S });
+          await w.run(1500 * S); exact(w, [0, P, 2 * P], "lệch giờ");
+          ok(w.steals === 0, "Lease bị coi là hết hạn do đồng hồ lệch: so hạn bằng t.now()");
+          const u = pair(e, {}, { skew: 20 * S }, { skew: 90 * S });
+          await u.run(300 * S); exact(u, [0], "cả hai máy chạy nhanh");
+          ok(u.steals === 0, "Máy có đồng hồ nhanh hơn giành lượt của máy đang chạy khỏe: ghi và so hạn lease bằng t.now()");
+          const z = pair(e, {}, { skew: -90 * S }, { skew: -90 * S });
+          await z.run(660 * S); exact(z, [0, P], "cả hai máy chạy chậm 90 giây");
+          const v = pair(e, { batches: 1, prepare: S }, { skew: 20 * S }, { skew: -20 * S });
+          await v.run(700 * S); exact(v, [0, P], "job ngắn, lệch 40 giây");
+        } },
+      { name: "Lỡ giờ thì chạy bù có trần", desc: "Cả hai máy tắt tới giây 2500. Chỉ bù 3 lượt gần nhất (1200, 1800, 2400), lượt cũ làm trước.",
+        async run(e) {
+          const w = pair(e, {}, { start: 2500 * S }, { start: 2501 * S });
+          await w.run(2900 * S); exact(w, [2 * P, 3 * P, 4 * P], "chạy bù");
+          const order = w.charges.map(c => c.slot);
+          ok(order.every((s, i) => i === 0 || s >= order[i - 1]), "Phải làm lượt cũ trước, lượt mới sau");
+        } },
+      { name: "Lượt trước chưa xong", desc: "Chu kỳ 60 giây, một lượt mất 90 giây: lượt sau phải chờ, không chạy chồng.",
+        async run(e) {
+          const P2 = 60 * S;
+          const w = pair(e, { period: P2, prepare: 15 * S });
+          await w.run(330 * S); exact(w, [0, P2, 2 * P2], "chồng lượt", 2 * P2);
+          const order = w.charges.map(c => c.slot);
+          ok(order.every((s, i) => i === 0 || s >= order[i - 1]), "Lượt sau bắt đầu khi lượt trước chưa xong");
+        } },
+      { name: "Ba máy, một máy chết", desc: "Ba máy cùng chạy, app-1 chết giữa lượt: hai máy còn lại chia nhau đúng, không trùng.",
+        async run(e) {
+          const w = pair(e, {}, { fault: { kind: "prepare", n: 3, when: "before", die: true } });
+          w.boot("app-3", { start: S });
+          await w.run(1500 * S); exact(w, [0, P, 2 * P], "ba máy");
+        } },
+    ];
+    function metaOf() { return last; }
+  },
+});
+</script>
+</body>
+</html>

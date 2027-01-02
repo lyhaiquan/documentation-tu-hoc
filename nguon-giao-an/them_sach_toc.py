@@ -18,8 +18,14 @@ BOOKS = [
     ('CD', 'System-Design-Architecture/Continuous Delivery (Humble, Farley).pdf'),
     ('OBS', 'System-Design-Architecture/Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).pdf'),
     ('SP', 'OS-Linux-Networking/Systems Performance 2nd Ed (Brendan Gregg).pdf'),
+    ('HLW', 'OS-Linux-Networking/How Linux Works 3rd Ed (Brian Ward).pdf'),
+    ('LKP', 'OS-Linux-Networking/Linux Kernel Programming 2nd Ed (Kaiwan Billimoria).pdf'),
+    ('LKP2', 'OS-Linux-Networking/Linux Kernel Programming Part 2 (Kaiwan Billimoria).pdf'),
+    ('ADV', 'OS-Linux-Networking/Adventures with the Linux Command Line (William Shotts) - free.pdf'),
 ]
 MANUAL = {
+    # HLW: PDF không có bookmark; trang chương = trang sách + 24 (đo 21/12/2026)
+    'HLW': [(1, 'Chapter 1: The Big Picture', 25), (1, 'Chapter 2: Basic Commands and Directory Hierarchy', 35), (1, 'Chapter 3: Devices', 71), (1, 'Chapter 4: Disks and Filesystems', 93), (1, 'Chapter 5: How the Linux Kernel Boots', 141), (1, 'Chapter 6: How User Space Starts', 161), (1, 'Chapter 7: System Configuration: Logging, System Time, Batch Jobs, and Users', 191), (1, 'Chapter 8: A Closer Look at Processes and Resource Utilization', 223), (1, 'Chapter 9: Understanding Your Network and Its Configuration', 247), (1, 'Chapter 10: Network Applications and Services', 293), (1, 'Chapter 11: Introduction to Shell Scripts', 315), (1, 'Chapter 12: Network File Transfer and Sharing', 339), (1, 'Chapter 13: User Environments', 359), (1, 'Chapter 14: A Brief Survey of the Linux Desktop and Printing', 371), (1, 'Chapter 15: Development Tools', 387), (1, 'Chapter 16: Introduction to Compiling Software from C Source Code', 409), (1, 'Chapter 17: Virtualization', 425), (1, 'Bibliography', 443), (1, 'Index', 447)],
     'LL': [(1, 'Chapter 1: Linking and Loading', 16), (1, 'Chapter 2: Architectural Issues', 36),
            (1, 'Chapter 3: Object Files', 68), (1, 'Chapter 4: Storage allocation', 127),
            (1, 'Chapter 5: Symbol management', 156), (1, 'Chapter 6: Libraries', 176),

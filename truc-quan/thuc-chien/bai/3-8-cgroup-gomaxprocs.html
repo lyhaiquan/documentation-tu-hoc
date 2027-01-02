@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3.8 cgroup và GOMAXPROCS · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="3.8">
+<main>
+<div class="crumb">Phần 3 · Hệ điều hành bên dưới ứng dụng · Bài 8</div>
+<h1>Container nhìn từ kernel: cgroup giới hạn CPU, và vì sao <code>GOMAXPROCS</code> sai trong container</h1>
+<p class="lede">CPU của pod chỉ dùng trung bình 40% giới hạn, vậy mà p99 lại vọt lên 100 ms đều đặn. Thủ phạm không nằm trong code: chương trình tưởng mình có 64 nhân, trong khi kernel chỉ cho nó dùng 2 nhân, tính theo từng khoảng 100 ms.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Một API viết bằng Go chạy trên Kubernetes với <code>limits.cpu: 2</code>, trên các node 64 nhân. Biểu đồ trông rất lạ:</p>
+<pre>CPU trung bình của pod:   0,8 / 2 nhân     ← còn dư nhiều
+p50 latency:              4 ms
+p99 latency:              <b>95–105 ms</b>     ← gần đúng bằng 100 ms, lặp đi lặp lại
+$ cat /sys/fs/cgroup/cpu.stat
+nr_periods 86400
+nr_throttled <b>31920</b>        ← 37% số chu kỳ bị bóp
+throttled_usec 2870400000</pre>
+<p>Chuyện đang xảy ra:</p>
+<ol>
+<li>Container không có “2 nhân riêng”. Nó có một <b>hạn mức thời gian CPU</b>: 200 ms trong mỗi khoảng 100 ms, dùng trên bất kỳ nhân nào.</li>
+<li>Runtime Go (trước bản 1.25) đặt <code>GOMAXPROCS</code> bằng số nhân <em>nhìn thấy</em>: 64. Khi GC chạy hoặc có một đợt request, tới 64 luồng chạy song song và đốt hết 200 ms hạn mức chỉ trong khoảng 3 ms.</li>
+<li>Hết hạn mức, kernel <b>dừng mọi luồng</b> của container tới hết khoảng 100 ms đó. Request nào tới trong lúc này phải chờ tới khoảng tiếp theo: gần 100 ms.</li>
+</ol>
+<p>Trung bình vẫn thấp vì phần lớn thời gian container ngồi chờ. Vấn đề nằm ở <em>hình dạng</em> mức dùng CPU, không phải tổng lượng. Animation so sánh hai cách đặt <code>GOMAXPROCS</code>.</p>
+
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: cho runtime biết giới hạn thật</h2>
+<table>
+<tr><th>Runtime</th><th>Cách làm</th></tr>
+<tr><td>Go ≥ 1.25</td><td>Runtime tự đọc giới hạn CPU của cgroup và đặt <code>GOMAXPROCS</code> theo đó (cập nhật cả khi giới hạn đổi). Nâng cấp là đủ</td></tr>
+<tr><td>Go &lt; 1.25</td><td><code>import _ "go.uber.org/automaxprocs"</code>, hoặc đặt biến môi trường <code>GOMAXPROCS</code> bằng giới hạn (Kubernetes: <code>resourceFieldRef: limits.cpu</code>)</td></tr>
+<tr><td>Java</td><td>JDK 10+ và 8u191+ tự nhận giới hạn container. Kiểm tra bằng <code>Runtime.getRuntime().availableProcessors()</code> hoặc <code>java -Xlog:os+container=info -version</code>; ép giá trị bằng <code>-XX:ActiveProcessorCount=N</code> nếu cần</td></tr>
+<tr><td>Python</td><td><code>os.cpu_count()</code> <b>không</b> biết cgroup: đặt số worker (gunicorn, uvicorn, multiprocessing) bằng giới hạn một cách tường minh</td></tr>
+<tr><td>Node.js</td><td><code>os.availableParallelism()</code>; kích thước thread pool của libuv qua <code>UV_THREADPOOL_SIZE</code></td></tr>
+<tr><td>Nginx</td><td><code>worker_processes auto</code> đếm nhân của máy: đặt con số cụ thể</td></tr>
+</table>
+<p>Cùng nguyên tắc: số luồng chạy song song không nên vượt giới hạn CPU. Chạy nhiều luồng hơn không làm có thêm CPU, chỉ làm hạn mức cạn nhanh hơn.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Có nên bỏ hẳn CPU limit?</h3>
+<p>Nhiều đội (và nhiều bài viết nổi tiếng) chọn chỉ đặt <code>requests</code> mà không đặt <code>limits</code> cho CPU. <code>requests</code> trở thành <code>cpu.weight</code>: khi máy tranh chấp, mỗi pod nhận phần tỉ lệ với request của nó; khi máy rảnh, pod dùng thêm thoải mái và không bao giờ bị throttle. Đổi lại, khó dự đoán hiệu năng (nhanh khi node rảnh, chậm khi node đông), và một pod chạy vòng lặp vô tận có thể lấn các pod khác tới mức request của chúng. Bỏ CPU limit cũng làm pod mất lớp QoS Guaranteed (thành Burstable), nên khi node thiếu bộ nhớ nó dễ bị OOM killer chọn hơn. Bộ nhớ thì khác: luôn đặt limit, vì bộ nhớ không “chờ” được (bài 3.7).</p>
+<h3>b. Cho phép vượt ngắn hạn</h3>
+<p><code>cpu.max.burst</code> (cgroup v2, Linux 5.14+) cho phép một cgroup tích lũy phần hạn mức chưa dùng của các chu kỳ trước, rồi dùng vượt trong đợt cao điểm ngắn. Hợp với tải đều nhưng thỉnh thoảng có đợt GC.</p>
+<h3>c. Nhân riêng thật sự</h3>
+<p>kubelet với <code>cpuManagerPolicy: static</code>: pod Guaranteed xin số nhân nguyên được ghim vào những nhân riêng qua <code>cpuset</code>, không chia với ai. Dùng cho dịch vụ cần độ trễ ổn định (giao dịch, trò chơi trực tuyến, xử lý gói tin).</p>
+<h3>d. Chu kỳ ngắn hơn</h3>
+<p>Chu kỳ mặc định 100 ms quyết định thời gian bị bóp tối đa. Giảm chu kỳ (ví dụ 10 ms, giữ nguyên tỉ lệ) làm mỗi lần bị bóp ngắn hơn, đổi lại kernel tốn thêm chút công kế toán. Một số nền tảng cho phép chỉnh qua <code>cpuCFSQuotaPeriod</code> của kubelet.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>cgroup v2 và các file điều khiển</h3>
+<p>Mỗi container là một thư mục trong <code>/sys/fs/cgroup</code>. Ghi vào các file trong thư mục đó là cách đặt giới hạn:</p>
+<table>
+<tr><th>File</th><th>Ý nghĩa</th><th>Kubernetes</th></tr>
+<tr><td><code>cpu.max</code></td><td><code>"quota period"</code> (µs), ví dụ <code>200000 100000</code>; <code>max 100000</code> là không giới hạn</td><td><code>limits.cpu</code> × period</td></tr>
+<tr><td><code>cpu.weight</code></td><td>Tỉ trọng khi tranh chấp (1–10000, mặc định 100)</td><td>từ <code>requests.cpu</code></td></tr>
+<tr><td><code>cpu.stat</code></td><td><code>usage_usec</code>, <code>nr_periods</code>, <code>nr_throttled</code>, <code>throttled_usec</code></td><td>cAdvisor xuất ra thành <code>container_cpu_cfs_throttled_*</code></td></tr>
+<tr><td><code>cpuset.cpus</code></td><td>Những nhân được phép chạy</td><td>static CPU manager</td></tr>
+</table>
+<h3>CFS bandwidth control làm việc thế nào</h3>
+<ol>
+<li>Đầu mỗi chu kỳ (<code>period</code>), cgroup được nạp đầy <code>quota</code> micro giây thời gian CPU.</li>
+<li>Mỗi luồng của cgroup chạy trên bất kỳ nhân nào cũng trừ dần vào quota chung. 64 luồng chạy song song thì quota giảm nhanh gấp 64 lần.</li>
+<li>Quota về 0: mọi luồng của cgroup bị gỡ khỏi hàng đợi chạy (throttled), dù các nhân khác đang rảnh. <code>nr_throttled</code> tăng 1.</li>
+<li>Chu kỳ mới bắt đầu: nạp lại quota, các luồng chạy tiếp.</li>
+</ol>
+<p><code>nproc</code> và <code>/proc/cpuinfo</code> trong container vẫn hiện đủ 64 nhân của máy, vì giới hạn là về <em>thời gian</em>, không phải về <em>số nhân</em>. Đó là lý do các runtime phải tự đọc <code>cpu.max</code>.</p>
+
+<h2><span class="no">⑤</span>Lab: mô phỏng CFS bandwidth</h2>
+<p>Viết hai hàm:</p>
+<ol>
+<li><code>procsFor(cpuMax, nproc)</code>: từ nội dung file <code>cpu.max</code> và số nhân của máy, tính số luồng nên dùng (theo quy tắc của automaxprocs): <code>"max …"</code> → <code>nproc</code>; còn lại → <code>floor(quota / period)</code>, tối thiểu 1, tối đa <code>nproc</code>.</li>
+<li><code>cfs({ quota, period, threads, jobs })</code>: mô phỏng theo từng mili giây. Đơn vị đều là ms; <code>quota = null</code> nghĩa là không giới hạn. Mỗi job <code>{ id, at, work }</code> là một việc đơn luồng: tới lúc <code>at</code>, cần <code>work</code> ms CPU.</li>
+</ol>
+<p><b>Quy tắc mỗi tick <code>t = 0, 1, 2, …</code>:</b></p>
+<ol>
+<li>Nếu <code>t % period === 0</code>: nạp lại <code>budget = quota</code>.</li>
+<li>Job sẵn sàng: <code>at ≤ t</code> và còn việc, xếp theo <code>at</code> rồi theo thứ tự trong mảng.</li>
+<li>Nếu có job sẵn sàng mà <code>budget === 0</code> ở đầu tick: tick này bị throttle (<code>throttledMs++</code>); đếm <code>nrThrottled</code> một lần cho mỗi chu kỳ có ít nhất một tick như vậy. Không job nào chạy.</li>
+<li>Ngược lại, <code>n = min(threads, số job sẵn sàng, budget)</code> job đầu chạy: mỗi job giảm 1 ms việc, <code>budget -= n</code>. Job làm xong ở tick <code>t</code> có <code>finish = t + 1</code>.</li>
+<li>Dừng khi mọi job xong. Trả về <code>{ finish: { id: ms }, nrThrottled, throttledMs }</code>.</li>
+</ol>
+
+<div id="ide"></div>
+
+<details class="hint"><summary>Gợi ý: cấu trúc vòng lặp</summary>
+<p>Chép jobs thành mảng <code>{ id, at, left, idx }</code>, sắp theo <code>(at, idx)</code> một lần. Vòng <code>for (let t = 0; còn job chưa xong; t++)</code>, giữ <code>budget</code> và <code>lastThrottledPeriod</code> để đếm <code>nrThrottled</code> mỗi chu kỳ một lần (<code>Math.floor(t / period)</code>).</p></details>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Tạo <code>main.go</code>: <code>package main; import ("fmt"; "runtime"); func main() { fmt.Println(runtime.GOMAXPROCS(0)) }</code>. Chạy <code>docker run --rm --cpus=2 -v "$PWD":/app -w /app golang:1.24 sh -c 'cat /sys/fs/cgroup/cpu.max; nproc; go run main.go'</code>, rồi lặp lại với <code>golang:1.25</code>.</li>
+<li>Chạy một server Go có đợt cấp phát lớn trong container <code>--cpus=2</code>, tạo tải bằng <code>hey</code> hoặc <code>wrk</code>. So p99 và <code>nr_throttled</code> khi <code>GOMAXPROCS=64</code> và <code>GOMAXPROCS=2</code>.</li>
+<li>Trên Kubernetes: truy vấn Prometheus <code>rate(container_cpu_cfs_throttled_periods_total[5m]) / rate(container_cpu_cfs_periods_total[5m])</code> cho từng pod.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">cpulimit.go · tự đọc cpu.max (cách automaxprocs làm, rút gọn)</div>
+<pre><span class="kw">func</span> <span class="f">cgroupCPULimit</span>() (<span class="kw">float64</span>, <span class="kw">bool</span>) {
+    b, err := os.<span class="f">ReadFile</span>(<span class="s">"/sys/fs/cgroup/cpu.max"</span>)          <span class="c">// cgroup v2</span>
+    <span class="kw">if</span> err != <span class="kw">nil</span> { <span class="kw">return</span> <span class="s">0</span>, <span class="kw">false</span> }
+    f := strings.<span class="f">Fields</span>(<span class="f">string</span>(b))                            <span class="c">// "200000 100000" hoặc "max 100000"</span>
+    <span class="kw">if</span> <span class="f">len</span>(f) != <span class="s">2</span> || f[<span class="s">0</span>] == <span class="s">"max"</span> { <span class="kw">return</span> <span class="s">0</span>, <span class="kw">false</span> }
+    quota, _ := strconv.<span class="f">ParseFloat</span>(f[<span class="s">0</span>], <span class="s">64</span>)
+    period, _ := strconv.<span class="f">ParseFloat</span>(f[<span class="s">1</span>], <span class="s">64</span>)
+    <span class="kw">return</span> quota / period, <span class="kw">true</span>
+}
+
+<span class="kw">func</span> <span class="f">init</span>() {
+    <span class="kw">if</span> os.<span class="f">Getenv</span>(<span class="s">"GOMAXPROCS"</span>) != <span class="s">""</span> { <span class="kw">return</span> }                 <span class="c">// người vận hành đã chọn</span>
+    <span class="kw">if</span> lim, ok := <span class="f">cgroupCPULimit</span>(); ok {
+        n := <span class="f">max</span>(<span class="s">1</span>, <span class="f">min</span>(<span class="f">int</span>(lim), runtime.<span class="f">NumCPU</span>()))
+        runtime.<span class="f">GOMAXPROCS</span>(n)
+    }
+}</pre>
+<div class="file">deployment.yaml · Go &lt; 1.25: truyền giới hạn qua biến môi trường</div>
+<pre><span class="kw">env</span>:
+- <span class="kw">name</span>: GOMAXPROCS
+  <span class="kw">valueFrom</span>:
+    <span class="kw">resourceFieldRef</span>: { <span class="kw">resource</span>: limits.cpu, <span class="kw">divisor</span>: <span class="s">"1"</span> }   <span class="c"># làm tròn lên số nguyên</span>
+<span class="kw">resources</span>:
+  <span class="kw">requests</span>: { <span class="kw">cpu</span>: <span class="s">"2"</span>, <span class="kw">memory</span>: <span class="s">512Mi</span> }
+  <span class="kw">limits</span>:   { <span class="kw">cpu</span>: <span class="s">"2"</span>, <span class="kw">memory</span>: <span class="s">512Mi</span> }</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="652" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · 11.3.3 Resource Controls</a><span class="why">CPU shares, bandwidth, cpusets cho container; 11.3.4 có cách đọc cpu.stat và throttling.</span></li>
+<li><a class="book" data-file="Container Security 2nd Ed (Liz Rice).pdf" data-page="46" data-vi="Container Security 2nd Ed (Liz Rice).vi.mono.pdf">Container Security · Chương 3: Control Groups</a><span class="why">Tự tạo cgroup bằng tay, gán tiến trình, và cách container runtime dùng chúng.</span></li>
+<li><a class="book" data-file="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).pdf" data-page="86" data-vi="Kubernetes Up and Running - 3rd Ed 2022 (Early Release).vi.mono.pdf">Kubernetes: Up and Running · Resource Management</a><span class="why">requests và limits cho CPU, và chúng thành cgroup ra sao.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: dòng thời gian 2 chu kỳ ---------- */
+const TX0 = 170, PX = 3.5, tx = ms => TX0 + ms * PX;      // 0..200 ms → 170..870
+const ROW1 = 70, ROW2 = 160, T = (t, c) => [t, c];
+function draw(g, S) {
+  g.text(16, 26, S.title, { size: 15, weight: 700 });
+  g.text(16, ROW1 + 34, "CPU của pod", { size: 14, weight: 700 });
+  g.text(16, ROW2 + 30, "request 1 ms", { size: 14, weight: 700 });
+  for (const ms of [0, 100, 200]) {
+    g.line([tx(ms), 50], [tx(ms), 222], { dash: "4 4" });
+    g.text(tx(ms), 242, ms === 0 ? "0" : ms + " ms", { anchor: ms === 200 ? "end" : "middle", size: 13 });
+  }
+  for (const [a, b, lab, st, fill] of S.cpu || []) g.box(tx(a), ROW1, (b - a) * PX, 56, { title: lab, state: st, fill, ts: 13.5, r: 4, key: "c" + a + b + st });
+  for (const [a, b, lab, st, fill] of S.req || []) g.box(tx(a), ROW2, (b - a) * PX, 44, { title: lab, state: st, fill, ts: 13.5, r: 4, key: "r" + a + b + st });
+  if (S.note) g.text(tx(S.note[0]), 58 - 2, S.note[1], { size: 13, weight: 700, color: S.note[2] || "acc" });
+  if (S.verdict) g.text(450, 280, S.verdict, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const BURST = [0, 3, "", "hl", "acc"];
+TC.stepper({
+  el: "#demo", vb: [900, 300], aria: "Dòng thời gian CPU của pod qua hai chu kỳ 100 ms, với GOMAXPROCS 64 và 2",
+  legend: [["hl", "đang chạy"], ["fail", "bị throttle"], ["warn", "đang chờ"], ["ok", "xong"]],
+  term: true,
+  modes: [
+    { name: "GOMAXPROCS = 64", sub: "mặc định cũ", steps: [
+      { title: "cpu.max = 200000 100000 · node 64 nhân · GOMAXPROCS = 64",
+        term: [T("$ cat /sys/fs/cgroup/cpu.max"), T("200000 100000"), T("$ nproc"), T("64   ← container vẫn thấy cả 64 nhân")],
+        n: "Pod được 200 ms CPU cho mỗi khoảng 100 ms (tương đương 2 nhân), nhưng trong container nproc vẫn báo 64. Runtime Go cũ tin con số đó và đặt GOMAXPROCS = 64." },
+      { title: "cpu.max = 200000 100000 · node 64 nhân · GOMAXPROCS = 64", cpu: [BURST], note: [3, "64 luồng × 3 ms = hết 200 ms quota", "acc"],
+        n: "GC bắt đầu một vòng đánh dấu, cùng lúc một đợt request tới. Tới 64 luồng chạy song song trên 64 nhân: sau khoảng 3 ms thời gian thực, 64 × 3 = 192, cộng thêm chút nữa là cạn 200 ms quota của cả chu kỳ." },
+      { title: "cpu.max = 200000 100000 · node 64 nhân · GOMAXPROCS = 64", cpu: [BURST, [3, 100, "throttled 97 ms", "bad"]], req: [[10, 100, "chờ 90 ms", "warn"]],
+        note: [3, "kernel dừng MỌI luồng của pod", "bad"],
+        n: "Quota về 0: kernel gỡ mọi luồng của pod khỏi hàng đợi chạy tới hết chu kỳ, dù 60 nhân khác của máy đang rảnh. Một request nhỏ chỉ cần 1 ms tới lúc t = 10 và phải ngồi chờ." },
+      { title: "cpu.max = 200000 100000 · node 64 nhân · GOMAXPROCS = 64", cpu: [BURST, [3, 100, "throttled 97 ms", "bad"], [100, 102, "", "hl", "acc"]],
+        req: [[10, 100, "chờ 90 ms", "warn"], [100, 101, "", "ok", "ok"]], verdict: "request 1 ms mất 91 ms · lặp lại ở mỗi đợt GC → p99 ≈ 100 ms",
+        term: [T("$ cat /sys/fs/cgroup/cpu.stat"), T("nr_periods 2   nr_throttled 1   throttled_usec 97000", "err")],
+        n: "Chu kỳ mới, quota được nạp lại, request chạy và xong ở t = 101: độ trễ 91 ms cho 1 ms việc thật. Tính trung bình, pod chỉ dùng chưa tới nửa giới hạn, nhưng p99 bị kéo lên gần đúng một chu kỳ." },
+    ] },
+    { name: "GOMAXPROCS = 2", sub: "khớp giới hạn", steps: [
+      { title: "cpu.max = 200000 100000 · GOMAXPROCS = 2 (Go ≥ 1.25 hoặc automaxprocs)", cpu: [[0, 100, "2 luồng chạy đều", "hl"]],
+        note: [0, "tối đa 2 ms CPU mỗi ms → không thể vượt 200 ms / chu kỳ", "ok"],
+        n: "Cùng khối lượng việc, nhưng chỉ tối đa 2 luồng chạy cùng lúc. Mỗi mili giây pod dùng tối đa 2 ms CPU, tức tối đa 200 ms mỗi chu kỳ: đúng bằng quota, không bao giờ vượt." },
+      { title: "cpu.max = 200000 100000 · GOMAXPROCS = 2 (Go ≥ 1.25 hoặc automaxprocs)", cpu: [[0, 100, "2 luồng chạy đều", "hl"], [100, 200, "không bị throttle", "ok"]],
+        req: [[10, 13, "", "warn"], [13, 14, "", "ok", "ok"]], note: [14, "request xong sau ~4 ms", "ok"], good: 1,
+        verdict: "nr_throttled 0 · request chỉ chờ tới lượt trong bộ lập lịch Go",
+        term: [T("$ cat /sys/fs/cgroup/cpu.stat"), T("nr_periods 2   nr_throttled 0   throttled_usec 0", "ok")],
+        n: "Request tới lúc t = 10 chỉ phải chờ bộ lập lịch Go nhường lượt (vài ms, bài 2.5), không phải chờ kernel mở khóa. GC chạy chậm hơn một chút vì có ít luồng hơn, nhưng không còn những cú dừng 100 ms." },
+    ] },
+    { name: "Cách kernel đếm", sub: "quota, period", steps: [
+      { title: "Mỗi chu kỳ 100 ms: nạp 200 ms quota cho cả cgroup", cpu: [[0, 100, "quota 200 ms", "ok"], [100, 200, "quota 200 ms", "ok"]],
+        n: "CFS bandwidth control: đầu mỗi chu kỳ (period), cgroup được nạp đầy quota. Quota dùng chung cho mọi luồng trên mọi nhân. 2 luồng chạy hết chu kỳ dùng đúng 200 ms." },
+      { title: "Quota cạn → mọi luồng dừng tới chu kỳ sau", cpu: [BURST, [3, 100, "nr_throttled + 1", "bad"], [100, 200, "nạp lại 200 ms", "ok"]],
+        term: [T("# cpu.stat: nr_periods, nr_throttled, throttled_usec"), T("# tỉ lệ bị bóp = nr_throttled / nr_periods → cảnh báo nếu > 5–10%", "warn")],
+        n: "Hết quota trước khi hết chu kỳ thì cgroup bị throttle cho tới ranh giới chu kỳ kế tiếp; nr_throttled tăng 1, throttled_usec cộng thời gian bị dừng. Theo dõi tỉ lệ nr_throttled / nr_periods là cách phát hiện vấn đề này sớm nhất." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: procsFor + cfs ---------- */
+const LAB_START = `function procsFor(cpuMax, nproc) {
+  // "max 100000" → nproc; "200000 100000" → floor(200000/100000) = 2; tối thiểu 1, tối đa nproc
+  return nproc;
+}
+
+function cfs({ quota, period, threads, jobs }) {
+  // TODO: mô phỏng từng ms theo quy tắc ở trên
+  const finish = {};
+  let nrThrottled = 0, throttledMs = 0;
+  return { finish, nrThrottled, throttledMs };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function procsFor(cpuMax, nproc) {
+  const [q, p] = cpuMax.trim().split(/\\s+/);
+  if (q === "max") return nproc;
+  return Math.max(1, Math.min(nproc, Math.floor(Number(q) / Number(p))));
+}
+
+function cfs({ quota, period, threads, jobs }) {
+  const js = jobs.map((j, idx) => ({ id: j.id, at: j.at, left: j.work, idx }))
+                 .sort((a, b) => a.at - b.at || a.idx - b.idx);
+  const finish = {};
+  let nrThrottled = 0, throttledMs = 0, budget = Infinity, lastPeriod = -1, remaining = js.length;
+  for (let t = 0; remaining > 0; t++) {
+    if (quota !== null && t % period === 0) budget = quota;
+    const ready = js.filter(j => j.at <= t && j.left > 0);
+    if (ready.length === 0) continue;
+    if (budget === 0) {                                  // throttled cả tick
+      throttledMs++;
+      const p = Math.floor(t / period);
+      if (p !== lastPeriod) { nrThrottled++; lastPeriod = p; }
+      continue;
+    }
+    const n = Math.min(threads, ready.length, budget);
+    for (let i = 0; i < n; i++) {
+      const j = ready[i];
+      if (--j.left === 0) { finish[j.id] = t + 1; remaining--; }
+    }
+    budget -= n;
+  }
+  return { finish, nrThrottled, throttledMs };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-3-8", file: "cfs.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { return load(code, ["procsFor", "cfs"]); }
+    const eq = (got, want, what) => { ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    function run(e, o) { const r = e.cfs(o); last = r && { finish: Object.keys(r.finish || {}).length > 6 ? "(" + Object.keys(r.finish).length + " job)" : r.finish, nrThrottled: r.nrThrottled, throttledMs: r.throttledMs }; return r; }
+    const TESTS = [
+      { name: "procsFor", desc: "\"max 100000\"→64 · \"200000 100000\"→2 · \"150000 100000\"→1 · \"50000 100000\"→1 · \"400000 100000\" trên máy 2 nhân →2.",
+        run(e) { const c = [["max 100000", 64, 64], ["200000 100000", 64, 2], ["150000 100000", 64, 1], ["50000 100000", 64, 1], ["400000 100000", 2, 2], ["800000 100000\n", 64, 8]];
+          for (const [s, n, w] of c) { const g = e.procsFor(s, n); last = { cpuMax: s, nproc: n, got: g }; eq(g, w, "procsFor(" + JSON.stringify(s) + ", " + n + ")"); } } },
+      { name: "Không giới hạn", desc: "quota null, 4 luồng, 4 job × 10 ms tại t=0 → tất cả xong ở 10, không throttle.",
+        run(e) { const r = run(e, { quota: null, period: 100, threads: 4, jobs: [1, 2, 3, 4].map(i => ({ id: "j" + i, at: 0, work: 10 })) });
+          eq(r.finish, { j1: 10, j2: 10, j3: 10, j4: 10 }, "finish"); eq([r.nrThrottled, r.throttledMs], [0, 0], "[nrThrottled, throttledMs]"); } },
+      { name: "Giới hạn số luồng", desc: "2 luồng, 4 job × 10 ms → hai job đầu xong ở 10, hai job sau xong ở 20.",
+        run(e) { const r = run(e, { quota: null, period: 100, threads: 2, jobs: [1, 2, 3, 4].map(i => ({ id: "j" + i, at: 0, work: 10 })) });
+          eq(r.finish, { j1: 10, j2: 10, j3: 20, j4: 20 }, "finish"); } },
+      { name: "Một lần throttle", desc: "quota 20/100, 8 luồng, 1 job 30 ms → chạy 0–19, bị bóp 20–99, chạy 100–109: xong ở 110; nrThrottled 1, throttledMs 80.",
+        run(e) { const r = run(e, { quota: 20, period: 100, threads: 8, jobs: [{ id: "a", at: 0, work: 30 }] });
+          eq(r.finish, { a: 110 }, "finish"); eq([r.nrThrottled, r.throttledMs], [1, 80], "[nrThrottled, throttledMs]"); } },
+      { name: "Nhiều chu kỳ", desc: "quota 10/50, 1 luồng, job 25 ms → xong ở 105; nrThrottled 2, throttledMs 80.",
+        run(e) { const r = run(e, { quota: 10, period: 50, threads: 1, jobs: [{ id: "a", at: 0, work: 25 }] });
+          eq(r.finish, { a: 105 }, "finish"); eq([r.nrThrottled, r.throttledMs], [2, 80], "[nrThrottled, throttledMs]"); } },
+      { name: "Đợt GC với 64 luồng", desc: "quota 200/100, 64 luồng; 64 job GC × 4 ms tại 0, request 1 ms tại t=5 → request xong ở 101, throttledMs 96.",
+        run(e) { const jobs = Array.from({ length: 64 }, (_, i) => ({ id: "gc" + i, at: 0, work: 4 })).concat([{ id: "req", at: 5, work: 1 }]);
+          const r = run(e, { quota: 200, period: 100, threads: 64, jobs });
+          eq(r.finish.req, 101, "finish.req"); eq(r.finish.gc0, 4, "finish.gc0 (8 job đầu xong trước khi cạn quota)"); eq(r.finish.gc63, 101, "finish.gc63");
+          eq([r.nrThrottled, r.throttledMs], [1, 96], "[nrThrottled, throttledMs]"); } },
+      { name: "Luồng khớp quota", desc: "quota 200/100, 2 luồng, 2 job × 150 ms → không bao giờ bị bóp, xong ở 150.",
+        run(e) { const r = run(e, { quota: 200, period: 100, threads: 2, jobs: [{ id: "a", at: 0, work: 150 }, { id: "b", at: 3, work: 147 }] });
+          eq(r.finish, { a: 150, b: 150 }, "finish"); eq([r.nrThrottled, r.throttledMs], [0, 0], "[nrThrottled, throttledMs]"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

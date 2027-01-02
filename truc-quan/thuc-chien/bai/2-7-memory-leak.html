@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.7 Memory leak khi có GC · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="2.7">
+<main>
+<div class="crumb">Phần 2 · Bộ nhớ, CPU và runtime · Bài 7</div>
+<h1>Memory leak trong ngôn ngữ có GC: goroutine bị treo, slice giữ mảng lớn</h1>
+<p class="lede">“Có GC rồi thì làm gì có rò bộ nhớ.” Vậy mà RSS cứ tăng đều mỗi ngày, và pod bị OOM kill mỗi tối thứ Sáu. GC chỉ dọn những gì <em>không ai trỏ tới</em>. Rò bộ nhớ trong ngôn ngữ có GC là khi bạn vô tình vẫn trỏ tới thứ mình không cần nữa.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Biểu đồ bộ nhớ của một dịch vụ Go có hình bậc thang: tăng đều trong ngày, không bao giờ giảm, và mỗi lần deploy lại về thấp. Ba nguyên nhân được tìm ra sau một tuần điều tra:</p>
+<ol>
+<li><b>Goroutine bị treo.</b> Handler gọi một dịch vụ bên ngoài trong goroutine riêng, chờ kết quả với timeout 2 giây. Khi timeout, handler trả lỗi và return, nhưng goroutine kia vẫn đang chờ <em>gửi</em> kết quả vào một channel mà không còn ai nhận. Mỗi request chậm để lại một goroutine treo vĩnh viễn, cùng stack của nó và mọi thứ nó trỏ tới.</li>
+<li><b>Slice nhỏ giữ mảng lớn.</b> Một hàm đọc file 10 MB, rồi trả về <code>buf[:64]</code> làm “header” để lưu vào cache. 64 byte được lưu, nhưng cả mảng 10 MB phía sau vẫn sống theo.</li>
+<li><b>Cache không bao giờ dọn.</b> Một <code>map[string]*Session</code> toàn cục thêm phiên mới mỗi lần đăng nhập, xóa khi đăng xuất. Người dùng hiếm khi bấm đăng xuất.</li>
+</ol>
+<p>GC không sai trong cả ba trường hợp: mọi object đó đều <b>còn tới được từ gốc</b>, qua stack của goroutine treo, qua biến cache toàn cục, qua mảng nền của slice. Muốn tìm rò bộ nhớ thì phải đi ngược lại: object này đang được <em>ai</em> giữ? Animation cho thấy ba kiểu giữ nhầm đó.</p>
+
+<div id="demo"></div>
+
+<p>Cả ba có chung một mẫu: một <b>thứ sống lâu</b> (goroutine không bao giờ kết thúc, biến toàn cục, cache) trỏ tới một <b>thứ lẽ ra phải chết</b>. Tìm được thứ sống lâu đó là sửa được.</p>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: chụp, so, đọc</h2>
+<p><b>Goroutine:</b> số goroutine phải ổn định theo tải. Tăng đều mà không giảm thì gần như chắc chắn có rò.</p>
+<pre>curl -s localhost:6060/debug/pprof/goroutine?debug=1 | head -30
+<span class="c"># 4127 @ 0x43b5d6 0x44e2f8 … 0x6f1a2c</span>
+<span class="c">#   0x6f1a2b  main.callUpstream.func1+0x8b  /app/handler.go:58   ← 4.127 goroutine cùng kẹt ở một dòng</span></pre>
+<p><b>Heap:</b> chụp hai lần cách nhau 30 phút, rồi so. Thứ tăng lên chính là thứ rò:</p>
+<pre>curl -s -o base.pb.gz localhost:6060/debug/pprof/heap
+<span class="c"># … 30 phút sau …</span>
+curl -s -o now.pb.gz localhost:6060/debug/pprof/heap
+go tool pprof -base base.pb.gz -sample_index=inuse_space now.pb.gz
+(pprof) top        <span class="c"># loại nào tăng nhiều nhất</span>
+(pprof) list readHeader   <span class="c"># dòng code đã cấp phát chúng</span></pre>
+<p>Ba cách sửa cho ba nguyên nhân:</p>
+<table>
+<tr><th>Nguyên nhân</th><th>Sửa</th></tr>
+<tr><td>Goroutine gửi vào channel không ai nhận</td><td>Channel có bộ đệm 1 (<code>make(chan T, 1)</code>) để lệnh gửi không bao giờ chặn; hoặc <code>select</code> với <code>ctx.Done()</code></td></tr>
+<tr><td>Slice nhỏ giữ mảng lớn</td><td>Sao chép phần cần giữ: <code>h := bytes.Clone(buf[:64])</code> (hoặc <code>append([]byte(nil), buf[:64]...)</code>)</td></tr>
+<tr><td>Cache không giới hạn</td><td>Giới hạn kích thước và đặt TTL: LRU (<code>hashicorp/golang-lru</code>), hoặc dọn định kỳ theo thời gian</td></tr>
+</table>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Retained size: object này “kéo theo” bao nhiêu</h3>
+<p>Khi chụp heap, kích thước của chính một object (<em>shallow size</em>) thường nhỏ, ví dụ một struct 48 byte. Thứ cần biết là <b>retained size</b>: nếu bỏ object này đi, bao nhiêu byte sẽ thành rác theo nó? Công cụ phân tích heap của Java (Eclipse MAT), Chrome DevTools cho Node, và một số công cụ cho Go đều tính con số này bằng <b>cây dominator</b>. Lab của bài sẽ cho bạn tự tính.</p>
+<h3>b. Bắt rò goroutine ngay trong test</h3>
+<p>Thư viện <code>go.uber.org/goleak</code> kiểm tra khi kết thúc test xem còn goroutine nào chưa kết thúc. Gắn vào <code>TestMain</code> là phát hiện rò ngay ở CI, trước khi lên production.</p>
+<h3>c. Những chỗ giữ nhầm kinh điển ở các ngôn ngữ khác</h3>
+<table>
+<tr><th>Ngôn ngữ</th><th>Chỗ hay rò</th></tr>
+<tr><td>Go</td><td>Goroutine treo; slice/substring giữ mảng gốc; <code>time.Ticker</code> không <code>Stop()</code> (trước Go 1.23); map không co lại khi xóa phần tử</td></tr>
+<tr><td>Java</td><td><code>ThreadLocal</code> trong thread pool; listener đăng ký mà không hủy; <code>static</code> collection; classloader rò khi redeploy</td></tr>
+<tr><td>Node.js</td><td>Closure trong event listener; <code>setInterval</code> không <code>clearInterval</code>; cache ở phạm vi module</td></tr>
+<tr><td>Python</td><td>Biến toàn cục làm cache; vòng tham chiếu có <code>__del__</code> (bản cũ); thư viện C viết sai</td></tr>
+</table>
+<h3>d. Không phải cứ RSS tăng là rò</h3>
+<p>Go trả bộ nhớ đã dọn lại cho hệ điều hành <em>từ từ</em>, qua background scavenger. RSS có thể đứng cao một lúc sau đợt tải lớn. Hãy nhìn <code>/gc/heap/live:bytes</code> (lượng sống sau GC): nếu con số này ổn định thì không có rò, chỉ là runtime chưa trả bớt.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Goroutine là gốc</h3>
+<p>Stack của mọi goroutine <em>còn sống</em> là gốc của GC (bài 2.4). Một goroutine đang chờ trên channel thì vẫn sống; runtime không có cách nào biết “sẽ không ai gửi hay nhận nữa”. Vì vậy mọi thứ nó trỏ tới (request, response, buffer, kết nối) sống theo nó, mãi mãi.</p>
+<h3>Slice là ba con số trỏ vào một mảng</h3>
+<p>Một slice gồm (con trỏ, độ dài, sức chứa). <code>buf[:64]</code> tạo slice mới có con trỏ trỏ vào <em>cùng mảng nền</em> với <code>buf</code>. GC chỉ biết “mảng này còn bị trỏ tới” và giữ cả mảng, vì nó không theo dõi phần nào của mảng đang được dùng. Chuỗi con trong Go cũng vậy: <code>s[:10]</code> dùng chung bộ nhớ với <code>s</code>. Muốn tách ra thì dùng <code>strings.Clone</code>.</p>
+<h3>Dominator và retained size</h3>
+<p>Object A <b>dominate</b> object B nếu mọi đường từ gốc tới B đều phải đi qua A. Retained size của A là tổng kích thước những object mà A dominate, tức những gì sẽ thành rác nếu A bị bỏ. Một cache toàn cục giữ 10.000 phiên có shallow size chỉ vài chục byte, nhưng retained size có thể tới hàng GB. Object được hai gốc khác nhau cùng giữ thì không thuộc riêng gốc nào: bỏ một gốc nó vẫn sống.</p>
+
+<h2><span class="no">⑤</span>Lab: tự viết công cụ tìm rò</h2>
+<p>Bạn sẽ viết hai hàm mà mọi công cụ phân tích heap đều có:</p>
+<ul>
+<li><code>diff(before, after)</code>: so hai lần chụp theo loại, như <code>pprof -base</code>.</li>
+<li><code>retained(heap, roots)</code>: tính dung lượng mà mỗi gốc giữ <em>riêng</em>, tức phần sẽ được giải phóng nếu bỏ gốc đó.</li>
+</ul>
+<table class="api">
+<tr><th>Đầu vào</th><th>Dạng</th></tr>
+<tr><td>một lần chụp (<code>before</code>, <code>after</code>, <code>heap</code>)</td><td><code>{ "o1": { type: "[]byte", size: 10485760, refs: ["o2"] }, … }</code></td></tr>
+<tr><td><code>roots</code></td><td><code>{ "goroutine 42": ["o1"], "global sessions": ["o7", "o8"] }</code>: mỗi gốc trỏ tới vài object</td></tr>
+<tr><td><code>diff</code> trả về</td><td><code>[{ type, delta }]</code>: chỉ những loại <b>tăng</b> (delta &gt; 0), sắp giảm dần theo delta (bằng nhau thì theo tên loại)</td></tr>
+<tr><td><code>retained</code> trả về</td><td><code>{ tênGốc: số byte }</code>: tổng kích thước các object tới được từ gốc đó, nhưng <b>không</b> tới được từ bất kỳ gốc nào khác</td></tr>
+</table>
+
+<div id="ide"></div>
+
+<details class="hint"><summary>Gợi ý 1: tới được từ một tập điểm xuất phát</summary>
+<p>Viết <code>reach(starts)</code> duyệt theo chiều rộng hoặc chiều sâu với một <code>Set</code> “đã thăm” (để không lặp vô hạn khi có vòng). Object trong <code>refs</code> mà không có trong heap thì bỏ qua.</p></details>
+<details class="hint"><summary>Gợi ý 2: “riêng” của một gốc</summary>
+<p>Với gốc R: <code>mine = reach(roots[R])</code>, <code>others = reach(các object của mọi gốc khác)</code>. Riêng của R là những object trong <code>mine</code> mà không có trong <code>others</code>.</p></details>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy chương trình ở mục ⑥, bắn tải bằng <code>hey -z 60s http://localhost:8080/slow</code>, xem số goroutine tăng qua <code>/debug/pprof/goroutine?debug=1</code>.</li>
+<li>Chụp heap ở đầu và cuối, so bằng <code>go tool pprof -base</code>. Gõ <code>top</code>, rồi <code>list</code> hàm đứng đầu.</li>
+<li>Sửa bằng channel có đệm 1, chạy lại; số goroutine phải đứng yên.</li>
+<li>Viết test có <code>defer goleak.VerifyNone(t)</code> cho handler lỗi, và thấy test đỏ trước khi sửa.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">leak.go · goroutine treo và cách sửa</div>
+<pre><span class="c">// SAI: timeout thì handler return, goroutine kẹt mãi ở ch &lt;- r</span>
+<span class="kw">func</span> <span class="f">callUpstreamLeaky</span>(ctx context.Context) (Result, <span class="kw">error</span>) {
+    ch := <span class="f">make</span>(<span class="kw">chan</span> Result)                       <span class="c">// không đệm</span>
+    <span class="kw">go func</span>() { ch &lt;- <span class="f">slowCall</span>() }()
+    <span class="kw">select</span> {
+    <span class="kw">case</span> r := &lt;-ch: <span class="kw">return</span> r, <span class="kw">nil</span>
+    <span class="kw">case</span> &lt;-time.<span class="f">After</span>(<span class="s">2</span> * time.Second): <span class="kw">return</span> Result{}, errTimeout
+    }
+}
+
+<span class="c">// ĐÚNG: đệm 1 → lệnh gửi không bao giờ chặn; ctx hủy luôn việc ở upstream</span>
+<span class="kw">func</span> <span class="f">callUpstream</span>(ctx context.Context) (Result, <span class="kw">error</span>) {
+    ctx, cancel := context.<span class="f">WithTimeout</span>(ctx, <span class="s">2</span>*time.Second)
+    <span class="kw">defer</span> <span class="f">cancel</span>()
+    ch := <span class="f">make</span>(<span class="kw">chan</span> Result, <span class="s">1</span>)
+    <span class="kw">go func</span>() { ch &lt;- <span class="f">slowCallCtx</span>(ctx) }()
+    <span class="kw">select</span> {
+    <span class="kw">case</span> r := &lt;-ch: <span class="kw">return</span> r, <span class="kw">nil</span>
+    <span class="kw">case</span> &lt;-ctx.<span class="f">Done</span>(): <span class="kw">return</span> Result{}, ctx.<span class="f">Err</span>()
+    }
+}</pre>
+<div class="file">header.go · đừng để 64 byte giữ 10 MB</div>
+<pre><span class="kw">func</span> <span class="f">readHeader</span>(path <span class="kw">string</span>) ([]<span class="kw">byte</span>, <span class="kw">error</span>) {
+    buf, err := os.<span class="f">ReadFile</span>(path)          <span class="c">// 10 MB</span>
+    <span class="kw">if</span> err != <span class="kw">nil</span> { <span class="kw">return nil</span>, err }
+    <span class="c">// return buf[:64], nil                 ← giữ cả mảng 10 MB</span>
+    <span class="kw">return</span> bytes.<span class="f">Clone</span>(buf[:<span class="s">64</span>]), <span class="kw">nil</span>       <span class="c">// chép 64 byte; mảng 10 MB thành rác</span>
+}</pre>
+<div class="file">main_test.go · bắt rò goroutine ở CI</div>
+<pre><span class="kw">func</span> <span class="f">TestMain</span>(m *testing.M) { goleak.<span class="f">VerifyTestMain</span>(m) }</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Learning Go 2nd Ed (Jon Bodner).pdf" data-page="323" data-vi="Learning Go 2nd Ed (Jon Bodner).vi.mono.pdf">Learning Go 2nd Ed · Always Clean Up Your Goroutines, Use the Context to Terminate Goroutines</a><span class="why">Các mẫu tránh goroutine treo, cách dùng context để dừng.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="228">Cloud Native Go · Memory Leaks Can…fatal error: runtime: out of memory</a><span class="why">Các kiểu rò bộ nhớ hay gặp trong dịch vụ Go và cách phát hiện.</span></li>
+<li><a class="book" data-file="CSAPP_2016.pdf" data-page="895" data-vi="CSAPP_2016.vi.mono.pdf">CSAPP · 9.11 Common Memory-Related Bugs</a><span class="why">Rò bộ nhớ khi không có GC để so sánh: thứ GC giải quyết được và thứ nó không giải quyết được.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: ba kiểu giữ nhầm ---------- */
+const L = { x: 16, w: 250 }, M = { x: 316, w: 268 }, CH = { x: 630, w: 254 };
+const T = (t, c) => [t, c];
+function chart(g, vals, bad) {
+  g.text(CH.x + CH.w / 2, 26, "Bộ nhớ sống theo thời gian", { anchor: "middle", size: 15, weight: 700 });
+  g.line([CH.x, 320], [CH.x + CH.w, 320], { color: "line" });
+  const k = Math.min(2.6, 240 / Math.max(1, ...vals));
+  vals.forEach((v, i) => g.box(CH.x + 8 + i * 30, 320 - v * k, 22, v * k, { r: 3, state: bad ? "bad" : "ok", key: "bar" + i + v }));
+  if (vals.length) g.text(CH.x + CH.w / 2, 346, vals[vals.length - 1] + " MB", { anchor: "middle", size: 15, weight: 700, mono: true, color: bad ? "bad" : "ok" });
+}
+function draw(g, S) {
+  g.text(L.x + L.w / 2, 26, S.lt || "Gốc", { anchor: "middle", size: 15, weight: 700 });
+  g.text(M.x + M.w / 2, 26, S.mt || "Object trên heap", { anchor: "middle", size: 15, weight: 700 });
+  (S.l || []).forEach(([t, s, st], i) => g.box(L.x, 44 + i * 66, L.w, 56, { title: t, sub: s, state: st, key: "l" + i + t }));
+  (S.m || []).forEach(([t, s, st], i) => g.box(M.x, 44 + i * 66, M.w, 56, { title: t, sub: s, state: st, key: "m" + i + t }));
+  for (const [a, b, lab, o] of S.ar || []) g.arrow([L.x + L.w, 44 + a * 66 + 28], [M.x, 44 + b * 66 + 28], lab, { still: 1, ...(o || {}) });
+  chart(g, S.ch || [], S.chBad);
+}
+TC.stepper({
+  el: "#demo", vb: [900, 372], aria: "Ba kiểu rò bộ nhớ khi có GC",
+  legend: [["ok", "còn dùng"], ["warn", "lẽ ra phải chết"], ["fail", "bị giữ nhầm"]],
+  term: true,
+  modes: [
+    { name: "Goroutine treo", sub: "gửi vào channel không ai nhận", steps: [
+      { l: [["handler (req 1)", "chờ tối đa 2 s", "ok"], ["goroutine G7", "đang gọi upstream", "ok"]], m: [["req 1", "request + body", "ok"], ["ch (không đệm)", "chưa ai gửi", "ok"]],
+        ar: [[0, 0, "giữ"], [1, 1, "giữ"]], ch: [40, 40, 41], term: [T("GET /slow → handler tạo G7 gọi upstream")],
+        n: "Handler tạo goroutine G7 để gọi một dịch vụ chậm, rồi chờ kết quả trên channel ch (không đệm), tối đa 2 giây." },
+      { l: [["handler (req 1)", "timeout → đã return", "ghost"], ["goroutine G7", "upstream vừa trả lời", "ok"]], m: [["req 1", "handler bỏ, G7 còn giữ", "warn"], ["ch (không đệm)", "không còn ai nhận", "warn"]],
+        ar: [[1, 0, "giữ"], [1, 1, "giữ"]], ch: [40, 40, 41, 41], term: [T("handler: timeout sau 2 s → trả 504")],
+        n: "Upstream trả lời sau 3 giây. Handler đã timeout ở giây thứ 2 và return; không còn ai đọc ch nữa." },
+      { l: [["goroutine G7", "kẹt ở ch <- r mãi", "bad"]], m: [["req 1", "vẫn sống", "bad"], ["response 200 KB", "vẫn sống", "bad"], ["stack 8 KB", "vẫn sống", "bad"]],
+        ar: [[0, 0, "giữ", { bad: 1 }], [0, 1, "giữ", { bad: 1 }], [0, 2, "giữ", { bad: 1 }]], ch: [40, 40, 41, 41, 41.2], chBad: 1,
+        term: [T("goroutine 4127 [chan send, 312 minutes]:", "err"), T("main.callUpstream.func1() handler.go:58", "err")],
+        n: "G7 cố gửi kết quả vào ch, nhưng channel không đệm cần người nhận, nên G7 chờ mãi. Stack của G7 là gốc của GC, nên request, response và mọi thứ nó trỏ tới đều không bao giờ được dọn." },
+      { l: [["4.127 goroutine treo", "1 cái mỗi req chậm", "bad"]], m: [["4.127 × (req + resp)", "≈ 850 MB", "bad"]], ar: [[0, 0, "giữ", { bad: 1 }]],
+        ch: [40, 60, 85, 120, 160, 210, 260, 300], chBad: 1, term: [T("OOMKilled sau 3 ngày", "err")],
+        n: "Mỗi request chậm để lại một goroutine treo. Sau vài ngày là hàng nghìn cái, cộng lại hàng trăm MB, rồi OOM. Cách sửa chỉ là một ký tự: make(chan Result, 1). Lệnh gửi không bao giờ chặn, G7 kết thúc, và GC dọn hết." },
+    ] },
+    { name: "Slice giữ mảng lớn", sub: "buf[:64]", steps: [
+      { lt: "Biến", l: [["buf", "len = cap = 10 MB", "ok"]], m: [["mảng nền 10 MB", "nội dung file", "ok"]], ar: [[0, 0, "ptr"]], ch: [12],
+        term: [T("buf, _ := os.ReadFile(\"big.bin\")   // 10 MB")],
+        n: "Đọc một file 10 MB. buf là một slice: ba con số (con trỏ tới mảng nền, độ dài, sức chứa). Mảng nền 10 MB nằm trên heap." },
+      { lt: "Biến", l: [["buf", "sắp hết phạm vi", "ghost"], ["cache = buf[:64]", "cùng mảng, len 64", "warn"]], m: [["mảng nền 10 MB", "", "warn"]],
+        ar: [[1, 0, "ptr", { bad: 1 }]], ch: [12, 22],
+        n: "Hàm trả về buf[:64] làm header và lưu vào cache. Slice mới có độ dài 64, nhưng con trỏ vẫn trỏ vào đầu của cùng mảng nền." },
+      { lt: "Biến", l: [["cache (1.000 file)", "mỗi phần tử 64 byte", "bad"]], m: [["1.000 mảng nền", "mỗi mảng 10 MB", "bad"]], ar: [[0, 0, "ptr", { bad: 1 }]],
+        ch: [12, 22, 60, 120, 200, 280], chBad: 1, term: [T("cache: 64 KB dữ liệu · heap sống: 10 GB", "err")],
+        n: "GC chỉ biết “mảng này còn bị trỏ tới”, không biết bạn chỉ dùng 64 byte đầu, nên giữ cả 10 MB. 1.000 file trong cache là 10 GB, cho 64 KB dữ liệu thật." },
+      { lt: "Biến", l: [["cache = Clone(…)", "mảng riêng 64 byte", "ok"]], m: [["mảng 64 byte", "bản sao", "ok"], ["mảng nền 10 MB", "không ai trỏ: GC dọn", "ghost"]],
+        ar: [[0, 0, "ptr"]], ch: [12, 22, 13, 13, 13], term: [T("h := bytes.Clone(buf[:64])", "ok")],
+        n: "Chép 64 byte ra một mảng riêng bằng bytes.Clone. Cache giờ trỏ vào mảng nhỏ, mảng 10 MB không còn ai trỏ tới, và GC dọn nó ngay chu kỳ sau." },
+    ] },
+    { name: "Cache không giới hạn", sub: "map toàn cục", steps: [
+      { lt: "Gốc", l: [["sessions (map)", "biến toàn cục", "ok"]], m: [["Session u1", "đang dùng", "ok"], ["Session u2", "đang dùng", "ok"]], ar: [[0, 0, "giữ"], [0, 1, "giữ"]], ch: [30, 31],
+        n: "Mỗi lần đăng nhập, một Session được thêm vào map toàn cục sessions. Xóa chỉ khi người dùng bấm đăng xuất." },
+      { lt: "Gốc", l: [["sessions (map)", "1,2 triệu phần tử", "bad"]], m: [["Session u1", "đóng tab từ tuần trước", "warn"], ["Session u2", "đóng tab từ hôm qua", "warn"], ["… 1,2 triệu Session", "hầu hết không ai dùng", "bad"]],
+        ar: [[0, 0, "giữ", { bad: 1 }], [0, 1, "giữ", { bad: 1 }], [0, 2, "giữ", { bad: 1 }]], ch: [30, 31, 60, 100, 150, 200, 250], chBad: 1,
+        n: "Người dùng hiếm khi bấm đăng xuất; họ đóng tab. Map toàn cục là gốc, nên mọi Session sống mãi. Không có lỗi nào xảy ra; chỉ có bộ nhớ tăng đều." },
+      { lt: "Gốc", l: [["LRU 100.000 phần tử", "TTL 30 phút", "ok"]], m: [["Session gần đây", "giữ lại", "ok"], ["Session cũ", "bị đẩy ra: GC dọn", "ghost"]],
+        ar: [[0, 0, "giữ"]], ch: [30, 31, 60, 70, 70, 70, 70], term: [T("lru.NewWithEvict(100_000, …) + TTL 30 phút", "ok")],
+        n: "Mọi cache phải có giới hạn: số phần tử tối đa (LRU) và thời gian sống (TTL). Bộ nhớ chạm một mức trần rồi đứng yên." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: diff heap và retained size ---------- */
+const LAB_START = `// snapshot: { id: { type, size, refs: [id…] } }
+function diff(before, after) {
+  // TODO 1: tổng size theo type ở mỗi lần chụp → delta = sau − trước
+  //         chỉ giữ delta > 0, sắp giảm dần theo delta (bằng nhau: theo type)
+  return [];
+}
+
+// roots: { tênGốc: [id…] }
+function retained(heap, roots) {
+  // TODO 2: reach(starts): mọi id tới được từ starts (chú ý vòng!)
+  // TODO 3: với mỗi gốc R: tổng size của object tới được từ R
+  //         nhưng KHÔNG tới được từ bất kỳ gốc nào khác
+  const out = {};
+  for (const r of Object.keys(roots)) out[r] = 0;
+  return out;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function diff(before, after) {
+  const sum = snap => {
+    const m = {};
+    for (const o of Object.values(snap)) m[o.type] = (m[o.type] || 0) + o.size;
+    return m;
+  };
+  const a = sum(before), b = sum(after);
+  return Object.keys(b)
+    .map(type => ({ type, delta: b[type] - (a[type] || 0) }))
+    .filter(x => x.delta > 0)
+    .sort((x, y) => y.delta - x.delta || (x.type < y.type ? -1 : 1));
+}
+
+function retained(heap, roots) {
+  const reach = starts => {
+    const seen = new Set(), stack = [...starts];
+    while (stack.length) {
+      const id = stack.pop();
+      if (seen.has(id) || !heap[id]) continue;   // đã thăm (vòng) hoặc không tồn tại
+      seen.add(id);
+      stack.push(...heap[id].refs);
+    }
+    return seen;
+  };
+  const out = {};
+  for (const r of Object.keys(roots)) {
+    const mine = reach(roots[r]);
+    const others = reach(Object.keys(roots).filter(x => x !== r).flatMap(x => roots[x]));
+    let bytes = 0;
+    for (const id of mine) if (!others.has(id)) bytes += heap[id].size;
+    out[r] = bytes;
+  }
+  return out;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-2-7", file: "leak-finder.js", ntests: 6, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const MB = 1 << 20;
+    const O = (type, size, refs = []) => ({ type, size, refs });
+    let last = null;
+    function makeEnv(code) { const f = load(code, ["diff", "retained"]); return { diff: (a, b) => (last = f.diff(a, b)), ret: (h, r) => (last = f.retained(h, r)) }; }
+    const eq = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want), what + ": mong đợi " + JSON.stringify(want) + ", nhận được " + JSON.stringify(got));
+    const TESTS = [
+      { name: "diff: loại nào tăng", desc: "Session tăng 3 KB, []byte tăng 20 MB, goroutine stack tăng 16 KB → sắp giảm dần.",
+        run(e) {
+          const a = { s1: O("Session", 1024), b1: O("[]byte", MB) };
+          const b = { s1: O("Session", 1024), s2: O("Session", 1024), s3: O("Session", 1024), s4: O("Session", 1024), b1: O("[]byte", 21 * MB), g1: O("goroutine stack", 8192), g2: O("goroutine stack", 8192) };
+          eq(e.diff(a, b), [{ type: "[]byte", delta: 20 * MB }, { type: "goroutine stack", delta: 16384 }, { type: "Session", delta: 3072 }], "diff"); } },
+      { name: "diff: bỏ qua loại giảm hoặc đứng yên", desc: "Chỉ liệt kê loại tăng; loại giảm hay không đổi không xuất hiện.",
+        run(e) { eq(e.diff({ a: O("X", 100), b: O("Y", 50) }, { a: O("X", 10), b: O("Y", 50), c: O("Z", 5) }), [{ type: "Z", delta: 5 }], "diff"); } },
+      { name: "retained: một cây đơn giản", desc: "Goroutine G7 giữ req (1 KB) → resp (200 KB) → buf (64 KB): retained = 265 KB.",
+        run(e) { const h = { req: O("Req", 1024, ["resp"]), resp: O("Resp", 200 * 1024, ["buf"]), buf: O("[]byte", 64 * 1024) };
+          eq(e.ret(h, { "goroutine G7": ["req"] }), { "goroutine G7": 265 * 1024 }, "retained"); } },
+      { name: "retained: object dùng chung không thuộc riêng ai", desc: "Config (5 MB) được cả hai gốc trỏ tới → không tính cho gốc nào; phần riêng vẫn tính.",
+        run(e) { const h = { a: O("Handler", 100, ["cfg"]), b: O("Worker", 300, ["cfg"]), cfg: O("Config", 5 * MB) };
+          eq(e.ret(h, { "global handler": ["a"], "goroutine worker": ["b"] }), { "global handler": 100, "goroutine worker": 300 }, "retained"); } },
+      { name: "retained: slice 64 byte giữ mảng 10 MB", desc: "cache → header (24 byte) → mảng nền 10 MB: retained của cache là 10 MB + 24 byte, dù dữ liệu cần chỉ 64 byte.",
+        run(e) { const h = { hdr: O("[]byte header", 24, ["arr"]), arr: O("[10485760]byte", 10 * MB) };
+          eq(e.ret(h, { "global cache": ["hdr"], "goroutine main": [] }), { "global cache": 10 * MB + 24, "goroutine main": 0 }, "retained"); } },
+      { name: "Vòng tham chiếu và rác", desc: "Hai Session trỏ lẫn nhau, tới được từ gốc → tính một lần (không lặp vô hạn); object không ai tới được không tính cho ai.",
+        run(e) { const h = { s1: O("Session", 1000, ["s2"]), s2: O("Session", 2000, ["s1"]), junk: O("Garbage", 9999, ["s1"]) };
+          eq(e.ret(h, { "global sessions": ["s1"] }), { "global sessions": 3000 }, "retained"); } },
+    ];
+    function metaOf() { return last ? "kết quả: " + JSON.stringify(last) : ""; }
+  },
+});
+</script>
+</body>
+</html>

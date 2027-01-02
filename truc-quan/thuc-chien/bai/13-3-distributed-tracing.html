@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>13.3 Distributed tracing · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="13.3">
+<main>
+<div class="crumb">Phần 13 · Quan sát hệ thống · Bài 3</div>
+<h1>Distributed tracing: context đi qua HTTP và hàng đợi thế nào</h1>
+<p class="lede">Khách bấm đặt hàng, chờ 1,2 giây. Phiếu kho ra sau 9,7 giây. Hệ thống đã gắn tracing, nhưng một lần đặt hàng hiện thành bốn trace rời nhau, nên không ai nói được thời gian mất ở đâu.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Đường đi của một đơn: <code>gateway</code> gọi <code>order</code>; <code>order</code> gọi <code>inventory</code> và <code>pricing</code> song song, rồi gọi <code>payment</code> qua một cổng nội bộ, ghi đơn kèm một dòng outbox (bài 9.2). Sau đó relay đẩy tin vào hàng đợi, <code>worker</code> nhận và xuất phiếu kho. Mỗi dịch vụ đều đã cài thư viện tracing. Mở công cụ xem trace thì thấy (số trong bài là minh họa):</p>
+<pre>TRƯỚC KHI SỬA: một lần đặt hàng, bốn trace
+trace 7a1c…  gateway  POST /checkout          1200 ms
+               order  POST /orders            1160 ms
+                 order → inventory             100 ms
+                 order → pricing               200 ms
+                 order → payment    <b>ERROR</b>      500 ms   ← bên trong payment làm gì?
+                 order → payment               240 ms
+                 INSERT orders + outbox         40 ms
+trace 9e02…  payment  POST /charge             800 ms   <b>← không có cha</b>
+trace c44b…  payment  POST /charge             220 ms   <b>← không có cha</b>
+trace 15d8…  relay    publish order.created     10 ms   <b>← không nối với đơn nào</b>
+               worker  xuất phiếu kho           300 ms</pre>
+<p>Ba chỗ không trả lời được: hai trace <code>payment</code> kia là của đơn nào, trace phiếu kho là của đơn nào, và vì không ghép được hai đầu nên không biết từ lúc khách đặt tới lúc phiếu ra là bao lâu, chờ ở chặng nào. Sửa hai chỗ làm rơi <b>context</b> (cổng nội bộ bỏ header, outbox không lưu context) thì còn một trace:</p>
+<pre>SAU KHI SỬA  (rút gọn: đủ là 14 span)         bắt đầu   dài
+trace 7a1c…  gateway  POST /checkout               0   1200 ms
+               order  POST /orders                20   1160 ms
+                 order → inventory                40    100 ms
+                 order → pricing                  40    200 ms
+                 order → payment    ERROR        260    500 ms   ← client bỏ cuộc sau 500 ms
+                   payment POST /charge          270    <b>800 ms</b>   ← server vẫn chạy tiếp tới 1070
+                 order → payment  (lần 2)        860    240 ms
+                   payment POST /charge          870    220 ms
+                 INSERT orders + outbox         1110     40 ms
+                 relay publish order.created    1400     10 ms
+                   worker xuất phiếu kho        <b>9410</b>    300 ms   ← chờ trong hàng 8000 ms</pre>
+<ul>
+<li><b>500 + 100 + 240 = 840 ms</b> trên 1200 ms (70%) là thanh toán: một lần timeout, 100 ms backoff, một lần thử lại.</li>
+<li><b>800 ms so với 500 ms:</b> lần gọi đầu bị cắt khi <code>payment</code> chưa xong. Lần thử lại chạy chồng lên nó từ 870 tới 1070. Nếu không có idempotency key (bài 5.5), khách có thể bị trừ tiền hai lần.</li>
+<li><b>8000 ms</b> là <code>9410 − 1410</code>: từ lúc relay đẩy xong tới lúc worker bắt đầu. Muốn phiếu ra sớm thì sửa ở hàng đợi (bài 9.5), tối ưu code xuất phiếu 300 ms không được bao nhiêu.</li>
+</ul>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: ghi log thời gian ở từng dịch vụ</h2>
+<p>Cách ai cũng thử trước: mỗi dịch vụ log “bắt đầu”, “xong, mất N ms”, kèm correlation ID (bài 13.2). Lọc theo ID thì thấy mọi dòng của một request. Cách này giúp nhiều, nhưng thiếu ba thứ:</p>
+<ul>
+<li><b>Không biết ai gọi ai.</b> Hai dòng <code>POST /charge</code> cùng ID: dòng nào thuộc lần gọi đầu, dòng nào thuộc lần thử lại, phải đoán theo giờ.</li>
+<li><b>Giờ của hai máy không khớp.</b> Đồng hồ lệch vài chục mili giây là thứ tự trên giấy đảo ngược.</li>
+<li><b>Phải tự làm ở mọi chỗ.</b> Quên ghi ở một lời gọi là mất một đoạn, và không có gì báo.</li>
+</ul>
+<p>Tracing sửa chỗ thiếu đầu tiên bằng cách ghi thêm một con số: <b>id của người gọi</b>.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: span và context</h2>
+<p>Một <b>span</b> là bản ghi của một đoạn việc:</p>
+<table>
+<tr><th>Trường</th><th>Ý nghĩa</th><th>Ví dụ</th></tr>
+<tr><td><code>trace_id</code></td><td>Chung cho cả chuỗi, 16 byte</td><td><code>7a1c9e4b2d8f4c0e9b3a5d6f10e2c4a8</code></td></tr>
+<tr><td><code>span_id</code></td><td>Riêng của đoạn này, 8 byte</td><td><code>b7ad6b7169203331</code></td></tr>
+<tr><td><code>parent_id</code></td><td><code>span_id</code> của đoạn đã sinh ra nó, rỗng ở span gốc</td><td><code>00f067aa0ba902b7</code></td></tr>
+<tr><td><code>start</code>, <code>duration</code></td><td>Bắt đầu lúc nào, kéo dài bao lâu</td><td><code>260 ms</code>, <code>500 ms</code></td></tr>
+<tr><td><code>kind</code></td><td><code>server</code>, <code>client</code>, <code>producer</code>, <code>consumer</code>, <code>internal</code></td><td><code>client</code></td></tr>
+<tr><td><code>attributes</code></td><td>Cặp khóa và giá trị để lọc</td><td><code>error.type=timeout</code></td></tr>
+<tr><td><code>status</code></td><td>Đoạn này có lỗi không</td><td><code>ERROR</code></td></tr>
+</table>
+<p>Mỗi dịch vụ tự gửi span của mình đi, không cần biết toàn cảnh. Nơi lưu trace ghép chúng lại thành <b>cây</b> theo <code>parent_id</code>. Muốn ghép được thì <code>trace_id</code> và <code>span_id</code> hiện tại phải đi theo request. Gói đó gọi là <b>context</b>, và có hai quãng đường:</p>
+<ul>
+<li><b>Trong một process:</b> đi theo luồng xử lý (qua các lời gọi hàm, <code>await</code>, hàng việc nội bộ).</li>
+<li><b>Giữa các process:</b> bên gửi <b>inject</b> context vào header, bên nhận <b>extract</b> ra. Với HTTP là header <code>traceparent</code>, với hàng đợi là header của tin nhắn.</li>
+</ul>
+<h3>Một span mới cho mỗi lần gọi ra ngoài</h3>
+<p>Trước khi gọi <code>payment</code>, <code>order</code> tạo span <code>client</code> và ghi <b>id của span đó</b> vào header, không ghi id của span đang xử lý request. Được ba thứ:</p>
+<ul>
+<li>Hai lần thử là <b>hai span anh em</b>, mỗi span server treo đúng dưới lần gọi đã sinh ra nó.</li>
+<li><code>client − server</code> là thời gian mạng cộng chờ hai đầu. Ở <code>inventory</code>: 100 − 90 = 10 ms. Hai con số này đo bằng đồng hồ riêng của mỗi máy nên đồng hồ lệch không làm sai.</li>
+<li>Gọi mà không tới nơi vẫn còn lại một span <code>client</code> báo lỗi.</li>
+</ul>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Header traceparent (W3C Trace Context)</h3>
+<pre>traceparent: 00-7a1c9e4b2d8f4c0e9b3a5d6f10e2c4a8-b7ad6b7169203331-01
+             ──  ────────────────────────────────  ────────────────  ──
+        version  trace-id: 32 hex                  parent-id: 16 hex  flags: 2 hex</pre>
+<table>
+<tr><th>Luật</th><th>Chi tiết</th></tr>
+<tr><td>Chữ hex</td><td>Chỉ chữ thường <code>0-9a-f</code>, đúng độ dài. Version <code>00</code> dài đúng 55 ký tự</td></tr>
+<tr><td>Toàn số 0</td><td><code>trace-id</code> hoặc <code>parent-id</code> toàn <code>0</code> là không hợp lệ</td></tr>
+<tr><td>Version</td><td><code>ff</code> cấm. Version cao hơn <code>00</code> thì vẫn đọc bốn trường đầu; phần thêm phải bắt đầu bằng <code>-</code></td></tr>
+<tr><td>Cờ</td><td>Bit thấp nhất là <code>sampled</code>. Kiểm bằng bit: <code>03</code> cũng là sampled</td></tr>
+<tr><td>Header hỏng</td><td>Bỏ qua và mở trace mới, không làm request lỗi</td></tr>
+</table>
+<p>Hai header đi kèm:</p>
+<ul>
+<li><code>tracestate</code>: dữ liệu riêng của từng hệ tracing, dạng <code>tên=giá_trị</code> cách nhau dấu phẩy. Chuyển tiếp nguyên vẹn. <code>traceparent</code> không hợp lệ thì bỏ luôn <code>tracestate</code>.</li>
+<li><code>baggage</code>: cặp khóa và giá trị <b>của ứng dụng</b>, ví dụ <code>tenant=acme</code>, đi theo tới mọi dịch vụ phía sau. Nó không tự thành attribute của span.</li>
+</ul>
+<div class="callout"><code>baggage</code> đi theo cả lời gọi ra bên thứ ba và có thể nằm lại trong log của họ. Nó không được ký: ai nhận cũng đọc được, ai gửi cũng bịa được. Đừng để email, số điện thoại, token vào đó. Gỡ nó ở lời gọi ra ngoài. Chiều vào cũng vậy: ở cửa ngõ công khai, đừng tin <code>baggage</code> hay cờ <code>sampled</code> do client lạ gửi (họ có thể ép bạn ghi 100%).</div>
+<h3>Context trong một process</h3>
+<p>Server xử lý hàng trăm request xen kẽ. Cất “span hiện tại” vào một biến toàn cục thì request sau ghi đè request trước, và span con nhận nhầm cha. Mỗi ngôn ngữ có cách riêng: Go truyền <code>ctx</code> qua tham số; Node dùng <code>AsyncLocalStorage</code>, đi theo được qua <code>await</code>, promise và <code>setTimeout</code>; Java thường dùng biến theo luồng, nên việc đẩy sang thread pool phải được bọc để mang context theo.</p>
+<p>Những chỗ hay đứt:</p>
+<table>
+<tr><th>Chỗ</th><th>Chuyện gì xảy ra</th><th>Cách sửa</th></tr>
+<tr><td>Proxy, API gateway, WAF</td><td>Chỉ cho qua header trong danh sách cho phép; với trình duyệt là CORS chưa cho <code>traceparent</code></td><td>Thêm <code>traceparent</code>, <code>tracestate</code> vào danh sách</td></tr>
+<tr><td>Thread pool, goroutine</td><td>Việc chạy ở luồng khác mà không mang context</td><td>Bọc task khi nộp; Go truyền <code>ctx</code></td></tr>
+<tr><td>Hàng việc, bộ gom lô tự viết</td><td>Vòng lặp xử lý được tạo lúc khởi động nên mang context lúc đó (không có gì), không mang context của người nộp việc</td><td>Cất context cùng từng việc</td></tr>
+<tr><td>Hàng đợi tin nhắn, bảng outbox</td><td>Chỉ có payload, không có header</td><td>Cất <code>traceparent</code> cùng tin</td></tr>
+<tr><td>Dịch vụ chưa gắn</td><td>Không extract, không inject</td><td>Gắn tối thiểu phần chuyển tiếp header</td></tr>
+</table>
+<p>Dấu hiệu chung: một dịch vụ chỉ được dịch vụ khác gọi mà lại có span gốc. Đếm tỉ lệ đó theo dịch vụ là biết chỗ nào đang đứt.</p>
+<h3>Đọc cây: thời gian tự thân và đường găng</h3>
+<p><b>Thời gian tự thân</b> của một span là phần không có con nào che: <code>duration</code> trừ đi <b>hợp</b> các khoảng thời gian của con, cắt theo khoảng của cha. Với <code>order</code> (20 → 1180):</p>
+<pre>con: 40–140, 40–240, 260–760, 860–1100, 1110–1150
+cộng từng con:   100 + 200 + 500 + 240 + 40 = 1080   → tự thân 80     ✗ đếm 40–140 hai lần
+hợp các khoảng:  200 + 500 + 240 + 40       =  980   → <b>tự thân 180</b>   ✓</pre>
+<p>Trong 180 ms đó có 100 ms là <code>sleep</code> chờ thử lại. Tự thân lớn không có nghĩa là tốn CPU: có thể là chờ, hoặc là một lời gọi chưa được gắn span.</p>
+<p><b>Đường găng</b> là chuỗi các đoạn quyết định tổng thời gian: đi ngược từ lúc kết thúc, luôn theo con về muộn nhất. <code>inventory</code> chạy song song với <code>pricing</code> và xong trước, nên nằm ngoài đường găng: làm nó nhanh gấp đôi không bớt được mili giây nào.</p>
+<h3>Qua hàng đợi: con hay link</h3>
+<p>Producer tạo span <code>producer</code>, inject vào header của tin. Consumer extract ra, rồi chọn một trong hai:</p>
+<table>
+<tr><th></th><th>Span con</th><th>Link</th></tr>
+<tr><td>Là gì</td><td><code>parent_id</code> trỏ về producer, cùng trace</td><td>Span giữ danh sách <code>(trace_id, span_id)</code> liên quan, không nhận cha</td></tr>
+<tr><td>Hợp với</td><td>Một tin, xử lý ngay, muốn thấy chung một cây</td><td>Xử lý theo lô: một span không thể có 100 cha</td></tr>
+<tr><td>Đổi lại</td><td>Trace dài bằng cả thời gian chờ</td><td>Phải bấm qua lại giữa các trace</td></tr>
+</table>
+<p>Quy ước messaging của OpenTelemetry nghiêng về link; nhiều thư viện cho chọn. Chọn gì thì cũng ghi thời điểm vào hàng để biết độ trễ chờ: <code>consumer.start − producer.end</code>. Phép trừ này dùng đồng hồ của hai máy.</p>
+<p><b>Outbox</b> (bài 9.2) thêm một chặng: request đã xong, vài trăm mili giây sau relay mới gửi. Lúc đó context hiện tại của relay không liên quan gì tới đơn hàng. Vì vậy context phải được <b>ghi cùng dòng outbox</b>, trong cùng transaction. Relay gửi theo lô nhiều đơn: với <b>từng dòng</b>, extract context của dòng đó, tạo span <code>producer</code>, inject vào tin đó.</p>
+<h3>Đồng hồ lệch</h3>
+<p>Mỗi máy ghi <code>start</code> theo đồng hồ của nó. Máy <code>payment</code> chạy chậm 200 ms thì span server bắt đầu ở 70 ms, trước cả span client gọi nó (260 ms). Công cụ có thể tự dịch cho đẹp hoặc vẽ y nguyên. <code>duration</code> vẫn đúng vì đo trên một máy; khoảng cách giữa hai máy thì chỉ tin tới mức NTP cho phép.</p>
+<h3>Lấy mẫu: quyết định ở đầu hay ở cuối</h3>
+<p>Một đơn trong bài sinh 14 span. Ở 2.000 đơn mỗi giây là 28.000 span mỗi giây; giả sử 500 byte một span thì khoảng 14 MB/s, chừng <b>1,2 TB mỗi ngày</b>. Nên phải bỏ bớt.</p>
+<p><b>Ở đầu (head):</b> dịch vụ đầu tiên quyết định, thường tính từ <code>trace_id</code>, rồi ghi vào cờ <code>sampled</code>. Các dịch vụ sau <b>làm theo cờ</b>, không tự tung xúc xắc: ba dịch vụ mỗi nơi giữ ngẫu nhiên 10% thì chỉ 0,1% trace còn đủ ba. Không được lấy mẫu thì vẫn phải truyền context (cờ <code>00</code>) để phía sau cùng bỏ và log vẫn có <code>trace_id</code>. Rẻ, nhưng giữ 10% nghĩa là khoảng 90% request lỗi cũng bị bỏ.</p>
+<p><b>Ở cuối (tail):</b> collector gom đủ span của một trace, đợi một khoảng, rồi giữ trace có lỗi hoặc chậm. Ba điều kiện:</p>
+<ul>
+<li>Mọi span của một trace phải về <b>cùng một</b> collector: cần một tầng chia theo <code>trace_id</code> phía trước.</li>
+<li>Tốn bộ nhớ: đợi 30 giây ở tải trên là 840.000 span, ít nhất 420 MB.</li>
+<li>Span đến sau khi đã quyết định (hàng đợi ứ lâu hơn khoảng đợi) có thể bị xử lý lệch với phần đầu. Span mà head đã bỏ thì tail không lấy lại được.</li>
+</ul>
+<p>Metric đếm request, lỗi, độ trễ (bài 13.1) phải tính <b>trước</b> khi lấy mẫu, nếu không số sẽ sai theo tỉ lệ mẫu.</p>
+<h3>OpenTelemetry: ai làm việc gì</h3>
+<table>
+<tr><th>Phần</th><th>Việc</th></tr>
+<tr><td>SDK trong app</td><td>Tạo span, quản context, inject và extract. Thư viện tự gắn lo HTTP server, client, database</td></tr>
+<tr><td>Exporter</td><td>Gửi span theo lô ở nền (OTLP), request không phải chờ</td></tr>
+<tr><td>Collector</td><td>Nhận, lọc, che dữ liệu nhạy cảm, lấy mẫu, gửi tới nơi lưu</td></tr>
+</table>
+<p>Bộ xử lý lô mặc định giữ tối đa 2.048 span trong hàng chờ và gửi mỗi 5 giây hoặc khi đủ 512. Hàng đầy thì span <b>bị bỏ</b>. Tắt process mà không gọi <code>shutdown</code> thì mất phần còn trong bộ đệm, đúng lúc bạn cần nó nhất (bài 11.6). Chi phí phía app là CPU và bộ nhớ cho mỗi span: đừng tạo span cho từng vòng lặp nhỏ.</p>
+
+<h2><span class="no">⑤</span>Lab: viết một tracer nhỏ</h2>
+<p>Có sẵn: <code>now()</code> (mili giây), <code>newTraceId()</code>, <code>newSpanId()</code>, <code>exportSpan(record)</code>, và <code>config.ratio</code> (tỉ lệ lấy mẫu, đọc lại mỗi lần cần).</p>
+<p><b>1. <code>parseTraceparent(value)</code></b> trả <code>{ traceId, spanId, sampled }</code>, hoặc <code>null</code> khi không hợp lệ (kể cả không phải chuỗi), theo đúng bảng luật ở mục ④.</p>
+<p><b>2. <code>sampleByTraceId(traceId, ratio)</code></b>: lấy 13 chữ hex <b>cuối</b> của <code>traceId</code> thành số, chia cho <code>2 ** 52</code>, trả <code>true</code> nếu nhỏ hơn <code>ratio</code>. (Luật riêng của lab.)</p>
+<p><b>3. <code>startSpan(name, parent)</code></b>. <code>parent</code> là một context <code>{ traceId, spanId, sampled }</code> (một span cũng dùng được) hoặc <code>null</code>.</p>
+<ul>
+<li>Trả span có <code>traceId</code>, <code>spanId</code> (luôn mới), <code>parentId</code> (<code>null</code> nếu là gốc), <code>sampled</code>, <code>links: []</code>, và <code>end(status)</code>.</li>
+<li>Có cha: cùng <code>traceId</code>, <b>theo cờ của cha</b>. Không cha: <code>traceId</code> mới, quyết định bằng <code>sampleByTraceId</code>.</li>
+<li><code>end(status)</code> (mặc định <code>"ok"</code>): nếu span được lấy mẫu thì gọi <code>exportSpan({ traceId, spanId, parentId, name, start, duration, status, links })</code>. Gọi <code>end</code> lần hai không làm gì.</li>
+</ul>
+<p><b>4. <code>inject(span, headers)</code></b> ghi <code>headers.traceparent</code> (version <code>00</code>, cờ <code>01</code> hoặc <code>00</code>, <b>luôn ghi</b>) rồi trả <code>headers</code>. Header cũ viết hoa thường thế nào cũng phải bị thay. <b><code>extract(headers)</code></b> tìm header tên <code>traceparent</code> không phân biệt hoa thường, trả context hoặc <code>null</code>.</p>
+<p><b>5. <code>startConsume(name, list)</code></b>: <code>list</code> là mảng header của các tin trong lô.</p>
+<ul>
+<li>Đúng một tin: span con của context trong tin (không đọc được thì là gốc).</li>
+<li>Nhiều tin, hoặc lô rỗng: span gốc mới, <code>links</code> gồm <code>{ traceId, spanId }</code> của mọi tin đọc được. Có ít nhất một link thì được lấy mẫu khi <b>một</b> tin nguồn được lấy mẫu; không có link nào thì theo <code>ratio</code>.</li>
+</ul>
+<p><b>6. <code>selfTimes(spans)</code></b>: <code>spans</code> là mảng <code>{ spanId, parentId, start, duration }</code> đến theo thứ tự bất kỳ. Trả <code>{ self: { spanId: ms }, orphans: [spanId] }</code>. <code>orphans</code> là các span có <code>parentId</code> nhưng cha không có trong mảng (con của chúng vẫn tính bình thường). Span trùng <code>spanId</code> (gửi lại) chỉ tính bản đầu. Thời gian tự thân theo công thức ở mục ④: hợp các khoảng của con, cắt theo cha.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: hợp các khoảng</summary>
+<p>Cắt từng con về <code>[max(start con, start cha), min(end con, end cha)]</code>, bỏ khoảng rỗng, sắp theo điểm đầu. Giữ biến <code>edge</code> là điểm xa nhất đã phủ: mỗi khoảng chỉ cộng <code>end − max(start, edge)</code> nếu dương.</p></details>
+<details class="hint"><summary>Gợi ý: vì sao không được dùng biến “span hiện tại”</summary>
+<p>Hai request chạy xen kẽ qua <code>await</code> sẽ ghi đè biến đó. Cha phải đi theo tham số <code>parent</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<p>Cần Docker, Node 20 trở lên, bash. Tạo một thư mục trống, chép ba file <code>a.js</code>, <code>proxy.js</code>, <code>b.js</code> ở mục ⑥ vào.</p>
+<div class="lab">
+<ol>
+<li>Chạy Jaeger và chờ nó sẵn sàng: <code>docker run -d --name jaeger -p 16686:16686 -p 4318:4318 cr.jaegertracing.io/jaegertracing/jaeger:2.23.0</code>, rồi <code>until curl -sf localhost:16686 &gt;/dev/null; do sleep 1; done</code></li>
+<li><code>npm init -y &amp;&amp; npm install @opentelemetry/api @opentelemetry/auto-instrumentations-node</code></li>
+<li>Chạy <code>bash run.sh</code>, đợi 5 giây, rồi <code>curl localhost:3000</code>. Đợi thêm 5 giây, mở <code>http://localhost:16686</code>, chọn service <code>a</code>: một trace có span của cả <code>a</code> và <code>b</code>.</li>
+<li>Dừng bằng Ctrl+C, chạy <code>DROP=1 bash run.sh</code> và <code>curl</code> lại: <code>b</code> thành trace riêng.</li>
+<li>Dọn: Ctrl+C, rồi <code>docker rm -f jaeger</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">a.js · dịch vụ gọi qua proxy</div>
+<pre><span class="kw">const</span> http = <span class="f">require</span>(<span class="s">"node:http"</span>);
+http.<span class="f">createServer</span>(<span class="kw">async</span> (req, res) =&gt; {
+  <span class="kw">const</span> r = <span class="kw">await</span> <span class="f">fetch</span>(<span class="s">"http://localhost:3001/stock"</span>);   <span class="c">// thư viện tự tạo span client và inject</span>
+  res.<span class="f">end</span>(<span class="kw">await</span> r.<span class="f">text</span>());
+}).<span class="f">listen</span>(<span class="s">3000</span>);</pre>
+<div class="file">proxy.js · cổng nội bộ, không gắn tracing</div>
+<pre><span class="kw">const</span> http = <span class="f">require</span>(<span class="s">"node:http"</span>);
+http.<span class="f">createServer</span>((req, res) =&gt; {
+  <span class="kw">const</span> headers = { ...req.headers };
+  <span class="kw">if</span> (process.env.DROP === <span class="s">"1"</span>) delete headers.traceparent;   <span class="c">// lỗi: bỏ context</span>
+  req.<span class="f">pipe</span>(http.<span class="f">request</span>({ port: <span class="s">3002</span>, path: req.url, method: req.method, headers },
+    up =&gt; { res.<span class="f">writeHead</span>(up.statusCode, up.headers); up.<span class="f">pipe</span>(res); }));
+}).<span class="f">listen</span>(<span class="s">3001</span>);</pre>
+<div class="file">b.js · dịch vụ phía sau</div>
+<pre><span class="kw">const</span> http = <span class="f">require</span>(<span class="s">"node:http"</span>);
+http.<span class="f">createServer</span>((req, res) =&gt; <span class="f">setTimeout</span>(() =&gt; res.<span class="f">end</span>(<span class="s">"con 3\n"</span>), <span class="s">100</span>)).<span class="f">listen</span>(<span class="s">3002</span>);</pre>
+<div class="file">run.sh</div>
+<pre>export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:<span class="s">4318</span>
+export OTEL_METRICS_EXPORTER=none OTEL_LOGS_EXPORTER=none
+AUTO=@opentelemetry/auto-instrumentations-node/register
+trap <span class="s">'kill 0'</span> EXIT
+OTEL_SERVICE_NAME=a node --require $AUTO a.js &amp;
+OTEL_SERVICE_NAME=b node --require $AUTO b.js &amp;
+node proxy.js &amp;
+wait</pre>
+<div class="file">context.js · cơ chế bên dưới: AsyncLocalStorage giữ context riêng cho từng request</div>
+<pre><span class="kw">const</span> { AsyncLocalStorage } = <span class="f">require</span>(<span class="s">"node:async_hooks"</span>);
+<span class="kw">const</span> current = <span class="kw">new</span> <span class="f">AsyncLocalStorage</span>();
+
+server.<span class="f">on</span>(<span class="s">"request"</span>, (req, res) =&gt; {
+  <span class="kw">const</span> span = <span class="f">startSpan</span>(<span class="s">"request"</span>, <span class="f">extract</span>(req.headers));
+  current.<span class="f">run</span>(span, () =&gt; <span class="f">handle</span>(req, res));      <span class="c">// mọi await bên trong đều thấy span này</span>
+});
+<span class="kw">const</span> child = name =&gt; <span class="f">startSpan</span>(name, current.<span class="f">getStore</span>() ?? <span class="kw">null</span>);
+
+<span class="c">// hàng việc tự viết: cất context cùng việc, đừng trông vào context của vòng lặp</span>
+<span class="kw">const</span> submit = fn =&gt; jobs.<span class="f">push</span>({ fn, ctx: current.<span class="f">getStore</span>() });
+<span class="kw">const</span> runOne = ({ fn, ctx }) =&gt; current.<span class="f">run</span>(ctx, fn);</pre>
+<div class="file">outbox.sql · thêm context vào bảng outbox của bài 9.2</div>
+<pre><span class="kw">ALTER</span> <span class="kw">TABLE</span> outbox <span class="kw">ADD</span> <span class="kw">COLUMN</span> traceparent text;   <span class="c">-- ghi cùng transaction với đơn hàng</span></pre>
+<div class="file">relay.js · mỗi dòng một context, dùng API của OpenTelemetry</div>
+<pre><span class="kw">const</span> { context, propagation, trace, SpanKind, ROOT_CONTEXT } = <span class="f">require</span>(<span class="s">"@opentelemetry/api"</span>);
+<span class="kw">const</span> tracer = trace.<span class="f">getTracer</span>(<span class="s">"relay"</span>);
+
+<span class="kw">async</span> <span class="kw">function</span> <span class="f">publishRows</span>(rows) {
+  <span class="kw">for</span> (<span class="kw">const</span> row <span class="kw">of</span> rows) {
+    <span class="c">// gốc là ROOT_CONTEXT: dòng không có context thì không được nhận nhầm span đang chạy của relay</span>
+    <span class="kw">const</span> saved = propagation.<span class="f">extract</span>(ROOT_CONTEXT, { traceparent: row.traceparent });
+    <span class="kw">await</span> tracer.<span class="f">startActiveSpan</span>(<span class="s">"publish "</span> + row.topic, { kind: SpanKind.PRODUCER }, saved, <span class="kw">async</span> span =&gt; {
+      <span class="kw">const</span> headers = {};
+      propagation.<span class="f">inject</span>(context.<span class="f">active</span>(), headers);       <span class="c">// context của span producer này</span>
+      <span class="kw">try</span> { <span class="kw">await</span> broker.<span class="f">publish</span>(row.topic, row.payload, headers); }
+      finally { span.<span class="f">end</span>(); }
+    });
+  }
+}
+
+<span class="c">// consumer theo lô: link tới từng tin, không chọn một tin làm cha</span>
+<span class="kw">function</span> <span class="f">consumeBatch</span>(batch) {
+  <span class="kw">const</span> links = batch
+    .<span class="f">map</span>(m =&gt; trace.<span class="f">getSpanContext</span>(propagation.<span class="f">extract</span>(ROOT_CONTEXT, m.headers)))
+    .<span class="f">filter</span>(Boolean)
+    .<span class="f">map</span>(sc =&gt; ({ context: sc }));
+  <span class="kw">return</span> tracer.<span class="f">startActiveSpan</span>(<span class="s">"process batch"</span>, { kind: SpanKind.CONSUMER, links, root: <span class="kw">true</span> }, <span class="kw">async</span> span =&gt; {
+    <span class="kw">try</span> { <span class="kw">await</span> <span class="f">handleBatch</span>(batch); } finally { span.<span class="f">end</span>(); }
+  });
+}</pre>
+<div class="file">collector.yaml · đoạn lấy mẫu ở cuối (bản contrib của Collector)</div>
+<pre><span class="kw">processors</span>:
+  <span class="kw">tail_sampling</span>:
+    <span class="kw">decision_wait</span>: 30s          <span class="c"># phải dài hơn trace bình thường, kể cả thời gian chờ trong hàng</span>
+    <span class="kw">num_traces</span>: <span class="s">100000</span>          <span class="c"># ở 2.000 đơn/s và 30 s là khoảng 60.000 trace đang chờ</span>
+    <span class="kw">policies</span>:
+      - <span class="kw">name</span>: loi
+        <span class="kw">type</span>: status_code
+        <span class="kw">status_code</span>: { status_codes: [ERROR] }
+      - <span class="kw">name</span>: cham
+        <span class="kw">type</span>: latency
+        <span class="kw">latency</span>: { threshold_ms: <span class="s">12000</span> }   <span class="c"># tính từ span sớm nhất tới muộn nhất, gồm cả chờ hàng đợi</span>
+      - <span class="kw">name</span>: nen
+        <span class="kw">type</span>: probabilistic
+        <span class="kw">probabilistic</span>: { sampling_percentage: <span class="s">5</span> }</pre>
+<div class="callout">Đặt ngưỡng <code>cham</code> theo cả trace chứ không theo thời gian HTTP. Trong bài, trace bình thường đã dài hàng giây vì chờ hàng đợi; ngưỡng 1.000 ms sẽ giữ gần như mọi thứ.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).pdf" data-page="110" data-vi="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).vi.mono.pdf">Observability Engineering · The Components of Tracing</a><span class="why">Span, trace và biểu đồ waterfall từ đâu ra.</span></li>
+<li><a class="book" data-file="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).pdf" data-page="115" data-vi="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).vi.mono.pdf">Observability Engineering · Trace Context</a><span class="why">Cái gì cần truyền đi để ghép được cây.</span></li>
+<li><a class="book" data-file="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).pdf" data-page="319" data-vi="Observability Engineering 2nd Ed (Majors, Fong-Jones, Miranda).vi.mono.pdf">Observability Engineering · Consistent Sampling</a><span class="why">Vì sao quyết định lấy mẫu phải đi cùng request.</span></li>
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="400" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · Distributed tracing</a><span class="why">Mẫu tracing trong kiến trúc nhiều dịch vụ.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="238" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · 5.4.8 Distributed Tracing</a><span class="why">Tracing nhìn từ phía đo hiệu năng và chi phí dữ liệu.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const ROW = {
+  gw: ["gateway /checkout", 0, 1200, 0], or: ["order /orders", 20, 1180, 1], inv: ["→ inventory", 40, 140, 2], pri: ["→ pricing", 40, 240, 2],
+  p1: ["→ payment (lần 1)", 260, 760, 2], s1: ["payment /charge", 270, 1070, 3], p2: ["→ payment (lần 2)", 860, 1100, 2], s2: ["payment /charge", 870, 1090, 3], db: ["INSERT + outbox", 1110, 1150, 2],
+};
+const MAIN = ["gw", "or", "inv", "pri", "p1", "p2", "db"], FULL = ["gw", "or", "inv", "pri", "p1", "s1", "p2", "s2", "db"];
+const X = t => 300 + t * 0.42;
+const waterfall = (g, S) => {
+  (S.rows || []).forEach((id, k) => {
+    const [name, a, b, ind] = ROW[id], y = 36 + k * 36, st = (S.st || {})[id] || "";
+    g.text(12 + ind * 16, y + 5, name, { size: 15, color: st === "ghost" ? "mu" : undefined });
+    g.box(X(a), y - 11, (b - a) * 0.42, 22, { r: 4, state: st, fill: st && st !== "ghost" ? "panel2" : "ent", key: "w" + id });
+    g.text(888, y + 5, (b - a) + " ms", { anchor: "end", size: 14, color: "mu" });
+  });
+};
+const APART = (g, list) => list.forEach(([title, name, ms], k) => {
+  const y = 300 + k * 36;
+  g.text(12, y + 5, title, { size: 15, color: "bad", key: "t" + k });
+  g.text(170, y + 5, name, { size: 15, key: "n" + k });
+  g.box(X(120), y - 11, ms * 0.42, 22, { r: 4, state: "bad", key: "a" + k });
+  g.text(888, y + 5, ms + " ms", { anchor: "end", size: 14, color: "mu", key: "m" + k });
+});
+const say = (g, S, y) => S.v && g.text(450, y, S.v, { anchor: "middle", size: 16, weight: 700, color: S.good ? "ok" : "bad" });
+const TID = "7a1c9e4b2d8f4c0e9b3a5d6f10e2c4a8";
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Context đi qua HTTP và hàng đợi, và cách đọc một trace",
+  legend: [["hl", "đang xét"], ["ok", "đúng"], ["warn", "chờ hoặc đáng ngờ"], ["fail", "đứt hoặc lỗi"]],
+  term: true,
+  modes: [
+    { name: "Đứt rồi nối", sub: "một đơn hàng", steps: [
+      { rows: MAIN, st: { p1: "bad" }, v: "Payment mất 500 + 240 ms, bên trong làm gì?",
+        n: "Đây là trace mở ra được từ gateway. Có hai lời gọi payment, một lời lỗi. Nhưng không có span nào của chính payment, nên không biết nó chậm ở đâu hay có chạy xong không.",
+        term: [T("trace 7a1c…  7 dòng, không có span của payment", "warn")] },
+      { rows: MAIN, st: { p1: "bad" }, apart: [["trace 9e02…", "payment /charge", 800], ["trace c44b…", "payment /charge", 220]], v: "Span có thật, nhưng nằm ở trace khác",
+        n: "Payment vẫn ghi span, chỉ là không biết ai gọi mình. Header bị cổng nội bộ bỏ mất nên mỗi request tự mở một trace mới. Hai trace này không có gì chỉ về đơn hàng.",
+        term: [T("trace 9e02…  gốc: payment /charge 800 ms", "err"), T("trace c44b…  gốc: payment /charge 220 ms", "err")] },
+      { rows: FULL, st: { p1: "bad", s1: "warn", s2: "ok" }, v: "Server chạy 800 ms, client bỏ cuộc ở 500 ms",
+        n: "Cho traceparent đi qua cổng thì hai span server treo đúng dưới hai lần gọi. Lần đầu chạy tiếp tới 1070 ms sau khi order đã bỏ cuộc ở 760 ms. Lần thử lại chạy chồng lên nó, nên phải có idempotency key.",
+        term: [T("sau khi mở header: payment nằm dưới order → payment", "ok"), T("lần 1: client 500 ms, server 800 ms", "warn")] },
+      { rows: FULL, st: { gw: "hl", or: "hl", p1: "bad", p2: "ok" }, tail: 1, v: "Phiếu kho: thêm 8000 ms chờ trong hàng", good: 1,
+        n: "Lưu context trong dòng outbox thì publish và xuất phiếu cũng vào cùng trace. Khách thấy 1,2 giây, còn phiếu kho ra ở giây 9,7. Phần lớn là tin nằm chờ.",
+        term: [T("publish 1400–1410 · xử lý 9410–9710", "ok"), T("chờ trong hàng = 9410 − 1410 = 8000 ms", "warn")] },
+    ] },
+    { name: "Đường găng", sub: "đọc cây", steps: [
+      { rows: FULL, st: { or: "hl" }, v: "order dài 1160 ms. Bao nhiêu là của riêng nó?",
+        n: "Thời gian tự thân là phần của span không có con nào che. Lấy 1160 trừ tổng 1080 của năm con trực tiếp ra 80 là sai, vì inventory và pricing chạy cùng lúc.",
+        term: [T("con: 100 + 200 + 500 + 240 + 40 = 1080", "err")] },
+      { rows: FULL, st: { or: "hl" }, gaps: 1, v: "Hợp các khoảng = 980, tự thân = 180 ms", good: 1,
+        n: "Gộp các khoảng chồng nhau rồi mới trừ. Năm mảnh còn hở cộng lại 180 ms, trong đó 100 ms là chờ backoff trước khi thử lại. Tự thân lớn chưa chắc là tốn CPU.",
+        term: [T("hở: 20 + 20 + 100 + 10 + 30 = 180", "ok")] },
+      { rows: FULL, st: { inv: "ghost", pri: "hl", p1: "hl", s1: "hl", p2: "hl", s2: "hl", db: "hl" }, gaps: 1, v: "inventory không nằm trên đường găng",
+        n: "Đường găng đi ngược từ lúc xong, luôn theo con về muộn nhất. Inventory xong ở 140 trong khi pricing tới 240, nên làm inventory nhanh hơn không rút ngắn được gì.",
+        term: [T("đường găng: pricing → payment → backoff → payment → INSERT", "p")] },
+      { rows: FULL, st: { p1: "bad", p2: "warn" }, gaps: 1, v: "Thanh toán: 840 trên 1200 ms", good: 1,
+        n: "Lần gọi lỗi, thời gian chờ và lần thử lại cộng 840 ms, tức 70% thời gian khách chờ. Sửa ở đây trước: xem vì sao payment cần 800 ms và timeout 500 ms có hợp lý không.",
+        term: [T("500 + 100 + 240 = 840 ms (70%)", "warn")] },
+    ] },
+    { name: "Qua HTTP", sub: "header traceparent", steps: [
+      { a: "hl", sid: "5e2d7c81f3a9460b", sub: ["span 00f0…", "", "chưa nhận"], v: "Header đến từ gateway, mang id span client của nó",
+        n: "order extract header này và mở span server của mình, id 00f0, parent là 5e2d. Context mới gồm trace id và 00f0 đi theo request trong process. Trước khi gọi ra ngoài nó chưa ghi gì.",
+        term: [T("nhận: traceparent: 00-7a1c…-5e2d…-01", "p"), T("context = { trace 7a1c…, span 00f0…, sampled }", "p")] },
+      { a: "hl", sid: "b7ad6b7169203331", sub: ["client b7ad…", "", "chưa nhận"], arrow: 0, v: "Span client mới, id của nó vào header",
+        n: "Mỗi lần gọi ra ngoài là một span mới, và header mang id của span đó chứ không phải của span đang xử lý. Nhờ vậy phía nhận treo đúng dưới lần gọi này.",
+        term: [T("inject: traceparent: 00-7a1c…-b7ad…-01", "p")] },
+      { b: "bad", c: "bad", sid: "b7ad6b7169203331", sub: ["client b7ad…", "bỏ header", "trace mới"], arrow: 1, lost: 1, v: "Cổng chỉ cho qua header trong danh sách",
+        n: "Cổng nội bộ lọc header theo danh sách cho phép và traceparent không có trong đó. Payment không thấy gì nên mở trace mới. Không có lỗi nào được báo, chỉ có trace bị đứt.",
+        term: [T("payment: không có traceparent → trace 9e02…", "err")] },
+      { a: "ok", b: "ok", c: "ok", sid: "b7ad6b7169203331", sub: ["client b7ad…", "cho qua", "cha b7ad…"], arrow: 2, v: "payment là con của đúng lần gọi này", good: 1,
+        n: "Thêm traceparent và tracestate vào danh sách cho phép. Payment extract, giữ nguyên trace id, tạo span server có parent là b7ad. Cờ 01 cho biết phía trước đã quyết định ghi.",
+        term: [T("payment span: trace 7a1c…, parent b7ad…", "ok")] },
+      { a: "warn", c: "ok", sid: "c1f0d9a24e5b8a17", sub: ["client c1f0…", "cho qua", "cha c1f0…"], arrow: 2, v: "Thử lại = span anh em, id mới", good: 1,
+        n: "Sau timeout, lần gọi thứ hai tạo span client mới. Hai span client cùng cha là order, mỗi span server treo dưới đúng lần của mình. Nhìn cây là đếm được số lần thử.",
+        term: [T("order ├ → payment ERROR (b7ad…)", "err"), T("order └ → payment (c1f0…)", "ok")] },
+      { a: "bad", c: "warn", sid: "5e2d7c81f3a9460b", sub: ["chép header", "cho qua", "cha 5e2d…"], arrow: 2, v: "Chép nguyên header đến: nhảy cóc một tầng",
+        n: "Dịch vụ tự tạo span mà lại chép header đến sang request đi là lỗi. Payment nhận id của gateway, nên treo ngang hàng với order thay vì nằm dưới lời gọi của order. Hai lần thử không phân biệt được.",
+        term: [T("sai: payment parent = 5e2d… (span của gateway)", "err")] },
+    ] },
+    { name: "Qua hàng đợi", sub: "outbox, lô", steps: [
+      { on: 1, row: "outbox: order.created · traceparent …-00f0…-01", v: "Context được cất cùng dòng outbox",
+        n: "Request sắp kết thúc còn tin thì chưa gửi. Cái duy nhất sống tới lúc relay chạy là dữ liệu trong database, nên traceparent phải là một cột, ghi trong cùng transaction với đơn.",
+        term: [T("INSERT INTO outbox (…, traceparent) VALUES (…)", "p")] },
+      { on: 2, row: "relay đọc dòng → span producer, cha là 00f0…", v: "Mỗi dòng một context",
+        n: "Relay gom nhiều đơn trong một lượt quét. Nó phải extract từ từng dòng, không dùng context của vòng lặp. Span publish bắt đầu ở 1400 ms, sau khi span cha đã đóng ở 1180. Điều đó hợp lệ.",
+        term: [T("publish order.created 1400–1410 ms", "ok")] },
+      { on: 3, row: "header tin: traceparent …-d4e1…-01", wait: 1, v: "Header mang id của span producer",
+        n: "Relay inject context của span producer vào header tin, không chép lại chuỗi đã lưu. Tin nằm trong hàng, không dịch vụ nào đang chạy nên không có span nào phủ đoạn này.",
+        term: [T("tin vào hàng lúc 1410 ms", "p")] },
+      { on: 4, row: "worker extract → span consumer, cha là d4e1…", wait: 1, done: 1, v: "Chờ trong hàng: 9410 − 1410 = 8000 ms", good: 1,
+        n: "Một tin, xử lý ngay thì làm span con là dễ đọc nhất. Khoảng trống giữa hai span chính là thời gian chờ. Hai mốc đo trên hai máy nên đồng hồ lệch sẽ cộng thẳng vào con số này.",
+        term: [T("xuất phiếu kho 9410–9710 ms", "ok")] },
+      { batch: 1, v: "Một lô ba tin: ba link, không có cha", good: 1,
+        n: "Worker ghi một lần cho cả lô thì việc đó thuộc về cả ba đơn. Span lô mở trace riêng và giữ link tới context của từng tin. Chọn một tin làm cha thì hai đơn kia mất dấu.",
+        term: [T("process batch · links: 7a1c…, 2b90…, e6f3…", "ok")] },
+    ] },
+    { name: "Lấy mẫu", sub: "đầu và cuối", steps: [
+      { d: ["giữ", "bỏ", "giữ"], st: ["ok", "bad", "ok"], v: "Mỗi nơi tự tung 10%: đủ cả ba chỉ 0,1%",
+        n: "Nếu mỗi dịch vụ tự quyết ngẫu nhiên thì trace bị thủng lỗ chỗ. Xác suất cả ba cùng giữ là 0,1 × 0,1 × 0,1. Gần như không trace nào đầy đủ.",
+        term: [T("gateway giữ · order bỏ · payment giữ → cây gãy", "err")] },
+      { d: ["quyết: 01", "theo cờ 01", "theo cờ 01"], st: ["hl", "ok", "ok"], v: "Quyết ở đầu, cả chuỗi làm theo", good: 1,
+        n: "Gateway quyết định một lần, ghi vào bit sampled. Các dịch vụ sau chỉ đọc cờ. Giữ 10% thì 10% trace được giữ, và mỗi trace được giữ đều đủ span.",
+        term: [T("traceparent: 00-7a1c…-00f0…-01", "ok")] },
+      { d: ["quyết: 00", "theo cờ 00", "theo cờ 00"], st: ["warn", "warn", "warn"], v: "Không ghi, nhưng context vẫn đi",
+        n: "Không được chọn thì không gửi span, nhưng vẫn inject với cờ 00. Bỏ luôn header thì dịch vụ sau tưởng mình là gốc và tự quyết lại. Request lỗi rơi vào đây là mất.",
+        term: [T("traceparent: 00-2b90…-9a3c…-00 · không export", "warn")] },
+      { d: ["gửi hết", "gửi hết", "gửi hết"], st: ["", "", ""], col: [["collector", "đợi 30 s, rồi xét", "hl"]], v: "Quyết ở cuối: thấy lỗi rồi mới chọn", good: 1,
+        n: "Mọi dịch vụ gửi đủ span. Collector giữ tạm trong bộ nhớ, đợi hết khoảng quyết định rồi mới giữ trace lỗi hoặc chậm và một ít trace thường. Đổi lại là bộ nhớ và băng thông.",
+        term: [T("2.000 đơn/s × 14 span × 30 s = 840.000 span đang giữ", "warn")] },
+      { d: ["gửi hết", "gửi hết", "gửi hết"], st: ["", "", ""], col: [["collector A", "thấy gateway, order", "bad"], ["collector B", "chỉ thấy payment", "bad"]], v: "Trace bị chia đôi: quyết định sai",
+        n: "Chạy hai collector sau một load balancer chia đều thì span của cùng một trace rơi vào hai nơi, mỗi nơi xét một nửa. Cần một tầng phía trước chia theo trace id.",
+        term: [T("B không thấy lỗi ở order → bỏ phần của payment", "err")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m === 0) {
+      waterfall(g, S);
+      if (S.apart) APART(g, S.apart);
+      if (S.tail) g.text(12, 385, "sau đó: publish → chờ 8000 ms → xuất phiếu 300 ms", { size: 15, weight: 700, color: "warn", key: "tail" });
+      say(g, S, 425);
+    } else if (m === 1) {
+      waterfall(g, S);
+      if (S.gaps) {
+        g.text(12, 379, "tự thân của order", { size: 15 });
+        [[20, 40], [240, 260], [760, 860], [1100, 1110], [1150, 1180]].forEach(([a, b]) => g.box(X(a), 363, (b - a) * 0.42, 22, { r: 3, state: "warn", fill: "panel2", key: "g" + a }));
+        g.text(888, 379, "180 ms", { anchor: "end", size: 14, color: "mu" });
+      }
+      say(g, S, 425);
+    } else if (m === 2) {
+      [["order", 20], ["cổng nội bộ", 340], ["payment", 660]].forEach(([t, x], k) => g.box(x, 40, 220, 66, { title: t, sub: S.sub[k] || "chuyển tiếp", center: true, state: [S.a, S.b, S.c][k] || "", key: "s" + k }));
+      if (S.arrow !== undefined) g.arrow([244, 73], [336, 73], "", { key: "a1" + i });
+      if (S.arrow >= 1) g.arrow([564, 73], [656, 73], "", { bad: !!S.lost, ok: !S.lost, key: "a2" + i });
+      g.text(450, 160, "traceparent", { anchor: "middle", size: 15, color: "mu" });
+      g.text(450, 198, "00-" + TID + "-" + S.sid + "-01", { anchor: "middle", mono: true, size: 15, weight: 700, color: S.lost ? "bad" : "acc", key: "h" + S.sid + (S.lost ? 1 : 0) });
+      [["00", "version", 22, 130], [TID.slice(0, 8) + "…", "trace-id, 32 hex", 164, 250], [S.sid.slice(0, 8) + "…", "parent-id, 16 hex", 426, 240], ["01", "flags: sampled", 678, 200]].forEach(([t, s, x, w], k) =>
+        g.box(x, 240, w, 66, { title: t, sub: s, center: true, mono: true, state: k === 2 ? "hl" : "", key: "f" + k + t }));
+      if (S.lost) g.text(450, 350, "header này không tới được payment", { anchor: "middle", size: 15, color: "bad" });
+      say(g, S, 410);
+    } else if (m === 3) {
+      if (S.batch) {
+        [["trace 7a1c…", "đơn 881"], ["trace 2b90…", "đơn 882"], ["trace e6f3…", "đơn 883"]].forEach(([t, s], k) => {
+          g.line([300, 73 + k * 110], [560, 183], { dash: "6 5", color: "acc", width: 2, key: "l" + k });
+          g.box(40, 40 + k * 110, 260, 66, { title: t, sub: "producer · " + s, center: true, key: "p" + k });
+        });
+        g.box(560, 150, 300, 66, { title: "process batch", sub: "consumer · 3 link", center: true, state: "ok", key: "pb" });
+      } else {
+        ["order", "bảng outbox", "relay", "hàng đợi", "worker"].forEach((t, k) => g.box(11 + k * 182, 40, 150, 56, { title: t, center: true, state: k === S.on ? "hl" : "", key: "q" + k }));
+        for (let k = 0; k < 4; k++) g.arrow([163 + k * 182, 68], [191 + k * 182, 68], "", { still: true, key: "qa" + k });
+        g.box(20, 140, 860, 56, { title: S.row, center: true, mono: true, ts: 14, state: "hl", key: "r" + S.row });
+        g.text(20, 240, "thời gian (không theo tỉ lệ)", { size: 14, color: "mu" });
+        if (S.on >= 2) g.box(20, 260, 170, 66, { title: "publish", sub: "1400–1410", center: true, state: "ok", key: "tp" });
+        if (S.wait) g.box(202, 260, 470, 66, { title: "chờ trong hàng", sub: S.done ? "8000 ms" : "chưa biết bao lâu", center: true, state: "warn", key: "tw" + (S.done || 0) });
+        if (S.done) g.box(684, 260, 196, 66, { title: "xuất phiếu", sub: "9410–9710", center: true, state: "ok", key: "tc" });
+      }
+      say(g, S, 410);
+    } else {
+      ["gateway", "order", "payment"].forEach((t, k) => g.box(40 + k * 290, 50, 240, 66, { title: t, sub: S.d[k], center: true, state: S.st[k], key: "v" + k }));
+      for (let k = 0; k < 2; k++) g.arrow([284 + k * 290, 83], [326 + k * 290, 83], "", { still: true, key: "va" + k });
+      (S.col || []).forEach(([t, s, st], k, all) => {
+        const w = 300, x = all.length === 1 ? 300 : 100 + k * 400;
+        g.box(x, 240, w, 66, { title: t, sub: s, center: true, state: st, key: "c" + t });
+      });
+      if (S.col) {
+        const two = S.col.length > 1;
+        [160, 450, 740].forEach((x, k) => g.line([x, 118], [two ? (k < 2 ? 250 : 650) : 450, 238], { dash: "6 5", color: two ? "bad" : "acc", width: 2, key: "cl" + k + two }));
+      }
+      say(g, S, 400);
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// “Nhớ span hiện tại trong một biến, gắn header nếu chưa có.” Hãy viết lại cho đúng.
+let current = null;
+
+function parseTraceparent(value) {
+  const p = String(value).split("-");
+  return p.length === 4 ? { traceId: p[1], spanId: p[2], sampled: p[3] === "01" } : null;
+}
+function sampleByTraceId(traceId, ratio) {
+  return Math.random() < ratio;
+}
+function startSpan(name, parent) {
+  const p = current || parent;
+  const start = now();
+  const span = {
+    traceId: p ? p.traceId : newTraceId(), spanId: newSpanId(), parentId: p ? p.spanId : null,
+    sampled: sampleByTraceId("", config.ratio), links: [],
+    end(status = "ok") {
+      exportSpan({ traceId: span.traceId, spanId: span.spanId, parentId: span.parentId, name, start, duration: now() - start, status, links: span.links });
+      current = null;
+    },
+  };
+  current = span;
+  return span;
+}
+function inject(span, headers) {
+  if (!headers.traceparent && span.sampled) headers.traceparent = "00-" + span.traceId + "-" + span.spanId + "-01";
+  return headers;
+}
+function extract(headers) {
+  return headers.traceparent ? parseTraceparent(headers.traceparent) : null;
+}
+function startConsume(name, list) {
+  return startSpan(name, extract(list[0] || {}));
+}
+function selfTimes(spans) {
+  const self = {};
+  for (const s of spans) self[s.spanId] = s.duration;
+  for (const s of spans) if (s.parentId in self) self[s.parentId] -= s.duration;
+  return { self, orphans: [] };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const HEADER = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(-.*)?$/;
+const ZERO = /^0+$/;
+
+function parseTraceparent(value) {
+  const m = typeof value === "string" && HEADER.exec(value);
+  if (!m) return null;
+  const [, version, traceId, spanId, flags, extra] = m;
+  if (version === "ff" || (version === "00" && extra !== undefined)) return null;
+  if (ZERO.test(traceId) || ZERO.test(spanId)) return null;
+  return { traceId, spanId, sampled: (parseInt(flags, 16) & 1) === 1 };
+}
+
+function sampleByTraceId(traceId, ratio) {
+  return parseInt(traceId.slice(-13), 16) / 2 ** 52 < ratio;
+}
+
+function makeSpan(name, traceId, parentId, sampled, links) {
+  const start = now();
+  let ended = false;
+  const span = {
+    traceId, spanId: newSpanId(), parentId, sampled, links,
+    end(status = "ok") {
+      if (ended) return;
+      ended = true;
+      if (sampled) exportSpan({ traceId, spanId: span.spanId, parentId, name, start, duration: now() - start, status, links });
+    },
+  };
+  return span;
+}
+
+function startSpan(name, parent) {
+  if (parent) return makeSpan(name, parent.traceId, parent.spanId, parent.sampled, []);
+  const traceId = newTraceId();
+  return makeSpan(name, traceId, null, sampleByTraceId(traceId, config.ratio), []);
+}
+
+const isTraceparent = key => key.toLowerCase() === "traceparent";
+
+function inject(span, headers) {
+  for (const key of Object.keys(headers)) if (isTraceparent(key)) delete headers[key];
+  headers.traceparent = "00-" + span.traceId + "-" + span.spanId + "-" + (span.sampled ? "01" : "00");
+  return headers;
+}
+
+function extract(headers) {
+  const key = Object.keys(headers).find(isTraceparent);
+  return key ? parseTraceparent(headers[key]) : null;
+}
+
+function startConsume(name, list) {
+  if (list.length === 1) return startSpan(name, extract(list[0]));
+  const found = list.map(extract).filter(Boolean);
+  const traceId = newTraceId();
+  const sampled = found.length ? found.some(c => c.sampled) : sampleByTraceId(traceId, config.ratio);
+  return makeSpan(name, traceId, null, sampled, found.map(c => ({ traceId: c.traceId, spanId: c.spanId })));
+}
+
+function selfTimes(spans) {
+  const byId = new Map(), kids = new Map();
+  for (const s of spans) if (!byId.has(s.spanId)) byId.set(s.spanId, s);
+  const orphans = [];
+  for (const s of byId.values()) {
+    if (s.parentId === null) continue;
+    if (!byId.has(s.parentId)) orphans.push(s.spanId);
+    else kids.set(s.parentId, [...(kids.get(s.parentId) || []), s]);
+  }
+  const self = {};
+  for (const s of byId.values()) {
+    const end = s.start + s.duration;
+    const parts = (kids.get(s.spanId) || [])
+      .map(c => [Math.max(c.start, s.start), Math.min(c.start + c.duration, end)])
+      .sort((a, b) => a[0] - b[0]);
+    let covered = 0, edge = s.start;
+    for (const [a, b] of parts) {
+      if (b > Math.max(a, edge)) { covered += b - Math.max(a, edge); edge = b; }
+    }
+    self[s.spanId] = s.duration - covered;
+  }
+  return { self, orphans };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-13-3", file: "tracer.js", ntests: 14, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let out = [], nt = 0, ns = 0, forced = [];
+    const config = { ratio: 1 };
+    const hex = (n, len) => n.toString(16).padStart(len, "0");
+    const NAMES = ["parseTraceparent", "sampleByTraceId", "startSpan", "inject", "extract", "startConsume", "selfTimes"];
+    function makeEnv(code) {
+      out = []; nt = 0; ns = 0; forced = []; config.ratio = 1;
+      const api = load(code, NAMES, { now, config,
+        newTraceId: () => forced.length ? forced.shift() : "a" + hex(++nt, 31),
+        newSpanId: () => "b" + hex(++ns, 15),
+        exportSpan: r => out.push(JSON.parse(JSON.stringify(r))) });
+      return api;
+    }
+    const T1 = "7a1c9e4b2d8f4c0e9b3a5d6f10e2c4a8", T2 = "2b90" + "1".repeat(28), P1 = "00f067aa0ba902b7", P2 = "b7ad6b7169203331";
+    const tp = (t = T1, s = P1, f = "01", v = "00") => v + "-" + t + "-" + s + "-" + f;
+    const eq = (got, want, what) => ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want));
+    const ctx = (c, t, s, sampled, what) => { ok(c && typeof c === "object", what + ": phải trả context, nhận " + JSON.stringify(c)); eq([c.traceId, c.spanId, c.sampled], [t, s, sampled], what); };
+    const SPANS = [
+      ["A", null, 0, 1200], ["B", "A", 10, 1180], ["C", "B", 20, 1160], ["D", "C", 40, 100], ["Ds", "D", 45, 90], ["E", "C", 40, 200], ["Es", "E", 45, 190],
+      ["F", "C", 260, 500], ["Fs", "F", 270, 800], ["G", "C", 860, 240], ["Gs", "G", 870, 220], ["H", "C", 1110, 40], ["P", "C", 1400, 10], ["Q", "P", 9410, 300],
+    ].map(([spanId, parentId, start, duration]) => ({ spanId, parentId, start, duration }));
+    const times = (e, spans, want, what) => { const r = e.selfTimes(spans.map(s => ({ ...s }))); ok(r && r.self, what + ": phải trả { self, orphans }"); for (const k in want) ok(r.self[k] === want[k], what + ": self." + k + " phải là " + want[k] + ", nhận " + r.self[k]); return r; };
+    const S = (spanId, parentId, start, duration) => ({ spanId, parentId, start, duration });
+    const TESTS = [
+      { name: "Đọc header hợp lệ", desc: "Lấy đúng trace-id, parent-id và bit sampled: 01 và 03 là sampled, 00 và 02 thì không.",
+        run(e) { ctx(e.parseTraceparent(tp()), T1, P1, true, "cờ 01"); ctx(e.parseTraceparent(tp(T1, P1, "00")), T1, P1, false, "cờ 00"); ctx(e.parseTraceparent(tp(T1, P1, "03")), T1, P1, true, "cờ 03"); ctx(e.parseTraceparent(tp(T1, P1, "02")), T1, P1, false, "cờ 02"); ctx(e.parseTraceparent(tp(T1, P1, "09")), T1, P1, true, "cờ 09"); ctx(e.parseTraceparent(tp(T2, P2, "01", "cc")), T2, P2, true, "version cc"); ctx(e.parseTraceparent(tp(T1, P1, "01", "01") + "-them"), T1, P1, true, "version 01 có phần thêm"); } },
+      { name: "Từ chối header hỏng", desc: "Sai độ dài, chữ hoa, không phải hex, toàn 0, version ff, version 00 có đuôi, không phải chuỗi → null.",
+        run(e) { const bad = { "chữ hoa": tp(T1.toUpperCase()), "parent-id hoa": tp(T1, P1.toUpperCase()), "trace-id toàn 0": tp("0".repeat(32)), "parent-id toàn 0": tp(T1, "0".repeat(16)), "version ff": tp(T1, P1, "01", "ff"), "version 00 có đuôi": tp() + "-x", "đuôi không có gạch": tp(T1, P1, "01", "01") + "x", "trace-id thiếu 1": tp(T1.slice(1)), "trace-id dư 1": tp(T1 + "a"), "parent-id ngắn": tp(T1, P1.slice(2)), "không phải hex": tp("g" + T1.slice(1)), "cờ 1 chữ": tp(T1, P1, "1"), "thiếu trường": "00-" + T1 + "-01", "rác phía trước": "x" + tp(), "rỗng": "" };
+          for (const [k, v] of Object.entries(bad)) ok(e.parseTraceparent(v) === null, k + ": phải trả null"); for (const v of [undefined, null, 5, [tp()]]) ok(e.parseTraceparent(v) === null, "giá trị " + JSON.stringify(v) + ": phải trả null"); } },
+      { name: "Quyết định theo trace id", desc: "13 hex cuối chia 2^52, so với ratio. Cùng id luôn ra cùng kết quả; ratio 0 bỏ hết, ratio 1 giữ hết.",
+        run(e) { const half = "f".repeat(19) + "8" + "0".repeat(12), below = "f".repeat(19) + "7" + "f".repeat(12), zero = "f".repeat(19) + "0".repeat(13), max = "0".repeat(19) + "f".repeat(13); eq(e.sampleByTraceId(below, 0.5), true, "ngay dưới một nửa"); eq(e.sampleByTraceId(half, 0.5), false, "đúng một nửa (phải nhỏ hơn hẳn)"); eq(e.sampleByTraceId(zero, 0), false, "ratio 0"); eq(e.sampleByTraceId(max, 1), true, "ratio 1"); eq(e.sampleByTraceId(zero, 0.001), true, "giá trị nhỏ nhất"); eq(e.sampleByTraceId(max, 0.99), false, "giá trị lớn nhất"); } },
+      { name: "Span gốc và span con", desc: "Gốc có trace mới, con giữ trace và trỏ về cha. Bản ghi export có đủ trường, giờ và độ dài đúng.",
+        async run(e) { await sleep(100); const r = e.startSpan("root", null); ok(r.parentId === null, "gốc: parentId phải là null"); await sleep(10); const c = e.startSpan("child", r); eq([c.traceId, c.parentId], [r.traceId, r.spanId], "con"); ok(c.spanId !== r.spanId, "con phải có spanId riêng"); await sleep(40); c.end("error"); await sleep(5); r.end(); eq(out.length, 2, "số span được export"); const x = out[0]; eq([x.name, x.traceId, x.spanId, x.parentId, x.start, x.duration, x.status, x.links], ["child", r.traceId, c.spanId, r.spanId, 110, 40, "error", []], "bản ghi con"); eq([out[1].start, out[1].duration, out[1].status, out[1].parentId], [100, 55, "ok", null], "bản ghi gốc"); } },
+      { name: "Con theo cờ của cha", desc: "Cha không được lấy mẫu thì con cũng không, dù ratio = 1; cha được lấy thì con được lấy, dù ratio = 0. Gốc mới theo ratio.",
+        run(e) { config.ratio = 1; const a = e.startSpan("a", { traceId: T1, spanId: P1, sampled: false }); eq(a.sampled, false, "cha cờ 00"); a.end(); eq(out.length, 0, "span không lấy mẫu không được export"); config.ratio = 0; const b = e.startSpan("b", { traceId: T1, spanId: P1, sampled: true }); eq(b.sampled, true, "cha cờ 01"); b.end(); eq(out.length, 1, "span lấy mẫu phải export"); const c = e.startSpan("c", null); eq(c.sampled, false, "gốc với ratio 0"); const d = e.startSpan("d", c); config.ratio = 1; eq(e.startSpan("e", d).sampled, false, "cháu của gốc bị bỏ"); forced.push("0".repeat(19) + "f".repeat(13)); config.ratio = 0.5; eq(e.startSpan("f", null).sampled, false, "gốc có id lớn, ratio 0,5"); forced.push("1".repeat(19) + "0".repeat(13)); eq(e.startSpan("g", null).sampled, true, "gốc có id nhỏ, ratio 0,5"); } },
+      { name: "end() hai lần", desc: "Span chỉ được gửi một lần, và giữ kết quả của lần end đầu.",
+        async run(e) { const a = e.startSpan("a", null); await sleep(5); a.end("error"); await sleep(5); a.end(); eq(out.length, 1, "số lần export"); eq([out[0].status, out[0].duration], ["error", 5], "bản ghi"); } },
+      { name: "Hai request xen kẽ", desc: "Hai request cùng chạy qua await: span con của request nào phải treo đúng dưới request đó.",
+        async run(e) { const handle = async (h, wait) => { const s = e.startSpan("server", e.extract(h)); await sleep(wait); const c = e.startSpan("db", s); await sleep(wait); c.end(); s.end(); return [s, c]; }; const [[s1, c1], [s2, c2]] = await Promise.all([handle({ traceparent: tp(T1, P1) }, 10), handle({ traceparent: tp(T2, P2) }, 7)]); eq([s1.traceId, s1.parentId, c1.traceId, c1.parentId], [T1, P1, T1, s1.spanId], "request 1"); eq([s2.traceId, s2.parentId, c2.traceId, c2.parentId], [T2, P2, T2, s2.spanId], "request 2"); const lone = e.startSpan("job", null); eq(lone.parentId, null, "span gốc sau đó"); } },
+      { name: "Inject", desc: "Mỗi lần gọi ghi id của chính span đó; luôn ghi, kể cả cờ 00; thay header cũ dù viết hoa; giữ header khác.",
+        run(e) { const server = e.startSpan("server", { traceId: T1, spanId: P1, sampled: true }); const a = e.startSpan("call 1", server), b = e.startSpan("call 2", server); const h = { Traceparent: tp(T1, P1), accept: "json" }; const r = e.inject(a, h); ok(r === h, "inject phải trả chính object headers"); eq(Object.keys(h).filter(k => k.toLowerCase() === "traceparent"), ["traceparent"], "chỉ còn một header traceparent"); eq(h.traceparent, tp(T1, a.spanId), "lần gọi 1"); eq(h.accept, "json", "header khác"); eq(e.inject(b, h).traceparent, tp(T1, b.spanId), "lần thử lại (ghi đè)"); const no = e.startSpan("x", { traceId: T2, spanId: P2, sampled: false }); eq(e.inject(no, {}).traceparent, tp(T2, no.spanId, "00"), "không lấy mẫu"); } },
+      { name: "Extract", desc: "Tên header không phân biệt hoa thường; thiếu hoặc hỏng → null. Inject rồi extract ra lại đúng context.",
+        run(e) { ctx(e.extract({ TraceParent: tp(), x: "1" }), T1, P1, true, "viết hoa"); for (const h of [{}, { traceparent: "abc" }, { traceparent: undefined }, { "x-traceparent": tp() }]) ok(!e.extract(h), JSON.stringify(h) + ": phải trả null"); const s = e.startSpan("s", null); ctx(e.extract(e.inject(s, {})), s.traceId, s.spanId, true, "đi một vòng"); } },
+      { name: "Nhận một tin", desc: "Một tin: span consumer là con của producer, không cần link. Header hỏng thì thành gốc mới.",
+        run(e) { const c = e.startConsume("c", [{ traceparent: tp(T1, P1) }]); eq([c.traceId, c.parentId, c.sampled, c.links], [T1, P1, true, []], "con của producer"); const n = e.startConsume("c", [{ traceparent: tp(T1, P1, "00") }]); eq(n.sampled, false, "theo cờ của tin"); const r = e.startConsume("c", [{ traceparent: "hỏng" }]); eq([r.parentId, r.links], [null, []], "header hỏng"); ok(r.traceId !== T1, "phải là trace mới"); } },
+      { name: "Nhận một lô", desc: "Nhiều tin: gốc mới, link tới mọi tin đọc được, lấy mẫu nếu một tin nguồn được lấy.",
+        run(e) { config.ratio = 0; const list = [{ traceparent: tp(T1, P1, "00") }, { traceparent: "hỏng" }, {}, { Traceparent: tp(T2, P2, "01") }]; const s = e.startConsume("batch", list); eq(s.parentId, null, "lô không có cha"); ok(s.traceId !== T1 && s.traceId !== T2, "lô phải mở trace mới"); eq(s.links.map(l => [l.traceId, l.spanId]), [[T1, P1], [T2, P2]], "links"); eq(s.sampled, true, "một tin nguồn được lấy mẫu"); s.end(); eq(out.length, 1, "export"); eq(out[0].links.length, 2, "bản ghi có links"); config.ratio = 1; eq(e.startConsume("b", [{ traceparent: tp(T1, P1, "00") }, { traceparent: tp(T2, P2, "00") }]).sampled, false, "không tin nào được lấy"); const none = e.startConsume("b", [{}, {}]); eq([none.parentId, none.links, none.sampled], [null, [], true], "không tin nào có context, ratio 1"); const empty = e.startConsume("b", []); eq([empty.parentId, empty.links], [null, []], "lô rỗng"); } },
+      { name: "Thời gian tự thân", desc: "Trace của đơn hàng, đến theo thứ tự đảo: con song song chỉ tính một lần, chỉ trừ con trực tiếp, con chạy sau khi cha xong không trừ.",
+        run(e) { const want = { A: 20, B: 20, C: 180, D: 10, Ds: 90, E: 10, Es: 190, F: 10, Fs: 800, G: 20, Gs: 220, H: 40, P: 10, Q: 300 }; const r = times(e, [...SPANS].reverse(), want, "đảo ngược"); eq(r.orphans, [], "orphans"); times(e, [...SPANS].sort((a, b) => (a.spanId < b.spanId ? -1 : 1)), want, "trộn"); } },
+      { name: "Chồng lấn và tràn ra ngoài", desc: "Con bắt đầu trước cha (lệch đồng hồ), kéo dài quá cha, lồng trong nhau, hoặc nằm ngoài hẳn.",
+        run(e) { times(e, [S("p", null, 100, 100), S("a", "p", 50, 70), S("b", "p", 180, 100)], { p: 60 }, "tràn hai đầu"); times(e, [S("p", null, 0, 100), S("a", "p", 10, 60), S("b", "p", 20, 10), S("c", "p", 50, 30)], { p: 30 }, "con lồng trong con rồi gối nhau"); times(e, [S("p", null, 0, 100), S("a", "p", 200, 50), S("b", "p", -80, 20), S("c", "p", 40, 10)], { p: 90 }, "con nằm ngoài"); times(e, [S("p", null, 0, 100), S("a", "p", 0, 100), S("b", "p", 0, 100)], { p: 0 }, "hai con trùng khít"); } },
+      { name: "Span mồ côi và trùng", desc: "Cha bị mất thì span vào orphans (con của nó vẫn tính); span gửi trùng chỉ tính một lần; mảng rỗng được.",
+        run(e) { const r = times(e, [S("k", "o", 15, 10), S("r", null, 0, 50), S("o", "mất", 10, 30), S("c", "r", 5, 10), S("c", "r", 5, 10)], { r: 40, o: 20, k: 10, c: 10 }, "mồ côi"); eq(r.orphans, ["o"], "orphans"); const d = times(e, [S("r", null, 0, 50), S("x", "mất", 0, 5), S("x", "mất", 0, 5)], { r: 50, x: 5 }, "mồ côi gửi trùng"); eq(d.orphans, ["x"], "orphans không lặp"); const f = times(e, [S("r", null, 0, 50), S("r", null, 0, 999)], { r: 50 }, "bản đầu thắng"); eq(f.orphans, [], "orphans"); const z = e.selfTimes([]); eq([Object.keys(z.self), z.orphans], [[], []], "rỗng"); } },
+    ];
+    function metaOf() { return out.length ? "export: " + JSON.stringify(out[out.length - 1]).slice(0, 180) : ""; }
+  },
+});
+</script>
+</body>
+</html>

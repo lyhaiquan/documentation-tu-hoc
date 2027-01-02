@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5.8 Timeout lan truyền · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="5.8">
+<main>
+<div class="crumb">Phần 5 · API và giao tiếp giữa dịch vụ · Bài 8</div>
+<h1>Timeout lan truyền: deadline đi qua chuỗi nhiều dịch vụ</h1>
+<p class="lede">Người dùng bỏ đi sau 1 giây. Ba dịch vụ phía sau vẫn cặm cụi làm việc cho họ thêm 8 giây nữa, thử lại, rồi thử lại lần nữa. Lúc hệ thống quá tải, phần lớn công việc nó đang làm là cho những người không còn chờ.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Bốn dịch vụ gọi nhau thành chuỗi, mỗi đội tự đặt timeout và số lần thử lại theo cảm giác:</p>
+<pre>app          chờ tối đa 1 s
+ └ gateway   → orders      timeout 3 s, thử 3 lần
+    └ orders     → inventory   timeout 3 s, thử 3 lần
+       └ inventory  → database     timeout 3 s, thử 3 lần</pre>
+<p>Hôm nay database chậm. Chuyện gì xảy ra với <b>một</b> lần bấm của người dùng?</p>
+<ul>
+<li>App bỏ cuộc sau 1 giây. Không ai phía sau biết điều đó.</li>
+<li><code>inventory</code> thử 3 lần × 3 giây = 9 giây. <code>orders</code> thì bỏ cuộc sau 3 giây và gọi <code>inventory</code> <em>lần nữa</em>, trong khi lần gọi trước vẫn đang chạy.</li>
+<li>Mỗi tầng nhân 3. Database nhận tới <code>3 × 3 × 3 = 27</code> câu truy vấn cho một lần bấm, đúng vào lúc nó đang chậm vì quá tải.</li>
+</ul>
+<p>Kết quả là database không hồi phục được dù nguyên nhân ban đầu đã hết: nó bận trả lời những câu hỏi mà người hỏi đã đi từ lâu. Kiểu sự cố tự nuôi này gọi là metastable failure.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: một deadline cho cả chuỗi</h2>
+<p>Phân biệt hai khái niệm:</p>
+<ul>
+<li><b>Timeout:</b> “tôi chờ anh 3 giây”. Mỗi tầng tự đếm lại từ đầu, không biết tầng trên đã tiêu bao nhiêu.</li>
+<li><b>Deadline:</b> “việc này phải xong trước 10:02:11.000”. Một mốc duy nhất cho cả chuỗi, tầng nào cũng thấy phần còn lại.</li>
+</ul>
+<p>Tầng ngoài cùng đặt deadline. Mỗi tầng làm ba việc:</p>
+<ol>
+<li><b>Nhận</b> phần thời gian còn lại từ bên gọi. Đã hết thì trả lỗi ngay, không làm gì.</li>
+<li><b>Làm việc</b> với <code>context</code> mang deadline đó. Khi hết giờ thì dừng thật: hủy truy vấn, hủy lời gọi con.</li>
+<li><b>Truyền</b> phần còn lại cho tầng sau.</li>
+</ol>
+<pre>ctx, cancel := context.<span class="f">WithTimeout</span>(r.<span class="f">Context</span>(), <span class="s">800</span>*time.Millisecond)   <span class="c">// tầng ngoài cùng đặt</span>
+<span class="kw">defer</span> <span class="f">cancel</span>()
+stock, <span class="kw">err</span> := inventory.<span class="f">Check</span>(ctx, sku)      <span class="c">// gRPC tự gửi phần còn lại trong header grpc-timeout</span>
+rows, <span class="kw">err</span> := db.<span class="f">Query</span>(ctx, q)                <span class="c">// hết giờ: driver hủy truy vấn đang chạy</span></pre>
+<p>Với gRPC, việc truyền là tự động miễn là bạn <b>đưa đúng <code>ctx</code></b> xuống. Viết <code>context.Background()</code> ở giữa chuỗi là cắt đứt nó, và trình biên dịch không cảnh báo gì. Với HTTP/JSON, không có header chuẩn, nên phải tự thỏa thuận một header và viết middleware (mục ⑥).</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Ngân sách: đừng bắt đầu việc không kịp xong</h3>
+<p>Còn 5 ms mà lời gọi thường mất 40 ms thì gọi chỉ để chắc chắn thất bại, và vẫn làm tốn tài nguyên của tầng sau. Đặt một ngưỡng tối thiểu: còn ít hơn thì trả lỗi ngay. Tương tự, giữ lại vài chục ms để kịp trả về một câu trả lời dự phòng thay vì để người gọi chờ hết giờ.</p>
+<h3>b. Thử lại nằm trong ngân sách, và chỉ ở một tầng</h3>
+<ul>
+<li><b>Chỉ thử lại ở một tầng</b>, thường là tầng ngay sát nơi hay lỗi, hoặc tầng ngoài cùng. Các tầng khác chuyển lỗi lên. Phép nhân 27 trở lại thành 3.</li>
+<li><b>Trần thử lại</b> (retry budget): tổng số lần thử lại không vượt 10% số request. Khi phía sau hỏng hẳn, tải tăng thêm 10% chứ không phải 200%.</li>
+<li><b>Chờ tăng dần có ngẫu nhiên</b>, và chỉ thử lại lỗi tạm thời. <code>400</code> hay “không đủ hàng” thì thử bao nhiêu lần cũng vậy. Thao tác không idempotent thì cần khóa (bài 5.5) trước khi nghĩ tới thử lại.</li>
+</ul>
+<h3>c. Hủy ngược dòng</h3>
+<p>Người dùng đóng tab trước deadline thì sao? HTTP server của Go hủy <code>r.Context()</code> khi client ngắt kết nối; gRPC gửi tín hiệu hủy xuống tầng sau. Nếu mọi tầng đều dùng <code>ctx</code>, cả chuỗi dừng trong vài ms.</p>
+<div class="callout"><b>Có việc không được hủy.</b> Đã trừ tiền rồi thì ghi hóa đơn phải xong dù người dùng đã đóng tab. Dùng <code>context.WithoutCancel(ctx)</code> cùng một timeout riêng, hoặc tốt hơn: đẩy vào hàng đợi (Phần 9).</div>
+<h3>d. Chọn con số</h3>
+<p>Đi từ ngoài vào: người dùng chịu chờ bao lâu? Đó là deadline. Với từng lời gọi, lấy p99 lúc bình thường rồi cộng dư, ví dụ p99 là 60 ms thì đặt khoảng 100–150 ms. Timeout 30 giây mặc định của nhiều thư viện gần như không bảo vệ được gì.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Vì sao gửi khoảng còn lại, không gửi giờ tuyệt đối</h3>
+<p>Đồng hồ các máy lệch nhau vài ms tới vài trăm ms. Nếu gửi “hết hạn lúc 10:02:11.000” cho máy có đồng hồ chạy nhanh 300 ms, nó sẽ tưởng đã mất 300 ms. gRPC gửi <b>khoảng thời gian còn lại</b> (<code>grpc-timeout: 742m</code>, chữ <code>m</code> là mili giây), bên nhận cộng vào đồng hồ của chính nó. Sai số chỉ là thời gian gói tin đi trên đường, thường dưới 1 ms trong data center.</p>
+<h3>Hủy trong Go là hợp tác, không phải cưỡng chế</h3>
+<p><code>ctx</code> hết hạn chỉ làm một việc: đóng channel <code>ctx.Done()</code>. Không ai dừng goroutine giúp bạn. Hàm nào không nhìn <code>ctx</code> thì vẫn chạy tới cùng: một vòng lặp tính toán dài phải tự kiểm <code>ctx.Err()</code> sau mỗi vài nghìn bước.</p>
+<p>Database cũng vậy. Khi <code>ctx</code> hết hạn, driver PostgreSQL phải mở một kết nối khác để gửi yêu cầu hủy, và server dừng truy vấn ở điểm kiểm tra gần nhất. Đặt thêm <code>statement_timeout</code> ở phía database làm chốt chặn cuối, phòng khi tiến trình của bạn chết trước khi kịp hủy.</p>
+<h3>Mã lỗi nói gì</h3>
+<table>
+<tr><th></th><th>Hết giờ</th><th>Bên gọi đã bỏ đi</th></tr>
+<tr><td>gRPC</td><td><code>DEADLINE_EXCEEDED</code> (4)</td><td><code>CANCELLED</code> (1)</td></tr>
+<tr><td>HTTP</td><td><code>504</code> ở gateway</td><td><code>499</code> (mã riêng trong log của Nginx)</td></tr>
+<tr><td>Go</td><td><code>context.DeadlineExceeded</code></td><td><code>context.Canceled</code></td></tr>
+</table>
+<p>Hãy tách hai loại này trong biểu đồ. <code>CANCELLED</code> tăng vọt nghĩa là người dùng bỏ đi, thường là triệu chứng của chậm, không phải lỗi của dịch vụ báo nó.</p>
+
+<h2><span class="no">⑤</span>Lab: deadline và thử lại có ngân sách</h2>
+<p>Đồng hồ trong lab là đồng hồ ảo. Viết hai hàm:</p>
+<p><b>1. <code>incomingDeadline(now, headerMs, maxMs)</code></b> ra mốc deadline của request vừa nhận:</p>
+<ul>
+<li><code>headerMs</code> là số mili giây còn lại do bên gọi gửi, hoặc <code>null</code> nếu không có. Không có thì dùng <code>maxMs</code>.</li>
+<li>Không bao giờ vượt <code>now + maxMs</code>. Số âm thì coi như 0.</li>
+</ul>
+<p><b>2. <code>async callWithRetry(clock, deadline, opt, fn)</code></b> gọi <code>fn(attemptDeadline)</code>, thử lại khi cần:</p>
+<table class=api>
+<tr><th>Tham số</th><th>Ý nghĩa</th></tr>
+<tr><td><code>clock.now()</code>, <code>clock.sleep(ms)</code></td><td>Đồng hồ ảo</td></tr>
+<tr><td><code>opt.perTry</code></td><td>Thời gian tối đa cho mỗi lần thử (ms)</td></tr>
+<tr><td><code>opt.maxTries</code></td><td>Tổng số lần gọi tối đa</td></tr>
+<tr><td><code>opt.minBudget</code></td><td>Còn ít hơn số này thì không gọi nữa</td></tr>
+<tr><td><code>opt.backoff(i)</code></td><td>Số ms chờ sau lần thử thứ <code>i</code> (từ 1)</td></tr>
+<tr><td><code>fn(d)</code></td><td>Promise. Lỗi có <code>code</code>: <code>"UNAVAILABLE"</code>, <code>"TIMEOUT"</code> là tạm thời; mã khác là vĩnh viễn</td></tr>
+</table>
+<ul>
+<li>Trước mỗi lần thử: còn ít hơn <code>minBudget</code> thì ném lỗi có <code>code: "DEADLINE_EXCEEDED"</code>, không gọi <code>fn</code>.</li>
+<li>Mỗi lần thử nhận deadline là mốc sớm hơn giữa <code>deadline</code> và <code>now + perTry</code>.</li>
+<li>Lỗi vĩnh viễn thì ném ngay. Hết <code>maxTries</code> thì ném lỗi cuối cùng.</li>
+<li>Trước khi ngủ, xem ngủ dậy có còn đủ <code>minBudget</code> không. Không đủ thì ném <code>DEADLINE_EXCEEDED</code> <b>ngay</b>, đừng ngủ rồi mới bỏ cuộc.</li>
+</ul>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: hình dạng của vòng lặp</summary>
+<p><code>for (let i = 1; ; i++) { kiểm ngân sách; try { return await fn(…) } catch (e) { lỗi vĩnh viễn hoặc i === maxTries thì throw e; const w = backoff(i); không đủ thời gian thì throw; await clock.sleep(w); } }</code></p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Viết hai server Go, A gọi B, B chạy <code>SELECT pg_sleep(10)</code>. Gọi <code>curl -m 1</code> vào A. Xem <code>SELECT pid, state, query FROM pg_stat_activity</code> sau 2 giây: truy vấn còn chạy không? Thay <code>ctx</code> bằng <code>context.Background()</code> ở B rồi so lại.</li>
+<li><code>grep -rn "context.Background()" --include=*.go .</code> trong dự án của bạn, bỏ qua <code>main</code> và test. Mỗi chỗ còn lại là một nơi deadline có thể bị cắt đứt.</li>
+<li>Đếm số tầng có thử lại trên một đường gọi thật của hệ thống bạn. Nhân chúng với nhau.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">deadline.go · truyền deadline qua HTTP/JSON</div>
+<pre><span class="kw">const</span> header = <span class="s">"X-Request-Timeout-Ms"</span>
+
+<span class="kw">func</span> <span class="f">Deadline</span>(max time.Duration, next http.Handler) http.Handler {         <span class="c">// phía nhận</span>
+    <span class="kw">return</span> http.<span class="f">HandlerFunc</span>(<span class="kw">func</span>(w http.ResponseWriter, r *http.Request) {
+        d := max
+        <span class="kw">if</span> ms, <span class="kw">err</span> := strconv.<span class="f">Atoi</span>(r.Header.<span class="f">Get</span>(header)); <span class="kw">err</span> == <span class="kw">nil</span> {
+            d = <span class="f">min</span>(max, time.<span class="f">Duration</span>(ms)*time.Millisecond)
+        }
+        <span class="kw">if</span> d &lt;= <span class="s">0</span> { http.<span class="f">Error</span>(w, <span class="s">"hết giờ trước khi bắt đầu"</span>, http.StatusGatewayTimeout); <span class="kw">return</span> }
+        ctx, cancel := context.<span class="f">WithTimeout</span>(r.<span class="f">Context</span>(), d)                 <span class="c">// vẫn hủy khi client ngắt</span>
+        <span class="kw">defer</span> <span class="f">cancel</span>()
+        next.<span class="f">ServeHTTP</span>(w, r.<span class="f">WithContext</span>(ctx))
+    })
+}
+
+<span class="kw">type</span> Transport <span class="kw">struct</span>{ Base http.RoundTripper }                            <span class="c">// phía gửi</span>
+
+<span class="kw">func</span> (t Transport) <span class="f">RoundTrip</span>(r *http.Request) (*http.Response, <span class="kw">error</span>) {
+    <span class="kw">if</span> dl, ok := r.<span class="f">Context</span>().<span class="f">Deadline</span>(); ok {
+        left := time.<span class="f">Until</span>(dl)
+        <span class="kw">if</span> left &lt; <span class="s">5</span>*time.Millisecond { <span class="kw">return</span> <span class="kw">nil</span>, context.DeadlineExceeded }   <span class="c">// không kịp: đừng gọi</span>
+        r = r.<span class="f">Clone</span>(r.<span class="f">Context</span>())                                           <span class="c">// không sửa request của người gọi</span>
+        r.Header.<span class="f">Set</span>(header, strconv.<span class="f">FormatInt</span>(left.<span class="f">Milliseconds</span>(), <span class="s">10</span>))
+    }
+    <span class="kw">return</span> t.Base.<span class="f">RoundTrip</span>(r)
+}</pre>
+<div class="file">chốt chặn cuối ở database</div>
+<pre><span class="kw">ALTER</span> ROLE app <span class="kw">SET</span> statement_timeout = <span class="s">'2s'</span>;
+<span class="kw">ALTER</span> ROLE app <span class="kw">SET</span> idle_in_transaction_session_timeout = <span class="s">'10s'</span>;</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="94">Cloud Native Go · The Context Package</a><span class="why">Tạo context có deadline, truyền xuống, và lắng nghe việc hủy.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="303">Cloud Native Go · Timeouts</a><span class="why">Timeout cho lời gọi database, HTTP, gRPC ở phía gọi và phía nhận.</span></li>
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="108" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · 3.2.3 Handling partial failure</a><span class="why">Timeout, giới hạn request đang chờ, circuit breaker khi dịch vụ phía sau hỏng.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const L4 = [{ x: 130, t: "gateway" }, { x: 345, t: "orders" }, { x: 560, t: "inventory" }, { x: 775, t: "database" }];
+TC.stepper({
+  el: "#demo", vb: [900, 420], aria: "Timeout riêng từng tầng, deadline lan truyền, và thử lại có ngân sách",
+  legend: [["hl", "lời gọi"], ["warn", "đang làm việc"], ["fail", "làm cho người đã bỏ đi"], ["ok", "dừng đúng lúc"]],
+  term: true,
+  modes: [
+    { name: "Mỗi tầng một timeout", sub: "không ai biết ai", steps: [
+      { msgs: [["gọi", 0, 1, "", "0 s"], ["gọi", 1, 2, "", ""], ["truy vấn", 2, 3, "", ""]], bars: [[1, 0.4, 3, "warn"], [2, 1.4, 3, "warn"], [3, 2.4, 3, "warn"]],
+        term: [T("người dùng chờ 1 s · mỗi tầng tự đặt timeout 3 s", "p")],
+        n: "Một lần bấm đi qua gateway, orders, inventory rồi tới database. Database hôm nay chậm. Mỗi tầng tự đặt timeout 3 giây và không biết tầng trên còn bao nhiêu thời gian." },
+      { msgs: [["gọi", 0, 1, "", "0 s"], ["gọi", 1, 2, "", ""], ["truy vấn", 2, 3, "", ""], ["khách bỏ đi", 0, 0, "", "1 s"]], bars: [[1, 0.4, 3, "warn"], [2, 1.4, 3, "warn"], [3, 2.4, 3, "warn"], [1, 3, 7, "bad"], [2, 3, 7, "bad"], [3, 3, 7, "bad"]],
+        term: [T("1 s: app hiện \"Có lỗi xảy ra\"", "err")],
+        n: "Sau 1 giây người dùng bỏ đi. Không có tín hiệu nào truyền xuống. Từ đây, mọi việc ba tầng phía sau đang làm đều không còn ai cần." },
+      { msgs: [["gọi", 0, 1, "", "0 s"], ["gọi", 1, 2, "", ""], ["truy vấn", 2, 3, "", ""], ["khách bỏ đi", 0, 0, "", "1 s"], ["thử lần 2", 2, 3, "bad", "3 s"], ["thử lần 2", 1, 2, "bad", ""], ["thử lần 3", 2, 3, "bad", "6 s"]], bars: [[1, 0.4, 3, "warn"], [2, 1.4, 3, "warn"], [3, 2.4, 3, "warn"], [1, 3, 7, "bad"], [2, 3, 7, "bad"], [3, 3, 7, "bad"]],
+        v: "3 × 3 × 3 = 27 truy vấn cho một lần bấm",
+        term: [T("database càng chậm thì càng bị hỏi nhiều", "err")],
+        n: "Hết 3 giây, mỗi tầng lại thử lại, và số lần nhân lên qua từng tầng. Database đang quá tải nhận thêm tải, cho những câu trả lời không ai đọc. Nó sẽ không tự hồi phục được." },
+    ] },
+    { name: "Deadline chung", sub: "truyền phần còn lại", steps: [
+      { msgs: [["còn 800 ms", 0, 1, "", "0"], ["còn 780 ms", 1, 2, "", ""], ["còn 765 ms", 2, 3, "", ""]], bars: [[1, 0.4, 3, "warn"], [2, 1.4, 3, "warn"], [3, 2.4, 3, "warn"]],
+        term: [T("grpc-timeout: 800m → 780m → 765m", "ok")],
+        n: "Gateway đặt một deadline duy nhất là 800 ms. Mỗi tầng trừ đi thời gian mình đã dùng rồi truyền phần còn lại xuống. Tầng nào cũng biết việc này phải xong lúc nào." },
+      { msgs: [["còn 800 ms", 0, 1, "", "0"], ["còn 780 ms", 1, 2, "", ""], ["còn 765 ms", 2, 3, "", ""], ["hủy truy vấn", 2, 3, "ok", "800 ms"], ["DEADLINE", 2, 1, "ok", ""], ["DEADLINE", 1, 0, "ok", ""]], bars: [[1, 0.4, 5, "warn"], [2, 1.4, 4, "warn"], [3, 2.4, 3.3, "warn"]], good: 1,
+        v: "Hết giờ: cả chuỗi dừng gần như cùng lúc",
+        term: [T("canceling statement due to user request", "ok")],
+        n: "Đúng 800 ms, mọi tầng cùng hết hạn. Inventory hủy truy vấn đang chạy, lỗi đi ngược lên, và gateway còn 200 ms để trả một câu trả lời dự phòng trước khi người dùng bỏ đi." },
+    ] },
+    { name: "Thử lại có ngân sách", sub: "chỉ một tầng", steps: [
+      { msgs: [["còn 800 ms", 0, 1, "", "0"], ["còn 780 ms", 1, 2, "", ""], ["lần 1, tối đa 200", 2, 3, "", ""], ["TIMEOUT", 3, 2, "bad", "235 ms"]], bars: [[3, 2.4, 3, "warn"]],
+        term: [T("chỉ inventory được thử lại; mỗi lần tối đa 200 ms", "p")],
+        n: "Chỉ tầng sát database được thử lại, các tầng trên chuyển lỗi lên. Mỗi lần thử có giới hạn riêng 200 ms, để một lần treo không ăn hết cả ngân sách." },
+      { msgs: [["còn 800 ms", 0, 1, "", "0"], ["còn 780 ms", 1, 2, "", ""], ["lần 1, tối đa 200", 2, 3, "", ""], ["TIMEOUT", 3, 2, "bad", "235 ms"], ["lần 2, tối đa 200", 2, 3, "", "285 ms"], ["12 dòng", 3, 2, "ok", "305 ms"], ["đủ hàng", 2, 0, "ok", "320 ms"]], bars: [[3, 2.4, 3, "warn"]], good: 1,
+        v: "Lỗi thoáng qua được che đi, vẫn trong ngân sách",
+        term: [T("chờ 50 ms (có ngẫu nhiên) rồi thử lại", "ok")],
+        n: "Chờ 50 ms rồi thử lại, lần này thành công. Người dùng không biết có lỗi. Lần thử lại này được phép vì lúc đó còn hơn 500 ms, đủ để kịp xong." },
+      { msgs: [["còn 90 ms", 0, 1, "", "710 ms"], ["còn 70 ms", 1, 2, "", ""], ["UNAVAILABLE", 3, 2, "bad", "745 ms"], ["DEADLINE, không thử lại", 2, 0, "ok", "746 ms"]], good: 1,
+        v: "Còn 54 ms, cần chờ 50 rồi mới gọi: bỏ cuộc ngay",
+        term: [T("54 − 50 = 4 ms < minBudget 20 ms → trả lỗi luôn", "ok")],
+        n: "Một request khác tới muộn và lỗi khi chỉ còn 54 ms. Ngủ 50 ms rồi gọi với 4 ms còn lại chắc chắn thất bại. Trả lỗi ngay giúp gateway có thời gian đưa ra phương án khác, và database được nghỉ." },
+    ] },
+  ],
+  draw(g, S) {
+    seq(g, { ...S, msgs: (S.msgs || []).map(m => m[1] === m[2] ? null : m) }, L4, { h: 420, dy: 42, w: 150 });
+    (S.msgs || []).forEach((m, i) => { if (m[1] !== m[2]) return;
+      g.text(L4[0].x + 14, 80 + i * 42 + 14, m[0], { size: 13.5, weight: 700, color: "bad", key: "s" + i });
+      g.text(L4[0].x - 14, 80 + i * 42 + 14, m[4], { anchor: "end", size: 13, weight: 700, color: "bad", key: "st" + i }); });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `function incomingDeadline(now, headerMs, maxMs) {
+  // TODO: phần còn lại do bên gọi gửi, không vượt maxMs
+  return now + maxMs;
+}
+
+async function callWithRetry(clock, deadline, opt, fn) {
+  // Thử lại mù quáng: không nhìn deadline, không phân biệt lỗi. Hãy sửa.
+  let err;
+  for (let i = 1; i <= opt.maxTries; i++) {
+    try { return await fn(clock.now() + opt.perTry); }
+    catch (e) { err = e; await clock.sleep(opt.backoff(i)); }
+  }
+  throw err;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function incomingDeadline(now, headerMs, maxMs) {
+  const left = headerMs === null ? maxMs : Math.max(0, headerMs);
+  return now + Math.min(left, maxMs);
+}
+
+const outOfTime = () => Object.assign(new Error("hết ngân sách thời gian"), { code: "DEADLINE_EXCEEDED" });
+
+async function callWithRetry(clock, deadline, opt, fn) {
+  for (let i = 1; ; i++) {
+    if (deadline - clock.now() < opt.minBudget) throw outOfTime();
+    try {
+      return await fn(Math.min(deadline, clock.now() + opt.perTry));
+    } catch (e) {
+      const transient = e.code === "UNAVAILABLE" || e.code === "TIMEOUT";
+      if (!transient || i >= opt.maxTries) throw e;
+      const wait = opt.backoff(i);
+      if (deadline - (clock.now() + wait) < opt.minBudget) throw outOfTime();   // ngủ dậy cũng không kịp
+      await clock.sleep(wait);
+    }
+  }
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-5-8", file: "deadline.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const clock = { now: () => now(), sleep: ms => sleep(ms) };
+    function makeEnv(code) { return load(code, ["incomingDeadline", "callWithRetry"]); }
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    // kịch bản: mỗi lần gọi mất ms và kết thúc bằng code (null = thành công); quá deadline được giao thì TIMEOUT
+    function backend(script) {
+      const log = []; let i = 0;
+      const fn = async d => { const [ms, code] = script[Math.min(i++, script.length - 1)]; log.push({ at: now(), d });
+        if (now() + ms > d) { await sleep(Math.max(0, d - now())); throw Object.assign(new Error("timeout"), { code: "TIMEOUT" }); }
+        await sleep(ms); if (code) throw Object.assign(new Error(code), { code }); return "ok#" + i; };
+      return { fn, log };
+    }
+    const OPT = (o = {}) => Object.assign({ perTry: 200, maxTries: 3, minBudget: 20, backoff: i => 50 * i }, o);
+    const run = (e, dl, opt, fn) => e.callWithRetry(clock, dl, opt, fn).then(v => v, x => x && x.code || String(x));
+    const TESTS = [
+      { name: "Deadline của request nhận vào", desc: "Không có header → max; header 300 → 300; header 60.000 → bị chặn ở max; header −5 hoặc 0 → hết hạn ngay.",
+        run(e) { eq([e.incomingDeadline(1000, null, 800), e.incomingDeadline(1000, 300, 800), e.incomingDeadline(1000, 60000, 800), e.incomingDeadline(1000, -5, 800), e.incomingDeadline(1000, 0, 800)], [1800, 1300, 1800, 1000, 1000], "incomingDeadline"); } },
+      { name: "Lỗi tạm thời thì thử lại", desc: "Lần 1 UNAVAILABLE sau 10 ms, chờ 50, lần 2 thành công → xong lúc 80 ms.",
+        run: async e => { const B = backend([[10, "UNAVAILABLE"], [20, null]]); eq(await run(e, 800, OPT(), B.fn), "ok#2", "kết quả"); eq(now(), 80, "xong lúc (ms)"); } },
+      { name: "Mỗi lần thử có trần riêng", desc: "Lần 1 treo → bị cắt ở 200 ms; deadline giao cho từng lần là mốc sớm hơn giữa perTry và deadline chung.",
+        run: async e => { const B = backend([[9999, null], [9999, null], [10, null]]); eq(await run(e, 580, OPT(), B.fn), "ok#3", "kết quả"); eq(B.log, [{ at: 0, d: 200 }, { at: 250, d: 450 }, { at: 550, d: 580 }], "các lần gọi"); } },
+      { name: "Lỗi vĩnh viễn thì thôi", desc: "INVALID_ARGUMENT → ném đúng lỗi đó ngay, gọi 1 lần, không ngủ.",
+        run: async e => { const B = backend([[10, "INVALID_ARGUMENT"]]); eq(await run(e, 800, OPT(), B.fn), "INVALID_ARGUMENT", "kết quả"); eq([B.log.length, now()], [1, 10], "[số lần gọi, xong lúc]"); } },
+      { name: "Hết số lần thử", desc: "Lỗi mãi → đúng 3 lần gọi, ném lỗi cuối, không ngủ thêm sau lần cuối.",
+        run: async e => { const B = backend([[10, "UNAVAILABLE"]]); eq(await run(e, 5000, OPT(), B.fn), "UNAVAILABLE", "kết quả"); eq([B.log.length, now()], [3, 180], "[số lần gọi, xong lúc]"); } },
+      { name: "Không kịp thì đừng gọi", desc: "Chỉ còn 15 ms, minBudget 20 → DEADLINE_EXCEEDED, 0 lần gọi. Còn đúng 20 ms thì vẫn gọi.",
+        run: async e => { const B = backend([[5, null]]); eq(await run(e, 15, OPT(), B.fn), "DEADLINE_EXCEEDED", "còn 15 ms"); eq(B.log.length, 0, "số lần gọi"); eq(await run(e, 20, OPT(), B.fn), "ok#1", "còn 20 ms"); } },
+      { name: "Không ngủ vô ích", desc: "Lỗi lúc 40 ms, deadline 100, cần chờ 50 → chỉ còn 10 ms sau khi ngủ: bỏ cuộc ngay lúc 40 ms.",
+        run: async e => { const B = backend([[40, "UNAVAILABLE"], [5, null]]); eq(await run(e, 100, OPT(), B.fn), "DEADLINE_EXCEEDED", "kết quả"); eq([B.log.length, now()], [1, 40], "[số lần gọi, xong lúc]"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

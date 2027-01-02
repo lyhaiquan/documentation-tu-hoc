@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>15.2 Session và JWT · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="15.2">
+<main>
+<div class="crumb">Phần 15 · Bảo mật thực chiến · Bài 2</div>
+<h1>Session và JWT: thu hồi token và những cái bẫy hay gặp</h1>
+<p class="lede">09:00, tài khoản của một nhân viên bị khóa. Đăng nhập lại thì bị từ chối ngay. Nhưng token cấp lúc 08:30 vẫn gọi API được tới 16:30, vì API không hỏi lại ai cả.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Trang quản lý đơn của một shop dùng JWT sống 8 giờ: đăng nhập một lần, làm cả ngày. 09:00, quản trị khóa tài khoản <code>nv17</code>. Log hôm đó (số liệu minh họa):</p>
+<pre>08:30:00 auth   POST /login              user=17  200  token exp=16:30:00
+09:00:00 admin  POST /users/17/disable   200
+09:00:41 auth   POST /login              user=17  403  account_disabled
+09:14:55 api    GET  /orders/export      user=17  200   <b>← vẫn xuất được dữ liệu</b>
+14:37:10 api    POST /orders/5512/refund user=17  200   <b>← vẫn hoàn được tiền</b>
+16:30:31 api    GET  /orders             user=17  401  token_expired</pre>
+<ul>
+<li>Dòng <code>403</code> cho thấy lệnh khóa đã có tác dụng ở chỗ <b>đăng nhập</b>.</li>
+<li>Hai dòng <code>200</code> sau đó là do API chỉ kiểm chữ ký và hạn của token. Nó không đọc bảng <code>users</code>, nên không biết gì về lệnh khóa.</li>
+<li><code>16:30:31</code> là lúc token hết hạn, cộng 30 giây API cho phép lệch đồng hồ. Tài khoản đã khóa vẫn dùng được <b>7 giờ rưỡi</b>.</li>
+</ul>
+<p>Sau khi sửa (access token 5 phút, refresh token xoay vòng, mỗi máy API giữ bản sao danh sách thu hồi, cập nhật 5 giây một lần):</p>
+<pre>09:00:00 admin  POST /users/17/disable   200
+09:00:00 auth   user=17 ver 3 → 4, hủy 2 họ refresh token
+09:00:03 api-2  GET  /orders             user=17  200   <b>← bản sao chưa kịp cập nhật</b>
+09:00:05 api-2  đồng bộ thu hồi: user=17 ver=4
+09:00:07 api-2  GET  /orders/export      user=17  401  thu_hoi (ver 3 &lt; 4)
+09:00:07 auth   POST /token/refresh      user=17  401  da_huy</pre>
+<p>Cửa sổ từ lúc khóa tới lúc bị chặn còn tối đa <b>5 giây</b>. Nếu việc đồng bộ hỏng, token cũ vẫn chết sau tối đa 5 phút 30 giây, vì không xin được cái mới. </p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: phiên ở máy chủ</h2>
+<p>Đăng nhập xong, server sinh một <b>id ngẫu nhiên</b> đủ dài (từ 128 bit, bằng bộ sinh ngẫu nhiên mật mã), ghi <code>id → user</code> vào Redis có hạn, rồi gửi id về trong cookie. Id không chứa thông tin gì. Mỗi request, server tra kho.</p>
+<pre><span class="kw">const</span> sid = crypto.<span class="f">randomBytes</span>(<span class="s">32</span>).<span class="f">toString</span>(<span class="s">"base64url"</span>);
+<span class="kw">await</span> redis.<span class="f">set</span>(<span class="s">"sess:"</span> + sid, userId, <span class="s">"EX"</span>, <span class="s">28800</span>);          <span class="c">// client kiểu ioredis</span>
+res.<span class="f">setHeader</span>(<span class="s">"Set-Cookie"</span>, <span class="s">`__Host-sid=${sid}; Path=/; Secure; HttpOnly; SameSite=Lax`</span>);</pre>
+<ul>
+<li><b>Thu hồi là tức thì:</b> xóa khóa trong Redis, request kế tiếp nhận <code>401</code>. Muốn đá mọi thiết bị của một người thì giữ thêm một tập <code>user → các sid</code>.</li>
+<li><b>Giá:</b> mỗi request một lượt đọc kho. Một lệnh <code>GET</code> Redis trong cùng vùng thường rẻ hơn nhiều so với truy vấn nghiệp vụ, nhưng kho phiên thành thứ <b>bắt buộc phải sống</b>: nó chết thì không ai đăng nhập được.</li>
+</ul>
+<p>Với một ứng dụng web và vài dịch vụ, đây thường là đủ.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: JWT ngắn hạn, refresh token, danh sách thu hồi</h2>
+<h3>a. JWT là gì</h3>
+<p>Ba đoạn base64url nối bằng dấu chấm: <code>header.payload.chữ_ký</code>. Giải mã hai đoạn đầu:</p>
+<pre>header   {"alg":"HS256","kid":"k2"}
+payload  {"iss":"https://auth.shop.example","aud":"don-hang","sub":"17",
+          "ver":3,"jti":"7f1c…","iat":1766540000,"exp":1766540300}
+chữ ký   HMAC-SHA256(header + "." + payload, khóa bí mật)</pre>
+<div class="callout">Payload chỉ được <b>ký</b>, không được mã hóa. Ai cầm token cũng đọc được mọi trường, không cần khóa. Chữ ký chỉ bảo đảm không ai <b>sửa</b> được. Đừng để mật khẩu, số giấy tờ, ghi chú nội bộ hay dữ liệu cá nhân không cần thiết vào đó.</div>
+<p>Đổi lại, API kiểm token <b>tại chỗ</b>, không đọc kho. Đó cũng là lý do nó không biết <code>nv17</code> vừa bị khóa.</p>
+<h3>b. Access ngắn, refresh dài</h3>
+<p>Tách làm hai:</p>
+<ul>
+<li><b>Access token</b>: JWT, sống 5 phút, gửi kèm mọi request.</li>
+<li><b>Refresh token</b>: chuỗi ngẫu nhiên, sống nhiều ngày, <b>lưu ở server</b>, chỉ gửi tới endpoint cấp token.</li>
+</ul>
+<p>Khóa tài khoản thì hủy refresh token. Access token đang lưu hành vẫn dùng được <b>tới khi hết hạn</b>, cộng độ lệch cho phép: tối đa 300 + 30 = 330 giây.</p>
+<h3>c. Xoay vòng và phát hiện dùng lại</h3>
+<p>Mỗi lần refresh, server cấp refresh token <b>mới</b> và đánh dấu cái cũ là đã dùng. Các token sinh ra từ một lần đăng nhập là một <b>họ</b>. Một token đã dùng mà lại được gửi lên nghĩa là có hai bên cùng giữ nó. Server không biết bên nào là chủ thật, nên <b>hủy cả họ</b>: cả hai phải đăng nhập lại, và chỉ chủ thật làm được. RFC 9700 (khuyến nghị bảo mật cho OAuth 2.0) nêu cách xoay vòng này cho client công khai. Lưu ý: phát hiện chỉ xảy ra khi <b>cả hai bên</b> đã dùng token. Kẻ lấy được token của một người không quay lại thì vẫn dùng được tới khi họ token hết hạn, nên họ token cũng cần hạn tuyệt đối.</p>
+<h3>d. Thu hồi ngay: jti hoặc phiên bản theo user</h3>
+<ul>
+<li><b>Theo <code>jti</code></b> (mã riêng của từng token): đưa đúng token đó vào danh sách cấm. Dùng cho “đăng xuất thiết bị này”. Mục chỉ cần giữ tới <code>exp</code> cộng độ lệch.</li>
+<li><b>Theo phiên bản user</b>: token mang <code>ver</code>, user bị khóa hoặc đổi mật khẩu thì tăng số. Token có <code>ver</code> nhỏ hơn bị từ chối. Một mục cho mỗi user thay vì mỗi token.</li>
+</ul>
+<p>API hỏi Redis mỗi request thì thu hồi tức thì, nhưng số lượt đọc quay về bằng session. Lựa chọn ở giữa: mỗi máy giữ <b>bản sao trong bộ nhớ</b>, cập nhật vài giây một lần. Vì token sống ngắn, danh sách chỉ cần chứa thay đổi trong 330 giây gần nhất.</p>
+<h3>e. Tính bằng số</h3>
+<p>Giả định (minh họa): 2.000 request/giây, 6.000 phiên đang hoạt động, mỗi phiên refresh đúng một lần mỗi TTL, 10 máy API, cho phép lệch 30 giây.</p>
+<table>
+<tr><th>Cách</th><th>Đọc kho để kiểm, mỗi giây</th><th>Lượt cấp token mỗi giây</th><th>Cửa sổ thu hồi tối đa</th></tr>
+<tr><td>Session</td><td>2.000</td><td>0</td><td>gần 0</td></tr>
+<tr><td>JWT 8 giờ, không thu hồi</td><td>0</td><td>0,2</td><td>28.830 giây</td></tr>
+<tr><td>JWT 15 phút</td><td>0</td><td>6,7</td><td>930 giây</td></tr>
+<tr><td>JWT 5 phút</td><td>0</td><td>20</td><td>330 giây</td></tr>
+<tr><td>JWT 1 phút</td><td>0</td><td>100</td><td>90 giây</td></tr>
+<tr><td>JWT 5 phút + bản sao 5 giây</td><td>2</td><td>20</td><td>5 giây</td></tr>
+<tr><td>JWT 5 phút + hỏi Redis mỗi request</td><td>2.000</td><td>20</td><td>gần 0</td></tr>
+</table>
+<p>Lượt cấp token = 6.000 ÷ TTL, mỗi lượt còn tốn vài lệnh đọc ghi. Số 2 = 10 máy ÷ 5 giây. Cửa sổ 5 giây chỉ đúng khi đồng bộ còn chạy. Mọi hàng JWT đều giả định khóa tài khoản cũng chặn refresh.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Kiểm một JWT, theo đúng thứ tự</h3>
+<ol>
+<li>Tách ba đoạn. Sai dạng thì từ chối, không ném lỗi 500.</li>
+<li>Lấy <code>kid</code> trong header, <b>tra trong bảng khóa của chính server</b>. Chỉ nhận khóa do bảng tự khai (không phải <code>toString</code>, <code>__proto__</code>); không thấy thì từ chối.</li>
+<li>Thuật toán lấy từ <b>cấu hình gắn với khóa</b>. <code>alg</code> trong header chỉ được dùng để so: khác thì từ chối.</li>
+<li>Kiểm chữ ký. Trước bước này chưa được tin bất cứ trường nào.</li>
+<li><code>exp</code> phải có và là số; <code>now &gt;= exp + lệch</code> thì từ chối.</li>
+<li><code>iss</code> đúng nơi cấp, <code>aud</code> đúng dịch vụ của mình (khớp nguyên chuỗi).</li>
+<li>Tra danh sách thu hồi: <code>jti</code>, rồi <code>ver</code>. Thiếu <code>ver</code> hoặc <code>ver</code> không phải số cũng từ chối.</li>
+</ol>
+<p>RFC 8725 (thực hành tốt cho JWT) nói đúng những điểm này: không để token tự chọn thuật toán, và kiểm <code>iss</code>, <code>aud</code>. Dùng thư viện đã được kiểm chứng, và <b>truyền vào</b> danh sách thuật toán, issuer, audience; đừng để mặc định quyết hộ.</p>
+<h3>Bỏ một bước thì sao</h3>
+<table>
+<tr><th>Bỏ sót</th><th>Hậu quả</th></tr>
+<tr><td>Tin <code>alg</code> trong header</td><td>Người gửi tự chọn cách kiểm, kể cả <code>none</code> (không chữ ký)</td></tr>
+<tr><td>Không kiểm <code>exp</code></td><td>Token sống mãi</td></tr>
+<tr><td>Không kiểm <code>aud</code></td><td>Token cấp cho dịch vụ khác, cùng khóa ký, dùng được ở đây</td></tr>
+<tr><td>Không kiểm <code>iss</code></td><td>Token của môi trường thử hay nơi cấp khác lọt vào</td></tr>
+<tr><td>Dùng <code>kid</code> làm đường dẫn file hay ghép vào SQL</td><td>Người gửi điều khiển được việc đọc khóa</td></tr>
+</table>
+<h3>Đổi khóa ký bằng kid</h3>
+<ol>
+<li>Thêm khóa mới <code>k2</code> vào bảng kiểm của mọi dịch vụ.</li>
+<li>Khi mọi máy đã có <code>k2</code>, mới bắt đầu <b>ký</b> bằng <code>k2</code>.</li>
+<li>Chờ lâu hơn TTL access cộng độ lệch, rồi bỏ <code>k1</code>.</li>
+</ol>
+<p>Khi nghi <code>k1</code> đã lộ thì bỏ <code>k1</code> ngay, chấp nhận mọi người phải refresh. Với HS256, ai kiểm được cũng ký được. Nhiều dịch vụ cùng kiểm thì nên dùng khóa bất đối xứng (RS256, ES256): chỉ server cấp token giữ khóa riêng.</p>
+<h3>Cất token ở đâu trên trình duyệt</h3>
+<table>
+<tr><th>Chỗ cất</th><th>XSS (script lạ chạy trong trang)</th><th>CSRF (trang khác bắt trình duyệt gửi request)</th></tr>
+<tr><td><code>localStorage</code></td><td>Đọc được token, mang đi dùng ở máy khác</td><td>Không tự gửi kèm, nên gần như không bị</td></tr>
+<tr><td>Cookie <code>HttpOnly</code></td><td>Không đọc được, nhưng vẫn <b>gọi API thay người dùng</b> khi trang còn mở</td><td>Trình duyệt tự gửi, phải chặn</td></tr>
+</table>
+<p>Cookie <code>HttpOnly</code> thường tốt hơn cho web, nhưng không chữa được XSS. Chặn CSRF bằng <code>SameSite=Lax</code> hoặc <code>Strict</code>, kèm CSRF token hoặc kiểm header <code>Origin</code> cho request thay đổi dữ liệu. <code>SameSite</code> tính theo <b>site</b> chứ không theo origin: một subdomain bị chiếm vẫn là cùng site. Cookie refresh nên hẹp đường dẫn: <code>__Secure-rt=…; Path=/token; Secure; HttpOnly; SameSite=Strict</code> (tiền tố <code>__Host-</code> đòi <code>Path=/</code> nên không dùng ở đây).</p>
+<h3>Session fixation</h3>
+<p>Kẻ xấu làm trình duyệt của nạn nhân mang một session id mà hắn <b>đã biết</b>, trước khi nạn nhân đăng nhập. Nếu server giữ nguyên id đó sau đăng nhập, hắn có luôn phiên đã đăng nhập. Cách chặn: đăng nhập xong (và khi quyền thay đổi) thì <b>cấp id mới, xóa id cũ</b>, và không bao giờ nhận một id server chưa phát.</p>
+<h3>Hai tab cùng refresh</h3>
+<p>Access token hết hạn, hai tab cùng gửi một refresh token <code>R1</code>. Request tới sau thấy <code>R1</code> đã dùng và kết luận bị đánh cắp: người dùng thật bị đăng xuất. Cách xử lý ở server:</p>
+<ul>
+<li><b>Đổi nguyên tử</b>: “đánh dấu đã dùng nếu chưa dùng” là một thao tác (compare-and-set), để chỉ một request thắng.</li>
+<li><b>Ân hạn</b>: trong vài giây kể từ lần dùng <b>đầu tiên</b>, gửi lại <code>R1</code> thì nhận <b>đúng kết quả cũ</b>, không sinh nhánh mới. Chỉ khi token con chưa dùng.</li>
+</ul>
+<p>Cái giá: trong khoảng ân hạn, kẻ có <code>R1</code> cũng nhận được token mới mà không bị phát hiện ở lần đó. Ngoài ra server phải giữ token con ở dạng đọc lại được trong vài giây, trái với quy tắc chỉ lưu hash; hãy mã hóa nó hoặc để TTL đúng bằng ân hạn. Phía client, gộp các lần refresh làm một (ví dụ bằng Web Locks, <code>navigator.locks</code>) giúp ít đụng hơn, nhưng không thay được xử lý ở server: mạng đứt giữa chừng cũng làm client gửi lại <code>R1</code>.</p>
+<h3>Chọn cái nào khi nào</h3>
+<table>
+<tr><th>Tình huống</th><th>Nên dùng</th></tr>
+<tr><td>Một ứng dụng web, vài dịch vụ, cần đá người dùng ngay</td><td>Session + cookie <code>HttpOnly</code></td></tr>
+<tr><td>Nhiều dịch vụ, không muốn dịch vụ nào cũng gọi kho phiên</td><td>Access JWT ngắn + refresh xoay vòng</td></tr>
+<tr><td>Như trên, thêm yêu cầu chặn trong vài giây</td><td>Thêm bản sao danh sách thu hồi</td></tr>
+<tr><td>Thao tác nhạy cảm (hoàn tiền, đổi email)</td><td>Đọc trạng thái mới nhất từ kho, dù dùng loại token nào</td></tr>
+<tr><td>JWT dài hạn, không thu hồi được</td><td>Tránh cho phiên người dùng</td></tr>
+</table>
+<p>OAuth, OIDC ở bài 15.3; lưu mật khẩu ở 15.1. Token đúng chưa có nghĩa là được đọc <b>đơn này</b>: kiểm quyền từng đối tượng ở 15.5.</p>
+
+<h2><span class="no">⑤</span>Lab: kiểm token và xoay vòng refresh</h2>
+<p>Bạn viết hai hàm trong <code>phien.js</code>. Đồng hồ là giả, đơn vị <b>giây</b>. Hàm ký là <b>đồ chơi</b>, chỉ để chạy trong lab.</p>
+<table class=api>
+<tr><th>Có sẵn</th><th>Ý nghĩa</th></tr>
+<tr><td><code>CAUHINH</code></td><td><code>khoa[kid] = {alg, biMat}</code>, <code>kidKy</code>, <code>iss</code>, <code>aud</code>, <code>lech</code> 30, <code>ttlAccess</code> 300, <code>anHan</code> 10</td></tr>
+<tr><td><code>ky</code></td><td><code>ky(alg, dữLiệu, biMat)</code> trả chữ ký; <code>alg</code> là <code>none</code> thì trả chuỗi rỗng</td></tr>
+<tr><td><code>maHoa</code>, <code>giaiMa</code></td><td>object ↔ một đoạn token; <code>giaiMa</code> ném lỗi khi chuỗi hỏng</td></tr>
+<tr><td><code>gio()</code></td><td>giờ hiện tại, tính bằng giây</td></tr>
+<tr><td><code>thuHoi</code></td><td>bản sao tại chỗ, đọc ngay: <code>phienBan(sub)</code>, <code>daHuy(jti)</code></td></tr>
+<tr><td><code>taoRefresh()</code>, <code>taoJti()</code></td><td>chuỗi mới, không trùng</td></tr>
+<tr><td><code>kho.tim</code></td><td><code>await kho.tim(rt)</code> → <code>{user, ho, hetHan, dung}</code> (bản chụp) hoặc <code>null</code></td></tr>
+<tr><td><code>kho.ghi</code></td><td><code>await kho.ghi(rt, {user, ho, hetHan})</code></td></tr>
+<tr><td><code>kho.doiNeuChuaDung</code></td><td><code>(rt, dung)</code>: nguyên tử, gắn <code>dung</code> nếu chưa ai gắn; trả <code>true</code> nếu thắng</td></tr>
+<tr><td><code>kho.hoBiHuy</code>, <code>kho.huyHo</code></td><td>nhận mã họ <code>ho</code></td></tr>
+<tr><td><code>kho.nguoiDung</code></td><td><code>await kho.nguoiDung(user)</code> → <code>{biKhoa, phienBan}</code></td></tr>
+</table>
+<p><b>Hàm 1: <code>kiemToken(token)</code></b> trả <code>{ok: true, claims}</code> hoặc <code>{ok: false, lyDo}</code>, không bao giờ ném lỗi. Làm theo bảy bước ở mục ④; <code>lyDo</code> lần lượt là <code>dinh_dang</code>, <code>khoa</code>, <code>alg</code>, <code>chu_ky</code>, <code>het_han</code>, <code>iss</code>, <code>aud</code>, <code>thu_hoi</code>. <code>aud</code> trong token là chuỗi hoặc mảng.</p>
+<p><b>Hàm 2: <code>async lamMoi(rt)</code></b> trả <code>{ok: true, access, refresh}</code> hoặc <code>{ok: false, lyDo}</code>:</p>
+<ol>
+<li>Không có → <code>khong_co</code>. Họ đã hủy → <code>da_huy</code>. User bị khóa → <code>bi_khoa</code>.</li>
+<li><code>rt</code> đã dùng (<code>dung = {luc, ketQua}</code>): nếu <code>gio() - luc &lt;= anHan</code> và token con chưa dùng thì trả lại đúng <code>ketQua</code>; ngược lại hủy <b>họ đó</b>, <code>dung_lai</code>.</li>
+<li>Quá hạn (<code>gio() &gt;= hetHan</code>) → <code>het_han</code>.</li>
+<li>Tạo cặp mới. Access có header <code>{alg, kid}</code> của <code>kidKy</code> và claims <code>iss, aud, sub, ver, jti, iat, exp</code>; <code>sub</code> là <code>user</code>, <code>ver</code> lấy từ <code>kho.nguoiDung</code>. Refresh mới cùng <code>user</code>, <code>ho</code> và <b>giữ nguyên <code>hetHan</code></b> của <code>rt</code>: hạn tuyệt đối của họ.</li>
+<li><b>Ghi</b> token con trước, rồi mới <code>doiNeuChuaDung(rt, {luc, ketQua})</code>. Thua thì đọc lại <code>rt</code> và xử lý như bước 2.</li>
+</ol>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: hai tab mà vẫn ra hai token khác nhau</summary>
+<p>Cả hai đọc <code>rt</code> khi nó chưa dùng, rồi cả hai cùng ghi. Đọc rồi ghi không đủ, khóa trong một tiến trình cũng không (lab nạp code thành hai máy). Chỉ <code>doiNeuChuaDung</code> mới phân được thắng thua.</p></details>
+<details class="hint"><summary>Gợi ý: vì sao ghi token con trước</summary>
+<p>Đánh dấu trước thì tab thua có thể thấy token con chưa nằm trong kho.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 15 phút)</h3>
+<div class="lab">
+<p>Chạy trong bash (Git Bash trên Windows), cần Docker đang chạy.</p>
+<ol>
+<li>Chạy Redis và chờ: <code>docker run -d --name r15 redis:7</code>, rồi <code>until docker exec r15 redis-cli ping; do sleep 1; done</code>.</li>
+<li>Phiên: chạy lần lượt <code>docker exec r15 redis-cli SET sess:9f2c 17 EX 28800</code>, <code>docker exec r15 redis-cli GET sess:9f2c</code>, <code>docker exec r15 redis-cli DEL sess:9f2c</code>, rồi <code>docker exec r15 redis-cli GET sess:9f2c</code>: nhận rỗng ngay.</li>
+<li>Đổi nguyên tử: chạy file <code>doi.lua</code> ở mục ⑥ <b>hai lần</b> với cùng khóa, lần một được <code>thang</code>, lần hai được giờ của lần một.</li>
+<li>Tạo một access token bằng <code>jwt.js</code> ở mục ⑥ (<code>node jwt.js</code>), dán đoạn giữa vào <code>node -e "console.log(Buffer.from(process.argv[1],'base64url').toString())" ĐOẠN_GIỮA</code>: đọc được payload mà không cần khóa.</li>
+<li>Dọn: <code>docker rm -f r15</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">jwt.js · kiểm JWT HS256 bằng node:crypto (minh họa; sản phẩm thật nên dùng thư viện)</div>
+<pre><span class="kw">const</span> crypto = <span class="f">require</span>(<span class="s">"node:crypto"</span>);
+<span class="kw">const</span> KHOA = { k2: { alg: <span class="s">"HS256"</span>, biMat: crypto.<span class="f">randomBytes</span>(<span class="s">32</span>) } };   <span class="c">// thật: đọc từ kho bí mật</span>
+<span class="kw">const</span> b64 = o =&gt; Buffer.<span class="f">from</span>(JSON.<span class="f">stringify</span>(o)).<span class="f">toString</span>(<span class="s">"base64url"</span>);
+<span class="kw">const</span> mac = (kid, s) =&gt; crypto.<span class="f">createHmac</span>(<span class="s">"sha256"</span>, KHOA[kid].biMat).<span class="f">update</span>(s).<span class="f">digest</span>();
+
+<span class="kw">function</span> <span class="f">cap</span>(sub, ver, now = Math.<span class="f">floor</span>(Date.<span class="f">now</span>() / <span class="s">1000</span>)) {
+  <span class="kw">const</span> than = <span class="f">b64</span>({ alg: <span class="s">"HS256"</span>, kid: <span class="s">"k2"</span> }) + <span class="s">"."</span> + <span class="f">b64</span>({ iss: <span class="s">"https://auth.shop.example"</span>,
+    aud: <span class="s">"don-hang"</span>, sub, ver, jti: crypto.<span class="f">randomUUID</span>(), iat: now, exp: now + <span class="s">300</span> });
+  <span class="kw">return</span> than + <span class="s">"."</span> + <span class="f">mac</span>(<span class="s">"k2"</span>, than).<span class="f">toString</span>(<span class="s">"base64url"</span>);
+}
+<span class="kw">function</span> <span class="f">kiem</span>(token, now = Math.<span class="f">floor</span>(Date.<span class="f">now</span>() / <span class="s">1000</span>)) {
+  <span class="kw">try</span> {
+    <span class="kw">const</span> [h, p, s, thua] = token.<span class="f">split</span>(<span class="s">"."</span>);
+    <span class="kw">if</span> (!s || thua !== <span class="kw">undefined</span>) <span class="kw">return</span> <span class="kw">null</span>;
+    <span class="kw">const</span> hd = JSON.<span class="f">parse</span>(Buffer.<span class="f">from</span>(h, <span class="s">"base64url"</span>));
+    <span class="kw">if</span> (!Object.<span class="f">hasOwn</span>(KHOA, hd.kid) || hd.alg !== KHOA[hd.kid].alg) <span class="kw">return</span> <span class="kw">null</span>;
+    <span class="kw">const</span> a = Buffer.<span class="f">from</span>(s, <span class="s">"base64url"</span>), b = <span class="f">mac</span>(hd.kid, h + <span class="s">"."</span> + p);
+    <span class="kw">if</span> (a.length !== b.length || !crypto.<span class="f">timingSafeEqual</span>(a, b)) <span class="kw">return</span> <span class="kw">null</span>;
+    <span class="kw">const</span> c = JSON.<span class="f">parse</span>(Buffer.<span class="f">from</span>(p, <span class="s">"base64url"</span>));
+    <span class="kw">if</span> (typeof c.exp !== <span class="s">"number"</span> || now &gt;= c.exp + <span class="s">30</span>) <span class="kw">return</span> <span class="kw">null</span>;
+    <span class="kw">if</span> (c.iss !== <span class="s">"https://auth.shop.example"</span> || ![c.aud].<span class="f">flat</span>().<span class="f">includes</span>(<span class="s">"don-hang"</span>)) <span class="kw">return</span> <span class="kw">null</span>;
+    <span class="kw">return</span> c;                              <span class="c">// còn thiếu: tra danh sách thu hồi theo c.jti, c.ver</span>
+  } <span class="kw">catch</span> { <span class="kw">return</span> <span class="kw">null</span>; }
+}
+<span class="kw">const</span> t = <span class="f">cap</span>(<span class="s">"17"</span>, <span class="s">3</span>);
+console.<span class="f">log</span>(t);
+console.<span class="f">log</span>(<span class="f">kiem</span>(t));</pre>
+<div class="file">refresh.sql · bảng và lệnh đổi nguyên tử trên PostgreSQL</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> refresh_family (
+  family uuid <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, user_id bigint <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  expires_at timestamptz <span class="kw">NOT</span> <span class="kw">NULL</span>, revoked_at timestamptz);
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> refresh_token (
+  token_hash bytea <span class="kw">PRIMARY</span> <span class="kw">KEY</span>,          <span class="c">-- SHA-256 của token; token ngẫu nhiên dài nên không cần bcrypt</span>
+  family uuid <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">REFERENCES</span> refresh_family,
+  used_at timestamptz, child_hash bytea,
+  child_enc bytea);   <span class="c">-- token con đã MÃ HÓA, để trả lại trong ân hạn; hết ân hạn thì đặt NULL</span>
+
+<span class="c">-- Trước đó: kiểm tài khoản chưa bị khóa. $1 = hash token cũ, $2 = hash token con, $3 = token con đã mã hóa.</span>
+<span class="kw">BEGIN</span>;
+<span class="kw">UPDATE</span> refresh_token t <span class="kw">SET</span> used_at = now(), child_hash = $<span class="s">2</span>, child_enc = $<span class="s">3</span>
+<span class="kw">FROM</span> refresh_family f
+<span class="kw">WHERE</span> t.token_hash = $<span class="s">1</span> <span class="kw">AND</span> t.used_at <span class="kw">IS</span> <span class="kw">NULL</span>
+  <span class="kw">AND</span> f.family = t.family <span class="kw">AND</span> f.revoked_at <span class="kw">IS</span> <span class="kw">NULL</span> <span class="kw">AND</span> f.expires_at &gt; now()
+<span class="kw">RETURNING</span> t.family, f.user_id;           <span class="c">-- 1 dòng: thắng. 0 dòng: ROLLBACK, đọc lại để phân loại</span>
+<span class="kw">INSERT</span> <span class="kw">INTO</span> refresh_token (token_hash, family)
+<span class="kw">SELECT</span> $<span class="s">2</span>, family <span class="kw">FROM</span> refresh_token <span class="kw">WHERE</span> token_hash = $<span class="s">1</span> <span class="kw">AND</span> child_hash = $<span class="s">2</span>;
+<span class="kw">COMMIT</span>;</pre>
+<div class="file">doi.lua · đổi nguyên tử trên Redis, tạo file rồi chạy</div>
+<pre>cat &gt; doi.lua &lt;&lt;<span class="s">'LUA'</span>
+if redis.call(<span class="s">'HSETNX'</span>, KEYS[<span class="s">1</span>], <span class="s">'used'</span>, ARGV[<span class="s">1</span>]) == <span class="s">1</span> then return <span class="s">'thang'</span> end
+return <span class="s">'da dung luc '</span> .. redis.call(<span class="s">'HGET'</span>, KEYS[<span class="s">1</span>], <span class="s">'used'</span>)
+LUA
+docker exec -i r15 redis-cli EVAL <span class="s">"$(cat doi.lua)"</span> <span class="s">1</span> rt:a1 <span class="s">"$(date +%s)"</span></pre>
+<div class="callout"><code>doi.lua</code> chỉ là phần compare-and-set; bản thật còn kiểm họ, đặt hạn và lưu token con trong cùng script.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Network Security 3rd Ed (Kaufman, Perlman, Speciner, Perlner).pdf" data-page="302" data-vi="Network Security 3rd Ed (Kaufman, Perlman, Speciner, Perlner).vi.mono.pdf">Network Security · Revocation</a><span class="why">Cùng bài toán ở chứng chỉ: hết hạn, danh sách thu hồi, hay hỏi trực tuyến mỗi lần.</span></li>
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="386" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · dùng JWT để truyền danh tính</a><span class="why">JWT trong kiến trúc nhiều dịch vụ, và nhược điểm không thu hồi được (trang sau).</span></li>
+<li><a class="book" data-file="Microservices Patterns (Chris Richardson).pdf" data-page="390" data-vi="Microservices Patterns (Chris Richardson).vi.mono.pdf">Microservices Patterns · refresh token</a><span class="why">Access token ngắn hạn đi kèm refresh token thu hồi được, sau API gateway.</span></li>
+<li><a class="book" data-file="HTTP The Definitive Guide (Gourley, Totty).pdf" data-page="292" data-vi="HTTP The Definitive Guide (Gourley, Totty).vi.mono.pdf">HTTP The Definitive Guide · Cookies and Session Tracking</a><span class="why">Cookie giữ trạng thái qua các request không trạng thái như thế nào.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const C4 = [{ x: 120, t: "trình duyệt" }, { x: 340, t: "API" }, { x: 560, t: "kho phiên" }, { x: 780, t: "quản trị" }];
+const J4 = [{ x: 120, t: "trình duyệt" }, { x: 340, t: "API" }, { x: 560, t: "server cấp" }, { x: 780, t: "quản trị" }];
+const TAB = [{ x: 140, t: "tab A" }, { x: 450, t: "tab B" }, { x: 760, t: "server cấp" }];
+const seqSteps = (msgs, steps) => steps.map(s => ({ ...s, msgs: msgs.slice(0, s.to) }));
+const phienMsgs = [["đăng nhập", 0, 1, "", "08:30"], ["SET sid", 1, 2, ""], ["cookie sid", 1, 0, "ok"], ["GET + sid", 0, 1, "", "08:41"], ["tra sid", 1, 2, ""], ["xóa sid", 3, 2, "bad", "09:00"], ["GET + sid", 0, 1, "", "09:00"], ["401", 1, 0, "bad"]];
+const jwtMsgs = [["đăng nhập", 0, 2, "", "08:30"], ["JWT 8 giờ", 2, 0, "ok"], ["khóa nv17", 3, 2, "bad", "09:00"], ["GET + JWT", 0, 1, "", "09:14"], ["200", 1, 0, "bad"], ["hoàn tiền", 0, 1, "", "14:37"], ["200", 1, 0, "bad"], ["401 hết hạn", 1, 0, "ok", "16:30"]];
+const suaMsgs = [["khóa nv17", 3, 2, "bad", "09:00:00"], ["GET + JWT", 0, 1, "", "09:00:03"], ["200", 1, 0, "bad"], ["ver=4", 2, 1, "ok", "09:00:05"], ["GET + JWT", 0, 1, "", "09:00:07"], ["401 thu_hoi", 1, 0, "ok"], ["refresh", 0, 2, ""], ["401 da_huy", 2, 0, "ok"]];
+const khongAnHan = [["gửi R1", 0, 2, ""], ["gửi R1", 1, 2, ""], ["200: R2", 2, 0, "ok"], ["401, hủy họ", 2, 1, "bad"], ["gửi R2", 0, 2, ""], ["401 đã hủy", 2, 0, "bad"]];
+const coAnHan = [["gửi R1", 0, 2, ""], ["gửi R1", 1, 2, ""], ["200: R2", 2, 0, "ok"], ["200: cũng R2", 2, 1, "ok"], ["gửi R2", 0, 2, ""], ["200: R3", 2, 0, "ok"]];
+const RT = (st, sub) => ({ st, sub });
+const ROWS = [["session", "2.000", "gần 0"], ["JWT 8 giờ", "0", "28.830 giây"], ["JWT 5 phút", "0", "330 giây"], ["JWT 5 phút + bản sao", "2", "5 giây"], ["JWT + Redis mỗi lần", "2.000", "gần 0"]];
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Thu hồi phiên và token: session, JWT, xoay vòng refresh và hai tab",
+  legend: [["ok", "được chấp nhận"], ["fail", "bị từ chối hoặc nguy hiểm"], ["warn", "cần để ý"]],
+  term: true,
+  modes: [
+    { name: "Session", sub: "xóa là hết", kind: "seq", L: C4, steps: seqSteps(phienMsgs, [
+      { to: 3, n: "Đăng nhập xong, server ghi một id ngẫu nhiên vào kho rồi gửi id về trong cookie. Mọi thông tin về người dùng nằm ở server, nên server đổi ý lúc nào cũng được.", term: [T("SET sess:9f2c… 17 EX 28800", "p")] },
+      { to: 5, n: "Mỗi request, API tra id trong kho trước khi làm gì khác. Đây là cái giá của cách này: 2.000 request mỗi giây thì 2.000 lượt đọc.", term: [T("GET sess:9f2c… → 17", "ok")] },
+      { to: 6, n: "Quản trị khóa tài khoản: chỉ cần xóa khóa trong kho. Không phải báo cho trình duyệt, cũng không phải chờ gì hết hạn.", term: [T("DEL sess:9f2c…", "warn")] },
+      { to: 8, n: "Request kế tiếp vẫn mang đúng cookie cũ, nhưng kho không còn mục đó. Thu hồi có hiệu lực ngay, vì lần nào API cũng hỏi lại.", term: [T("GET sess:9f2c… → (nil) → 401", "err")] },
+    ]) },
+    { name: "JWT 8 giờ", sub: "sự cố 09:00", kind: "seq", L: J4, steps: seqSteps(jwtMsgs, [
+      { to: 2, n: "Server cấp token đã ký, trong đó có user và hạn 16:30. Sau bước này server không giữ gì về token, nên cũng không có gì để xóa.", term: [T("08:30 token exp=16:30", "p")] },
+      { to: 3, n: "09:00, quản trị khóa tài khoản. Lệnh này đổi dữ liệu ở server cấp token. Không có đường nào đưa tin đó tới API.", term: [T("09:00 user=17 disabled", "warn")] },
+      { to: 5, n: "09:14, API tự tính lại chữ ký và so hạn rồi trả dữ liệu. Không lượt đọc kho nào: đó là điểm mạnh của JWT, và cũng là chỗ hỏng.", term: [T("09:14 GET /orders/export 200", "err")] },
+      { to: 7, n: "14:37 nhân viên đã bị khóa vẫn hoàn được tiền. API làm đúng điều nó được viết: chữ ký đúng, hạn còn.", term: [T("14:37 POST /refund 200", "err")] },
+      { to: 8, n: "Phải tới 16:30, cộng 30 giây lệch đồng hồ, token mới bị từ chối. Cửa sổ thu hồi của JWT thuần bằng đúng thời gian sống còn lại.", term: [T("16:30:31 401 token_expired", "ok")] },
+    ]) },
+    { name: "Sau khi sửa", sub: "chặn trong 5 giây", kind: "seq", L: J4, steps: seqSteps(suaMsgs, [
+      { to: 1, n: "Vẫn lệnh khóa lúc 09:00. Giờ server cấp token tăng phiên bản của user 17 từ 3 lên 4 và hủy mọi họ refresh của họ.", term: [T("ver 3 → 4, hủy 2 họ", "warn")] },
+      { to: 3, n: "Máy API này chưa tải bản mới, nên token cũ vẫn qua. Đây là phần còn lại của cửa sổ thu hồi, dài tối đa một chu kỳ đồng bộ.", term: [T("09:00:03 GET /orders 200", "err")] },
+      { to: 4, n: "Cứ 5 giây mỗi máy API tải danh sách thu hồi một lần. Nó chỉ cần biết user 17 nay ở phiên bản 4.", term: [T("đồng bộ: user=17 ver=4", "ok")] },
+      { to: 6, n: "Token mang ver 3, nhỏ hơn 4, nên bị từ chối dù chữ ký đúng và chưa hết hạn. API không hỏi kho ở request này.", term: [T("401 thu_hoi (ver 3 < 4)", "ok")] },
+      { to: 8, n: "Client thử xin token mới, nhưng họ đã bị hủy. Nếu đồng bộ hỏng thì bước này vẫn chặn được: token cũ chết sau tối đa 330 giây.", term: [T("POST /token/refresh 401 da_huy", "ok")] },
+    ]) },
+    { name: "Dùng lại R1", sub: "hủy cả họ", kind: "rot", steps: [
+      { r: [RT("ok", "đang dùng được"), RT("ghost", "chưa có"), RT("ghost", "chưa có")], n: "Đăng nhập sinh refresh token đầu tiên của một họ. Server lưu nó, nên khác với access token, nó thu hồi được.", term: [T("login → R1 (họ f1)", "p")] },
+      { r: [RT("warn", "bị sao chép"), RT("ghost", "chưa có"), RT("ghost", "chưa có")], thief: 1, n: "Giả sử R1 bị lộ, ví dụ qua một log ghi cả cookie. Lúc này server chưa có cách nào biết: hai bản giống hệt nhau.", term: [T("(không có dòng log nào)", "warn")] },
+      { r: [RT("warn", "đã dùng"), RT("ok", "đang dùng được"), RT("ghost", "chưa có")], user: 0, thief: 1, n: "Người dùng thật refresh trước. R1 được đánh dấu đã dùng và R2 ra đời. Không xóa R1: cần giữ dấu để nhận ra nếu nó quay lại.", term: [T("refresh R1 → R2", "ok")] },
+      { r: [RT("bad", "gửi lại lần hai"), RT("ok", "đang dùng được"), RT("ghost", "chưa có")], thiefA: 0, thief: 1, n: "Vài phút sau, bản sao R1 được gửi lên, ngoài khoảng ân hạn. Một token đã dùng mà xuất hiện lại nghĩa là có hai bên cùng giữ nó.", term: [T("refresh R1 → dung_lai", "err")] },
+      { r: [RT("bad", "đã hủy"), RT("bad", "đã hủy"), RT("ghost", "không cấp")], thief: 1, dead: 1, n: "Server không biết bên nào là chủ thật nên hủy cả họ. R2 của người dùng cũng chết, họ đăng nhập lại. Access token đã cấp vẫn sống tới hạn, tối đa 330 giây.", term: [T("hủy họ f1: R1, R2", "err")] },
+    ] },
+    { name: "Hai tab", sub: "không ân hạn", kind: "seq", L: TAB, steps: seqSteps(khongAnHan, [
+      { to: 2, n: "Access token hết hạn, hai tab cùng phát hiện và cùng gửi R1. Đây là chuyện hằng ngày, không phải tấn công.", term: [T("A: refresh R1 · B: refresh R1", "p")] },
+      { to: 4, n: "Request của tab A thắng và nhận R2. Request của tab B thấy R1 đã dùng, server coi là đánh cắp và hủy cả họ.", term: [T("B → dung_lai, hủy họ f1", "err")] },
+      { to: 6, n: "R2 của tab A cũng vô dụng. Người dùng bị đăng xuất dù không làm gì sai, và cảnh báo đánh cắp đầy báo động giả.", term: [T("A: refresh R2 → da_huy", "err")] },
+    ]) },
+    { name: "Có ân hạn", sub: "cùng kết quả", kind: "seq", L: TAB, steps: seqSteps(coAnHan, [
+      { to: 2, n: "Cùng tình huống. Lần này kho đánh dấu R1 bằng một thao tác nguyên tử, nên chỉ một request thắng và kết quả của nó được giữ lại.", term: [T("CAS R1: A thắng, B thua", "p")] },
+      { to: 4, n: "Tab B tới trong 10 giây và R2 chưa được dùng, nên nhận đúng cặp token mà tab A đã nhận. Không sinh nhánh thứ hai, họ vẫn là một chuỗi.", term: [T("B → 200, cùng R2", "ok")] },
+      { to: 6, n: "Chuỗi đi tiếp bình thường. Nếu R1 được gửi lại sau 10 giây, hoặc sau khi R2 đã dùng, server vẫn hủy cả họ.", term: [T("refresh R2 → R3", "ok")] },
+    ]) },
+    { name: "So cửa sổ", sub: "đọc kho / trễ", kind: "tbl", steps: [
+      { hl: 0, n: "Giả định: 2.000 request mỗi giây. Session đọc kho mỗi request, đổi lại thu hồi gần như tức thì.", term: [T("session: 2.000 đọc/giây", "p")] },
+      { hl: 1, n: "JWT 8 giờ không đọc gì. Cửa sổ là 8 giờ cộng 30 giây lệch, tính cho token vừa cấp.", term: [T("28.800 + 30 = 28.830 giây", "err")] },
+      { hl: 2, n: "Rút TTL còn 5 phút thì cửa sổ còn 330 giây. Giá là 6.000 phiên chia 300 giây bằng 20 lượt cấp token mỗi giây.", term: [T("6.000 / 300 = 20 refresh/giây", "warn")] },
+      { hl: 3, n: "10 máy API tải danh sách thu hồi 5 giây một lần: thêm 2 lượt đọc mỗi giây, cửa sổ còn 5 giây khi đồng bộ còn chạy.", term: [T("10 máy / 5 giây = 2 đọc/giây", "ok")] },
+      { hl: 4, n: "Hỏi Redis mỗi request thì nhanh bằng session, và cũng đọc nhiều bằng session. Khi đó nên hỏi lại: có cần JWT không.", term: [T("lại 2.000 đọc/giây", "warn")] },
+    ] },
+  ],
+  draw(g, S, M) {
+    if (M.kind === "seq") seq(g, S, M.L, { h: 440, w: 190 });
+    else if (M.kind === "rot") {
+      g.box(20, 16, 250, 60, { title: "người dùng", sub: S.dead ? "phải đăng nhập lại" : "chủ thật", center: true, state: S.dead ? "warn" : "", key: "u" });
+      g.box(630, 16, 250, 60, { title: "bản sao", sub: S.thief ? "người khác giữ R1" : "chưa ai có", center: true, state: S.thief ? "bad" : "ghost", key: "th" });
+      S.r.forEach((r, i) => g.box(20 + i * 310, 160, 240, 60, { title: "R" + (i + 1), sub: r.sub, center: true, state: r.st, key: "r" + i }));
+      if (S.r[1].st !== "ghost") g.arrow([264, 190], [326, 190], "", { key: "d12" });
+      if (S.user === 0) g.arrow([145, 80], [140, 156], "R1", { ok: true, key: "au" });
+      if (S.thiefA === 0) g.arrow([690, 80], [200, 156], "R1", { bad: true, key: "at" });
+      g.box(200, 290, 500, 60, { title: "access token đã cấp", sub: S.dead ? "còn sống tới hạn, tối đa 330 giây" : "kiểm tại chỗ, sống 300 giây", center: true, state: S.dead ? "warn" : "", key: "ac" });
+      g.text(450, 396, S.dead ? "cả họ f1 bị hủy" : "một họ: các token từ một lần đăng nhập", { anchor: "middle", size: 15, weight: 700, color: S.dead ? "bad" : "mu" });
+    } else {
+      g.text(170, 40, "cách làm", { anchor: "middle", size: 15, weight: 700 });
+      g.text(490, 40, "đọc kho/giây", { anchor: "middle", size: 15, weight: 700 });
+      g.text(750, 40, "cửa sổ", { anchor: "middle", size: 15, weight: 700 });
+      ROWS.forEach(([a, b, c], i) => {
+        const on = S.hl === i, y = 62 + i * 72;
+        g.box(20, y, 300, 52, { title: a, center: true, state: on ? "hl" : "", key: "a" + i });
+        g.box(370, y, 240, 52, { title: b, center: true, state: on ? (b === "2.000" ? "warn" : "ok") : "", key: "b" + i });
+        g.box(630, y, 250, 52, { title: c, center: true, state: on ? (i === 1 ? "bad" : i === 2 ? "warn" : "ok") : "", key: "c" + i });
+      });
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Bản đang chạy của shop. Nó đăng nhập được, gọi API được, nên trông như ổn.
+function kiemToken(token) {
+  const [h, p, s] = token.split(".");
+  const header = giaiMa(h), claims = giaiMa(p);
+  if (s !== ky(header.alg, h + "." + p, CAUHINH.khoa[header.kid].biMat)) return { ok: false, lyDo: "chu_ky" };
+  if (claims.exp < gio()) return { ok: false, lyDo: "het_han" };
+  return { ok: true, claims };
+}
+
+async function lamMoi(rt) {
+  const r = await kho.tim(rt);
+  if (!r) return { ok: false, lyDo: "khong_co" };
+  const header = { alg: CAUHINH.khoa[CAUHINH.kidKy].alg, kid: CAUHINH.kidKy };
+  const claims = { iss: CAUHINH.iss, aud: CAUHINH.aud, sub: r.user, iat: gio(), exp: gio() + CAUHINH.ttlAccess };
+  const than = maHoa(header) + "." + maHoa(claims);
+  const access = than + "." + ky(header.alg, than, CAUHINH.khoa[header.kid].biMat);
+  return { ok: true, access, refresh: rt };      // refresh token dùng mãi
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const co = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const sai = lyDo => ({ ok: false, lyDo });
+
+function kiemToken(token) {
+  let header, claims, p;
+  try {
+    p = token.split(".");
+    if (p.length !== 3) return sai("dinh_dang");
+    header = giaiMa(p[0]);
+    claims = giaiMa(p[1]);
+    if (!header || !claims) return sai("dinh_dang");
+  } catch (e) { return sai("dinh_dang"); }
+
+  if (!co(CAUHINH.khoa, header.kid)) return sai("khoa");
+  const khoa = CAUHINH.khoa[header.kid];
+  if (header.alg !== khoa.alg) return sai("alg");                 // thuật toán do server định
+  if (p[2] !== ky(khoa.alg, p[0] + "." + p[1], khoa.biMat)) return sai("chu_ky");
+
+  if (typeof claims.exp !== "number" || gio() >= claims.exp + CAUHINH.lech) return sai("het_han");
+  if (claims.iss !== CAUHINH.iss) return sai("iss");
+  if (![].concat(claims.aud).includes(CAUHINH.aud)) return sai("aud");
+  if (thuHoi.daHuy(claims.jti)) return sai("thu_hoi");
+  if (typeof claims.ver !== "number" || claims.ver < thuHoi.phienBan(claims.sub)) return sai("thu_hoi");
+  return { ok: true, claims };
+}
+
+async function lamMoi(rt) {
+  const r = await kho.tim(rt);
+  if (!r) return sai("khong_co");
+  if (await kho.hoBiHuy(r.ho)) return sai("da_huy");
+  const u = await kho.nguoiDung(r.user);
+  if (u.biKhoa) return sai("bi_khoa");
+  if (r.dung) return dungLai(r);
+  if (gio() >= r.hetHan) return sai("het_han");
+
+  const ketQua = { ok: true, access: taoAccess(r.user, u.phienBan), refresh: taoRefresh() };
+  await kho.ghi(ketQua.refresh, { user: r.user, ho: r.ho, hetHan: r.hetHan });
+  if (await kho.doiNeuChuaDung(rt, { luc: gio(), ketQua })) return ketQua;
+  return dungLai(await kho.tim(rt));                                // thua cuộc đua
+}
+
+async function dungLai(r) {
+  const { luc, ketQua } = r.dung;
+  if (gio() - luc <= CAUHINH.anHan) {
+    const con = await kho.tim(ketQua.refresh);
+    if (con && !con.dung) return ketQua;
+  }
+  await kho.huyHo(r.ho);
+  return sai("dung_lai");
+}
+
+function taoAccess(user, ver) {
+  const kid = CAUHINH.kidKy, khoa = CAUHINH.khoa[kid], iat = gio();
+  const than = maHoa({ alg: khoa.alg, kid }) + "." + maHoa({
+    iss: CAUHINH.iss, aud: CAUHINH.aud, sub: user, ver, jti: taoJti(), iat, exp: iat + CAUHINH.ttlAccess });
+  return than + "." + ky(khoa.alg, than, khoa.biMat);
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-15-2", file: "phien.js", ntests: 13, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = "";
+    function makeEnv(code) {
+      const gio = () => 32400 + Math.floor(now() / 1000);
+      const CAUHINH = { khoa: { k1: { alg: "toy-A", biMat: "bi-mat-cu-cua-lab" }, k2: { alg: "toy-A", biMat: "bi-mat-moi-cua-lab" } }, kidKy: "k2", iss: "https://auth.shop.example", aud: "don-hang", lech: 30, ttlAccess: 300, anHan: 10 };
+      // hàm ký ĐỒ CHƠI (FNV), không an toàn, chỉ dùng trong lab
+      const bam = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0; return h.toString(16); };
+      const ky = (alg, duLieu, biMat) => alg === "none" ? "" : bam(alg + "|" + biMat + "|" + duLieu) + bam(duLieu + "|" + biMat + "|" + alg);
+      const maHoa = o => btoa(unescape(encodeURIComponent(JSON.stringify(o)))).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+      const giaiMa = s => JSON.parse(decodeURIComponent(escape(atob(s.replace(/-/g, "+").replace(/_/g, "/")))));
+      let n = 0;
+      const tre = { ghi: 5 };
+      const taoRefresh = () => "shopk_gia_rt_" + (++n) + "_" + bam("rt" + n);
+      const taoJti = () => "jti-" + (++n);
+      const rt = new Map(), hoHuy = new Set(), users = new Map(), jtiHuy = new Set(), vers = new Map();
+      const copy = x => x === undefined ? null : JSON.parse(JSON.stringify(x));
+      const user = id => { if (!users.has(id)) users.set(id, { biKhoa: false, phienBan: 3 }); return users.get(id); };
+      const kho = {
+        async tim(t) { await sleep(5); return copy(rt.get(t)); },
+        async ghi(t, r) { await sleep(tre.ghi); ok(!rt.has(t), "kho.ghi: token này đã có trong kho, đừng ghi đè"); rt.set(t, { user: r.user, ho: r.ho, hetHan: r.hetHan, dung: null }); },
+        async doiNeuChuaDung(t, dung) { await sleep(5); const r = rt.get(t); if (!r || r.dung) return false; r.dung = copy(dung); return true; },
+        async hoBiHuy(h) { await sleep(5); return hoHuy.has(h); },
+        async huyHo(h) { await sleep(5); hoHuy.add(h); },
+        async nguoiDung(id) { await sleep(5); return copy(user(id)); },
+      };
+      const thuHoi = { phienBan: id => vers.get(id) || 0, daHuy: j => jtiHuy.has(j) };
+      const may = () => load(code, ["kiemToken", "lamMoi"], { CAUHINH, ky, maHoa, giaiMa, gio, kho, thuHoi, taoRefresh, taoJti });
+      const A = may(), B = may();
+      const claims = (them = {}) => ({ iss: CAUHINH.iss, aud: CAUHINH.aud, sub: "17", ver: 3, jti: "j-mau", iat: gio(), exp: gio() + 300, ...them });
+      const token = (c, h = {}, biMat) => { const hd = { alg: "toy-A", kid: "k2", ...h }; const than = maHoa(hd) + "." + maHoa(c); return than + "." + ky(hd.alg, than, biMat || (CAUHINH.khoa[hd.kid] && Object.prototype.hasOwnProperty.call(CAUHINH.khoa, hd.kid) ? CAUHINH.khoa[hd.kid].biMat : "khac")); };
+      const kiem = (t, muon, khi) => { let r; try { r = A.kiemToken(t); } catch (x) { ok(false, khi + ": kiemToken ném lỗi “" + x.message + "” thay vì trả {ok: false}"); }
+        ok(r && typeof r === "object" && !r.then, khi + ": kiemToken phải trả object ngay (không async)"); last = khi + " → " + (r.ok ? "ok" : r.lyDo);
+        if (muon === "ok") ok(r.ok === true && r.claims && r.claims.sub !== undefined, khi + ": phải chấp nhận và trả claims, nhận " + (r.ok ? "thiếu claims" : r.lyDo));
+        else ok(r.ok === false && [].concat(muon).includes(r.lyDo), khi + ": phải từ chối với lyDo = " + [].concat(muon).join(" hoặc ") + ", nhận " + (r.ok ? "ok" : r.lyDo)); return r; };
+      const moDau = (ten, ho = "f1", uid = "17", han) => { user(uid); rt.set(ten, { user: uid, ho, hetHan: han ?? gio() + 1209600, dung: null }); return ten; };
+      const lam = async (t, muon, khi, m = A) => { let r; try { r = await m.lamMoi(t); } catch (x) { if (x && x.fail) throw x; ok(false, khi + ": lamMoi ném lỗi “" + x.message + "”"); }
+        ok(r && typeof r === "object", khi + ": lamMoi phải trả một object"); last = khi + " → " + (r.ok ? "ok" : r.lyDo);
+        if (muon === "ok") ok(r.ok === true && typeof r.access === "string" && typeof r.refresh === "string", khi + ": phải cấp được cặp token, nhận " + (r.ok ? "thiếu access/refresh" : r.lyDo));
+        else ok(r.ok === false && r.lyDo === muon, khi + ": phải từ chối với lyDo = " + muon + ", nhận " + (r.ok ? "ok" : r.lyDo)); return r; };
+      return { gio, CAUHINH, ky, maHoa, giaiMa, kho, rt, hoHuy, user, vers, jtiHuy, A, B, claims, token, kiem, moDau, lam, tre };
+    }
+    const TESTS = [
+      { name: "Token đúng", desc: "Đúng chữ ký, hạn, nơi cấp, người nhận → chấp nhận; khóa cũ k1 vẫn kiểm được; aud là mảng cũng được.",
+        run(e) { e.kiem(e.token(e.claims()), "ok", "token mới cấp"); e.kiem(e.token(e.claims(), { kid: "k1" }), "ok", "ký bằng k1"); e.kiem(e.token(e.claims({ aud: ["kho-hang", "don-hang"] })), "ok", "aud là mảng"); e.kiem(e.token(e.claims({ ver: 4 })), "ok", "ver = 4"); } },
+      { name: "Server chọn thuật toán", desc: "alg trong header khác cấu hình của khóa thì từ chối, kể cả khi chữ ký khớp theo alg đó; kid lạ thì từ chối.",
+        run(e) { e.kiem(e.token(e.claims(), { alg: "none" }), "alg", "alg = none"); e.kiem(e.token(e.claims(), { alg: "toy-B" }), "alg", "alg = toy-B, ký đúng khóa"); for (const kid of ["k9", "toString", "__proto__", "constructor"]) e.kiem(e.token(e.claims(), { kid }), "khoa", "kid = " + kid); } },
+      { name: "Chữ ký trước, nội dung sau", desc: "Payload bị sửa hoặc ký sai khóa → chu_ky, dù các trường khác cũng sai. Chuỗi hỏng → dinh_dang, không ném lỗi.",
+        run(e) { const t = e.token(e.claims()).split("."); e.kiem(t[0] + "." + e.maHoa(e.claims({ sub: "1" })) + "." + t[2], "chu_ky", "sửa sub"); e.kiem(e.token(e.claims({ exp: e.gio() - 999 }), {}, "khoa-khac"), "chu_ky", "sai khóa và quá hạn"); e.kiem(e.token(e.claims()).replace(/\.[^.]*$/, "."), "chu_ky", "bỏ chữ ký"); for (const x of ["", "abc", "a.b", "!!.??.zz", e.token(e.claims()) + ".them"]) e.kiem(x, "dinh_dang", "chuỗi “" + x.slice(0, 12) + "”"); } },
+      { name: "Hạn và độ lệch", desc: "Còn nhận tới exp + 29 giây, từ exp + 30 thì từ chối. Không có exp, hoặc exp không phải số, là từ chối.",
+        run(e) { const g = e.gio(); e.kiem(e.token(e.claims({ exp: g - 29 })), "ok", "quá exp 29 giây"); e.kiem(e.token(e.claims({ exp: g - 30 })), "het_han", "quá exp đúng 30 giây"); e.kiem(e.token(e.claims({ exp: g - 3600 })), "het_han", "quá 1 giờ"); const c = e.claims(); delete c.exp; e.kiem(e.token(c), "het_han", "thiếu exp"); e.kiem(e.token(e.claims({ exp: "mai" })), "het_han", "exp là chuỗi"); e.kiem(e.token(e.claims({ exp: String(g + 300) })), "het_han", "exp là chuỗi số"); } },
+      { name: "Đúng nơi cấp, đúng người nhận", desc: "iss và aud phải khớp nguyên chuỗi.",
+        run(e) { e.kiem(e.token(e.claims({ iss: "https://auth.thu.example" })), "iss", "iss môi trường thử"); for (const aud of ["kho-hang", "don-hang-noi-bo", "don", ["kho-hang"], []]) e.kiem(e.token(e.claims({ aud })), "aud", "aud = " + JSON.stringify(aud)); const c = e.claims(); delete c.aud; e.kiem(e.token(c), "aud", "thiếu aud"); const d = e.claims(); delete d.iss; e.kiem(e.token(d), "iss", "thiếu iss"); } },
+      { name: "Thu hồi: jti và phiên bản", desc: "jti bị hủy hoặc ver nhỏ hơn bản đã biết → thu_hoi. ver mới hơn bản sao (bản sao đang trễ) vẫn nhận.",
+        run(e) { const t = e.token(e.claims({ jti: "j-1" })), t2 = e.token(e.claims({ jti: "j-2" })); e.jtiHuy.add("j-1"); e.kiem(t, "thu_hoi", "jti bị hủy"); e.kiem(t2, "ok", "jti khác"); e.vers.set("17", 4); e.kiem(t2, "thu_hoi", "ver 3 < 4"); e.kiem(e.token(e.claims({ ver: 4 })), "ok", "ver 4"); e.kiem(e.token(e.claims({ ver: 5 })), "ok", "ver 5, bản sao còn 4"); e.kiem(e.token(e.claims({ sub: "18" })), "ok", "user khác"); const c = e.claims(); delete c.ver; e.kiem(e.token(c), "thu_hoi", "thiếu ver"); } },
+      { name: "Xoay vòng", desc: "Mỗi lần refresh ra cặp token mới đúng claims, token con được lưu trong kho và dùng tiếp được.",
+        async run(e) { let t = e.moDau("shopk_gia_r1"); const thay = new Set([t]), jti = new Set(), han = e.rt.get(t).hetHan; for (let i = 1; i <= 3; i++) { const g0 = e.gio(); const r = await e.lam(t, "ok", "lần " + i); ok(!thay.has(r.refresh), "lần " + i + ": refresh token phải là chuỗi mới"); thay.add(r.refresh); const p = r.access.split("."); const h = e.giaiMa(p[0]), c = e.giaiMa(p[1]); ok(h.kid === "k2" && h.alg === "toy-A" && p[2] === e.ky("toy-A", p[0] + "." + p[1], e.CAUHINH.khoa.k2.biMat), "access phải ký bằng khóa kidKy"); ok(c.iss === e.CAUHINH.iss && c.aud === "don-hang" && c.sub === "17" && c.ver === 3, "claims sai: " + JSON.stringify(c)); ok(c.iat >= g0 && c.iat <= e.gio() && c.exp - c.iat === 300, "iat phải là giờ hiện tại, exp = iat + 300"); ok(c.jti && !jti.has(c.jti), "jti phải có và không trùng"); jti.add(c.jti); const rec = e.rt.get(r.refresh); ok(rec && rec.ho === "f1" && rec.user === "17" && !rec.dung, "token con phải được ghi vào kho, cùng họ"); ok(rec.hetHan === han, "token con phải giữ nguyên hetHan của token đầu họ, không gia hạn"); t = r.refresh; await sleep(300000); } } },
+      { name: "Dùng lại thì hủy cả họ", desc: "Gửi lại R1 sau khoảng ân hạn → dung_lai, rồi R2 cũng da_huy. Họ khác của cùng người không bị ảnh hưởng.",
+        async run(e) { const r1 = e.moDau("shopk_gia_r1"), khac = e.moDau("shopk_gia_x1", "f2"); const a = await e.lam(r1, "ok", "dùng R1"); await sleep(240000); await e.lam(r1, "dung_lai", "gửi lại R1 sau 4 phút"); await e.lam(a.refresh, "da_huy", "R2 sau khi họ bị hủy"); await e.lam(khac, "ok", "thiết bị khác (họ f2)"); ok(!e.hoHuy.has("f2"), "không được hủy họ khác"); } },
+      { name: "Con đã dùng thì không còn ân hạn", desc: "R1 → R2 → R3 rồi gửi lại R1 trong vòng 10 giây: không phải hai tab, phải hủy họ.",
+        async run(e) { const r1 = e.moDau("shopk_gia_r1"); const a = await e.lam(r1, "ok", "dùng R1"); const b = await e.lam(a.refresh, "ok", "dùng R2"); await e.lam(r1, "dung_lai", "R1 sau khi R2 đã dùng"); await e.lam(b.refresh, "da_huy", "R3"); } },
+      { name: "Ân hạn tính từ lần đầu", desc: "Ở giây thứ 10 vẫn trả lại đúng kết quả cũ; giây 11 thì hủy. Gửi lại giữa chừng không gia hạn.",
+        async run(e) { const r1 = e.moDau("shopk_gia_r1"); const a = await e.lam(r1, "ok", "dùng R1"); const luc = e.rt.get(r1).dung; ok(luc, "R1 phải được đánh dấu bằng doiNeuChuaDung"); await sleep(8000); const b = await e.lam(r1, "ok", "gửi lại sau 8 giây"); ok(b.refresh === a.refresh && b.access === a.access, "trong ân hạn phải trả đúng cặp token cũ, không cấp mới"); await sleep((luc.luc + 10 - e.gio()) * 1000); await e.lam(r1, "ok", "đúng giây thứ 10"); await sleep(1000); await e.lam(r1, "dung_lai", "giây thứ 11"); } },
+      { name: "Hai tab, hai máy", desc: "Hai máy chủ xử lý cùng một R1 cùng lúc: cả hai thành công với cùng một cặp token, họ không bị hủy và không tách nhánh.",
+        async run(e) { const r1 = e.moDau("shopk_gia_r1"); const [a, b] = await Promise.all([e.lam(r1, "ok", "tab A", e.A), e.lam(r1, "ok", "tab B", e.B)]); ok(a.refresh === b.refresh && a.access === b.access, "hai tab nhận hai cặp khác nhau: chuỗi token đã tách nhánh"); ok(!e.hoHuy.has("f1"), "không được hủy họ"); await sleep(300000); await e.lam(a.refresh, "ok", "dùng tiếp token con"); } },
+      { name: "Kho ghi chậm", desc: "Tab B tới khi tab A đang ghi dở: không hủy họ, và token B nhận được phải dùng được ngay.",
+        async run(e) { const r1 = e.moDau("shopk_gia_r1"); e.tre.ghi = 100; const [a, b] = await Promise.all([e.lam(r1, "ok", "tab A", e.A), sleep(30).then(() => e.lam(r1, "ok", "tab B tới sau 30 ms", e.B))]); await e.lam(b.refresh, "ok", "tab B dùng ngay token vừa nhận", e.B); ok(a.refresh === b.refresh, "hai tab phải nhận cùng một token"); ok(!e.hoHuy.has("f1"), "không được hủy họ"); } },
+      { name: "Khóa, hết hạn, không tồn tại", desc: "User bị khóa không refresh được, kể cả trong ân hạn; token quá hạn → het_han; chuỗi lạ → khong_co.",
+        async run(e) { await e.lam("shopk_gia_la", "khong_co", "chuỗi lạ"); await e.lam(e.moDau("shopk_gia_cu", "f3", "17", e.gio()), "het_han", "đúng thời điểm hết hạn"); const r1 = e.moDau("shopk_gia_r1"); const a = await e.lam(r1, "ok", "trước khi khóa"); e.user("17").biKhoa = true; await e.lam(a.refresh, "bi_khoa", "sau khi khóa"); await e.lam(r1, "bi_khoa", "gửi lại R1 trong ân hạn"); e.user("17").biKhoa = false; e.hoHuy.add("f1"); await e.lam(r1, "da_huy", "họ đã hủy, còn trong ân hạn"); await e.lam(a.refresh, "da_huy", "họ đã hủy"); } },
+    ];
+    function metaOf() { return last; }
+  },
+});
+</script>
+</body>
+</html>

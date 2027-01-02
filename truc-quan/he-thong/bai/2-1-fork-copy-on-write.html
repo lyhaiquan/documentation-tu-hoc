@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2.1 fork và copy-on-write · Lập trình hệ thống và kernel</title>
+<link rel="stylesheet" href="../../thuc-chien/assets/tc.css">
+<link rel="stylesheet" href="../assets/ht.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="2.1" data-course="Lập trình hệ thống và kernel" data-seen="he-thong-da-doc" data-ten-sang="Nền bơ" data-ten-toi="Nền sô cô la">
+<main>
+<div class="crumb">Phần 2 · Tiến trình và tín hiệu · Bài 1</div>
+<h1><code>fork()</code> và copy-on-write: tiến trình 10 GB nhân đôi mà không cần thêm 10 GB</h1>
+<p class="lede">Redis giữ 10 GiB dữ liệu trên máy 16 GiB. Gõ <code>BGSAVE</code>, <code>ps</code> hiện hai tiến trình 10 GB. Máy không hết RAM. Hai tiến trình đó đang chỉ vào cùng một chỗ, cho tới khi một bên ghi.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p><code>BGSAVE</code> gọi <code>fork()</code>: tiến trình con ghi ảnh dữ liệu ra đĩa, tiến trình cha tiếp tục nhận lệnh (bài 8.6 khóa Bên dưới lớp vỏ). Lúc đang lưu, màn hình trông như sau:</p>
+<pre>$ ps -o pid,ppid,rss,cmd -C redis-server          ← minh họa, không phải số đo
+  PID  PPID      RSS  CMD
+ 1201     1 <b>10486000</b>  redis-server *:6379
+ 2950  1201 <b>10485000</b>  redis-rdb-bgsave *:6379</pre>
+<p>Cộng cột <code>RSS</code> ra 20 GB trên máy 16 GiB. Phép cộng đó sai: <code>RSS</code> tính trang dùng chung cho <b>cả hai</b> tiến trình.</p>
+<p>Đo thật thì thấy rõ. Một chương trình C (mục ⑥) giữ mảng 1 GB, <code>fork()</code>, rồi cho cha ghi 1 byte vào 10% số trang. Máy đo: Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo, 7,8 GB RAM, tắt trang lớn cho mảng này.</p>
+<pre>ngay sau fork:   (đơn vị MB, đọc từ /proc/&lt;pid&gt;/smaps_rollup)
+  cha  Rss 1025  Pss 512  Shared_Dirty 1024  Private_Dirty 0
+  con  Rss 1024  Pss 512  Shared_Dirty 1024  Private_Dirty 0
+  fork mất 9,96 ms (lần 2: 13,68), RAM khả dụng giảm <b>2 MB</b>
+
+sau khi cha ghi 10% số trang (26.214 trang):
+  cha  Rss 1025  Pss 564  Shared_Dirty 921  Private_Dirty 102
+  con  Rss 1024  Pss 563  Shared_Dirty 921  Private_Dirty 102
+  26.214 page fault, 170 ms (lần 2: 118), RAM khả dụng giảm <b>102 MB</b></pre>
+<ul>
+<li><code>Shared_Dirty</code>: trang đã ghi, đang có hơn một tiến trình cùng trỏ tới. Ngay sau <code>fork</code> là cả 1 GB.</li>
+<li><code>Private_Dirty</code>: trang đã ghi, chỉ mình tiến trình này có. Lúc đầu bằng 0.</li>
+<li><code>Pss</code>: trang dùng chung được chia đều cho số người dùng. Cộng <code>Pss</code> hai bên ra RAM thật: 512 + 512 = 1024 MB, rồi 564 + 563 ≈ 1127 MB.</li>
+<li>2 MB mất đi lúc <code>fork</code> là bảng trang mới của con: 262.144 mục × 8 byte.</li>
+</ul>
+<p>Từ đây ra ba câu hỏi. Vì sao <code>fork</code> không chép 1 GB? Vì sao khi cha ghi thì RAM lại tăng? Vì sao mỗi lần ghi đầu tiên vào một trang lại chậm hơn?</p>
+<p><b>Suy ra</b> cho Redis 10 GiB (chưa đo, giả sử tăng tuyến tính): 2.621.440 mục bảng trang × 8 byte = 20 MiB. <code>fork</code> mất khoảng 100–140 ms, và trong lúc đó Redis không chạy lệnh nào. Đo trên 256 MB được 2,43 ms, trên 1 GB được khoảng 10 ms, nên giả thiết tuyến tính không vô lý trên máy này. Máy khác sẽ ra số khác.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: chép hết</h2>
+<p>Định nghĩa của <code>fork</code> là con nhận một bản sao bộ nhớ của cha. Cách thẳng nhất là chép từng byte. Chi phí của cách đó, đo trên cùng máy:</p>
+<pre>memcpy 1024 MB (gồm cả page fault của vùng đích):  1062 ms   (lần 2: 848 ms)
+fork copy-on-write của cùng vùng đó:               9,96 ms   (lần 2: 13,68 ms)</pre>
+<p>Suy ra cho 10 GiB:</p>
+<ul>
+<li>Khoảng 8,5–10,6 giây mới chép xong. Cha phải đứng yên suốt thời gian đó, nếu không bản chép không còn là ảnh tại một thời điểm.</li>
+<li>Cần thêm 10 GiB RAM. Máy 16 GiB không đủ cho 10 + 10.</li>
+<li>Nếu con gọi <code>exec</code> ngay để chạy chương trình khác, toàn bộ 10 GiB vừa chép bị vứt đi.</li>
+</ul>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: chưa ghi thì chưa chép</h2>
+<p><b>Copy-on-write (COW):</b> <code>fork</code> chỉ chép *bản đồ* (bảng trang), không chép dữ liệu. Cả hai bên cùng trỏ vào các khung trang cũ, và cả hai đều <b>mất quyền ghi</b>. Bên nào ghi trước thì CPU báo lỗi trang, kernel chép đúng một trang 4 KB đó cho bên ghi rồi cho chạy tiếp. Trang không ai ghi thì không bao giờ bị chép.</p>
+<p>Giá phải trả được dời từ lúc <code>fork</code> sang lúc ghi: mỗi trang bị ghi lần đầu tốn một page fault, đo được 6,48 µs (lần 2: 4,48). Lần ghi sau vào trang đó không còn fault: ghi lại đúng 26.214 trang mất 0,55 ms thay vì 170 ms.</p>
+<h3>RAM thêm khi ghi phụ thuộc số trang bị chạm, không phải số byte</h3>
+<p>Ví dụ trên 1 GiB dữ liệu, con còn sống, trang 4 KiB:</p>
+<table>
+<tr><th>Cha ghi</th><th>Số trang chạm</th><th>RAM thêm</th></tr>
+<tr><td>1 byte vào mỗi trang của 10% số trang</td><td>26.214</td><td>102 MiB (khớp số đo)</td></tr>
+<tr><td>100 MiB liền nhau</td><td>25.600</td><td>100 MiB</td></tr>
+<tr><td>100 MiB, nhưng ghi mãi vào một trang</td><td>1</td><td>4 KiB</td></tr>
+<tr><td>1 byte vào mỗi trang của cả mảng (256 KiB dữ liệu)</td><td>262.144</td><td>1 GiB</td></tr>
+</table>
+<p>Với Redis, lệnh ghi rải ngẫu nhiên là ca xấu. <b>Suy ra</b> cho 10 GiB, giả sử 300.000 lần ghi rơi ngẫu nhiên đều vào 2,6 triệu trang: khoảng 283.000 trang khác nhau bị chạm, tức thêm khoảng 1,1 GiB và 1,3–1,8 giây xử lý fault rải trong lúc lưu. Đó là lý do RAM leo dần và độ trễ nhích lên khi <code>BGSAVE</code> chạy lúc ghi dồn dập.</p>
+<h3>Khi con gọi exec ngay: vfork và posix_spawn</h3>
+<p>COW vẫn phải chép bảng trang. Nếu con <code>exec</code> ngay thì bảng vừa chép cũng bị vứt. <code>vfork</code> bỏ luôn bước đó: con <b>mượn</b> bộ nhớ của cha, cha bị treo tới khi con gọi <code>execve</code> hoặc <code>_exit</code>. <code>posix_spawn</code> của glibc dựa trên cùng cơ chế (<code>clone</code> với <code>CLONE_VM</code> và <code>CLONE_VFORK</code>). Đo với cha đang giữ 1 GB, chạy <code>/bin/true</code>:</p>
+<pre>fork + exec    14,31 ms/lần   (lần 2: 13,72)
+posix_spawn     0,42 ms/lần   (lần 2: 0,51)</pre>
+<p>Đừng tự gọi <code>vfork</code> nếu không buộc phải: con đang dùng chung cả stack với cha, làm gì khác ngoài <code>exec</code> và <code>_exit</code> là hỏng cha. Dùng <code>posix_spawn</code>. Redis <code>BGSAVE</code> thì không thay được, vì con cần đọc chính dữ liệu đó.</p>
+<h3>Trang lớn (THP): fork rẻ hơn, giá lúc ghi tùy kernel</h3>
+<p>Xin trang lớn 2 MB cho mảng (<code>MADV_HUGEPAGE</code>) thì một mục ở tầng trên phủ 512 trang nhỏ, nên có ít thứ phải chép hơn. Đo được: <code>fork</code> 0,49 ms thay vì khoảng 10 ms.</p>
+<p>Cái giá thường được nhắc là mỗi lần ghi phải chép cả 2 MB. Điều đó đúng với kernel cũ. Từ bản 5.8 (năm 2020), gặp ghi vào trang lớn đang dùng chung thì kernel tách nó thành 512 mục 4 KB rồi chỉ chép phần bị ghi. Số đo trên 6.6 khớp: ghi 26.214 trang 4 KB ra 26.214 fault, 118 ms, RAM khả dụng giảm 102 MB chứ không phải cả vùng. Cái giá còn lại là vùng đó mất trang lớn cho tới khi kernel gộp lại. Lời khuyên tắt THP cho Redis trong tài liệu của Redis vẫn nên theo nếu bạn chưa đo.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>fork làm gì</h3>
+<ol>
+<li>Tạo <code>task_struct</code> mới cho con, rồi chép mô tả không gian địa chỉ: <code>mm_struct</code> và danh sách VMA (mỗi VMA là một vùng kèm quyền đọc, ghi, chạy, riêng hay chia sẻ). Trong mã nguồn: <code>copy_process</code> → <code>copy_mm</code> → <code>dup_mm</code> → <code>dup_mmap</code>.</li>
+<li>Với mỗi VMA, <code>copy_page_range</code> chép các mục bảng trang sang con. Vùng nhớ ẩn danh riêng (heap, stack) phải chép. Một số vùng ánh xạ file chưa bị sửa thì bỏ qua, con tự fault lại khi cần.</li>
+<li>Với vùng <b>riêng và ghi được</b>, gỡ bit ghi ở mục của <b>cả cha lẫn con</b>. VMA vẫn ghi "được phép ghi". Chỉ mục bảng trang nói "không".</li>
+<li>Tăng bộ đếm tham chiếu của mỗi khung trang.</li>
+<li>Xả TLB của cha. TLB là cache của CPU cho bảng trang; mục cũ vẫn nói "ghi được" và CPU tin nó.</li>
+</ol>
+<p>Vì vậy thời gian <code>fork</code> tăng theo số mục bảng trang của cha, không theo số byte.</p>
+<h3>Lúc ghi: hai lớp quyền</h3>
+<p>CPU thấy mục bảng trang không cho ghi thì báo page fault. Kernel hỏi VMA trước:</p>
+<table>
+<tr><th>VMA nói</th><th>Mục bảng trang</th><th>Kernel làm gì</th></tr>
+<tr><td>Không được ghi (ví dụ trang lệnh, <code>r-x</code>)</td><td>chỉ đọc</td><td>Gửi <code>SIGSEGV</code>. Không chép gì</td></tr>
+<tr><td>Được ghi, riêng</td><td>chỉ đọc, khung có nhiều người trỏ</td><td>Cấp khung mới, chép 4 KB, trỏ bên ghi sang đó (<code>do_wp_page</code> → <code>wp_page_copy</code>)</td></tr>
+<tr><td>Được ghi, riêng</td><td>chỉ đọc, chỉ còn mình mình</td><td>Bật lại bit ghi, <b>không chép</b> (<code>wp_page_reuse</code>)</td></tr>
+<tr><td>Được ghi, chia sẻ (<code>MAP_SHARED</code>)</td><td>ghi được sẵn</td><td><code>fork</code> không gỡ bit ghi. Hai bên thấy thay đổi của nhau</td></tr>
+</table>
+<p>"Chỉ còn mình mình thì dùng lại" là mô tả rút gọn; điều kiện thật trong kernel có thêm vài trường hợp. Số đo khớp: khi con đã chết, cha ghi 26.214 trang khác vẫn ra 26.214 fault nhưng chỉ mất 21,5 ms (lần 2: 30,7) so với 170 ms (118), vì không phải cấp khung và chép.</p>
+<h3>Vì sao fork có thể trả ENOMEM dù chưa chép gì</h3>
+<p>Con có quyền ghi vào mọi trang riêng, nên trong tệ nhất hệ thống phải cấp thêm bằng đúng chừng đó. <code>vm.overcommit_memory</code> quyết định kernel hứa đến đâu:</p>
+<ul>
+<li><code>2</code> (chặt): <code>fork</code> phải cam kết thêm toàn bộ vùng riêng ghi được. Vượt giới hạn cam kết thì trả <code>ENOMEM</code>, dù RAM còn trống.</li>
+<li><code>1</code>: luôn cho qua. Nếu sau đó thật sự hết RAM, OOM killer giết một tiến trình.</li>
+<li><code>0</code> (mặc định): kernel tự ước lượng. Cách ước lượng đổi theo phiên bản, đừng dựa vào một con số cụ thể.</li>
+</ul>
+
+<h2><span class="no">⑤</span>Lab: viết fork, lỗi trang và exit</h2>
+<p>Bạn viết ba hàm trên một mô hình nhỏ. Mỗi khung trang chứa 4 số, mỗi "tiến trình" có bảng trang và danh sách vùng.</p>
+<table class=api>
+<tr><th>Có sẵn</th><th>Ý nghĩa</th></tr>
+<tr><td><code>k.frames[pfn]</code></td><td><code>{ ref, data }</code>. <code>ref</code> là số mục bảng trang đang trỏ tới; 0 là khung trống</td></tr>
+<tr><td><code>k.allocFrame()</code></td><td>Trả số khung mới (đã đặt <code>ref = 1</code>), hoặc <code>null</code> khi hết RAM</td></tr>
+<tr><td><code>k.newProc()</code></td><td>Trả tiến trình rỗng <code>{ pid, vmas: [], pt: {} }</code></td></tr>
+<tr><td><code>k.flushTlb(proc)</code></td><td>Xóa mọi mục TLB của <code>proc</code></td></tr>
+<tr><td><code>proc.vmas</code></td><td><code>[{ start, end, writable, shared }]</code>, vùng là <code>start ≤ vpn &lt; end</code></td></tr>
+<tr><td><code>proc.pt[vpn]</code></td><td><code>{ pfn, w }</code>. <code>w</code> là quyền ghi mà CPU nhìn thấy</td></tr>
+</table>
+<p>Ba hàm phải viết:</p>
+<ol>
+<li><code>fork(k, parent)</code> trả về tiến trình con. Con có bản riêng của <code>vmas</code> và <code>pt</code>, trỏ vào cùng khung, không xin khung mới. Trang riêng thì không bên nào được ghi thẳng.</li>
+<li><code>handleFault(k, proc, vpn)</code> được gọi khi ghi vào mục có <code>w = false</code>. Trả <code>"ok"</code> (đã sửa xong, ghi lại được), <code>"segv"</code> (vùng không cho ghi) hoặc <code>"oom"</code> (hết RAM; khi đó không được đổi gì).</li>
+<li><code>exit(k, proc)</code> bỏ mọi mapping của <code>proc</code>: giảm <code>ref</code> từng khung, để <code>proc.pt</code> rỗng. Lời giải còn xả TLB của <code>proc</code> cho đúng thói quen; bộ kiểm không bắt việc này.</li>
+</ol>
+<p>MMU của lab (đã viết sẵn) làm như CPU: tra <b>TLB trước</b>, không có mới đọc <code>proc.pt</code> rồi chép mục đó vào TLB. Ghi vào mục không có <code>w</code> thì nó bỏ mục TLB đang lỗi, gọi <code>handleFault</code>, rồi thử lại một lần. Nó không tự xả gì khác.</p>
+<p>Lab đơn giản hóa: mọi mục đều được chép, không có nạp trang lười, không có bảng nhiều tầng. Code ban đầu là cách "chép hết" của mục ②.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: vì sao phải xả TLB khi chỉ đổi quyền</summary>
+<p>Sửa <code>pte.w = false</code> chỉ sửa bảng trang trong RAM. CPU có thể vẫn giữ bản cũ <code>w = true</code> trong TLB và ghi thẳng vào khung chung, không fault nào xảy ra.</p></details>
+<details class="hint"><summary>Gợi ý: thứ tự trong handleFault</summary>
+<p>Hỏi vùng trước (<code>writable</code>), rồi mới tới khung. Nếu còn người khác trỏ tới: xin khung mới trước, xin được rồi mới giảm <code>ref</code> khung cũ. Chép dữ liệu bằng <code>[...data]</code>, đừng chép tham chiếu.</p></details>
+<h3>Làm lại trên Linux thật (tùy chọn, 20 phút)</h3>
+<p>Cần Linux, <code>gcc</code> và <code>strace</code> (cho bước 5). Trên Windows dùng WSL2. Chương trình dùng 1 GB RAM cho mảng, thêm khoảng 0,1 GB khi ghi.</p>
+<div class="lab">
+<ol>
+<li>Lưu hai file ở mục ⑥, rồi <code>gcc -O1 -Wall cow.c -o cow &amp;&amp; ./cow</code>. So với số ở mục ①: số MB sẽ gần giống, số ms sẽ khác.</li>
+<li>Nhìn từ bên ngoài: <code>./cow 30 &gt; out.txt &amp;</code> rồi <code>sleep 5; grep -E '^(Rss|Pss|Shared_Dirty|Private_Dirty)' /proc/$!/smaps_rollup</code>. Đơn vị là kB.</li>
+<li>Con của nó: thay <code>/proc/$!/</code> bằng <code>/proc/$(pgrep -P $!)/</code>. Xong thì <code>wait; cat out.txt</code>.</li>
+<li>Trang lớn: <code>./cow 0 1</code>. So thời gian <code>fork</code> và số MB giảm sau khi ghi.</li>
+<li><code>gcc -O1 -Wall spawn.c -o spawn &amp;&amp; ./spawn</code>, rồi <code>strace -f -e trace=clone,clone3,vfork ./spawn</code>: <code>fork</code> hiện ra là <code>clone(… SIGCHLD)</code>, còn <code>posix_spawn</code> là <code>clone3</code> có <code>CLONE_VM|CLONE_VFORK</code> (với glibc trên Ubuntu 24.04).</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">cow.c · đo fork, lỗi trang và smaps_rollup</div>
+<pre>#<span class="kw">include</span> &lt;signal.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/mman.h&gt;
+#<span class="kw">include</span> &lt;sys/resource.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">static</span> double <span class="f">ms</span>(<span class="kw">void</span>) {
+  <span class="kw">struct</span> timespec t;
+  <span class="f">clock_gettime</span>(CLOCK_MONOTONIC, &amp;t);
+  <span class="kw">return</span> t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+<span class="kw">static</span> <span class="kw">long</span> <span class="f">faults</span>(<span class="kw">void</span>) {                 <span class="c">// số page fault nhẹ của tiến trình này</span>
+  <span class="kw">struct</span> rusage r;
+  <span class="f">getrusage</span>(RUSAGE_SELF, &amp;r);
+  <span class="kw">return</span> r.ru_minflt;
+}
+<span class="kw">static</span> <span class="kw">long</span> <span class="f">avail_mb</span>(<span class="kw">void</span>) {               <span class="c">// MemAvailable của cả máy</span>
+  <span class="kw">char</span> line[<span class="s">128</span>];
+  <span class="kw">long</span> kb = <span class="s">0</span>;
+  FILE *f = <span class="f">fopen</span>(<span class="s">"/proc/meminfo"</span>, <span class="s">"r"</span>);
+  <span class="kw">if</span> (!f) <span class="kw">return</span> <span class="s">0</span>;
+  <span class="kw">while</span> (<span class="f">fgets</span>(line, <span class="kw">sizeof</span> line, f))
+    <span class="kw">if</span> (<span class="f">sscanf</span>(line, <span class="s">"MemAvailable: %ld"</span>, &amp;kb) == <span class="s">1</span>) <span class="kw">break</span>;
+  <span class="f">fclose</span>(f);
+  <span class="kw">return</span> kb / <span class="s">1024</span>;
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">show</span>(<span class="kw">const</span> <span class="kw">char</span> *who, <span class="kw">pid_t</span> pid) {
+  <span class="kw">char</span> path[<span class="s">64</span>], line[<span class="s">256</span>];
+  <span class="kw">long</span> v, rss = <span class="s">0</span>, pss = <span class="s">0</span>, sd = <span class="s">0</span>, pd = <span class="s">0</span>;
+  <span class="f">snprintf</span>(path, <span class="kw">sizeof</span> path, <span class="s">"/proc/%d/smaps_rollup"</span>, (<span class="kw">int</span>)pid);
+  FILE *f = <span class="f">fopen</span>(path, <span class="s">"r"</span>);
+  <span class="kw">if</span> (!f) { <span class="f">perror</span>(path); <span class="kw">return</span>; }
+  <span class="kw">while</span> (<span class="f">fgets</span>(line, <span class="kw">sizeof</span> line, f)) {
+    <span class="kw">if</span> (<span class="f">sscanf</span>(line, <span class="s">"Rss: %ld"</span>, &amp;v) == <span class="s">1</span>) rss = v;
+    <span class="kw">if</span> (<span class="f">sscanf</span>(line, <span class="s">"Pss: %ld"</span>, &amp;v) == <span class="s">1</span>) pss = v;
+    <span class="kw">if</span> (<span class="f">sscanf</span>(line, <span class="s">"Shared_Dirty: %ld"</span>, &amp;v) == <span class="s">1</span>) sd = v;
+    <span class="kw">if</span> (<span class="f">sscanf</span>(line, <span class="s">"Private_Dirty: %ld"</span>, &amp;v) == <span class="s">1</span>) pd = v;
+  }
+  <span class="f">fclose</span>(f);
+  <span class="f">printf</span>(<span class="s">"  %-4s pid %d  Rss %ld  Pss %ld  Shared_Dirty %ld  Private_Dirty %ld (MB)\n"</span>,
+         who, (<span class="kw">int</span>)pid, rss / <span class="s">1024</span>, pss / <span class="s">1024</span>, sd / <span class="s">1024</span>, pd / <span class="s">1024</span>);
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">write_pages</span>(<span class="kw">volatile</span> <span class="kw">char</span> *a, <span class="kw">size_t</span> from, <span class="kw">size_t</span> count, <span class="kw">char</span> val, <span class="kw">const</span> <span class="kw">char</span> *label) {
+  <span class="kw">long</span> f0 = <span class="f">faults</span>(), m0 = <span class="f">avail_mb</span>();
+  double t = <span class="f">ms</span>();
+  <span class="kw">for</span> (<span class="kw">size_t</span> i = from; i &lt; from + count; i++) a[i * <span class="s">4096</span>] = val;
+  t = <span class="f">ms</span>() - t;
+  <span class="f">printf</span>(<span class="s">"%s: %zu trang, %.1f ms, %ld page fault, kha dung giam %ld MB\n"</span>,
+         label, count, t, <span class="f">faults</span>() - f0, m0 - <span class="f">avail_mb</span>());
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="f">setvbuf</span>(stdout, <span class="kw">NULL</span>, _IOLBF, <span class="s">0</span>);                  <span class="c">// ghi ra file vẫn đúng thứ tự dòng</span>
+  <span class="kw">int</span> hold = argc &gt; <span class="s">1</span> ? <span class="f">atoi</span>(argv[<span class="s">1</span>]) : <span class="s">0</span>;           <span class="c">// giữ con sống thêm bao nhiêu giây</span>
+  <span class="kw">int</span> huge = argc &gt; <span class="s">2</span> &amp;&amp; <span class="f">atoi</span>(argv[<span class="s">2</span>]);              <span class="c">// 1 = xin trang lớn (THP)</span>
+  <span class="kw">size_t</span> n = (<span class="kw">size_t</span>)<span class="s">1</span> &lt;&lt; <span class="s">30</span>, pages = n / <span class="s">4096</span>, w = pages / <span class="s">10</span>;
+  <span class="kw">char</span> *a = <span class="f">mmap</span>(<span class="kw">NULL</span>, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -<span class="s">1</span>, <span class="s">0</span>);
+  <span class="kw">if</span> (a == MAP_FAILED) { <span class="f">perror</span>(<span class="s">"mmap"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="f">madvise</span>(a, n, huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+  <span class="f">memset</span>(a, <span class="s">1</span>, n);
+
+  <span class="kw">int</span> go[<span class="s">2</span>], done[<span class="s">2</span>];
+  <span class="kw">if</span> (<span class="f">pipe</span>(go) || <span class="f">pipe</span>(done)) { <span class="f">perror</span>(<span class="s">"pipe"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="f">fflush</span>(<span class="kw">NULL</span>);                                      <span class="c">// kẻo con in lại bộ đệm của cha</span>
+  <span class="kw">long</span> m0 = <span class="f">avail_mb</span>();
+  double t = <span class="f">ms</span>();
+  <span class="kw">pid_t</span> child = <span class="f">fork</span>();
+  <span class="kw">if</span> (child &lt; <span class="s">0</span>) { <span class="f">perror</span>(<span class="s">"fork"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="kw">if</span> (child == <span class="s">0</span>) {
+    <span class="kw">char</span> c;
+    <span class="kw">if</span> (<span class="f">read</span>(go[<span class="s">0</span>], &amp;c, <span class="s">1</span>) != <span class="s">1</span>) <span class="f">_exit</span>(<span class="s">1</span>);           <span class="c">// chờ cha ghi xong</span>
+    <span class="f">printf</span>(<span class="s">"con doc a[0] = %d (cha da ghi 2)\n"</span>, a[<span class="s">0</span>]);
+    <span class="f">fflush</span>(stdout);
+    <span class="kw">if</span> (<span class="f">write</span>(done[<span class="s">1</span>], <span class="s">"x"</span>, <span class="s">1</span>) != <span class="s">1</span>) <span class="f">_exit</span>(<span class="s">1</span>);
+    <span class="f">pause</span>();
+    <span class="f">_exit</span>(<span class="s">0</span>);
+  }
+  <span class="f">printf</span>(<span class="s">"fork: %.2f ms, kha dung giam %ld MB\n"</span>, <span class="f">ms</span>() - t, m0 - <span class="f">avail_mb</span>());
+  <span class="f">show</span>(<span class="s">"cha"</span>, <span class="f">getpid</span>());
+  <span class="f">show</span>(<span class="s">"con"</span>, child);
+
+  <span class="f">write_pages</span>(a, <span class="s">0</span>, w, <span class="s">2</span>, <span class="s">"cha ghi 10% so trang"</span>);
+  <span class="kw">char</span> c;
+  <span class="kw">if</span> (<span class="f">write</span>(go[<span class="s">1</span>], <span class="s">"x"</span>, <span class="s">1</span>) != <span class="s">1</span> || <span class="f">read</span>(done[<span class="s">0</span>], &amp;c, <span class="s">1</span>) != <span class="s">1</span>) { <span class="f">perror</span>(<span class="s">"pipe"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="f">show</span>(<span class="s">"cha"</span>, <span class="f">getpid</span>());
+  <span class="f">show</span>(<span class="s">"con"</span>, child);
+  <span class="f">write_pages</span>(a, <span class="s">0</span>, w, <span class="s">3</span>, <span class="s">"ghi lai dung cac trang do"</span>);
+
+  <span class="f">fflush</span>(<span class="kw">NULL</span>);
+  <span class="f">sleep</span>(hold);
+  <span class="f">kill</span>(child, SIGKILL);
+  <span class="f">waitpid</span>(child, <span class="kw">NULL</span>, <span class="s">0</span>);
+  <span class="f">write_pages</span>(a, pages - w, w, <span class="s">4</span>, <span class="s">"con da chet, ghi 10% trang khac"</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="file">spawn.c · fork+exec so với posix_spawn</div>
+<pre>#<span class="kw">include</span> &lt;spawn.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;sys/mman.h&gt;
+#<span class="kw">include</span> &lt;sys/wait.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;unistd.h&gt;
+
+<span class="kw">extern</span> <span class="kw">char</span> **environ;
+
+<span class="kw">static</span> double <span class="f">ms</span>(<span class="kw">void</span>) {
+  <span class="kw">struct</span> timespec t;
+  <span class="f">clock_gettime</span>(CLOCK_MONOTONIC, &amp;t);
+  <span class="kw">return</span> t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">void</span>) {
+  <span class="kw">size_t</span> n = (<span class="kw">size_t</span>)<span class="s">1</span> &lt;&lt; <span class="s">30</span>;                 <span class="c">// cha giữ 1 GB để fork có việc mà làm</span>
+  <span class="kw">char</span> *a = <span class="f">mmap</span>(<span class="kw">NULL</span>, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -<span class="s">1</span>, <span class="s">0</span>);
+  <span class="kw">if</span> (a == MAP_FAILED) { <span class="f">perror</span>(<span class="s">"mmap"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+  <span class="f">madvise</span>(a, n, MADV_NOHUGEPAGE);
+  <span class="f">memset</span>(a, <span class="s">1</span>, n);
+
+  <span class="kw">char</span> *args[] = { <span class="s">"/bin/true"</span>, <span class="kw">NULL</span> };
+  <span class="kw">int</span> runs = <span class="s">20</span>;
+
+  double t = <span class="f">ms</span>();
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; runs; i++) {
+    <span class="kw">pid_t</span> p = <span class="f">fork</span>();
+    <span class="kw">if</span> (p == <span class="s">0</span>) { <span class="f">execv</span>(args[<span class="s">0</span>], args); <span class="f">_exit</span>(<span class="s">127</span>); }
+    <span class="kw">if</span> (p &lt; <span class="s">0</span>) { <span class="f">perror</span>(<span class="s">"fork"</span>); <span class="kw">return</span> <span class="s">1</span>; }
+    <span class="f">waitpid</span>(p, <span class="kw">NULL</span>, <span class="s">0</span>);
+  }
+  <span class="f">printf</span>(<span class="s">"fork + exec : %.2f ms/lan\n"</span>, (<span class="f">ms</span>() - t) / runs);
+
+  t = <span class="f">ms</span>();
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; runs; i++) {
+    <span class="kw">pid_t</span> p;
+    <span class="kw">int</span> err = <span class="f">posix_spawn</span>(&amp;p, args[<span class="s">0</span>], <span class="kw">NULL</span>, <span class="kw">NULL</span>, args, environ);
+    <span class="kw">if</span> (err) { <span class="f">fprintf</span>(stderr, <span class="s">"posix_spawn: %s\n"</span>, <span class="f">strerror</span>(err)); <span class="kw">return</span> <span class="s">1</span>; }
+    <span class="f">waitpid</span>(p, <span class="kw">NULL</span>, <span class="s">0</span>);
+  }
+  <span class="f">printf</span>(<span class="s">"posix_spawn : %.2f ms/lan\n"</span>, (<span class="f">ms</span>() - t) / runs);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="callout">Trên production: đừng đọc <code>RSS</code> cộng dồn để kết luận thiếu RAM, hãy xem <code>Pss</code> hoặc <code>Private_Dirty</code>. Với Redis, <code>rdb_last_cow_size</code> trong <code>INFO persistence</code> cho biết lần lưu vừa rồi phải chép bao nhiêu, <code>latest_fork_usec</code> trong <code>INFO stats</code> cho biết <code>fork</code> chặn bao lâu. Chừa RAM trống theo số đo đó, không theo kích thước dữ liệu nhân hai.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Linux Kernel Development 3rd Ed (Robert Love).pdf" data-page="58" data-vi="Linux Kernel Development 3rd Ed (Robert Love).vi.mono.pdf">Linux Kernel Development · Copy-on-Write</a><span class="why">Vì sao fork chỉ tốn bảng trang và task_struct. Sách viết cho 2.6.34.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="565" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">The Linux Programming Interface · Memory Semantics of fork()</a><span class="why">Bảng trang của cha và con trước, sau khi ghi.</span></li>
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="567" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">The Linux Programming Interface · The vfork() System Call</a><span class="why">Con mượn bộ nhớ của cha, và những việc con không được làm.</span></li>
+<li><a class="book" data-file="CSAPP_2016.pdf" data-page="861" data-vi="CSAPP_2016.vi.mono.pdf">CSAPP · The fork Function Revisited</a><span class="why">fork nhìn qua ánh xạ bộ nhớ: private copy-on-write.</span></li>
+<li><a class="book" data-file="Operating Systems - Three Easy Pieces.pdf" data-page="274" data-vi="Operating Systems - Three Easy Pieces.vi.mono.pdf">OSTEP · VAX/VMS: copy-on-write</a><span class="why">Lười có ích: chỉ chép khi có người ghi, và vì sao điều đó hợp với cặp fork, exec.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../../thuc-chien/assets/tc-core.js"></script>
+<script src="../assets/ht-3d.js"></script>
+<script src="../../thuc-chien/assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const TL = "chỉ đọc", RW = "ghi";
+/* f: khung = [chữ, ref, tone, chép từ khung]; p, c: bảng trang của cha, con = [số khung, quyền, tone nhãn] */
+const F2 = [["10", 1], ["20", 1]], S2 = [["10", 2], ["20", 2]];
+const P0 = [[1, RW], [2, RW]], R2 = [[1, TL], [2, TL]];
+HT.scene({
+  el: "#demo", vb: [960, 580], aria: "Bảng trang của cha, của con và các khung trang vật lý trong khi fork và ghi",
+  legend: [["bo", "của cha"], ["coban", "của con"], ["kem", "trang dùng chung hoặc chưa đổi"], ["loi", "lỗi trang hoặc sai"]],
+  term: true, chong: [["tile", "tile"]],
+  modes: [
+    { name: "Chép hết", sub: "cách ngây thơ", steps: [
+      { p: P0, f: F2, n: "Cha có hai trang A và B. Mỗi mục bảng trang trỏ tới một khung trong RAM và mang quyền của nó. ref là số mục đang trỏ tới khung.",
+        term: [T("cha: 2 trang, 2 khung", "p")] },
+      { p: P0, c: [[3, RW], [4, RW]], f: [["10", 1], ["20", 1], ["10", 1, "coban", 1], ["20", 1, "coban", 2]], k: 1, d: 4,
+        v: "fork chép cả dữ liệu: 4 khung cho 2 trang nội dung",
+        n: "Kernel xin khung mới cho con và chép từng byte. Cha phải đứng yên tới khi chép xong, nếu không con nhận một ảnh nửa cũ nửa mới.",
+        term: [T("memcpy 1 GB: 1062 ms (lần 2: 848)", "warn")] },
+      { p: P0, c: [[3, RW], [4, RW]], f: [["10", 1], ["20", 1], ["10", 1, "coban"], ["20", 1, "coban"]], act: [["c", 0, "10", "coban", 1]],
+        v: "Con chỉ đọc: hai bản chép giống hệt bản gốc",
+        n: "Nếu con chỉ đọc (ghi ảnh ra đĩa) thì bản chép không bao giờ khác bản gốc. Toàn bộ thời gian và RAM bỏ ra không mua được gì.",
+        term: [T("con đọc A = 10", "p")] },
+      { p: P0, c: [[3, RW], [4, RW]], f: [["10", 1], ["20", 1], ["10", 1, "loi"], ["20", 1, "loi"]], bad: 1,
+        v: "10 GiB: 8,5–10,6 giây và thêm 10 GiB (suy ra)",
+        n: "Phóng to lên Redis 10 GiB: cha đứng nhiều giây và máy 16 GiB không đủ chỗ cho bản thứ hai. Cần một cách mà con vẫn thấy ảnh riêng nhưng không chép trước.",
+        term: [T("10 + 10 GiB > 16 GiB RAM", "err")] },
+    ] },
+    { name: "Copy-on-write", sub: "từng bước", steps: [
+      { p: P0, f: F2, n: "Trước fork, cha ghi được cả A và B. Chỉ có một người trỏ vào mỗi khung.",
+        term: [T("cha: A=10, B=20", "p")] },
+      { p: R2, c: R2, f: S2, k: 1, d: 3.6,
+        v: "Chép bảng trang, ref = 2, gỡ quyền ghi ở cả hai bên",
+        n: "Con có bảng trang riêng nhưng trỏ vào cùng khung. Quyền ghi bị gỡ ở con và ở cả cha, vì cha ghi thẳng cũng làm con thấy đổi. Sau đó xả TLB của cha.",
+        term: [T("fork(): 9,96 ms cho 1 GB, thêm 2 MB bảng trang", "ok")] },
+      { p: R2, c: R2, f: S2, act: [["p", 0, "10", "bo", 1], ["c", 0, "10", "coban", 1]], v: "Cùng đọc một khung: không fault, không chép",
+        n: "Quyền đọc vẫn còn, nên cả hai đọc như thường. Trang không bao giờ bị ghi sẽ dùng chung mãi.",
+        term: [T("cha đọc A = 10 · con đọc A = 10", "p")] },
+      { p: [[1, TL, "loi"], [2, TL]], c: R2, f: S2, fault: "p0", bad: 1, d: 3.4, v: "Cha ghi A = 11: mục chỉ đọc, CPU báo page fault",
+        n: "CPU không biết gì về fork. Nó chỉ thấy mục này không cho ghi và chuyển quyền cho kernel. Lệnh ghi chưa được thực hiện.",
+        term: [T("page fault: ghi vào trang chỉ đọc", "err")] },
+      { p: [[1, TL, "loi"], [2, TL]], c: R2, f: [["10", 2], ["20", 2], ["10", 1, "bo", 1]], k: 1, d: 3.8,
+        v: "VMA cho ghi, ref = 2: cấp khung 3 và chép 4 KB",
+        n: "Kernel xem VMA: vùng này được ghi, vậy đây là copy-on-write chứ không phải lỗi của chương trình. Khung 1 còn người khác dùng, nên cần một bản riêng.",
+        term: [T("VMA: rw, riêng → chép trang", "p")] },
+      { p: [[3, RW, "ok"], [2, TL]], c: R2, f: [["10", 1], ["20", 2], ["11", 1, "bo"]], act: [["p", 0, "11", "bo"]], good: 1, d: 3.6,
+        v: "Cha trỏ sang khung 3, lệnh ghi chạy lại",
+        n: "Kernel trỏ mục A của cha sang khung 3, bật quyền ghi, giảm ref khung 1 còn 1. CPU chạy lại đúng lệnh ghi lúc nãy. Chương trình không biết chuyện gì xảy ra.",
+        term: [T("sau 1 fault: cha A = 11, thêm đúng 4 KB", "ok")] },
+      { p: [[3, RW], [2, TL]], c: R2, f: [["10", 1], ["20", 2], ["11", 1, "bo"]], act: [["c", 0, "10", "coban", 1]], good: 1,
+        v: "Con vẫn thấy ảnh tại thời điểm fork: A = 10",
+        n: "Mục của con không đổi, vẫn trỏ vào khung 1. Đây là tính chất Redis cần: con ghi ra đĩa một ảnh nhất quán trong khi cha tiếp tục sửa.",
+        term: [T("con đọc A = 10", "ok")] },
+      { p: [[3, RW], [2, TL]], c: [[1, RW, "ok"], [2, TL]], f: [["99", 1, "coban"], ["20", 2], ["11", 1, "bo"]], act: [["c", 0, "99", "coban"]], good: 1, k: 1,
+        v: "Con ghi: vẫn fault, nhưng ref = 1 nên dùng lại",
+        n: "Mục của con còn đang chỉ đọc nên lần ghi này vẫn fault. Kernel thấy khung 1 chỉ còn một người trỏ, nên chỉ bật lại quyền ghi. Không cấp khung, không chép.",
+        term: [T("con A = 99 · cha A = 11", "ok")] },
+    ] },
+    { name: "fork rồi exec", sub: "và vfork", steps: [
+      { p: P0, f: F2, n: "Lần này cha gọi fork chỉ để chạy một chương trình khác, như shell hay một server gọi lệnh ngoài.",
+        term: [T("cha muốn chạy /bin/true", "p")] },
+      { p: R2, c: R2, f: S2, k: 1, v: "fork + COW: bảng trang đã chép, dữ liệu chưa",
+        n: "Kernel chép bảng trang và gỡ quyền ghi hai bên. Với 1 GB là 262.144 mục phải chép.",
+        term: [T("fork(): chép 262.144 mục", "warn")] },
+      { p: R2, c: [[5, "chạy", "ok"]], f: [["10", 1], ["20", 1], null, null, ["true", 1, "coban"]],
+        v: "execve: con bỏ hết mapping vừa chép",
+        n: "execve thay toàn bộ không gian địa chỉ của con bằng chương trình mới. ref của khung 1 và 2 về lại 1. Công chép bảng trang thành công cốc.",
+        term: [T("fork + exec: 14,31 ms/lần (cha 1 GB)", "warn")] },
+      { p: [[1, TL, "loi"], [2, TL]], c: [[5, "chạy"]], f: [["10", 1], ["20", 1], null, null, ["true", 1, "coban"]], fault: "p0", v: "Cha còn mục chỉ đọc: thêm một fault, rồi dùng lại",
+        n: "Cha vẫn chưa được trả quyền ghi. Lần ghi đầu vào mỗi trang còn fault một lần, kernel thấy ref = 1 nên chỉ bật lại quyền.",
+        term: [T("fault, ref = 1 → không chép", "p")] },
+      { p: P0, wait: 1, muon: 1, f: F2, v: "vfork: cha bị treo, con dùng bộ nhớ của cha",
+        n: "Làm lại bằng vfork: không tạo không gian địa chỉ mới. Con chạy trên chính bộ nhớ của cha, nên cha phải dừng tới khi con exec hoặc _exit. posix_spawn làm theo cách này.",
+        term: [T("clone3(CLONE_VM|CLONE_VFORK)", "p")] },
+      { p: [[1, RW, "ok"], [2, RW, "ok"]], c: [[5, "chạy", "ok"]], f: [["10", 1], ["20", 1], null, null, ["true", 1, "coban"]], good: 1,
+        v: "Con exec xong, cha chạy tiếp: không chép gì",
+        n: "Con exec nên có không gian địa chỉ riêng và trả lại bộ nhớ mượn. Bảng trang của cha chưa bị đụng tới, không fault nào phát sinh.",
+        term: [T("posix_spawn: 0,42 ms/lần", "ok")] },
+    ] },
+    { name: "Quên xả TLB", sub: "lỗi kernel giả định", steps: [
+      { p: P0, f: F2, tlb: ["ghi được", "bo"], act: [["p", 0, "10", "bo"]],
+        n: "Cha vừa ghi A, nên CPU đang nhớ trong TLB rằng A nằm ở khung 1 và ghi được. TLB là bản chép của mục bảng trang, không tự cập nhật theo bảng.",
+        term: [T("TLB cha: A → khung 1, ghi được", "p")] },
+      { p: R2, c: R2, f: S2, tlb: ["vẫn ghi được", "loi"], bad: 1, v: "Bảng trang đã gỡ quyền ghi, TLB thì chưa",
+        n: "Giả sử fork quên xả TLB. Bảng trang của cha nói chỉ đọc, nhưng CPU không đọc lại bảng khi TLB còn mục.",
+        term: [T("fork() thiếu flush TLB", "err")] },
+      { p: R2, c: R2, f: [["11", 2, "loi"], ["20", 2]], tlb: ["vẫn ghi được", "loi"], act: [["t", 0, "11", "loi"]], bad: 1, f_at: [.6, .85],
+        v: "Cha ghi thẳng khung chung, không có fault",
+        n: "CPU thấy TLB cho ghi nên ghi luôn vào khung 1. Kernel không được gọi, nên không có cơ hội chép.",
+        term: [T("cha: A = 11 (0 page fault)", "err")] },
+      { p: R2, c: [[1, TL, "loi"], [2, TL]], f: [["11", 2, "loi"], ["20", 2]], tlb: ["vẫn ghi được", "loi"], act: [["c", 0, "11", "loi", 1]], bad: 1,
+        v: "Con đọc A = 11: ảnh chụp đã bị sửa",
+        n: "Con thấy giá trị ghi sau thời điểm fork. Với BGSAVE, file lưu ra sẽ trộn dữ liệu cũ và mới mà không có lỗi nào được báo.",
+        term: [T("con đọc A = 11, đáng lẽ là 10", "err")] },
+      { p: [[3, RW, "ok"], [2, TL]], c: R2, f: [["10", 1], ["20", 2], ["11", 1, "bo", 1]], tlb: ["A → khung 3", "ok"], k: 1, good: 1, d: 3.6,
+        v: "Có xả: TLB trượt, đọc bảng, fault, chép",
+        n: "Kernel thật xả TLB sau khi gỡ quyền. Lần ghi sau, CPU phải đọc lại bảng trang, thấy chỉ đọc và fault. Cha nhận khung 3, con giữ nguyên khung 1.",
+        term: [T("flush → cha A = 11, con A = 10", "ok")] },
+    ] },
+  ],
+  draw(g, S) {
+    const FX = k => 120 + (k - 1) * 180, FY = 424;
+    // năm khung RAM
+    for (let k = 1; k <= 5; k++) {
+      const f = S.f[k - 1];
+      g.plate("o" + k, FX(k), FY, 78);
+      if (f) g.block("f" + k, FX(k), FY - 12, { r: 50, text: f[0], tone: f[2] || "kem", from: f[3] && "f" + f[3], lift: 92, at: f[3] ? [.1, .8] : S.f_at || (S.act && !S.act[0][4] ? [.55, .8] : undefined) });
+      g.text("n" + k, FX(k), 492, "khung " + k, { weight: 700 });
+      g.text("r" + k, FX(k), 518, f ? "ref = " + f[1] : "trống", { size: 16, tone: f && f[1] > 1 ? "cam" : "socola" });
+    }
+    // hai tiến trình: bệ, trang, nhãn quyền, dây tới khung
+    const ben = (id, x, ten, tone, arr) => {
+      g.plate("be" + id, x, 152, 150, { label: ten, mau: tone });
+      arr.forEach((m, i) => { const px = arr.length === 1 ? x : x + (i ? 70 : -70);
+        g.block("tile" + id + i, px, 140, { r: 42, h: 13, text: m[0] === 5 ? "lệnh" : "AB"[i], ts: 20, tone });
+        g.pill("q" + id + i, px, 264, m[1], { tone: m[2] || "socola", icon: m[1] === TL ? "khoa" : "mo" });
+        g.wire("w" + id + i, "q" + id + i + ":b", "f" + m[0] + ":t", { tone: m[2] === "loi" ? "loi" : tone }); });
+    };
+    ben("p", 190, S.wait ? "CHA · đang chờ" : "TIẾN TRÌNH CHA", "bo", S.p);
+    if (S.c) ben("c", 770, "TIẾN TRÌNH CON", "coban", S.c);
+    if (S.muon) { g.plate("bec", 770, 152, 150, { label: "TIẾN TRÌNH CON", mau: "coban" });
+      [0, 1].forEach(i => { g.block("tilec" + i, 770 + (i ? 70 : -70), 140, { r: 42, h: 13, text: "AB"[i], ts: 20, tone: "coban", ghost: 1 }); g.wire("wm" + i, "tilec" + i + ":b", "f" + (i + 1) + ":t", { tone: "coban", dash: 1 }); });
+      g.text("muon", 770, 268, "mượn bộ nhớ của cha", { tone: "coban" }); }
+    g.orb("ker", 480, 158, { label: "KERNEL", on: S.k || S.fault, at: S.fault ? [.7, .9] : [0, .25] });
+    if (S.tlb) { g.slab("tlb", 392, 236, 170, 52, { text: "TLB của cha", sub: S.tlb[0], tone: S.tlb[1], ts: 16 }); if ((S.act || []).some(a => a[0] === "t")) g.wire("wt0", "tlb:b", "f1:t", { tone: "loi" }); }
+    (S.act || []).forEach(([b, i, t, tone, rev]) => g.pulse("w" + b + i, { text: t, tone, rev, at: [.3, .75] }));
+    if (S.fault) { g.pulse("wp0", { text: "11", tone: "loi", at: [.05, .55], stop: .2 }); g.shock("qp0", { at: [.32, .7] }); g.bolt("qp0", "ker", { at: [.55, .95] }); }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Cách ngây thơ: fork chép hết. Hãy đổi thành copy-on-write.
+function fork(k, parent) {
+  const child = k.newProc();
+  child.vmas = parent.vmas.map(v => ({ ...v }));
+  for (const vpn in parent.pt) {
+    const pte = parent.pt[vpn];
+    const pfn = k.allocFrame();
+    k.frames[pfn].data = [...k.frames[pte.pfn].data];
+    child.pt[vpn] = { pfn, w: pte.w };
+  }
+  return child;
+}
+
+// Được gọi khi ghi vào mục có w = false. Trả "ok", "segv" hoặc "oom".
+function handleFault(k, proc, vpn) {
+  return "segv";
+}
+
+function exit(k, proc) {
+  for (const vpn in proc.pt) k.frames[proc.pt[vpn].pfn].ref = 0;
+  proc.pt = {};
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const vmaOf = (proc, vpn) => proc.vmas.find(v => vpn >= v.start && vpn < v.end);
+
+function fork(k, parent) {
+  const child = k.newProc();
+  child.vmas = parent.vmas.map(v => ({ ...v }));
+  for (const vpn in parent.pt) {
+    const pte = parent.pt[vpn];
+    if (!vmaOf(parent, +vpn).shared) pte.w = false;   // gỡ quyền ở CHA trước khi chép mục
+    child.pt[vpn] = { pfn: pte.pfn, w: pte.w };       // mục riêng, khung chung
+    k.frames[pte.pfn].ref++;
+  }
+  k.flushTlb(parent);                                  // TLB còn nhớ w = true
+  return child;
+}
+
+function handleFault(k, proc, vpn) {
+  const vma = vmaOf(proc, vpn), pte = proc.pt[vpn];
+  if (!vma || !vma.writable || !pte) return "segv";    // hỏi VMA trước
+  const old = k.frames[pte.pfn];
+  if (old.ref > 1) {                                   // còn người khác: chép
+    const pfn = k.allocFrame();
+    if (pfn === null) return "oom";                    // chưa đổi gì
+    k.frames[pfn].data = [...old.data];
+    old.ref--;
+    pte.pfn = pfn;
+  }
+  pte.w = true;                                        // chỉ còn mình: dùng lại
+  return "ok";
+}
+
+function exit(k, proc) {
+  for (const vpn in proc.pt) k.frames[proc.pt[vpn].pfn].ref--;
+  proc.pt = {};
+  k.flushTlb(proc);
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "ht-lab-2-1", file: "cow.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const RO = { start: 0, end: 1, writable: false, shared: false };    // trang lệnh
+    const PRIV = { start: 1, end: 3, writable: true, shared: false };   // heap
+    const SHM = { start: 3, end: 4, writable: true, shared: true };     // MAP_SHARED
+    const ALL = [RO, PRIV, SHM];
+    function makeEnv(code) {
+      const fns = load(code, ["fork", "handleFault", "exit"]);
+      const stat = { faults: 0, allocs: 0 };
+      function boot(vmas, nframes = 32) {
+        const tlbs = new Map(), procs = [];
+        const k = {
+          frames: [null], procs,
+          allocFrame() {
+            for (let i = 1; i < this.frames.length; i++) if (this.frames[i].ref === 0) { this.frames[i] = { ref: 1, data: [-1, -1, -1, -1] }; stat.allocs++; return i; }
+            return null;
+          },
+          newProc() { const p = { pid: 100 + procs.length, vmas: [], pt: {} }; procs.push(p); tlbs.set(p.pid, new Map()); return p; },
+          flushTlb(p) { ok(p && tlbs.has(p.pid), "flushTlb() phải nhận một tiến trình"); tlbs.get(p.pid).clear(); },
+        };
+        for (let i = 0; i < nframes; i++) k.frames.push({ ref: 0, data: [-1, -1, -1, -1] });
+        const root = k.newProc();
+        root.vmas = vmas.map(v => ({ ...v }));
+        for (const v of vmas) for (let vpn = v.start; vpn < v.end; vpn++) {
+          const pfn = k.allocFrame(); k.frames[pfn].data = [vpn * 10, vpn * 10 + 1, vpn * 10 + 2, vpn * 10 + 3];
+          root.pt[vpn] = { pfn, w: v.writable };
+        }
+        stat.allocs = 0;
+        // MMU: TLB trước, rồi mới bảng trang
+        const translate = (p, vpn) => {
+          const t = tlbs.get(p.pid); let e = t.get(vpn);
+          if (!e) { const pte = p.pt[vpn]; if (!pte) return null; e = { pfn: pte.pfn, w: pte.w }; t.set(vpn, e); }
+          return e;
+        };
+        const write = (p, vpn, val) => {
+          let e = translate(p, vpn);
+          if (!e) return "segv";
+          if (!e.w) {
+            tlbs.get(p.pid).delete(vpn); stat.faults++; last = stat;
+            const r = fns.handleFault(k, p, vpn);
+            ok(r === "ok" || r === "segv" || r === "oom", "handleFault() phải trả \"ok\", \"segv\" hoặc \"oom\", nhận " + JSON.stringify(r));
+            if (r !== "ok") return r;
+            e = translate(p, vpn);
+            ok(e && e.w, "handleFault() trả \"ok\" nhưng mục của trang " + vpn + " vẫn chưa ghi được (w = false)");
+          }
+          k.frames[e.pfn].data[1] = val; return "ok";
+        };
+        const read = (p, vpn) => { const e = translate(p, vpn); ok(e, "tiến trình " + p.pid + " mất mapping của trang " + vpn); return k.frames[e.pfn].data.slice(); };
+        const used = () => k.frames.filter(f => f && f.ref > 0).length;
+        const check = when => {
+          for (let i = 1; i < k.frames.length; i++) {
+            let n = 0; for (const p of procs) for (const v in p.pt) if (p.pt[v].pfn === i) n++;
+            ok(k.frames[i].ref === n, when + ": khung " + i + " có ref = " + k.frames[i].ref + " nhưng có " + n + " mục bảng trang trỏ tới");
+          }
+        };
+        const see = (p, vpn, v, when) => { const d = read(p, vpn); const want = [vpn * 10, v, vpn * 10 + 2, vpn * 10 + 3]; ok(d.join() === want.join(), when + ": tiến trình " + p.pid + " đọc trang " + vpn + " ra [" + d + "], phải là [" + want + "]"); };
+        const fork = p => { const c = fns.fork(k, p); ok(c && c !== p && c.pt && c.vmas, "fork() phải trả về tiến trình con (tạo bằng k.newProc())"); return c; };
+        const must = (p, vpn, val) => { const r = write(p, vpn, val); ok(r === "ok", "ghi vào trang " + vpn + " của tiến trình " + p.pid + " phải thành công, nhận " + r); };
+        return { k, root, write, must, read, see, used, check, fork, exit: p => fns.exit(k, p) };
+      }
+      return { boot, stat };
+    }
+    const TESTS = [
+      { name: "fork không tốn khung mới", desc: "Sau fork, số khung đang dùng không đổi, con có bảng trang riêng đọc ra cùng dữ liệu, ref đúng bằng số mục trỏ tới.",
+        run(e) { const m = e.boot(ALL), before = m.used(); const c = m.fork(m.root); ok(m.used() === before, "fork làm số khung tăng từ " + before + " lên " + m.used() + ": bạn đang chép dữ liệu"); ok(c.pt !== m.root.pt && c.pt[1] !== m.root.pt[1], "con phải có bảng trang và từng mục riêng, không dùng chung object với cha"); ok(c.vmas !== m.root.vmas && c.vmas.length === 3 && c.vmas.every((v, i) => v !== m.root.vmas[i]), "con phải có bản riêng của danh sách vmas và của từng vùng"); for (let v = 0; v < 4; v++) m.see(c, v, v * 10 + 1, "con"); m.check("sau fork"); } },
+      { name: "Gỡ quyền ghi ở cả hai bên", desc: "Trang riêng ghi được phải mất w ở cả cha lẫn con. Trang chỉ đọc vẫn không có w.",
+        run(e) { const m = e.boot(ALL); const c = m.fork(m.root); for (const v of [1, 2]) { ok(m.root.pt[v].w === false, "mục của CHA ở trang " + v + " vẫn còn quyền ghi"); ok(c.pt[v].w === false, "mục của CON ở trang " + v + " vẫn còn quyền ghi"); } ok(!m.root.pt[0].w && !c.pt[0].w, "trang chỉ đọc không được có quyền ghi"); } },
+      { name: "Cha ghi, con vẫn thấy ảnh cũ", desc: "Cha ghi sau fork: cha thấy giá trị mới, con thấy giá trị cũ, chỉ tốn thêm đúng một khung.",
+        run(e) { const m = e.boot(ALL), c = m.fork(m.root), before = m.used(); m.must(m.root, 1, 500); m.see(m.root, 1, 500, "cha sau khi ghi"); m.see(c, 1, 11, "con"); ok(m.used() === before + 1, "phải thêm đúng 1 khung, thêm " + (m.used() - before)); m.check("sau khi cha ghi"); m.must(m.root, 1, 501); ok(m.used() === before + 1, "ghi lần hai vào cùng trang không được xin thêm khung"); } },
+      { name: "Con ghi, cha không đổi", desc: "Con ghi trang của nó: cha giữ nguyên, các byte không bị ghi được chép đủ.",
+        run(e) { const m = e.boot(ALL), c = m.fork(m.root); m.must(c, 2, 700); m.see(c, 2, 700, "con sau khi ghi"); m.see(m.root, 2, 21, "cha"); m.must(m.root, 2, 900); m.see(c, 2, 700, "con sau khi cha cũng ghi"); m.check("sau khi ghi"); } },
+      { name: "TLB còn nhớ quyền cũ", desc: "Cha vừa ghi (TLB có mục ghi được) rồi fork, rồi ghi tiếp: con không được thấy lần ghi sau.",
+        run(e) { const m = e.boot(ALL); m.must(m.root, 1, 100); m.must(m.root, 2, 200); const c = m.fork(m.root); m.must(m.root, 1, 101); m.must(m.root, 2, 201); m.see(c, 1, 100, "con (cha ghi sau fork)"); m.see(c, 2, 200, "con (cha ghi sau fork)"); m.see(m.root, 1, 101, "cha"); } },
+      { name: "Chủ cuối cùng dùng lại khung", desc: "Khi khung chỉ còn một mục trỏ tới, ghi vào nó không xin khung mới, kể cả lúc RAM đã đầy.",
+        run(e) { const m = e.boot([PRIV], 3), c = m.fork(m.root); m.must(m.root, 1, 100); const pfn = c.pt[1].pfn, a = e.stat.allocs; m.must(c, 1, 300); ok(e.stat.allocs === a && c.pt[1].pfn === pfn, "con là chủ cuối của khung " + pfn + " mà vẫn xin khung mới"); m.see(m.root, 1, 100, "cha"); m.see(c, 1, 300, "con"); m.check("sau khi dùng lại"); m.exit(c); m.must(m.root, 2, 400); ok(e.stat.allocs === a, "con đã thoát, cha ghi không được xin khung mới"); m.check("sau khi con thoát"); } },
+      { name: "Ghi vùng chỉ đọc là segfault", desc: "Ghi trang chỉ đọc trả segv, không chép, không đổi dữ liệu, dù khung đang dùng chung hay chỉ có một chủ.",
+        run(e) { const m = e.boot(ALL); ok(m.write(m.root, 0, 5) === "segv", "chưa fork: ghi trang chỉ đọc phải segv"); const c = m.fork(m.root), before = m.used(); ok(m.write(c, 0, 5) === "segv", "con ghi trang chỉ đọc phải segv"); ok(m.used() === before, "segfault mà vẫn chép khung"); m.exit(c); ok(m.write(m.root, 0, 5) === "segv", "chủ duy nhất của trang chỉ đọc vẫn phải segv"); m.see(m.root, 0, 1, "cha"); m.check("sau segv"); } },
+      { name: "Vùng shared vẫn thấy nhau", desc: "MAP_SHARED không copy-on-write: cha ghi con thấy, con ghi cha thấy, không thêm khung.",
+        run(e) { const m = e.boot(ALL); m.must(m.root, 3, 40); const c = m.fork(m.root), before = m.used(); m.must(m.root, 3, 41); m.see(c, 3, 41, "con đọc trang shared"); m.must(c, 3, 42); m.see(m.root, 3, 42, "cha đọc trang shared"); ok(m.used() === before, "ghi trang shared không được tạo bản chép"); m.check("trang shared"); } },
+      { name: "Ba đời cháu", desc: "Cha, con, cháu cùng trỏ một khung (ref = 3), mỗi bên ghi riêng và chỉ thấy giá trị của mình.",
+        run(e) { const m = e.boot(ALL), c = m.fork(m.root), g = m.fork(c); m.check("sau hai lần fork"); ok(m.k.frames[g.pt[1].pfn].ref === 3, "khung của trang 1 phải có ref = 3"); const before = m.used(); m.must(c, 1, 600); m.must(g, 1, 700); m.must(m.root, 1, 800); m.see(c, 1, 600, "con"); m.see(g, 1, 700, "cháu"); m.see(m.root, 1, 800, "cha"); ok(m.used() === before + 2, "ba bên ghi cùng một trang chỉ cần thêm 2 khung, thêm " + (m.used() - before)); m.check("sau khi ba bên ghi"); } },
+      { name: "exit trả khung đúng lúc", desc: "Con thoát: khung còn chủ được giữ, khung không còn ai được trả. Mọi tiến trình thoát: còn 0 khung.",
+        run(e) { const m = e.boot(ALL), c = m.fork(m.root); m.must(c, 1, 300); m.exit(c); m.check("sau khi con thoát"); ok(m.used() === 4, "sau khi con thoát phải còn 4 khung, còn " + m.used()); m.see(m.root, 1, 11, "cha"); m.see(m.root, 0, 1, "cha"); const d = m.fork(m.root); m.exit(m.root); m.check("sau khi cha thoát trước"); ok(m.used() === 4, "cha thoát, con còn sống: khung chung không được trả"); m.must(d, 2, 900); m.see(d, 2, 900, "con mồ côi"); m.see(d, 0, 1, "con mồ côi"); m.exit(d); m.check("sau khi tất cả thoát"); ok(m.used() === 0, "tất cả đã thoát mà còn " + m.used() + " khung bị giữ"); } },
+      { name: "Hết RAM khi chép", desc: "Không còn khung trống: ghi trả oom, không đổi ref, không đổi dữ liệu. Có khung trống lại thì ghi được.",
+        run(e) { const m = e.boot([PRIV], 2), c = m.fork(m.root); const r = m.write(m.root, 1, 100); ok(r === "oom", "hết RAM thì phải trả oom, nhận " + r); m.check("sau oom"); ok(m.root.pt[1].w === false, "sau oom không được bật quyền ghi"); m.see(m.root, 1, 11, "cha sau oom"); m.see(c, 1, 11, "con sau oom"); m.exit(c); m.must(m.root, 1, 100); m.see(m.root, 1, 100, "cha"); m.check("sau khi ghi lại"); } },
+    ];
+    function metaOf() { return last ? "page fault: " + last.faults + " · khung mới sau khi khởi tạo: " + last.allocs : ""; }
+  },
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.9 Độ trễ read replica · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="6.9">
+<main>
+<div class="crumb">Phần 6 · Database bên trong · Bài 9</div>
+<h1>Độ trễ của read replica: ghi xong, đọc lại không thấy</h1>
+<p class="lede">Khách bấm “Đặt hàng”, server trả <code>201</code>. 40 ms sau, trang chi tiết đơn trả <code>404</code>. Đơn không mất: nó nằm trên primary, còn câu đọc đi vào một replica chưa kịp áp dụng nó.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Cửa hàng có một PostgreSQL primary và hai replica chạy nhân bản bất đồng bộ. Ứng dụng ghi vào primary, đọc chia đều cho hai replica. Log một phiên của một khách (số liệu minh họa, dùng cho cả bài):</p>
+<pre>14:03:07.000  POST /orders       primary    201  order=9001  commit_lsn=0/10000060
+14:03:07.040  GET  /orders/9001  replica1   <b>404</b>                              ← vừa đặt xong mà “không có đơn”
+14:03:09.500  GET  /orders       replica1   200  có đơn 9001
+14:03:10.200  GET  /orders       replica2   200  <b>không có đơn 9001</b>           ← đơn hiện ra rồi biến mất</pre>
+<p>Hỏi primary xem hai replica đang ở đâu, lúc 14:03:07.040:</p>
+<pre>=&gt; SELECT application_name, sent_lsn, flush_lsn, replay_lsn, replay_lag FROM pg_stat_replication;
+ application_name |  sent_lsn  | flush_lsn  | replay_lsn | replay_lag
+ replica1         | 0/10000060 | 0/10000060 | <b>0/FFFF1A0</b>  | 00:00:00.08
+ replica2         | 0/10000060 | 0/10000060 | <b>0/E2A0000</b>  | 00:00:12.04</pre>
+<ul>
+<li><b>LSN</b> (log sequence number) là vị trí trong WAL, nhật ký mọi thay đổi của database. Số lớn hơn là thay đổi sau. <code>0/10000060</code> là chỗ ngay sau lệnh commit đơn 9001.</li>
+<li><code>sent_lsn</code> và <code>flush_lsn</code> đã bằng <code>0/10000060</code>: cả hai replica <b>đã nhận</b> đơn và đã ghi xuống đĩa. Mạng và đĩa không phải chỗ chậm.</li>
+<li><code>replay_lsn</code> là chỗ replica <b>đã áp dụng</b> vào dữ liệu, tức là chỗ <code>SELECT</code> nhìn thấy. replica1 còn thiếu 3.776 byte, khoảng 80 ms. replica2 thiếu khoảng 29 MB, tức hơn 12 giây.</li>
+</ul>
+<p>Cùng một phiên đó sau khi ứng dụng định tuyến theo LSN (cách làm ở mục ③):</p>
+<pre>14:03:07.000  POST /orders       primary    201  phiên nhớ lsn=0/10000060
+14:03:07.040  GET  /orders/9001  replica1, replica2 chưa tới 0/10000060 → chờ
+14:03:07.080  GET  /orders/9001  replica1   <b>200</b>  chờ thêm 40 ms
+14:03:10.200  GET  /orders       replica2 còn chậm, bỏ qua → replica1   200  có đơn 9001</pre>
+<div class="callout"><code>pg_stat_replication</code> sau khi sửa vẫn y như cũ: replica vẫn trễ. Thứ được sửa là <b>ứng dụng chọn chỗ đọc</b>. Hai lời hứa cần giữ cho mỗi người dùng: <b>đọc thấy điều mình vừa ghi</b> (read-your-writes) và <b>đã thấy rồi thì không mất đi</b> (monotonic reads, đọc đơn điệu).</div>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: chờ một chút, hoặc ghim về primary</h2>
+<p><b><code>sleep(100)</code> sau khi ghi</b> che được replica1, không che được replica2, và làm mọi request ghi chậm thêm kể cả khi replica không trễ.</p>
+<p><b>Ghim về primary:</b> sau khi một người ghi, mọi câu đọc của người đó đi vào primary trong N giây (đánh dấu bằng cookie hoặc session). Vài dòng code, và đủ dùng cho rất nhiều hệ thống. Nhưng nó đúng <b>chỉ khi độ trễ luôn nhỏ hơn N</b>:</p>
+<table>
+<tr><th>Tình huống, với N = 2 giây</th><th>Kết quả</th></tr>
+<tr><td>GET ở +40 ms</td><td>Về primary, đúng</td></tr>
+<tr><td>GET ở +3,2 s vào replica2 đang trễ hơn 12 s</td><td>Hết ghim, <b>mất đơn</b></td></tr>
+<tr><td>Người dùng đọc 20 lần trong 2 giây sau khi ghi, replica1 đã kịp từ mili giây thứ 80</td><td>20 lần đọc đè lên primary dù không cần</td></tr>
+</table>
+<p>Tăng N lên 30 giây thì an toàn hơn, nhưng với ứng dụng mà người dùng ghi thường xuyên, gần như mọi câu đọc quay về primary và replica ngồi không. N là một phỏng đoán về độ trễ. Cách tốt hơn là <b>hỏi</b> replica.</p>
+<p>Một mẹo nữa hay gặp: dùng ngay dữ liệu vừa ghi (trả luôn đơn trong response của <code>POST</code>, giao diện hiển thị từ đó). Nên làm, nhưng nó chỉ che được màn hình kế tiếp.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Định tuyến theo LSN của phiên</h3>
+<p>Sau khi <code>COMMIT</code>, ứng dụng lấy LSN của primary và nhớ vào phiên của người dùng. Trước khi đọc, hỏi replica: “bạn đã áp dụng tới đó chưa?”.</p>
+<pre><span class="c">-- primary, SAU khi COMMIT trả về</span>
+<span class="kw">SELECT</span> pg_current_wal_insert_lsn();                       <span class="c">-- ví dụ 0/10000060</span>
+
+<span class="c">-- replica, ngay trước câu đọc, trên CÙNG kết nối</span>
+<span class="kw">SELECT</span> pg_last_wal_replay_lsn() &gt;= <span class="s">'0/10000060'</span>::pg_lsn;  <span class="c">-- true thì đọc được</span></pre>
+<ul>
+<li>Có replica đã tới: đọc ngay, không chờ.</li>
+<li>Chưa có: chờ, hỏi lại mỗi vài mili giây, tối đa một khoảng (ví dụ 100 ms).</li>
+<li>Quá hạn: đọc primary.</li>
+</ul>
+<p>Để không đọc lùi, sau mỗi lần đọc phiên nhớ thêm <b>chỗ mình vừa nhìn thấy</b>, dù đọc từ replica hay primary. Lần sau chỉ chấp nhận nơi đã tới ít nhất chỗ đó.</p>
+<h3>b. <code>synchronous_commit = remote_apply</code></h3>
+<p>Bắt primary chờ replica <b>áp dụng xong</b> rồi mới báo <code>COMMIT</code> thành công. Sau đó đọc ở replica đó chắc chắn thấy.</p>
+<pre><span class="c">-- đặt TRƯỚC: các giao dịch thường chỉ chờ đĩa của primary</span>
+<span class="kw">ALTER</span> SYSTEM <span class="kw">SET</span> synchronous_commit = <span class="s">'local'</span>;
+<span class="kw">ALTER</span> SYSTEM <span class="kw">SET</span> synchronous_standby_names = <span class="s">'FIRST 2 (replica1, replica2)'</span>;
+<span class="kw">SELECT</span> pg_reload_conf();
+<span class="c">-- chỉ cho giao dịch cần thấy ngay:</span>
+<span class="kw">BEGIN</span>;
+<span class="kw">SET</span> LOCAL synchronous_commit = <span class="s">'remote_apply'</span>;
+<span class="kw">INSERT</span> <span class="kw">INTO</span> orders (id) <span class="kw">VALUES</span> (<span class="s">9001</span>);
+<span class="kw">COMMIT</span>;                                     <span class="c">-- đứng chờ tới khi cả hai replica áp dụng xong</span></pre>
+<p>Cái giá và các bẫy:</p>
+<ul>
+<li><code>synchronous_standby_names</code> để trống thì <code>remote_apply</code> không chờ replica nào cả.</li>
+<li>Nó chỉ hứa cho <b>những replica được chờ</b>. <code>ANY 1 (replica1, replica2)</code> trả về khi một trong hai xong, câu đọc đi vào cái còn lại vẫn có thể trễ.</li>
+<li>Chờ cả hai thì commit chậm bằng replica chậm nhất. Trong kịch bản, <code>POST /orders</code> lúc 14:03:07 đứng khoảng <b>18 giây</b> vì replica2 đang kẹt.</li>
+<li>Đặt <code>synchronous_standby_names</code> mà để <code>synchronous_commit</code> mặc định (<code>on</code>) thì <b>mọi</b> giao dịch đều chờ các replica đó flush. Vì vậy ví dụ trên hạ mặc định về <code>local</code>.</li>
+<li>Một replica được yêu cầu bị chết thì commit đang chờ nó sẽ <b>treo</b> cho tới khi nó trở lại hoặc bạn sửa cấu hình. Với <code>local</code> thì chỉ giao dịch <code>remote_apply</code> treo; với <code>on</code> thì mọi lệnh ghi treo.</li>
+</ul>
+<p>Hợp khi replica khỏe, ít, ở gần, và chỉ một số ít giao dịch cần. Nó cũng không tự cho bạn đọc đơn điệu với các giao dịch <b>không</b> dùng <code>remote_apply</code>.</p>
+<h3>c. Cache đặt trước replica</h3>
+<p>Cache-aside quen thuộc: ghi database, xóa key, lần đọc sau bị miss thì đọc lại rồi đặt vào cache (bài 8.2). Nếu lần đọc lại đó đi vào replica chưa kịp, bạn <b>đặt giá trị cũ vào cache</b> ngay sau khi vừa xóa nó. Replica đuổi kịp sau khoảng 18 giây, còn cache giữ bản cũ hết TTL, ví dụ 5 phút.</p>
+<p>Cách sửa, theo thứ tự nên thử:</p>
+<ol>
+<li>Nạp cache <b>từ primary</b>. Số lần miss thường nhỏ, primary chịu được.</li>
+<li>Hoặc nạp từ replica chỉ khi nó đã tới LSN của lần ghi gần nhất trên key đó (lúc xóa key, ghi lại LSN này).</li>
+<li>Xóa key thêm lần nữa sau vài giây chỉ thu hẹp cửa sổ, không đóng được nó nếu độ trễ lớn hơn khoảng chờ.</li>
+</ol>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Trễ sinh ra ở đâu</h3>
+<p>Primary ghi thay đổi vào WAL rồi gửi dòng WAL đó cho replica (nhân bản đã học ở khóa Hệ phân tán, ở đây chỉ nhìn chỗ gây trễ):</p>
+<table>
+<tr><th>Chặng</th><th>Cột trên primary</th><th>Chậm khi</th></tr>
+<tr><td>Gửi</td><td><code>sent_lsn</code></td><td>Mạng nghẽn, primary ở xa</td></tr>
+<tr><td>Replica ghi ra hệ điều hành rồi flush xuống đĩa</td><td><code>write_lsn</code>, <code>flush_lsn</code></td><td>Đĩa replica chậm</td></tr>
+<tr><td>Áp dụng vào dữ liệu</td><td><code>replay_lsn</code></td><td>Một tiến trình áp dụng lần lượt, trong khi primary ghi bằng nhiều kết nối song song; hoặc bị truy vấn trên replica chặn</td></tr>
+</table>
+<h3>Truy vấn dài trên replica làm ngừng áp dụng, nhưng không phải truy vấn nào</h3>
+<p>Replica chỉ dừng khi WAL kế tiếp <b>xung đột</b> với một truy vấn đang chạy trên nó. Hai trường hợp hay gặp:</p>
+<ul>
+<li>Primary <code>VACUUM</code> bỏ những phiên bản dòng mà ảnh chụp của truy vấn trên replica còn cần (bài 6.3, 6.4).</li>
+<li>WAL mang theo một khóa <code>ACCESS EXCLUSIVE</code> (một số <code>ALTER TABLE</code>, <code>DROP</code>, <code>TRUNCATE</code>) trên bảng đang được đọc.</li>
+</ul>
+<p>Khi đó việc áp dụng đứng chờ. Vì WAL áp dụng theo thứ tự, <b>mọi thay đổi phía sau đều đứng theo</b>, kể cả đơn hàng không liên quan gì tới báo cáo. Chờ quá <code>max_standby_streaming_delay</code> (mặc định 30 giây) thì truy vấn bị hủy với lỗi <code>canceling statement due to conflict with recovery</code>. Trong kịch bản, replica2 kẹt từ 14:02:55 và chỉ chạy tiếp khoảng 14:03:25.</p>
+<table>
+<tr><th>Chỉnh</th><th>Được</th><th>Mất</th></tr>
+<tr><td>Hạ <code>max_standby_streaming_delay</code></td><td>Trễ có trần thấp hơn</td><td>Báo cáo bị hủy nhiều hơn</td></tr>
+<tr><td>Bật <code>hot_standby_feedback</code></td><td>Bớt xung đột do vacuum</td><td>Primary giữ lại dòng chết, bảng phình (bài 6.4). Không giúp gì với khóa do DDL</td></tr>
+<tr><td>Tách replica riêng cho báo cáo, không cho nó nhận câu đọc của người dùng</td><td>Replica phục vụ người dùng ít bị chặn</td><td>Thêm một máy</td></tr>
+</table>
+<h3>Đo độ trễ: bằng byte và bằng thời gian</h3>
+<pre><span class="c">-- trên primary</span>
+<span class="kw">SELECT</span> application_name,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) <span class="kw">AS</span> tre_byte,
+       write_lag, flush_lag, replay_lag
+<span class="kw">FROM</span> pg_stat_replication;
+
+<span class="c">-- trên replica</span>
+<span class="kw">SELECT</span> pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(),
+       now() - pg_last_xact_replay_timestamp() <span class="kw">AS</span> tre_thoi_gian;</pre>
+<ul>
+<li>Byte nói còn bao xa, không nói bao lâu. 29 MB có thể là 1 giây hoặc 1 phút.</li>
+<li><code>replay_lag</code> đo trên các đoạn WAL gần đây. Khi hệ thống rảnh và replica đã kịp, sau một lúc nó thành <code>NULL</code>.</li>
+<li><code>now() - pg_last_xact_replay_timestamp()</code> <b>tăng mãi khi primary không có giao dịch nào</b>, dù replica đã kịp hết. Đừng cảnh báo chỉ dựa vào nó.</li>
+<li>Replica đứt kết nối thì biến mất khỏi <code>pg_stat_replication</code>. Cảnh báo cả khi <b>thiếu dòng</b>.</li>
+</ul>
+<p>LSN viết dạng <code>cao/thấp</code> bằng hệ 16. So trong SQL bằng kiểu <code>pg_lsn</code>. So trong code thì đổi ra số trước: so chuỗi sẽ cho rằng <code>0/9FFE1C8</code> lớn hơn <code>0/10000060</code>.</p>
+<h3>Ba chi tiết dễ làm sai khi định tuyến</h3>
+<ul>
+<li><b>Lấy LSN sau <code>COMMIT</code>.</b> Lấy trong giao dịch thì bản ghi commit chưa nằm trong WAL, replica tới đúng LSN đó vẫn chưa thấy đơn. <code>pg_current_wal_insert_lsn()</code> đúng cả khi <code>synchronous_commit = off</code>.</li>
+<li><b>Kiểm và đọc trên cùng một máy.</b> Nếu một load balancer đứng trước nhiều replica, câu hỏi LSN có thể đi vào máy này còn câu đọc đi vào máy kia. Chọn replica trong ứng dụng, giữ một kết nối cho cả hai câu, ở mức <code>READ COMMITTED</code>.</li>
+<li><b>Nhớ chỗ đã thấy bằng LSN lấy sau câu đọc.</b> Replica vẫn áp dụng tiếp trong lúc bạn đọc, nên câu đọc có thể thấy nhiều hơn mức vừa kiểm. Lấy sau thì chỉ có thể dư, không thiếu.</li>
+</ul>
+<div class="callout">LSN chỉ so được trong cùng một dòng lịch sử. Sau failover với nhân bản bất đồng bộ, vài commit cuối có thể mất hẳn, và không cách định tuyến nào đọc lại được chúng (xem khóa Hệ phân tán).</div>
+
+<h2><span class="no">⑤</span>Lab: viết bộ định tuyến đọc theo LSN</h2>
+<p>Viết <code>makeRouter({ primary, replicas, sleep, now, waitMs, pollMs })</code> trả về <code>{ write, read }</code>.</p>
+<p>Những gì bạn được đưa:</p>
+<ul>
+<li><code>await primary.exec(fn)</code>: chạy <code>fn</code> trên primary (ghi hoặc đọc), trả kết quả của <code>fn</code>.</li>
+<li><code>await primary.lsn()</code>: LSN hiện tại của primary, chuỗi như <code>"0/10000060"</code>.</li>
+<li><code>await replica.replayLsn()</code>: replica đã áp dụng tới đâu. <b>Ném lỗi nếu replica chết.</b> <code>await replica.exec(fn)</code>: đọc. <code>replica.name</code>: tên.</li>
+<li><code>now()</code> là mili giây (đồng hồ ảo), <code>await sleep(ms)</code>.</li>
+<li><code>session</code> là object của một người dùng. Bạn tự cất gì vào đó tùy ý, lúc đầu nó rỗng. Riêng <code>session.lsn</code> (chuỗi LSN) thì bài kiểm có đọc, và có lúc đặt sẵn.</li>
+</ul>
+<p><b>Yêu cầu:</b></p>
+<ol>
+<li><code>write(session, fn)</code> ghi lên primary, trả kết quả, và phiên nhớ LSN.</li>
+<li><code>read(session, fn)</code> trả <code>{ from, value }</code>, <code>from</code> là <code>replica.name</code> hoặc <code>"primary"</code>.</li>
+<li>Chọn replica <b>đầu tiên trong mảng</b> đã tới LSN của phiên. Chưa có cái nào thì ngủ <code>pollMs</code> rồi hỏi lại, không ngủ quá hạn <code>waitMs</code>, hỏi lần cuối đúng lúc hết hạn rồi mới về primary.</li>
+<li>Người dùng không được thấy dữ liệu lùi thời gian, kể cả sau khi vừa đọc từ primary.</li>
+<li>Một phiên có thể có nhiều request chạy cùng lúc.</li>
+</ol>
+<p>(Hệ thống thật nên rải tải giữa các replica đủ điều kiện. Lab lấy cái đầu tiên cho kết quả ổn định.)</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: đổi LSN ra số</summary>
+<p><code>const [hi, lo] = lsn.split("/"); return BigInt("0x" + hi) * 4294967296n + BigInt("0x" + lo);</code></p></details>
+<details class="hint"><summary>Gợi ý: nhớ cái gì sau khi đọc</summary>
+<p>Đọc xong ở đâu thì hỏi LSN ở đó (<code>replayLsn()</code> hoặc <code>primary.lsn()</code>), rồi giữ <b>số lớn hơn</b> giữa nó và cái phiên đang có.</p></details>
+<details class="hint"><summary>Gợi ý: một bài kiểm về request chạy cùng lúc cứ trượt</summary>
+<p>Trong <code>max(session.lsn, await ...)</code>, <code>session.lsn</code> được đọc <b>trước</b> khi chờ. Chờ xong rồi mới đọc nó.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy <code>lag.sh</code> ở mục ⑥ (cần Docker, chạy trong bash): dựng primary <code>pg1</code>, replica <code>pg2</code>, rồi tạm dừng việc áp dụng trên <code>pg2</code>.</li>
+<li>Đọc kết quả hai câu cuối: <code>pg2</code> không có đơn 9001, <code>flush_lsn</code> đã tới mà <code>replay_lsn</code> đứng lại.</li>
+<li>Chạy <code>docker exec pg2 psql -U postgres -c "SELECT pg_wal_replay_resume()"</code> rồi đọc lại.</li>
+<li>Chạy <code>remote_apply.sh</code>: lệnh <code>INSERT</code> đứng im. Mở terminal khác, chạy lại lệnh resume ở bước 3, lệnh kia trả về ngay.</li>
+<li>Xong thì <code>docker rm -fv pg1 pg2 &amp;&amp; docker network rm lagnet</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">router.go · database/sql, chọn kết nối để đọc</div>
+<pre><span class="kw">type</span> Session <span class="kw">struct</span> { mu sync.Mutex; lsn uint64 }          <span class="c">// mỗi người dùng một cái; lưu ở session store</span>
+
+<span class="kw">func</span> <span class="f">parseLSN</span>(s <span class="kw">string</span>) (uint64, <span class="kw">error</span>) {
+    <span class="kw">var</span> hi, lo uint32
+    _, <span class="kw">err</span> := fmt.<span class="f">Sscanf</span>(s, <span class="s">"%X/%X"</span>, &amp;hi, &amp;lo)
+    <span class="kw">return</span> <span class="f">uint64</span>(hi)&lt;&lt;<span class="s">32</span> | <span class="f">uint64</span>(lo), <span class="kw">err</span>
+}
+<span class="kw">func</span> <span class="f">fmtLSN</span>(n uint64) <span class="kw">string</span> { <span class="kw">return</span> fmt.<span class="f">Sprintf</span>(<span class="s">"%X/%X"</span>, <span class="f">uint32</span>(n&gt;&gt;<span class="s">32</span>), <span class="f">uint32</span>(n)) }
+
+<span class="kw">func</span> (s *Session) <span class="f">Target</span>() uint64 { s.mu.<span class="f">Lock</span>(); <span class="kw">defer</span> s.mu.<span class="f">Unlock</span>(); <span class="kw">return</span> s.lsn }
+<span class="kw">func</span> (s *Session) <span class="f">Advance</span>(v uint64) {                      <span class="c">// chỉ tiến, không lùi</span>
+    s.mu.<span class="f">Lock</span>(); <span class="kw">defer</span> s.mu.<span class="f">Unlock</span>()
+    <span class="kw">if</span> v &gt; s.lsn { s.lsn = v }
+}
+
+<span class="kw">type</span> Router <span class="kw">struct</span> {
+    primary       *sql.DB
+    replicas      []*sql.DB
+    maxWait, poll time.Duration
+}
+
+<span class="kw">func</span> (r *Router) <span class="f">AfterCommit</span>(ctx context.Context, s *Session) <span class="kw">error</span> {
+    <span class="kw">return</span> <span class="f">advanceFrom</span>(ctx, r.primary, s, <span class="s">"SELECT pg_current_wal_insert_lsn()"</span>)
+}
+
+<span class="c">// Read chạy fn trên một replica đã đủ mới, hoặc trên primary, rồi nhớ chỗ đã thấy.</span>
+<span class="kw">func</span> (r *Router) <span class="f">Read</span>(ctx context.Context, s *Session, fn <span class="kw">func</span>(*sql.Conn) <span class="kw">error</span>) <span class="kw">error</span> {
+    target := <span class="f">fmtLSN</span>(s.<span class="f">Target</span>())
+    deadline := time.<span class="f">Now</span>().<span class="f">Add</span>(r.maxWait)
+    <span class="kw">for</span> {
+        <span class="kw">for</span> _, i := <span class="kw">range</span> rand.<span class="f">Perm</span>(<span class="f">len</span>(r.replicas)) {     <span class="c">// thứ tự ngẫu nhiên để rải tải</span>
+            db := r.replicas[i]
+            c, <span class="kw">err</span> := db.<span class="f">Conn</span>(ctx)                         <span class="c">// một kết nối cho cả kiểm lẫn đọc</span>
+            <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">continue</span> }
+            <span class="kw">var</span> ok <span class="kw">bool</span>
+            <span class="kw">err</span> = c.<span class="f">QueryRowContext</span>(ctx,
+                <span class="s">"SELECT coalesce(pg_last_wal_replay_lsn() &gt;= $1::pg_lsn, false)"</span>, target).<span class="f">Scan</span>(&amp;ok)
+            <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> || !ok { c.<span class="f">Close</span>(); <span class="kw">continue</span> }
+            <span class="kw">defer</span> c.<span class="f">Close</span>()
+            <span class="kw">if</span> <span class="kw">err</span> := <span class="f">fn</span>(c); <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+            <span class="kw">return</span> <span class="f">advanceFrom</span>(ctx, c, s, <span class="s">"SELECT pg_last_wal_replay_lsn()"</span>)
+        }
+        left := time.<span class="f">Until</span>(deadline)
+        <span class="kw">if</span> left &lt;= <span class="s">0</span> { <span class="kw">break</span> }
+        <span class="kw">select</span> {
+        <span class="kw">case</span> &lt;-ctx.<span class="f">Done</span>(): <span class="kw">return</span> ctx.<span class="f">Err</span>()
+        <span class="kw">case</span> &lt;-time.<span class="f">After</span>(<span class="f">min</span>(left, r.poll)):
+        }
+    }
+    c, <span class="kw">err</span> := r.primary.<span class="f">Conn</span>(ctx)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    <span class="kw">defer</span> c.<span class="f">Close</span>()
+    <span class="kw">if</span> <span class="kw">err</span> := <span class="f">fn</span>(c); <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    <span class="kw">return</span> <span class="f">advanceFrom</span>(ctx, c, s, <span class="s">"SELECT pg_current_wal_insert_lsn()"</span>)
+}
+
+<span class="kw">type</span> queryer <span class="kw">interface</span> { <span class="f">QueryRowContext</span>(context.Context, <span class="kw">string</span>, ...any) *sql.Row }
+
+<span class="kw">func</span> <span class="f">advanceFrom</span>(ctx context.Context, q queryer, s *Session, query <span class="kw">string</span>) <span class="kw">error</span> {
+    <span class="kw">var</span> text <span class="kw">string</span>
+    <span class="kw">if</span> <span class="kw">err</span> := q.<span class="f">QueryRowContext</span>(ctx, query).<span class="f">Scan</span>(&amp;text); <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+    v, <span class="kw">err</span> := <span class="f">parseLSN</span>(text)
+    <span class="kw">if</span> <span class="kw">err</span> == <span class="kw">nil</span> { s.<span class="f">Advance</span>(v) }
+    <span class="kw">return</span> <span class="kw">err</span>
+}</pre>
+<div class="file">lag.sh · primary và một replica, rồi tạo độ trễ</div>
+<pre>docker network create lagnet
+docker run -d --name pg1 --network lagnet -e POSTGRES_PASSWORD=pg postgres:<span class="s">17</span>
+until docker exec pg1 pg_isready -h <span class="s">127.0.0.1</span> -U postgres; do sleep <span class="s">1</span>; done
+<span class="c"># cho phép kết nối nhân bản (dòng "all" trong pg_hba.conf không bao gồm replication)</span>
+docker exec pg1 sh -c <span class="s">'echo "host replication postgres all scram-sha-256" &gt;&gt; "$PGDATA/pg_hba.conf"'</span>
+docker exec pg1 psql -U postgres -c <span class="s">"SELECT pg_reload_conf()"</span>
+
+docker run -d --name pg2 --network lagnet -e PGPASSWORD=pg --user postgres postgres:<span class="s">17</span> \
+  sh -c <span class="s">'pg_basebackup -h pg1 -U postgres -D /tmp/data -R -X stream &amp;&amp; exec postgres -D /tmp/data -c cluster_name=replica1'</span>
+until docker exec pg2 pg_isready -h <span class="s">127.0.0.1</span> -U postgres; do sleep <span class="s">1</span>; done
+
+docker exec pg1 psql -U postgres -c <span class="s">"CREATE TABLE orders (id bigint PRIMARY KEY)"</span>
+sleep <span class="s">1</span>
+docker exec pg2 psql -U postgres -c <span class="s">"SELECT pg_wal_replay_pause()"</span>
+docker exec pg1 psql -U postgres -c <span class="s">"INSERT INTO orders VALUES (9001)"</span>
+sleep <span class="s">1</span>
+docker exec pg2 psql -U postgres -c <span class="s">"SELECT * FROM orders"</span>
+docker exec pg1 psql -U postgres -c <span class="s">"SELECT application_name, flush_lsn, replay_lsn, replay_lag FROM pg_stat_replication"</span></pre>
+<div class="file">remote_apply.sh · commit phải chờ replica áp dụng</div>
+<pre>docker exec pg1 psql -U postgres -c <span class="s">"ALTER SYSTEM SET synchronous_commit = 'local'"</span> -c <span class="s">"ALTER SYSTEM SET synchronous_standby_names = 'replica1'"</span> -c <span class="s">"SELECT pg_reload_conf()"</span>
+docker exec pg2 psql -U postgres -c <span class="s">"SELECT pg_wal_replay_pause()"</span>
+docker exec pg1 psql -U postgres -c <span class="s">"SET synchronous_commit = remote_apply"</span> -c <span class="s">"INSERT INTO orders VALUES (9002)"</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="183" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Problems with Replication Lag</a><span class="why">Đọc từ replica trễ và các dị thường người dùng nhìn thấy.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="184" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Reading Your Own Writes</a><span class="why">Các cách giữ lời hứa đọc thấy điều mình vừa ghi, kể cả theo mốc thời gian logic.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="186" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Monotonic Reads</a><span class="why">Vì sao đọc hai replica có thể thấy thời gian chạy lùi.</span></li>
+<li><a class="book" data-file="Database Internals - A Deep Dive (Alex Petrov).pdf" data-page="254" data-vi="Database Internals - A Deep Dive (Alex Petrov).vi.mono.pdf">Database Internals · Session Models</a><span class="why">Read-own-writes, monotonic reads và quan hệ giữa chúng.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="182" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · WAL Modes</a><span class="why">Commit đồng bộ và bất đồng bộ trên một máy, nền để hiểu synchronous_commit.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const L4 = [{ x: 180, t: "ứng dụng" }, { x: 400, t: "primary" }, { x: 610, t: "replica1" }, { x: 800, t: "replica2" }];
+const LC = [{ x: 180, t: "ứng dụng" }, { x: 400, t: "cache" }, { x: 610, t: "primary" }, { x: 800, t: "replica2" }];
+const post = ["POST đơn 9001", 0, 1, "", "0 ms"], done = ["201", 1, 0, "ok", ""];
+const g404 = ["GET đơn 9001", 0, 2, "", "+40 ms"], r404 = ["404 chưa có", 2, 0, "bad", ""];
+TC.stepper({
+  el: "#demo", vb: [900, 420], aria: "Độ trễ read replica và các cách định tuyến câu đọc",
+  legend: [["hl", "yêu cầu"], ["ok", "đúng"], ["fail", "cũ hoặc thiếu"], ["warn", "đang chờ / kẹt"]],
+  term: true,
+  modes: [
+    { name: "Trễ ở đâu", sub: "gửi, flush, áp dụng", pipe: 1, steps: [
+      { p: "hl", a: ["", "", ""], b: ["", "", ""], v: "Commit xong trên primary. Replica chưa biết gì.", term: [T("14:03:07.000  COMMIT  lsn=0/10000060", "p")],
+        n: "Đơn 9001 được commit, WAL của primary dài tới 0/10000060. Primary không đợi ai cả: nhân bản bất đồng bộ trả lời ứng dụng ngay." },
+      { p: "ok", a: ["ok", "ok", "warn"], b: ["ok", "ok", "warn"], v: "Cả hai đã flush, chưa cái nào áp dụng",
+        term: [T("flush_lsn = 0/10000060 ở cả hai", "p")],
+        n: "WAL tới hai replica và nằm trên đĩa của chúng. Nhưng SELECT đọc dữ liệu trong bảng, không đọc WAL. Chừng nào chưa áp dụng thì câu đọc vẫn thấy trạng thái cũ." },
+      { p: "ok", a: ["ok", "ok", "ok"], b: ["ok", "ok", "warn"], v: "+80 ms: replica1 thấy đơn, replica2 chưa", good: 1,
+        term: [T("replica1 replay_lsn = 0/10000060", "ok"), T("replica2 replay_lsn = 0/E2A0000", "err")],
+        n: "Mỗi replica áp dụng WAL lần lượt theo thứ tự, bằng một tiến trình. replica1 đang hơi chậm vì nhiều ghi dồn. replica2 thì đứng yên từ 12 giây trước." },
+      { p: "ok", a: ["ok", "ok", "ok"], b: ["ok", "ok", "bad"], q: "bad", v: "Một báo cáo chặn việc áp dụng của cả replica2",
+        term: [T("replica2: WAL của VACUUM xung đột với báo cáo đang chạy", "warn")],
+        n: "Primary vừa vacuum mất những phiên bản dòng mà báo cáo trên replica2 còn cần. Replica chọn chờ báo cáo, và vì WAL áp dụng theo thứ tự, đơn 9001 đứng xếp hàng phía sau." },
+      { p: "ok", a: ["ok", "ok", "ok"], b: ["ok", "ok", "ok"], q: "warn", v: "Khoảng 14:03:25: hủy báo cáo, replica2 đuổi kịp", good: 1,
+        term: [T("ERROR: canceling statement due to conflict with recovery", "err")],
+        n: "Chờ quá max_standby_streaming_delay (mặc định 30 giây) thì replica hủy truy vấn để áp dụng tiếp. Độ trễ của bạn do một người chạy báo cáo quyết định." },
+    ] },
+    { name: "Đọc sau ghi", sub: "chia đều replica", steps: [
+      { msgs: [post, done], term: [T("POST /orders → 201", "ok")],
+        n: "Đơn được ghi lên primary và ứng dụng báo thành công. Trình duyệt chuyển ngay sang trang chi tiết đơn." },
+      { msgs: [post, done, g404, r404], v: "Vừa đặt hàng xong đã “không có đơn”", term: [T("GET /orders/9001 → replica1 → 404", "err")],
+        n: "Câu đọc tới replica1 sau 40 ms, trong khi nó cần 80 ms để áp dụng. Người dùng tưởng đặt hàng hỏng và đặt lại." },
+      { msgs: [post, done, g404, r404, ["GET danh sách", 0, 2, "", "+2,5 s"], ["có 9001", 2, 0, "ok", ""]], good: 1, v: "Vài giây sau đơn hiện ra",
+        term: [T("GET /orders → replica1 → có 9001", "ok")],
+        n: "replica1 đã áp dụng xong, đơn xuất hiện. Đến đây người dùng nghĩ mọi thứ ổn." },
+      { msgs: [["GET danh sách", 0, 2, "", "+2,5 s"], ["có 9001", 2, 0, "ok", ""], ["GET danh sách", 0, 3, "", "+3,2 s"], ["thiếu 9001", 3, 0, "bad", ""]], v: "Đơn đã thấy lại biến mất: đọc lùi thời gian",
+        term: [T("GET /orders → replica2 → thiếu 9001", "err")],
+        n: "Lần này load balancer chọn replica2, đang chậm hơn 12 giây. Hai replica ở hai thời điểm khác nhau, người dùng nhảy qua lại giữa chúng." },
+    ] },
+    { name: "Ghim primary", sub: "2 giây sau ghi", steps: [
+      { msgs: [post, done, ["GET đơn 9001", 0, 1, "", "+40 ms"], ["có 9001", 1, 0, "ok", ""]], good: 1, v: "Trong 2 giây: đọc primary, đúng",
+        term: [T("pin=primary tới 14:03:09.000", "p")],
+        n: "Sau khi ghi, phiên được đánh dấu ghim về primary 2 giây. Câu đọc ở +40 ms thấy đơn ngay. Đơn giản và không phải hỏi replica điều gì." },
+      { msgs: [post, done, ["GET đơn 9001", 0, 1, "", "+40 ms"], ["có 9001", 1, 0, "ok", ""], ["GET danh sách", 0, 3, "", "+3,2 s"], ["thiếu 9001", 3, 0, "bad", ""]], v: "Hết ghim mà replica2 vẫn trễ hơn 12 giây",
+        term: [T("hết ghim → replica2 → thiếu 9001", "err")],
+        n: "Con số 2 giây là một phỏng đoán. Bình thường đúng, đến hôm replica kẹt thì sai, mà đó lại là lúc khó gỡ lỗi nhất." },
+    ] },
+    { name: "Theo LSN", sub: "hỏi rồi mới đọc", steps: [
+      { msgs: [post, ["201, lsn 10000060", 1, 0, "ok", ""]], term: [T("session.lsn = 0/10000060", "p")],
+        n: "Sau COMMIT, ứng dụng lấy LSN của primary và cất vào phiên. Đó là mốc tối thiểu mà mọi nơi phục vụ người này phải đạt." },
+      { msgs: [post, ["201, lsn 10000060", 1, 0, "ok", ""], ["tới đâu rồi?", 0, 2, "", "+40 ms"], ["FFFF1A0", 2, 0, "bad", ""], ["tới đâu rồi?", 0, 3, "", ""], ["E2A0000", 3, 0, "bad", ""]], v: "Chưa replica nào tới 0/10000060: chờ, tối đa 100 ms",
+        term: [T("replica1 còn thiếu, replica2 còn thiếu → chờ", "warn")],
+        n: "Trước khi đọc, hỏi từng replica đã áp dụng tới đâu. Cả hai đều chưa tới mốc. Ứng dụng ngủ 10 ms rồi hỏi lại, không đọc liều." },
+      { msgs: [["tới đâu rồi?", 0, 2, "", "+80 ms"], ["10000060", 2, 0, "ok", ""], ["GET đơn 9001", 0, 2, "", ""], ["có 9001", 2, 0, "ok", ""]], good: 1, v: "Chờ 40 ms, đọc ở replica1, primary không bị đụng",
+        term: [T("GET /orders/9001 → replica1 → 200", "ok"), T("session.lsn = max(cũ, replay sau khi đọc)", "p")],
+        n: "replica1 tới mốc, đọc ở đó. Đọc xong lấy thêm replay LSN của nó và nhớ vào phiên, để lần sau không chấp nhận nơi nào cũ hơn cái vừa thấy." },
+      { msgs: [["tới đâu rồi?", 0, 3, "", "+3,2 s"], ["còn thiếu", 3, 0, "bad", ""], ["tới đâu rồi?", 0, 2, "", ""], ["đủ mới", 2, 0, "ok", ""], ["GET danh sách", 0, 2, "", ""], ["có 9001", 2, 0, "ok", ""]], good: 1, v: "replica2 bị bỏ qua: không còn đọc lùi",
+        term: [T("replica2 < session.lsn → bỏ qua", "ok")],
+        n: "replica2 vẫn kẹt nên không được chọn, dù nó đứng trước hay sau trong danh sách. Nếu cả replica1 cũng chậm quá 100 ms thì câu đọc về primary." },
+    ] },
+    { name: "remote_apply", sub: "chờ lúc commit", steps: [
+      { msgs: [post, ["WAL", 1, 2, "", ""], ["đã áp dụng", 2, 1, "ok", "+80 ms"], ["201", 1, 0, "ok", ""]], v: "ANY 1: replica1 xong là commit trả về", good: 1,
+        term: [T("synchronous_standby_names = 'ANY 1 (replica1, replica2)'", "p")],
+        n: "Primary chờ replica áp dụng xong rồi mới báo thành công, ở đây chỉ cần một trong hai. Đọc replica1 sau đó chắc chắn thấy đơn." },
+      { msgs: [["201", 1, 0, "ok", "+80 ms"], ["GET đơn 9001", 0, 3, "", ""], ["404 chưa có", 3, 0, "bad", ""]], v: "Replica không được chờ vẫn trả lời cũ",
+        term: [T("GET → replica2 → 404", "err")],
+        n: "Câu đọc đi vào replica2, máy không nằm trong lời hứa. remote_apply chỉ bảo đảm cho đúng những replica mà primary đã đợi." },
+      { msgs: [post, ["WAL", 1, 3, "", ""], ["đã áp dụng", 3, 1, "ok", "+18 s"], ["201", 1, 0, "ok", ""]], bars: [[1, 0.4, 2, "warn"]], v: "FIRST 2: an toàn, nhưng POST đứng khoảng 18 giây",
+        term: [T("synchronous_standby_names = 'FIRST 2 (replica1, replica2)'", "p")],
+        n: "Chờ cả hai thì đọc đâu cũng đúng, nhưng tốc độ ghi bây giờ bằng replica chậm nhất. Nếu một replica chết, commit treo luôn." },
+    ] },
+    { name: "Cache + replica", sub: "cũ lâu hơn trễ", lc: 1, steps: [
+      { msgs: [["UPDATE đơn", 0, 2, "", "0 ms"], ["xóa key", 0, 1, "", ""]], term: [T("status = 'paid' trên primary · DEL order:9001", "p")],
+        n: "Đơn được thanh toán: cập nhật primary rồi xóa key trong cache, đúng bài cache-aside." },
+      { msgs: [["UPDATE đơn", 0, 2, "", "0 ms"], ["xóa key", 0, 1, "", ""], ["GET key: miss", 0, 1, "", "+40 ms"], ["SELECT", 0, 3, "", ""], ["chưa trả tiền", 3, 0, "bad", ""], ["SET 5 phút", 0, 1, "bad", ""]], v: "Giá trị cũ vừa bị xóa lại được đặt vào cache",
+        term: [T("SET order:9001 status='pending' EX 300", "err")],
+        n: "Request tiếp theo bị miss và nạp lại từ replica chưa kịp áp dụng. Bản cũ vào cache với TTL mới tinh." },
+      { msgs: [["(replica kịp, +18 s)", 0, 3, "", "+18 s"], ["GET key", 0, 1, "", "+60 s"], ["chưa trả tiền", 1, 0, "bad", ""]], v: "Replica hết trễ, cache vẫn cũ tới hết 5 phút",
+        term: [T("trễ 18 s thành sai 5 phút", "err")],
+        n: "Replica đã đúng nhưng không ai hỏi nó nữa. Độ trễ mười mấy giây bị cache đóng băng lại suốt TTL." },
+      { msgs: [["GET key: miss", 0, 1, "", "+40 ms"], ["SELECT", 0, 2, "", ""], ["đã trả tiền", 2, 0, "ok", ""], ["SET 5 phút", 0, 1, "ok", ""]], good: 1, v: "Nạp cache từ primary",
+        term: [T("SET order:9001 status='paid' EX 300", "ok")],
+        n: "Câu đọc để nạp cache đi vào primary. Số lần miss ít hơn nhiều so với số lần đọc nên primary thường chịu được." },
+    ] },
+  ],
+  draw(g, S, M) {
+    if (!M.pipe) return seq(g, S, M.lc ? LC : L4, { h: 420, dy: 42, w: 176 });
+    const row = (y, name, st) => {
+      g.text(284, y - 10, name, { size: 15, weight: 700 });
+      ["ghi (write)", "flush đĩa", "áp dụng"].forEach((t, k) => g.box(280 + k * 206, y, 188, 62, { title: t, sub: st[k] === "ok" ? "tới 10000060" : st[k] ? "chưa tới" : "chưa nhận", center: true, state: st[k], key: name + k }));
+      g.arrow([214, 168], [278, y + 31], "", { key: "a" + name, still: !st[0] });
+    };
+    g.box(20, 136, 192, 64, { title: "primary", sub: "0/10000060", center: true, state: S.p });
+    row(44, "replica1", S.a);
+    row(200, "replica2", S.b);
+    if (S.q) g.box(280, 290, 600, 62, { title: "báo cáo dài đang đọc trên replica2", sub: S.q === "bad" ? "còn cần dòng mà WAL muốn bỏ" : "bị hủy sau 30 giây chờ", center: true, state: S.q, key: "q" + S.q });
+    g.text(450, 406, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Đang chạy: ghi vào primary, đọc chia đều cho các replica. Hãy sửa để không ai đọc thấy dữ liệu cũ hơn điều họ đã ghi hoặc đã thấy.
+function makeRouter({ primary, replicas, sleep, now, waitMs, pollMs }) {
+  let turn = 0;
+  return {
+    async write(session, fn) {
+      return primary.exec(fn);
+    },
+    async read(session, fn) {
+      const r = replicas[turn++ % replicas.length];
+      return { from: r.name, value: await r.exec(fn) };
+    },
+  };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function toNum(lsn) {
+  const [hi, lo] = lsn.split("/");
+  return BigInt("0x" + hi) * 4294967296n + BigInt("0x" + lo);
+}
+
+// đọc session.lsn tại đúng lúc ghi vào, không phải trước khi chờ
+function advance(session, lsn) {
+  if (!session.lsn || toNum(lsn) > toNum(session.lsn)) session.lsn = lsn;
+}
+
+function makeRouter({ primary, replicas, sleep, now, waitMs, pollMs }) {
+  async function pick(target) {
+    const deadline = now() + waitMs;
+    for (;;) {
+      for (const r of replicas) {
+        try {
+          const at = await r.replayLsn();
+          if (!target || toNum(at) >= toNum(target)) return r;
+        } catch (e) { /* replica chết: thử cái khác */ }
+      }
+      const left = deadline - now();
+      if (left <= 0) return null;
+      await sleep(Math.min(pollMs, left));
+    }
+  }
+
+  return {
+    async write(session, fn) {
+      const value = await primary.exec(fn);       // commit trước
+      advance(session, await primary.lsn());      // rồi mới lấy LSN
+      return value;
+    },
+    async read(session, fn) {
+      const r = await pick(session.lsn);
+      const node = r || primary;
+      const value = await node.exec(fn);
+      advance(session, await (r ? r.replayLsn() : primary.lsn()));  // lấy SAU khi đọc
+      return { from: r ? r.name : "primary", value };
+    },
+  };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-6-9", file: "read-router.js", ntests: 13, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const fmt = n => Math.floor(n / 4294967296).toString(16).toUpperCase() + "/" + (n % 4294967296).toString(16).toUpperCase();
+    const num = s => { const p = String(s).split("/"); return parseInt(p[0], 16) * 4294967296 + parseInt(p[1], 16); };
+    const BASE = 0x10000000;
+    function makeEnv(code) {
+      const { makeRouter } = load(code, ["makeRouter"]);
+      // cluster giả: rows = [tên, lsn]; mỗi replica có replay(t) cho biết đã áp dụng tới đâu
+      function cluster(o = {}) {
+        const C = { lsn: o.start || BASE, rows: [["cu", 1]], log: [], lsnDelays: [] };
+        const view = upto => ({ has: k => C.rows.some(r => r[0] === k && r[1] <= upto), insert: k => { throw new Error("replica chỉ đọc"); } });
+        C.primary = {
+          async exec(fn) { C.log.push("primary.exec @" + now()); return fn({ has: k => C.rows.some(r => r[0] === k), insert: k => { C.lsn += 0x60; C.rows.push([k, C.lsn]); return "ok:" + k; } }); },
+          async lsn() { const v = C.lsn, d = C.lsnDelays.shift() || 0; if (d) await sleep(d); return fmt(v); },
+        };
+        C.replicas = (o.replicas || []).map((spec, i) => {
+          const R = { name: "replica" + (i + 1), replay: spec, down: false, slow: 0, reply: 0, during: null };
+          R.replayLsn = async () => { if (R.down) throw new Error("ECONNREFUSED"); const v = R.replay(now()); if (R.reply) await sleep(R.reply); return fmt(v); };
+          R.exec = async fn => { if (R.down) throw new Error("ECONNREFUSED"); if (R.during) R.during(); if (R.slow) await sleep(R.slow); C.log.push(R.name + ".exec @" + now()); return fn(view(R.replay(now()))); };
+          return R;
+        });
+        C.router = makeRouter({ primary: C.primary, replicas: C.replicas, sleep, now, waitMs: o.waitMs ?? 100, pollMs: o.pollMs ?? 10 });
+        last = C;
+        return C;
+      }
+      return { cluster };
+    }
+    const at = n => () => n;                                  // replica đứng yên ở n
+    const catchUp = (ms, before, after) => t => t >= ms ? after : before;
+    const W = db => db.insert("don"), Q = db => db.has("don");
+    const got = (res, from, value, what) => { ok(res && typeof res === "object", what + ": read() phải trả { from, value }"); ok(res.from === from, what + ": phải đọc ở " + from + ", bạn đọc ở " + res.from + " (t = " + now() + " ms)"); ok(res.value === value, what + ": value phải là " + value + ", nhận " + res.value); };
+    const lsnIs = (s, n, what) => ok(typeof s.lsn === "string" && num(s.lsn) === n, what + ": session.lsn phải là " + fmt(n) + ", nhận " + s.lsn);
+    const C1 = BASE + 0x60;                                   // LSN sau lần ghi đầu tiên
+    const TESTS = [
+      { name: "Ghi xong đọc lại thấy", desc: "replica1 tới mốc ở 40 ms, replica2 không tới → đọc replica1, chờ khoảng 40 ms, không đụng primary.",
+        async run(e) { const C = e.cluster({ replicas: [catchUp(40, BASE, C1), at(BASE - 0x1000)] }), s = {}; const v = await C.router.write(s, W); ok(v === "ok:don", "write() phải trả kết quả của fn"); lsnIs(s, C1, "sau khi ghi"); const r = await C.router.read(s, Q); got(r, "replica1", true, "đọc"); ok(now() >= 40 && now() <= 50, "phải xong trong khoảng 40–50 ms, bạn mất " + now()); ok(!C.log.some(x => x.startsWith("primary.exec @4")), "không được đọc primary"); } },
+      { name: "Có replica đủ mới thì không chờ", desc: "replica1 còn chậm, replica2 đã tới → đọc replica2 ngay ở 0 ms.",
+        async run(e) { const C = e.cluster({ replicas: [at(BASE), at(C1)] }), s = {}; await C.router.write(s, W); got(await C.router.read(s, Q), "replica2", true, "đọc"); ok(now() === 0, "không được chờ, bạn mất " + now() + " ms"); } },
+      { name: "So LSN như số, bằng là đủ", desc: "0/9FFE1C8 nhỏ hơn 0/10000060 dù chuỗi “lớn hơn”; 0/FFFFFFFF nhỏ hơn 1/0; đúng bằng mốc là đã tới.",
+        async run(e) { const C = e.cluster({ replicas: [at(0x9FFE1C8), at(C1)] }), s = {}; await C.router.write(s, W); got(await C.router.read(s, Q), "replica2", true, "0/9FFE1C8 so với 0/10000060"); ok(now() === 0, "replica2 bằng đúng mốc, không phải chờ"); const D = e.cluster({ replicas: [at(0xFFFFFFFF), at(4294967296)] }), t = { lsn: "1/0" }; got(await D.router.read(t, db => db.has("cu")), "replica2", true, "0/FFFFFFFF so với 1/0"); } },
+      { name: "Quá hạn thì về primary", desc: "Mọi replica chậm → đọc primary đúng lúc hết 100 ms (tổng cộng, không phải mỗi replica). waitMs = 0 thì về ngay.",
+        async run(e) { const C = e.cluster({ replicas: [at(BASE), at(BASE)], pollMs: 30 }), s = {}; await C.router.write(s, W); got(await C.router.read(s, Q), "primary", true, "đọc"); ok(now() === 100, "phải về primary ở đúng 100 ms (ngủ không quá hạn), bạn ở " + now()); const D = e.cluster({ replicas: [at(BASE)], waitMs: 0 }), t = {}; await D.router.write(t, W); const t0 = now(); got(await D.router.read(t, Q), "primary", true, "waitMs = 0"); ok(now() === t0, "waitMs = 0 thì không được ngủ"); } },
+      { name: "Hỏi lần cuối đúng lúc hết hạn", desc: "waitMs 100, pollMs 30, replica tới mốc ở 95 ms → lần hỏi ở 100 ms thấy, đọc replica.",
+        async run(e) { const C = e.cluster({ replicas: [catchUp(95, BASE, C1)], pollMs: 30 }), s = {}; await C.router.write(s, W); got(await C.router.read(s, Q), "replica1", true, "đọc"); ok(now() === 100, "phải đọc ở 100 ms, bạn ở " + now()); } },
+      { name: "Không đọc lùi giữa hai replica", desc: "Phiên chưa ghi gì: đọc replica1 (mới), rồi replica1 chết. replica2 cũ hơn cái đã thấy → không được dùng.",
+        async run(e) { const C = e.cluster({ start: C1, replicas: [at(C1), at(BASE)] }), s = {}; C.rows.push(["don", C1]); got(await C.router.read(s, Q), "replica1", true, "lần 1"); ok(now() === 0, "phiên mới không phải chờ"); lsnIs(s, C1, "sau khi đọc"); C.replicas[0].down = true; got(await C.router.read(s, Q), "primary", true, "lần 2, sau khi replica1 chết"); } },
+      { name: "Nhớ đúng cái đã thấy", desc: "Replica áp dụng thêm ngay trong lúc đang đọc: phải nhớ mức sau khi đọc, không phải mức lúc kiểm.",
+        async run(e) { const C = e.cluster({ start: C1, replicas: [at(BASE), at(BASE + 0x30)] }), s = {}; C.rows.push(["don", C1]); const R = C.replicas[0]; R.during = () => { R.replay = at(C1); }; got(await C.router.read(s, Q), "replica1", true, "lần 1"); lsnIs(s, C1, "sau khi đọc"); R.down = true; got(await C.router.read(s, Q), "primary", true, "lần 2: replica2 cũ hơn cái đã thấy"); } },
+      { name: "Đọc primary rồi cũng không lùi", desc: "Về primary và thấy dữ liệu mới nhất. Replica đã qua lần ghi của mình nhưng chưa tới mức đó → vẫn chưa được dùng.",
+        async run(e) { const C = e.cluster({ replicas: [at(BASE)] }), s = {}; await C.router.write(s, W); C.lsn += 0x1000; C.rows.push(["don2", C.lsn]); got(await C.router.read(s, db => db.has("don2")), "primary", true, "lần 1"); lsnIs(s, C.lsn, "sau khi đọc primary"); C.replicas[0].replay = at(C1); got(await C.router.read(s, db => db.has("don2")), "primary", true, "lần 2: replica chưa có don2"); } },
+      { name: "Đọc chậm không kéo mốc lùi", desc: "Một câu đọc chậm đang chạy thì phiên ghi thêm. Đọc xong, mốc vẫn phải là của lần ghi.",
+        async run(e) { const C = e.cluster({ replicas: [at(BASE)] }), s = {}; C.replicas[0].slow = 50; const reading = C.router.read(s, db => db.has("cu")); await sleep(10); await C.router.write(s, W); lsnIs(s, C1, "ghi xong trong lúc đọc"); await reading; lsnIs(s, C1, "sau khi câu đọc chậm kết thúc"); C.replicas[0].slow = 0; got(await C.router.read(s, Q), "primary", true, "đọc tiếp"); const D = e.cluster({ replicas: [at(BASE)] }), t = {}; D.replicas[0].reply = 30; const late = D.router.read(t, db => db.has("cu")); await sleep(40); await D.router.write(t, W); await late; lsnIs(t, C1, "ghi chen vào lúc đang chờ replayLsn()"); } },
+      { name: "Hai lần ghi về không theo thứ tự", desc: "Lần ghi đầu lấy LSN chậm và xong sau lần ghi thứ hai → phiên vẫn giữ LSN lớn hơn.",
+        async run(e) { const C = e.cluster({ replicas: [at(BASE)] }), s = {}; C.lsnDelays = [50, 0]; const a = C.router.write(s, W); await sleep(5); await C.router.write(s, db => db.insert("don2")); await a; lsnIs(s, C1 + 0x60, "sau hai lần ghi"); } },
+      { name: "Phiên này không làm chậm phiên khác", desc: "A vừa ghi. B chưa ghi gì → B đọc replica ngay, dù replica chậm hơn lần ghi của A.",
+        async run(e) { const C = e.cluster({ replicas: [at(BASE)] }), a = {}, b = {}; await C.router.write(a, W); got(await C.router.read(b, db => db.has("cu")), "replica1", true, "phiên B"); ok(now() === 0, "B không phải chờ, bạn mất " + now() + " ms"); } },
+      { name: "Đọc ở đâu thì nhớ LSN ở đó", desc: "Primary đã đi xa hơn replica. Phiên mới đọc replica hai lần: cả hai lần đều ở replica, không chờ, mốc là của replica.",
+        async run(e) { const C = e.cluster({ start: C1, replicas: [at(BASE)] }), s = {}; got(await C.router.read(s, db => db.has("cu")), "replica1", true, "lần 1"); lsnIs(s, BASE, "sau khi đọc replica"); got(await C.router.read(s, db => db.has("cu")), "replica1", true, "lần 2"); ok(now() === 0, "không được chờ, bạn mất " + now() + " ms"); } },
+      { name: "Replica chết và danh sách rỗng", desc: "replica1 ném lỗi → dùng replica2. Tất cả chết hoặc không có replica → primary.",
+        async run(e) { const C = e.cluster({ replicas: [at(C1), at(C1)] }), s = {}; await C.router.write(s, W); C.replicas[0].down = true; got(await C.router.read(s, Q), "replica2", true, "replica1 chết"); C.replicas[1].down = true; got(await C.router.read(s, Q), "primary", true, "cả hai chết"); const D = e.cluster({ replicas: [] }), t = {}; await D.router.write(t, W); got(await D.router.read(t, Q), "primary", true, "không có replica"); } },
+    ];
+    function metaOf() { return last ? ("thứ tự đọc: " + last.log.join(", ")).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

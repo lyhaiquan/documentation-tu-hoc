@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.7 Dual-write, CDC, đối soát · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="7.7">
+<main>
+<div class="crumb">Phần 7 · Tiến hóa dữ liệu và migration · Bài 7</div>
+<h1>Chuyển dữ liệu giữa hai hệ thống: dual-write, CDC, đối soát</h1>
+<p class="lede">Bảng <code>orders</code> phải rời database của monolith (A) sang database riêng của dịch vụ đơn hàng (B), trong lúc người ta vẫn đặt hàng. Ghi vào cả hai từ ứng dụng trông như đủ. Sau một ngày, hai bên lệch 171 đơn, và số dòng gần như vẫn bằng nhau.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Bảng <code>orders</code> có 1.000.000 đơn (đã rút gọn cho dễ tính), ứng dụng ghi 2 lần mỗi giây. Dữ liệu phải chuyển từ A sang B, hai database PostgreSQL khác nhau, mà không dừng bán hàng. Đội làm cách tự nhiên nhất: chép dữ liệu cũ sang, rồi sửa code để mỗi lần ghi thì ghi cả hai nơi.</p>
+<pre><span class="kw">await</span> dbA.<span class="f">query</span>(<span class="s">"UPDATE orders SET status = $2 WHERE id = $1"</span>, [id, status]);
+<span class="kw">await</span> dbB.<span class="f">query</span>(<span class="s">"UPDATE orders SET status = $2 WHERE id = $1"</span>, [id, status]);</pre>
+<p>Sau 24 giờ, log ứng dụng và lần đối soát đầu tiên cho thấy (số minh họa):</p>
+<pre>14:03:11 WARN ghi B lỗi: timeout 500 ms · order=482113 · A đã commit
+
+đối soát sau 24 giờ dual-write
+  dòng ở A      1.000.000
+  dòng ở B        999.998
+  id lệch             171      <b>← 2 thiếu ở B, 169 có đủ hai bên nhưng khác nội dung</b></pre>
+<ul>
+<li><b>Chỉ cần lỗi rất hiếm.</b> 2 lần ghi mỗi giây × 86.400 giây = 172.800 lần mỗi ngày. Giả sử B lỗi hoặc timeout 1 trên 1.000 lần: khoảng 173 lần ghi không tới B mỗi ngày. Vài dòng được lần ghi sau sửa hộ, nên còn lại cỡ 171.</li>
+<li><b>Đếm dòng không thấy gì.</b> Hai bên chỉ chênh 2 dòng, là 2 đơn mới bị lỗi lúc <code>INSERT</code>. 169 đơn còn lại có mặt ở cả hai bên, chỉ sai giá trị.</li>
+<li><b>Không tự lành.</b> Không ai ghi lại đơn 482113 thì nó sai mãi. Ngày mai lại thêm một mớ nữa.</li>
+</ul>
+<p>Cùng việc chuyển đó, làm theo đường của bài này (CDC, áp theo vị trí trong log, rồi đối soát):</p>
+<pre>slot chuyen   active = t   trễ 38 kB
+
+đối soát
+  lần 1: dòng nghi ngờ 3          ← luồng còn trễ 1–2 giây
+  lần 2: kiểm lại 3 dòng sau khi B đã áp qua vị trí lúc so: lệch 0
+  dòng ở A = dòng ở B = 1.000.000</pre>
+<p><code>trễ 38 kB</code> là lượng WAL của A mà B chưa xác nhận đã áp. Nó nhỏ và không tăng dần thì luồng đang đuổi kịp. Ba dòng nghi ngờ không phải lỗi: chúng vừa đổi ở A và chưa kịp tới B.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: dual-write trong ứng dụng</h2>
+<p>Hai lệnh ghi tới hai database không nằm chung một transaction. Có ba cách hỏng, không cách nào sửa được bằng cẩn thận hơn:</p>
+<table>
+<tr><th>Chuyện xảy ra</th><th>Kết quả</th></tr>
+<tr><td>Ghi A xong, ghi B lỗi hoặc timeout</td><td>B cũ. Timeout còn không cho biết B đã ghi hay chưa</td></tr>
+<tr><td>Hai request cùng sửa một đơn, tới A theo thứ tự X rồi Y, tới B theo thứ tự Y rồi X</td><td>A giữ giá trị của Y, B giữ của X. Cả bốn lệnh đều báo thành công</td></tr>
+<tr><td>Tiến trình chết giữa hai lệnh (deploy, OOM, mất máy)</td><td>A đã đổi, B không, và không còn ai nhớ là phải ghi B</td></tr>
+</table>
+<p>Các bản vá thường gặp:</p>
+<ul>
+<li><b>Thử lại khi B lỗi.</b> Giữ hàng đợi thử lại trong bộ nhớ thì tiến trình chết là mất. Thử lại muộn còn có thể đè giá trị mới bằng giá trị cũ.</li>
+<li><b>Ghi B bên trong transaction của A.</b> Nếu B ghi xong mà <code>COMMIT</code> ở A lỗi, B có dữ liệu mà A không có. Đảo vấn đề chứ không hết.</li>
+<li><b>Commit hai pha (XA).</b> Đúng về lý thuyết, nhưng cả hai bên phải hỗ trợ, khóa giữ lâu hơn, và điều phối viên chết thì giao dịch treo. Nhiều hệ thống đích không hỗ trợ.</li>
+<li><b>Outbox</b> (bài 9.2): ghi dữ liệu và một tin nhắn “cần ghi B” trong cùng transaction ở A. Cách này đúng, nhưng phải sửa mọi đường ghi trong code.</li>
+</ul>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: CDC</h2>
+<p><b>Change Data Capture</b>: đừng bắt ứng dụng kể lại nó đã ghi gì. Database A đã viết mọi thay đổi vào log để tự phục hồi (WAL ở PostgreSQL, binlog ở MySQL), theo đúng thứ tự commit. Một tiến trình đọc log đó rồi áp vào B. Ứng dụng chỉ ghi A.</p>
+<ul>
+<li>Không có lần ghi thứ hai để mà lỗi. Consumer chết thì đọc tiếp từ vị trí đã lưu.</li>
+<li>Chỉ có <b>một</b> thứ tự, là thứ tự của A.</li>
+<li>Bắt được cả lệnh ghi từ cron, script tay và dịch vụ khác.</li>
+<li>Cái giá: B <b>trễ</b> hơn A một chút, và phải chuyển cả dữ liệu đã có từ trước, thứ không còn nằm trong log.</li>
+</ul>
+<p>Toàn bộ đường đi, mỗi giai đoạn có đường lùi:</p>
+<table>
+<tr><th>Giai đoạn</th><th>Ghi</th><th>Đọc</th><th>Lùi bằng cách</th></tr>
+<tr><td>1. Chép ảnh chụp + CDC A → B</td><td>A</td><td>A</td><td>xóa B, làm lại</td></tr>
+<tr><td>2. Đối soát, đọc bóng</td><td>A</td><td>A (đọc thêm B để so)</td><td>tắt đọc bóng</td></tr>
+<tr><td>3. Chuyển đọc</td><td>A</td><td>B</td><td>trỏ đọc về A</td></tr>
+<tr><td>4. Cắt sang ghi, CDC B → A</td><td>B</td><td>B</td><td>chặn ghi B, chờ A đuổi kịp, trỏ về A</td></tr>
+<tr><td>5. Dọn</td><td>B</td><td>B</td><td>hết đường lùi rẻ</td></tr>
+</table>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Đọc log của A</h3>
+<p>Trên PostgreSQL: đặt <code>wal_level = logical</code>, rồi tạo một <b>replication slot</b> logic. Slot giải mã WAL thành từng thay đổi theo dòng, giao theo thứ tự commit, và nhớ consumer đã xác nhận tới đâu. Mỗi vị trí trong log là một số tăng dần (LSN). MySQL tương tự: đọc binlog ở dạng <code>ROW</code>, vị trí là tên file và offset, hoặc GTID. Công cụ hay dùng: publication/subscription có sẵn của PostgreSQL, hoặc Debezium khi đích không phải PostgreSQL.</p>
+<ul>
+<li>Bảng cần khóa chính. Sự kiện <code>UPDATE</code>, <code>DELETE</code> chỉ định danh dòng bằng nó (replica identity mặc định).</li>
+<li><b>Consumer dừng thì slot giữ WAL lại</b>, đĩa của A đầy dần và A ngừng ghi được. Cảnh báo theo độ trễ của slot, và cân nhắc <code>max_slot_wal_keep_size</code> (vượt trần thì slot hỏng, phải chép lại, nhưng A sống).</li>
+<li><b>DDL không đi theo luồng</b>, giá trị của sequence cũng không.</li>
+<li>Cột lớn lưu ngoài dòng (TOAST) mà <code>UPDATE</code> không đổi thì sự kiện không gửi lại giá trị. Consumer không được hiểu là <code>NULL</code>.</li>
+</ul>
+<h3>Ảnh chụp ban đầu nối vào dòng thay đổi</h3>
+<p>Dữ liệu cũ phải chép bằng <code>SELECT</code>. Câu hỏi là dòng thay đổi bắt đầu từ đâu:</p>
+<ul>
+<li>Chụp trước, mở log sau: thay đổi nằm giữa hai việc <b>mất vĩnh viễn</b>.</li>
+<li>Mở log trước, chụp sau: có đoạn <b>trùng</b>. Trùng thì xử lý được, sót thì không.</li>
+</ul>
+<p>Cách gọn nhất trên PostgreSQL: tạo slot bằng lệnh của giao thức replication và cho nó xuất snapshot. Ảnh chụp đọc theo snapshot đó khớp đúng điểm bắt đầu của slot, không sót không lặp (mã ở mục ⑥). Hàm SQL <code>pg_create_logical_replication_slot</code> không xuất snapshot.</p>
+<p>Cách đó giữ một transaction suốt lúc chép. Bảng lớn thì người ta chép <b>từng chunk</b> trong khi luồng vẫn chạy (cách chia lô ở bài 7.3). Mỗi chunk ghi lại vị trí log <b>trước</b> khi đọc (<code>low</code>) và <b>sau</b> khi đọc (<code>high</code>):</p>
+<pre>low = 100    →    đọc chunk: đơn 1, 2, 3 đều pending    →    high = 100
+101  đơn 1 → paid
+102  xóa đơn 2
+luồng tới B trước, chunk tới B sau → chunk mang dữ liệu cũ hơn B đang có</pre>
+<div class="callout"><code>low</code> và <code>high</code> lấy bằng <code>pg_current_wal_lsn()</code> là mô hình đơn giản hóa. PostgreSQL thật có khe hở nhỏ: một commit có thể đã nằm trong WAL nhưng chưa hiện ra cho câu <code>SELECT</code>. Khi tự viết, hãy dùng snapshot xuất từ slot, hoặc kỹ thuật watermark ghi thẳng vào log (bài DBLog của Netflix), hoặc so bằng một cột phiên bản của chính dòng.</div>
+<h3>Áp sao cho chạy lại không hại</h3>
+<p>Consumer lưu vị trí <b>sau</b> khi B đã commit (hoặc trong cùng transaction ở B). Chết giữa hai việc thì một đoạn được giao lại. Vì vậy mỗi dòng ở B giữ <code>src_pos</code>, vị trí của thay đổi đã tạo ra nó (trong SQL là hai cột <code>src_lsn</code>, <code>src_seq</code>), và chỉ nhận cái mới hơn:</p>
+<ul>
+<li>Sự kiện: áp khi <code>pos</code> lớn hơn <code>src_pos</code> đang lưu.</li>
+<li>Dòng từ chunk: đóng nhãn <code>low</code>. Đóng <code>high</code> là sai: thay đổi xảy ra <b>sau</b> lúc đọc nhưng trước <code>high</code> sẽ bị coi là cũ và mất.</li>
+<li><b>Xóa</b> không được xóa hẳn dòng ở B ngay. Để lại bia mộ (<code>deleted = true</code> kèm <code>src_pos</code>), kể cả khi B chưa từng có dòng đó. Không có bia mộ, chunk đọc trước lúc xóa sẽ làm dòng sống lại. Chép xong và qua hết đoạn có thể giao lại rồi mới dọn.</li>
+<li>Đổi khóa chính coi như xóa khóa cũ và thêm khóa mới.</li>
+</ul>
+<p>Kiểm và ghi phải là <b>một</b> bước. <code>SELECT</code> rồi mới <code>UPDATE</code> thì luồng chép và luồng CDC có thể chen nhau. Trong SQL đó là <code>ON CONFLICT … DO UPDATE … WHERE</code> (mục ⑥). Một transaction ở A sửa một dòng hai lần thì hai sự kiện có cùng LSN commit, nên <code>pos</code> phải gồm cả số thứ tự trong transaction.</p>
+<div class="callout">Trong lúc chép, B có lúc lùi tạm: giả sử đơn 3 đổi hai lần, ở 103 và 104, trước khi chunk đọc nó. Chunk đã chứa giá trị của 104 mà đóng nhãn 100, sự kiện 103 tới đè giá trị cũ hơn lên, rồi 104 sửa lại. Chỉ tin B (đọc bóng, đối soát) khi luồng đã áp qua <code>high</code> của chunk cuối.</div>
+<h3>Đối soát: so mã băm theo khoảng, rồi thu hẹp</h3>
+<p>CDC đúng trên giấy vẫn có thể lệch vì lỗi biến đổi dữ liệu, ai đó ghi tay vào B, hay một bảng bị quên. Kéo cả hai bảng về so từng dòng là chuyển 2.000.000 dòng qua mạng. Thay vào đó, mỗi bên tự tính một mã cho một khoảng id:</p>
+<pre><span class="kw">SELECT</span> count(*), md5(string_agg(ROW(id, status, total)::text, <span class="s">','</span> <span class="kw">ORDER</span> <span class="kw">BY</span> id))
+<span class="kw">FROM</span> orders <span class="kw">WHERE</span> id &gt;= <span class="s">400000</span> <span class="kw">AND</span> id &lt; <span class="s">500000</span>;</pre>
+<p>Giống nhau thì bỏ cả khoảng. Khác thì chia 10 và so tiếp, tới khoảng đủ nhỏ mới lấy dòng về. Với 1.000.000 id và một dòng lệch: 1 + 10 + 10 + 10 = 31 mã mỗi bên, rồi lấy đúng 1.000 dòng.</p>
+<ul>
+<li><b>Tiết kiệm đường truyền, không tiết kiệm đọc đĩa.</b> Tính mã vẫn phải quét khoảng đó: mỗi bên đọc khoảng 1.000.000 + 1.000.000 + 100.000 + 10.000 ≈ 2,1 triệu dòng. Bỏ bước băm cả bảng thì còn khoảng 1,1 triệu. Muốn rẻ hơn phải lưu sẵn mã theo khoảng (cây Merkle) và cập nhật khi ghi. Nên chạy trên replica, giãn nhịp.</li>
+<li><b>Lệch nhiều thì thu hẹp vô ích.</b> Khoảng nào cũng khác thì so thẳng còn hơn.</li>
+<li><b>Chuẩn hóa trước khi băm.</b> <code>NULL</code> khác chuỗi rỗng, múi giờ, số thập phân, thứ tự cột. Hai loại database khác nhau phải đưa về cùng một dạng chữ, và id phải nằm trong mã.</li>
+<li><b>Luồng đang chạy thì có lệch giả.</b> Ghi lại vị trí log của A lúc so, đợi B áp qua đó, rồi kiểm lại riêng các id nghi ngờ. Vẫn khác thì mới là lỗi.</li>
+</ul>
+<h3>Đọc bóng, cắt sang, đường lùi</h3>
+<p><b>Đọc bóng:</b> request vẫn trả kết quả từ A, đồng thời đọc B ở nền, so và đếm số lần khác vào metric. Nó kiểm cả code đọc và truy vấn mới dưới tải thật, thứ đối soát không kiểm được. Lệch do trễ cũng hiện ở đây. Khi chuyển đọc sang B, người vừa ghi có thể chưa thấy thay đổi của mình (bài 6.9).</p>
+<p><b>Cắt sang ghi</b> theo đúng thứ tự:</p>
+<ol>
+<li>Chặn ghi ở A <b>ngay trong database</b> (thu quyền của mọi role được ghi), để đường ghi bị quên sẽ báo lỗi to thay vì lặng lẽ ghi vào A. Chờ các transaction đang mở kết thúc.</li>
+<li>Ghi lại LSN hiện tại của A.</li>
+<li>Chờ B áp qua LSN đó.</li>
+<li>Đối soát lần cuối phần vừa đổi.</li>
+<li>Dọn bia mộ ở B (chunk đã chép xong, không còn gì bị giao lại), để ứng dụng không đọc phải đơn đã xóa.</li>
+<li>Đẩy sequence của B lên quá id lớn nhất, nếu không lần <code>INSERT</code> đầu tiên trùng khóa.</li>
+<li>Tắt luồng A → B, bật luồng B → A từ vị trí hiện tại, chỉ gửi các cột A có. Bật cả hai cùng lúc thì thay đổi chạy vòng.</li>
+<li>Cho ứng dụng ghi vào B.</li>
+</ol>
+<p>Ghi bị ngừng từ bước 1 tới bước 8, thường là vài giây nếu luồng trễ nhỏ (phụ thuộc độ trễ, transaction dài và cách đổi cấu hình ứng dụng).</p>
+<p><b>Đường lùi</b> chính là luồng B → A. Không có nó, trỏ về A nghĩa là mất mọi đơn đã ghi vào B. Lùi cũng theo đúng các bước trên, đổi vai.</p>
+
+<h2><span class="no">⑤</span>Lab: áp thay đổi, chép chunk và đối soát</h2>
+<p>Bạn viết ba hàm.</p>
+<p><code>applyEvent(store, ev)</code>: <code>ev = { id, pos, row }</code>. <code>row = null</code> nghĩa là xóa. <code>pos</code> tăng dần theo thứ tự commit ở A.</p>
+<p><code>applyChunk(store, chunk)</code>: <code>chunk = { low, high, rows: [{ id, row }] }</code>, là kết quả một câu <code>SELECT</code> chạy đâu đó giữa vị trí <code>low</code> và <code>high</code>.</p>
+<table>
+<tr><th>Kho ở B</th><th>Ý nghĩa</th></tr>
+<tr><td><code>await store.get(id)</code></td><td>trả <code>{ pos, row }</code> hoặc <code>undefined</code></td></tr>
+<tr><td><code>await store.put(id, { pos, row })</code></td><td>ghi đè, không kiểm gì</td></tr>
+<tr><td><code>await store.update(id, cur =&gt; giá_trị_mới)</code></td><td>đọc và ghi trong một bước, không ai chen được. Trả <code>undefined</code> thì giữ nguyên</td></tr>
+<tr><td><code>await store.remove(id)</code></td><td>xóa hẳn</td></tr>
+</table>
+<p>Dòng đang sống là dòng có <code>row</code> khác <code>null</code>. Hai hàm có thể chạy <b>cùng lúc</b>, sự kiện có thể được giao lại.</p>
+<p><code>reconcile(a, b, lo, hi)</code>: trả mảng id lệch (tăng dần) trong khoảng <code>[lo, hi)</code>: thiếu ở B, thừa ở B, hoặc khác nội dung.</p>
+<table>
+<tr><th>Mỗi bên (<code>a</code>, <code>b</code>)</th><th>Ý nghĩa</th></tr>
+<tr><td><code>await a.digest(lo, hi)</code></td><td><code>{ count, hash }</code> của khoảng <code>[lo, hi)</code></td></tr>
+<tr><td><code>await a.rows(lo, hi)</code></td><td>các dòng <code>{ id, status, total }</code> trong khoảng, không hứa thứ tự, <b>tối đa 1.000 dòng một lần</b></td></tr>
+</table>
+<p>Giới hạn mỗi bên trên bảng 100.000 dòng: với mỗi dòng lệch, tối đa 60 lần <code>digest</code> và 2.000 dòng lấy về. Hai bảng giống nhau thì tối đa 20 lần <code>digest</code> và không lấy dòng nào.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: hai hàm đầu dùng chung một ý</summary>
+<p>Viết một hàm <code>ghi(store, id, pos, row)</code> gọi <code>store.update</code>, chỉ trả giá trị mới khi chưa có gì hoặc <code>pos</code> mới hơn. Xóa cũng đi qua hàm này với <code>row = null</code>. Chunk chỉ còn là chọn đúng <code>pos</code>.</p></details>
+<details class="hint"><summary>Gợi ý: chunk đóng nhãn nào</summary>
+<p>Câu <code>SELECT</code> chạy lúc nào đó giữa <code>low</code> và <code>high</code>, bạn không biết chính xác. Đóng nhãn sớm thì vài sự kiện được áp thừa. Đóng nhãn muộn thì có sự kiện bị vứt.</p></details>
+<details class="hint"><summary>Gợi ý: đối soát</summary>
+<p>Đệ quy. So <code>count</code> và <code>hash</code>. Khác mà khoảng rộng không quá 1.000 id thì lấy dòng về so theo id, lấy hợp id của <b>cả hai</b> bên. Rộng hơn thì chia thành vài khoảng nửa mở nối khít nhau.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<p>Cần Docker và bash. PostgreSQL có sẵn luồng chép ảnh chụp rồi nối CDC: publication và subscription.</p>
+<div class="lab">
+<p><b>Bước 1.</b> Dựng A và B trên một mạng riêng, chờ cả hai sẵn sàng.</p>
+<pre>docker network create dc
+docker run -d --name dc-a --network dc -e POSTGRES_PASSWORD=pg postgres:<span class="s">17</span> -c wal_level=logical
+docker run -d --name dc-b --network dc -e POSTGRES_PASSWORD=pg postgres:<span class="s">17</span> -c wal_level=logical
+for c in dc-a dc-b; do until docker exec $c pg_isready -h <span class="s">127.0.0.1</span> -U postgres; do sleep <span class="s">1</span>; done; done</pre>
+<p><b>Bước 2.</b> Tạo dữ liệu ở A, đăng ký nhận ở B, chờ chép xong ảnh chụp.</p>
+<pre>docker exec -i dc-a psql -U postgres &lt;&lt;<span class="s">'SQL'</span>
+CREATE TABLE orders (id bigint PRIMARY KEY, status text NOT NULL, total int NOT NULL);
+INSERT INTO orders SELECT g, <span class="s">'pending'</span>, g % <span class="s">1000</span> FROM generate_series(<span class="s">1</span>, <span class="s">100000</span>) g;
+CREATE PUBLICATION p FOR TABLE orders;
+SQL
+docker exec -i dc-b psql -U postgres &lt;&lt;<span class="s">'SQL'</span>
+CREATE TABLE orders (id bigint PRIMARY KEY, status text NOT NULL, total int NOT NULL);
+CREATE SUBSCRIPTION s CONNECTION <span class="s">'host=dc-a dbname=postgres user=postgres password=pg'</span> PUBLICATION p;
+SQL
+until docker exec dc-b psql -U postgres -Atc <span class="s">"SELECT bool_and(srsubstate = 'r') FROM pg_subscription_rel"</span> | grep -q t; do sleep <span class="s">1</span>; done</pre>
+<p><b>Bước 3.</b> Tắt consumer, ghi vào A, xem slot đang giữ bao nhiêu WAL, rồi bật lại.</p>
+<pre>docker exec dc-b psql -U postgres -c <span class="s">"ALTER SUBSCRIPTION s DISABLE"</span>
+docker exec dc-a psql -U postgres -c <span class="s">"UPDATE orders SET status = 'paid' WHERE id &lt;= 50000"</span>
+docker exec dc-a psql -U postgres -c <span class="s">"SELECT slot_name, active, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)) AS tre FROM pg_replication_slots"</span>
+docker exec dc-b psql -U postgres -c <span class="s">"ALTER SUBSCRIPTION s ENABLE"</span></pre>
+<p><b>Bước 4.</b> Đợi vài giây, cố ý làm B lệch, rồi đối soát theo khối 10.000 id. Hai khối 0 và 4 phải khác.</p>
+<pre>sleep <span class="s">5</span>
+docker exec dc-b psql -U postgres -c <span class="s">"DELETE FROM orders WHERE id = 7"</span> -c <span class="s">"UPDATE orders SET total = total + 1 WHERE id = 48211"</span>
+Q=<span class="s">"SELECT (id-1)/10000 AS khoi, count(*), md5(string_agg(ROW(id,status,total)::text, ',' ORDER BY id)) FROM orders GROUP BY 1 ORDER BY 1"</span>
+diff &lt;(docker exec dc-a psql -U postgres -Atc <span class="s">"$Q"</span>) &lt;(docker exec dc-b psql -U postgres -Atc <span class="s">"$Q"</span>)</pre>
+<p><b>Bước 5.</b> Thu hẹp tiếp khối 4 bằng khối 1.000 id (trong <code>Q</code> đổi <code>10000</code> thành <code>1000</code> và thêm <code>WHERE id &gt; 40000 AND id &lt;= 50000</code> trước <code>GROUP BY</code>).</p>
+<p><b>Bước 6.</b> Dọn. <code>DROP SUBSCRIPTION</code> xóa luôn slot ở A.</p>
+<pre>docker exec dc-b psql -U postgres -c <span class="s">"DROP SUBSCRIPTION s"</span>
+docker rm -f dc-a dc-b &amp;&amp; docker network rm dc</pre>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">ap-su-kien.sql · áp ở B, chạy lại bao nhiêu lần cũng được</div>
+<pre><span class="kw">ALTER</span> <span class="kw">TABLE</span> orders
+  <span class="kw">ADD</span> <span class="kw">COLUMN</span> src_lsn pg_lsn  <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> <span class="s">'0/0'</span>,   <span class="c">-- LSN commit ở A</span>
+  <span class="kw">ADD</span> <span class="kw">COLUMN</span> src_seq int     <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> <span class="s">0</span>,       <span class="c">-- thứ tự trong transaction đó</span>
+  <span class="kw">ADD</span> <span class="kw">COLUMN</span> deleted boolean <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">DEFAULT</span> false;
+<span class="c">-- có mặc định để sau cắt sang, INSERT của ứng dụng vẫn chạy</span>
+<span class="c">-- các cột dữ liệu phải cho phép NULL để chứa được bia mộ</span>
+
+<span class="kw">INSERT</span> <span class="kw">INTO</span> orders (id, status, total, src_lsn, src_seq, deleted)
+<span class="kw">VALUES</span> ($<span class="s">1</span>, $<span class="s">2</span>, $<span class="s">3</span>, $<span class="s">4</span>, $<span class="s">5</span>, $<span class="s">6</span>)                        <span class="c">-- xóa: $6 = true</span>
+<span class="kw">ON</span> <span class="kw">CONFLICT</span> (id) <span class="kw">DO</span> <span class="kw">UPDATE</span>
+<span class="kw">SET</span> status = EXCLUDED.status, total = EXCLUDED.total, deleted = EXCLUDED.deleted,
+    src_lsn = EXCLUDED.src_lsn, src_seq = EXCLUDED.src_seq
+<span class="kw">WHERE</span> (orders.src_lsn, orders.src_seq) &lt; (EXCLUDED.src_lsn, EXCLUDED.src_seq);
+<span class="c">-- mọi câu đọc và đối soát ở B phải thêm: WHERE NOT deleted</span></pre>
+<div class="file">anh-chup.sql · slot và ảnh chụp khớp nhau (PostgreSQL 15 trở lên)</div>
+<pre><span class="c">-- phiên 1: psql "dbname=shop replication=database"   (giữ mở, KHÔNG chạy lệnh nào khác tới khi phiên 2 SET SNAPSHOT xong)</span>
+CREATE_REPLICATION_SLOT chuyen LOGICAL pgoutput (SNAPSHOT <span class="s">'export'</span>);
+<span class="c">--   trả về consistent_point và snapshot_name</span>
+
+<span class="c">-- phiên 2: psql thường</span>
+<span class="kw">BEGIN</span> ISOLATION LEVEL REPEATABLE READ;
+<span class="kw">SET</span> TRANSACTION SNAPSHOT <span class="s">'00000003-00000002-1'</span>;   <span class="c">-- thay bằng snapshot_name ở trên</span>
+COPY orders TO STDOUT;                            <span class="c">-- mọi dòng đóng nhãn consistent_point</span>
+<span class="kw">COMMIT</span>;</pre>
+<div class="file">cat-sang.sql · cắt sang, chạy từng bước và đọc kết quả</div>
+<pre><span class="c">-- trên A: tìm MỌI role đang được ghi vào bảng</span>
+<span class="kw">SELECT</span> <span class="kw">DISTINCT</span> grantee <span class="kw">FROM</span> information_schema.role_table_grants
+<span class="kw">WHERE</span> table_name = <span class="s">'orders'</span> <span class="kw">AND</span> privilege_type <span class="kw">IN</span> (<span class="s">'INSERT'</span>, <span class="s">'UPDATE'</span>, <span class="s">'DELETE'</span>, <span class="s">'TRUNCATE'</span>);
+<span class="c">-- thu quyền của tất cả (ví dụ). Chủ bảng và superuser vẫn ghi được: rà riêng</span>
+REVOKE <span class="kw">INSERT</span>, <span class="kw">UPDATE</span>, <span class="kw">DELETE</span>, TRUNCATE <span class="kw">ON</span> orders <span class="kw">FROM</span> app_role, cron_role, admin_tool;
+<span class="kw">SELECT</span> pid <span class="kw">FROM</span> pg_locks                                         <span class="c">-- chờ tới khi rỗng</span>
+<span class="kw">WHERE</span> relation = <span class="s">'orders'</span>::regclass <span class="kw">AND</span> mode = <span class="s">'RowExclusiveLock'</span>;
+<span class="kw">SELECT</span> pg_current_wal_lsn();                                     <span class="c">-- ghi lại, ví dụ 0/3A1F2C8</span>
+<span class="kw">SELECT</span> confirmed_flush_lsn &gt;= <span class="s">'0/3A1F2C8'</span>::pg_lsn <span class="kw">AS</span> b_da_kip    <span class="c">-- lặp tới khi t</span>
+<span class="kw">FROM</span> pg_replication_slots <span class="kw">WHERE</span> slot_name = <span class="s">'chuyen'</span>;
+<span class="c">-- đối soát lần cuối những đơn vừa đổi. Rồi trên B, khi không còn gì bị giao lại:</span>
+<span class="kw">DELETE</span> <span class="kw">FROM</span> orders <span class="kw">WHERE</span> deleted;                                <span class="c">-- dọn bia mộ</span>
+<span class="c">-- nếu id lấy từ sequence:</span>
+<span class="kw">SELECT</span> setval(pg_get_serial_sequence(<span class="s">'orders'</span>, <span class="s">'id'</span>), max(id) + <span class="s">1000</span>) <span class="kw">FROM</span> orders;
+<span class="c">-- tắt luồng A → B. Luồng ngược chỉ gửi các cột A có (PostgreSQL 15 trở lên):</span>
+<span class="kw">CREATE</span> PUBLICATION lui <span class="kw">FOR</span> <span class="kw">TABLE</span> orders (id, status, total);
+<span class="c">-- trên A: CREATE SUBSCRIPTION ... PUBLICATION lui WITH (copy_data = false); rồi đổi cấu hình ứng dụng</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="474" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Keeping Systems in Sync</a><span class="why">Vì sao dual-write lệch, kèm hình hai client ghi đảo thứ tự.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="476" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Change Data Capture</a><span class="why">Log làm nguồn duy nhất, ảnh chụp ban đầu gắn với vị trí log.</span></li>
+<li><a class="book" data-file="Building Event-Driven Microservices 2nd Ed Early Release (Adam Bellemare).pdf" data-page="154">Building Event-Driven Microservices · The Dual Write Antipattern</a><span class="why">Cách lấy dữ liệu khỏi hệ cũ: CDC đọc log, truy vấn định kỳ, outbox.</span></li>
+<li><a class="book" data-file="Designing Event-Driven Systems (Ben Stopford).pdf" data-page="83">Designing Event-Driven Systems · Unlocking Legacy Systems with CDC</a><span class="why">Dùng CDC để mở dữ liệu của hệ cũ mà không sửa nó.</span></li>
+<li><a class="book" data-file="Database Internals - A Deep Dive (Alex Petrov).pdf" data-page="268" data-vi="Database Internals - A Deep Dive (Alex Petrov).vi.mono.pdf">Database Internals · Merkle Trees</a><span class="why">So hai bản dữ liệu bằng cây mã băm rồi thu hẹp tới chỗ lệch.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const dbcol = (g, x, title, sub, st, ev, key) => {
+  g.box(x, 82, 420, 60, { title, sub, state: st, center: true, key: key + sub });
+  (ev || []).forEach((e, k) => g.box(x, 166 + k * 62, 420, 50, { title: e[0], state: e[1], center: true, ts: 15, key: key + k + e[0] }));
+};
+const row3 = (g, y, title, list, key) => {
+  g.text(20, y - 10, title, { size: 15, weight: 700 });
+  (list || []).forEach((c, k) => c && g.box(20 + k * 293, y, 274, 58, { title: c[0], sub: c[1], state: c[2], center: true, key: key + k + c[0] + c[1] }));
+};
+const ten = (g, y, title, labels, hot, key) => {
+  g.text(20, y - 10, title, { size: 15, weight: 700 });
+  labels.forEach((t, k) => g.box(20 + k * 86.4, y, 80, 46, { title: t, center: true, mono: true, ts: 14, state: k === hot ? "bad" : "ok", key: key + k + t }));
+};
+const A0 = [["đơn 1 pending", "a chưa đổi"], ["đơn 2 pending", "a chưa đổi"], ["đơn 3 pending", "a chưa đổi"]];
+const A1 = [["đơn 1 paid", "đổi ở 101", "hl"], ["đơn 2 đã xóa", "xóa ở 102", "hl"], ["đơn 3 pending", "a chưa đổi"]];
+const EV = [["101: đơn 1 paid", "sự kiện"], ["102: xóa đơn 2", "sự kiện"]];
+const CH = [["đơn 1 pending", "nhãn low = 100"], ["đơn 2 pending", "nhãn low = 100"], ["đơn 3 pending", "nhãn low = 100"]];
+const B1 = [["đơn 1 paid", "src_pos 101", "ok"], ["đơn 2 bia mộ", "src_pos 102", "warn"], ["chưa có đơn 3", "đang chờ chunk", "ghost"]];
+TC.stepper({
+  el: "#demo", vb: [900, 430], aria: "Dual-write lệch thế nào, CDC nối ảnh chụp vào log, đối soát và cắt sang",
+  legend: [["hl", "vừa đổi"], ["ok", "khớp"], ["warn", "tạm, cần để ý"], ["fail", "lệch"]],
+  term: true,
+  modes: [
+    { name: "Dual-write", sub: "ba cách lệch", steps: [
+      { top: "request: đặt đơn 482113 thành paid", a: "paid", b: "paid", ea: [["1. ghi A: ok", "ok"]], eb: [["2. ghi B: ok", "ok"]], v: "Ngày đẹp trời: hai bên khớp", good: 1,
+        term: [T("A = paid · B = paid", "ok")],
+        n: "Ứng dụng ghi A rồi ghi B. Khi mọi thứ chạy tốt thì đúng, nên thử trên máy dev không bao giờ thấy lỗi. Lỗi nằm ở khoảng giữa hai lệnh." },
+      { top: "request: đặt đơn 482113 thành paid", a: "paid", b: "pending", ea: [["1. ghi A: commit", "ok"]], eb: [["2. ghi B: timeout 500 ms", "bad"]], v: "B cũ, và không ai thử lại", bad: 1,
+        term: [T("WARN ghi B lỗi: timeout 500 ms · order=482113", "err")],
+        n: "A đã commit, không rút lại được. B có thể đã ghi hoặc chưa, timeout không cho biết. Trả lỗi cho người dùng thì sai vì A đã đổi, trả thành công thì B lặng lẽ cũ." },
+      { top: "hai request cùng sửa đơn 482113: X = paid, Y = cancelled", a: "cancelled", b: "paid", ea: [["1. X: paid", ""], ["2. Y: cancelled", "hl"]], eb: [["1. Y: cancelled", "hl"], ["2. X: paid", ""]], v: "Bốn lệnh đều thành công, hai bên lệch vĩnh viễn", bad: 1,
+        term: [T("A = cancelled · B = paid · không có lỗi nào trong log", "err")],
+        n: "Không có gì buộc hai database nhận hai request theo cùng thứ tự. A áp Y sau cùng, B áp X sau cùng. Log sạch trơn, chỉ có đối soát mới thấy." },
+      { top: "pod bị tắt giữa hai lệnh ghi", a: "paid", b: "pending", ea: [["1. ghi A: commit", "ok"]], eb: [["2. tiến trình chết, chưa gửi", "bad"]], v: "Không còn ai nhớ là phải ghi B", bad: 1,
+        term: [T("SIGKILL giữa hai await", "err")],
+        n: "Danh sách việc còn dở chỉ nằm trong bộ nhớ của tiến trình vừa chết. Thử lại trong code không cứu được, vì code đó không còn chạy." },
+      { top: "CDC: ứng dụng chỉ ghi A, consumer đọc log của A", a: "cancelled", b: "cancelled", ea: [["log 201: paid", ""], ["log 202: cancelled", "hl"]], eb: [["áp 201", "ok"], ["áp 202", "ok"]], v: "Một thứ tự duy nhất: thứ tự commit ở A", good: 1,
+        term: [T("B đã áp tới 202 · consumer chết thì đọc tiếp từ đây", "ok")],
+        n: "A đã ghi mọi thay đổi vào log theo thứ tự commit. B chỉ việc đi theo. Consumer chết rồi sống lại thì đọc tiếp từ vị trí đã lưu, không mất sự kiện nào." },
+    ] },
+    { name: "Ảnh chụp + log", sub: "không sót, không lặp", steps: [
+      { a: A0, at: "A", ev: [], ch: [], b: [], term: [T("tạo slot · bắt đầu giữ log từ vị trí 100", "p")],
+        n: "Mở luồng thay đổi trước khi đọc dữ liệu cũ. Làm ngược lại thì thay đổi nằm giữa hai việc không có ở ảnh chụp, cũng không có trong luồng." },
+      { a: A0, ev: [], ch: CH, b: [], term: [T("SELECT chunk đơn 1..3 · low = 100", "p")],
+        n: "Đọc một chunk và ghi lại vị trí log ngay trước khi đọc. Chunk đang nằm trong tay tiến trình chép, chưa ghi vào B." },
+      { a: A1, ev: EV, ch: CH, b: [], term: [T("101 UPDATE đơn 1 → paid", "p"), T("102 DELETE đơn 2", "p")],
+        n: "Người dùng vẫn đang ghi. Chunk trong tay giờ đã cũ, và tiến trình chép không hề biết." },
+      { a: A1, ev: EV, ch: CH, b: B1, term: [T("CDC áp 101, 102 vào B trước khi chunk tới", "ok")],
+        n: "Luồng sự kiện chạy nhanh hơn. Đơn 2 chưa từng có ở B nhưng vẫn phải ghi bia mộ, để nhớ rằng nó đã bị xóa ở vị trí 102." },
+      { a: A1, ev: EV, ch: CH, b: [["đơn 1 paid", "100 < 101: bỏ", "ok"], ["đơn 2 bia mộ", "100 < 102: bỏ", "warn"], ["đơn 3 pending", "src_pos 100", "ok"]], v: "B khớp A", good: 1,
+        term: [T("chunk tới: chỉ đơn 3 được ghi", "ok")],
+        n: "Mỗi dòng của chunk mang nhãn 100 và chỉ ghi được khi B chưa có gì mới hơn. Đơn 3 chưa đổi nên được chép. Chunk tới sớm hay muộn, kết quả như nhau." },
+      { a: A1, ev: EV, ch: CH, b: [["đơn 1 pending", "bị chunk đè", "bad"], ["đơn 2 pending", "sống lại", "bad"], ["đơn 3 pending", "src_pos 100", "ok"]], v: "Không so vị trí, không bia mộ: dữ liệu quay ngược", bad: 1,
+        term: [T("B có đơn 2 mà A đã xóa", "err")],
+        n: "Đây là cùng tình huống với cách ghi đè ngây thơ. Xóa hẳn dòng ở B thì không còn gì để so, chunk chèn lại đơn đã xóa. Sẽ không có sự kiện nào tới để sửa nữa." },
+    ] },
+    { name: "Đối soát", sub: "thu hẹp theo mã", steps: [
+      { lv: 1, term: [T("10 khoảng × 100.000 id: chỉ khoảng thứ 5 khác mã", "warn")],
+        n: "Mỗi bên tự tính count và mã băm cho từng khoảng 100.000 id, chỉ gửi về hai con số. Chín khoảng giống nhau được bỏ qua mà không chuyển một dòng nào." },
+      { lv: 2, term: [T("chia [400k, 500k) làm 10: khác ở khoảng 480k", "warn")],
+        n: "Chỉ khoảng khác mã mới bị chia tiếp. Server vẫn phải quét các dòng để tính mã, nhưng đường truyền gần như không tốn gì." },
+      { lv: 3, term: [T("chia [480k, 490k) làm 10: khác ở khoảng 482k", "warn")],
+        n: "Sau ba tầng còn 1.000 id. Đủ nhỏ để lấy dòng thật về so." },
+      { lv: 4, term: [T("lấy 1.000 dòng mỗi bên → id 482113: A = paid, B = pending", "err")],
+        n: "So từng dòng trong 1.000 dòng, tìm ra đúng một đơn lệch: 31 mã và 1.000 dòng mỗi bên thay vì 1.000.000 dòng. Luồng đang chạy thì còn phải kiểm lại id này sau khi B đuổi kịp." },
+    ] },
+    { name: "Cắt sang", sub: "và đường lùi", steps: [
+      { w: "A", r: "A", sh: 1, flow: "ab", info: ["đọc bóng: trả kết quả của A, so với B, đếm số lần khác"],
+        term: [T("shadow_read_mismatch_total = 0", "ok")],
+        n: "Trước khi ai phụ thuộc vào B, cho B chịu tải đọc thật. Đọc bóng lộ lỗi ở truy vấn, index và biến đổi dữ liệu mà không ảnh hưởng người dùng." },
+      { w: "A", r: "B", flow: "ab", info: ["chuyển đọc sang B, ghi vẫn vào A", "lùi: trỏ đọc về A, không mất gì"],
+        term: [T("đọc từ B · trễ của luồng nay người dùng thấy được", "p")],
+        n: "Chuyển đọc trước, chuyển ghi sau. Nếu B đọc sai hoặc chậm thì trỏ về A ngay, vì A vẫn là nơi nhận ghi. Người vừa ghi có thể chưa thấy thay đổi của mình cho tới khi luồng đuổi kịp." },
+      { w: "", r: "B", flow: "ab", info: ["thu quyền ghi trên A, chờ transaction đang mở xong", "ghi lại LSN của A, chờ B áp qua nó"],
+        term: [T("REVOKE INSERT, UPDATE, DELETE ON orders FROM app_role", "warn"), T("B đã kịp = t", "ok")],
+        n: "Đây là khoảng ngừng ghi, thường vài giây. Phải chặn ngay trong database: một cờ cấu hình không chặn được cron cũ hay script tay." },
+      { w: "B", r: "B", flow: "ba", info: ["đẩy sequence, tắt luồng A → B, bật luồng B → A", "rồi mới cho ứng dụng ghi vào B"],
+        term: [T("ghi mở lại trên B", "ok")],
+        n: "Luồng ngược phải bật trước lần ghi đầu tiên vào B, nếu không A thiếu đúng những đơn đó. Luồng xuôi tắt trước để thay đổi không chạy vòng." },
+      { w: "A", r: "A", flow: "ab", info: ["phát hiện lỗi ở B: chặn ghi B, chờ A áp hết", "đẩy sequence của A, đảo luồng, trỏ về A"],
+        term: [T("lùi về A, không mất đơn nào", "ok")],
+        n: "Lùi là làm lại đúng quy trình cắt sang theo chiều ngược. Nhờ luồng B → A, A có đủ mọi đơn đã đặt trong lúc chạy trên B." },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    const verdict = () => S.v && g.text(450, 418, S.v, { anchor: "middle", size: 16, weight: 700, color: S.good ? "ok" : "bad" });
+    if (m === 0) {
+      g.box(20, 8, 860, 50, { title: S.top, center: true, ts: 15, key: "top" + S.top });
+      dbcol(g, 20, "database A", "status = " + S.a, S.bad ? "" : "ok", S.ea, "a");
+      dbcol(g, 460, "database B", "status = " + S.b, S.bad ? "bad" : "ok", S.eb, "b");
+      verdict();
+    } else if (m === 1) {
+      row3(g, 30, "database A", S.a, "a");
+      g.text(20, 118, "log của A, đọc từ vị trí 100", { size: 15, weight: 700 });
+      (S.ev || []).forEach((e, k) => g.box(20 + k * 293, 128, 274, 46, { title: e[0], center: true, ts: 15, state: "hl", key: "e" + k }));
+      if (!(S.ev || []).length) g.text(20, 156, "chưa có sự kiện", { size: 14, color: "mu" });
+      row3(g, 220, "chunk đang cầm trong tay", S.ch, "c");
+      row3(g, 318, "database B", S.b, "b");
+      verdict();
+    } else if (m === 2) {
+      const L = S.lv;
+      ten(g, 30, "mã theo khoảng 100.000 id", ["0k", "100k", "200k", "300k", "400k", "500k", "600k", "700k", "800k", "900k"], 4, "x");
+      if (L >= 2) ten(g, 122, "trong [400k, 500k), mỗi ô 10.000", ["400k", "410k", "420k", "430k", "440k", "450k", "460k", "470k", "480k", "490k"], 8, "y");
+      if (L >= 3) ten(g, 214, "trong [480k, 490k), mỗi ô 1.000", ["480k", "481k", "482k", "483k", "484k", "485k", "486k", "487k", "488k", "489k"], 2, "z");
+      if (L >= 4) {
+        g.text(20, 296, "lấy dòng thật của [482k, 483k)", { size: 15, weight: 700 });
+        g.box(20, 308, 420, 58, { title: "A: đơn 482113", sub: "status = paid", center: true, state: "ok", key: "ra" });
+        g.box(460, 308, 420, 58, { title: "B: đơn 482113", sub: "status = pending", center: true, state: "bad", key: "rb" });
+      }
+      g.text(450, 418, "mã đã so mỗi bên: " + [11, 21, 31, 31][L - 1] + " (kể cả mã cả bảng)", { anchor: "middle", size: 15, weight: 700 });
+    } else {
+      g.box(310, 8, 280, 60, { title: "ứng dụng", sub: "ghi " + (S.w || "tạm ngừng") + ", đọc " + S.r, center: true, state: S.w ? "" : "warn", key: "app" + S.w + S.r });
+      g.box(40, 170, 270, 66, { title: "database A", sub: S.w === "A" ? "đang nhận ghi" : "không nhận ghi", center: true, state: S.w === "A" ? "hl" : "", key: "A" + S.w });
+      g.box(590, 170, 270, 66, { title: "database B", sub: S.w === "B" ? "đang nhận ghi" : "chỉ áp từ luồng", center: true, state: S.w === "B" ? "hl" : "", key: "B" + S.w });
+      if (S.w === "A") g.arrow([360, 70], [180, 168], "ghi", { key: "wa" });
+      if (S.w === "B") g.arrow([540, 70], [720, 168], "ghi", { key: "wb" });
+      if (S.r === "B" && S.w !== "B") g.arrow([540, 70], [720, 168], "đọc", { ok: true, key: "rb" });
+      if (S.sh) g.arrow([540, 70], [720, 168], "so", { ok: true, key: "sh" });
+      if (S.flow === "ab") g.arrow([316, 204], [584, 204], "CDC", { ok: true, key: "ab" });
+      else g.arrow([584, 204], [316, 204], "CDC", { ok: true, key: "ba" });
+      S.info.forEach((t, k) => g.text(450, 300 + k * 36, t, { anchor: "middle", size: 15, key: "i" + t }));
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// “Cứ ghi đè, và đếm số dòng là biết khớp.” Hãy viết lại cho đúng.
+async function applyEvent(store, ev) {
+  if (ev.row === null) await store.remove(ev.id);
+  else await store.put(ev.id, { pos: ev.pos, row: ev.row });
+}
+
+async function applyChunk(store, chunk) {
+  for (const { id, row } of chunk.rows) await store.put(id, { pos: chunk.high, row });
+}
+
+async function reconcile(a, b, lo, hi) {
+  const [x, y] = [await a.digest(lo, hi), await b.digest(lo, hi)];
+  if (x.count === y.count) return [];
+  return [lo];
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+// Một chỗ ghi duy nhất: kiểm và ghi trong cùng một bước
+function ghi(store, id, pos, row) {
+  return store.update(id, cur => (!cur || pos > cur.pos ? { pos, row } : undefined));
+}
+
+async function applyEvent(store, ev) {
+  await ghi(store, ev.id, ev.pos, ev.row);       // row = null: bia mộ
+}
+
+async function applyChunk(store, chunk) {
+  // SELECT chạy đâu đó giữa low và high: chỉ dám hứa dữ liệu mới bằng low
+  for (const { id, row } of chunk.rows) await ghi(store, id, chunk.low, row);
+}
+
+async function reconcile(a, b, lo, hi) {
+  if (lo >= hi) return [];
+  const [x, y] = await Promise.all([a.digest(lo, hi), b.digest(lo, hi)]);
+  if (x.count === y.count && x.hash === y.hash) return [];
+
+  if (hi - lo <= 1000) {                          // đủ nhỏ: lấy dòng về so
+    const key = r => r.status + "|" + r.total;
+    const left = new Map((await a.rows(lo, hi)).map(r => [r.id, key(r)]));
+    const right = new Map((await b.rows(lo, hi)).map(r => [r.id, key(r)]));
+    const ids = new Set([...left.keys(), ...right.keys()]);
+    return [...ids].filter(id => left.get(id) !== right.get(id)).sort((p, q) => p - q);
+  }
+
+  const out = [];
+  const step = Math.ceil((hi - lo) / 10);
+  for (let s = lo; s < hi; s += step) out.push(...await reconcile(a, b, s, Math.min(s + step, hi)));
+  return out;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-7-7", file: "chuyen-du-lieu.js", ntests: 12, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = "";
+    const show = v => JSON.stringify(v);
+    function makeStore() {
+      const m = new Map(), copy = v => v === undefined ? undefined : { pos: v.pos, row: v.row === null ? null : { ...v.row } };
+      const valid = v => ok(v && typeof v.pos === "number" && v.row !== undefined, "Giá trị ghi vào kho phải có dạng { pos, row }, nhận " + show(v));
+      return {
+        async get(id) { await sleep(2); return copy(m.get(id)); },
+        async put(id, v) { valid(v); await sleep(2); m.set(id, copy(v)); },
+        async update(id, f) { await sleep(2); const n = f(copy(m.get(id))); if (n !== undefined) { valid(n); m.set(id, copy(n)); } },
+        async remove(id) { await sleep(2); m.delete(id); },
+        live() { const o = {}; [...m.keys()].sort((a, b) => a - b).forEach(k => { const v = m.get(k); if (v.row !== null) o[k] = v.row.status; }); return o; },
+      };
+    }
+    const hashOf = r => { let h = Math.imul(r.id ^ 0x5bd1e995, 2654435761); for (const c of r.status + "|" + r.total) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return h >>> 0; };
+    const base = id => ({ id, status: ["pending", "paid", "shipped"][id % 3], total: id % 1000 });
+    const TOP = 130000;
+    function makeSide(has, edits) {
+      const at = id => edits.has(id) ? edits.get(id) : has(id) ? base(id) : null;
+      const cnt = new Int32Array(TOP + 1), sum = new Uint32Array(TOP + 1);
+      for (let id = 0; id < TOP; id++) { const r = at(id); cnt[id + 1] = cnt[id] + (r ? 1 : 0); sum[id + 1] = sum[id] + (r ? hashOf(r) : 0); }
+      const range = (lo, hi) => { ok(Number.isInteger(lo) && Number.isInteger(hi), "Biên khoảng phải là số nguyên, nhận " + lo + ", " + hi); return [Math.max(0, Math.min(TOP, lo)), Math.max(0, Math.min(TOP, hi))]; };
+      const side = {
+        digests: 0, fetched: 0,
+        async digest(lo, hi) { [lo, hi] = range(lo, hi); ok(++side.digests <= 5000, "Gọi digest quá nhiều lần"); await sleep(1); return { count: hi > lo ? cnt[hi] - cnt[lo] : 0, hash: hi > lo ? (sum[hi] - sum[lo]) >>> 0 : 0 }; },
+        async rows(lo, hi) {
+          [lo, hi] = range(lo, hi);
+          const n = hi > lo ? cnt[hi] - cnt[lo] : 0;
+          ok(n <= 1000, "rows() chỉ cho tối đa 1.000 dòng một lần, khoảng này có " + n);
+          side.fetched += n; await sleep(1);
+          const out = [];
+          for (let id = lo; id < hi; id++) { const r = at(id); if (r) out.push({ ...r }); }
+          return out.sort((p, q) => hashOf(p) - hashOf(q));
+        },
+      };
+      return side;
+    }
+    function makeEnv(code) {
+      const f = load(code, ["applyEvent", "applyChunk", "reconcile"]);
+      last = "";
+      return {
+        ...f,
+        store: makeStore,
+        async recon(o = {}) {
+          const has = o.has || (id => id >= 1 && id <= 100000);
+          const a = makeSide(has, new Map(o.a || [])), b = makeSide(has, new Map(o.b || []));
+          const lo = o.lo ?? 1, hi = o.hi ?? 100001, want = o.want || [];
+          const got = await f.reconcile(a, b, lo, hi);
+          last = "digest mỗi bên " + Math.max(a.digests, b.digests) + " · dòng lấy " + Math.max(a.fetched, b.fetched);
+          ok(Array.isArray(got), "reconcile() phải trả một mảng id");
+          ok(show(got) === show(want), "Khoảng [" + lo + ", " + hi + "): phải trả " + show(want) + ", nhận " + show(got.slice(0, 12)) + (got.length > 12 ? " …" : ""));
+          const k = want.length;
+          for (const s of [a, b]) {
+            ok(s.digests <= (k ? 60 * k : 20), "Gọi digest " + s.digests + " lần, giới hạn " + (k ? 60 * k : 20));
+            ok(s.fetched <= 2000 * k, "Lấy về " + s.fetched + " dòng, giới hạn " + 2000 * k);
+          }
+        },
+      };
+    }
+    const R = status => ({ status });
+    const E = (pos, id, status) => ({ pos, id, row: status === null ? null : R(status) });
+    const C = (low, high, rows) => ({ low, high, rows: rows.map(([id, s]) => ({ id, row: R(s) })) });
+    const is = (store, want, what) => ok(show(store.live()) === show(want), what + ": B phải là " + show(want) + ", nhận " + show(store.live()));
+    // lịch sử ở A: [pos, id, status]; status null là xóa
+    const HIST = [[11, 1, "paid"], [12, 2, null], [13, 4, "new"], [14, 1, "shipped"], [15, 2, "again"], [16, 3, null]];
+    const INIT = { 1: "pending", 2: "pending", 3: "pending" };
+    const stateAt = n => { const s = { ...INIT }; HIST.slice(0, n).forEach(([, id, v]) => { if (v === null) delete s[id]; else s[id] = v; }); return s; };
+    const posAt = n => 10 + n;
+    const TESTS = [
+      { name: "Áp đúng thứ tự", desc: "Thêm, sửa, xóa rồi thêm lại cùng id: B theo sát A.",
+        async run(e) { const s = e.store(); await e.applyEvent(s, E(11, 1, "pending")); await e.applyEvent(s, E(12, 2, "pending")); await e.applyEvent(s, E(13, 1, "paid")); is(s, { 1: "paid", 2: "pending" }, "sau khi sửa"); await e.applyEvent(s, E(14, 2, null)); is(s, { 1: "paid" }, "sau khi xóa"); await e.applyEvent(s, E(15, 2, "new")); is(s, { 1: "paid", 2: "new" }, "thêm lại sau khi xóa"); } },
+      { name: "Giao lại và tới trễ", desc: "Sự kiện cũ được giao lại, kể cả lệnh xóa cũ, không đổi được dòng đã mới hơn.",
+        async run(e) { const s = e.store(); await e.applyEvent(s, E(20, 1, "shipped")); await e.applyEvent(s, E(11, 1, "paid")); is(s, { 1: "shipped" }, "sửa cũ tới trễ"); await e.applyEvent(s, E(15, 1, null)); is(s, { 1: "shipped" }, "xóa cũ tới trễ"); await e.applyEvent(s, E(20, 1, "shipped")); is(s, { 1: "shipped" }, "giao trùng"); await e.applyEvent(s, E(25, 1, null)); await e.applyEvent(s, E(20, 1, "shipped")); is(s, {}, "sửa cũ giao lại sau khi xóa"); } },
+      { name: "Xóa rồi chunk mới tới", desc: "Lệnh xóa tới trước khi B từng có dòng đó; chunk đọc trước lúc xóa không làm nó sống lại.",
+        async run(e) { const s = e.store(); await e.applyEvent(s, E(12, 2, null)); await e.applyChunk(s, C(10, 13, [[1, "pending"], [2, "pending"]])); is(s, { 1: "pending" }, "chunk tới sau lệnh xóa"); } },
+      { name: "Nhãn của chunk", desc: "Chunk đọc đâu đó giữa low và high: sự kiện sau lúc đọc không bị mất, sự kiện đã áp không bị đè.",
+        async run(e) { let s = e.store(); await e.applyChunk(s, C(10, 14, [[1, "pending"]])); await e.applyEvent(s, E(12, 1, "paid")); await e.applyEvent(s, E(14, 2, "new")); is(s, { 1: "paid", 2: "new" }, "sự kiện nằm giữa low và high, áp sau chunk"); s = e.store(); await e.applyEvent(s, E(11, 1, "paid")); await e.applyChunk(s, C(10, 14, [[1, "pending"]])); is(s, { 1: "paid" }, "chunk tới sau sự kiện mới hơn"); s = e.store(); await e.applyChunk(s, C(10, 10, [])); is(s, {}, "chunk rỗng"); } },
+      { name: "Mọi điểm chen", desc: "Thử mọi thời điểm đọc chunk và mọi thời điểm chunk tới B giữa 6 sự kiện: cuối cùng B luôn bằng A.",
+        async run(e) { const n = HIST.length; for (let read = 0; read <= n; read++) for (let w = read; w <= n; w++) for (const lag of [0, 1, 2]) { const low = posAt(Math.max(0, read - lag)), high = posAt(Math.min(n, read + lag)); const s = e.store(); for (let k = 0; k <= n; k++) { if (k === w) await e.applyChunk(s, C(low, high, Object.entries(stateAt(read)).map(([id, v]) => [+id, v]))); if (k < n) await e.applyEvent(s, E(...HIST[k])); } is(s, stateAt(n), "đọc sau " + read + " sự kiện (low " + low + ", high " + high + "), chunk tới sau " + w); } } },
+      { name: "Consumer chết rồi đọc lại", desc: "Đã áp hết rồi bị giao lại một đoạn giữa: B không được lùi, kể cả khi đoạn đó dừng nửa chừng.",
+        async run(e) { const s = e.store(); for (const h of HIST) await e.applyEvent(s, E(...h)); const want = s.live(); for (const h of HIST.slice(1, 4)) { await e.applyEvent(s, E(...h)); is(s, want, "giao lại pos " + h[0]); } } },
+      { name: "Hai luồng cùng ghi", desc: "Luồng CDC và luồng chép cùng đụng một dòng, theo cả hai thứ tự gọi: bản mới luôn thắng.",
+        async run(e) { for (const flip of [false, true]) { let s = e.store(); const jobs = [() => e.applyEvent(s, E(12, 1, "paid")), () => e.applyChunk(s, C(10, 12, [[1, "pending"]]))]; if (flip) jobs.reverse(); await Promise.all(jobs.map(j => j())); is(s, { 1: "paid" }, "sự kiện và chunk cùng lúc"); s = e.store(); const two = [() => e.applyEvent(s, E(30, 1, null)), () => e.applyEvent(s, E(21, 1, "shipped"))]; if (flip) two.reverse(); await Promise.all(two.map(j => j())); is(s, {}, "xóa mới và sửa cũ cùng lúc"); } } },
+      { name: "Hai bảng giống nhau", desc: "Không lấy dòng nào về. Khoảng rỗng trả mảng rỗng.",
+        async run(e) { await e.recon(); await e.recon({ lo: 500, hi: 500 }); await e.recon({ lo: 110000, hi: 120000 }); } },
+      { name: "Một dòng khác nội dung", desc: "Chỉ khác total: số dòng bằng nhau vẫn phải tìm ra, trong giới hạn đọc.",
+        async run(e) { await e.recon({ b: [[48211, { id: 48211, status: base(48211).status, total: 999999 }]], want: [48211] }); await e.recon({ b: [[70001, { ...base(70001), status: "cancelled" }]], want: [70001] }); } },
+      { name: "Thiếu và thừa bù nhau", desc: "B mất một dòng và thừa một dòng trong cùng khoảng, kể cả dòng đầu, dòng cuối và id vượt quá max của A.",
+        async run(e) { const has = id => id >= 1 && id <= 100000 && id !== 500; await e.recon({ has, a: [[500, base(500)]], b: [], want: [500] }); await e.recon({ has, b: [[500, base(500)]], want: [500] }); await e.recon({ b: [[1, null], [100000, null], [100500, base(100500)]], hi: 120001, want: [1, 100000, 100500] }); } },
+      { name: "Nhiều dòng ở sát biên", desc: "Các dòng lệch nằm hai bên ranh giới khoảng: đủ, không trùng, xếp theo số.",
+        async run(e) { const ids = [9, 100, 1000, 1001, 10000, 10001, 10002, 50000, 50001, 90001]; await e.recon({ b: ids.map(i => [i, null]), want: ids }); } },
+      { name: "Id thưa và khoảng con", desc: "Id cách quãng, lo khác 1: chỉ báo dòng lệch nằm trong [lo, hi).",
+        async run(e) { const has = id => id % 7 === 0 && id <= 100000; await e.recon({ has, lo: 1400, hi: 69997, b: [[700, null], [1400, null], [35007, null], [35008, base(35008)], [69993, { ...base(69993), total: 5 }], [70000, null]], want: [1400, 35007, 35008, 69993] }); await e.recon({ has: () => false, b: [[77, base(77)]], want: [77] }); } },
+    ];
+    function metaOf() { return last; }
+  },
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,795 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5.2 Spinlock · Lập trình hệ thống và kernel</title>
+<link rel="stylesheet" href="../../thuc-chien/assets/tc.css">
+<link rel="stylesheet" href="../assets/ht.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="5.2" data-course="Lập trình hệ thống và kernel" data-seen="he-thong-da-doc" data-ten-sang="Nền bơ" data-ten-toi="Nền sô cô la">
+<main>
+<div class="crumb">Phần 5 · Đồng bộ · Bài 2</div>
+<h1>Spinlock: từ test-and-set tới ticket lock và khóa xếp hàng</h1>
+<p class="lede">Khóa bằng một lệnh xchg chạy đúng, rồi càng thêm thread càng chậm. Sửa cho công bằng thì lại có lúc chậm đi hàng chục nghìn lần. Mỗi loại spinlock trả một cái giá khác nhau, và kernel phải chọn.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Cái khóa nhỏ nhất viết được: một số nguyên, ai đổi nó từ 0 thành 1 thì được vào. Việc đổi phải là một lệnh atomic (bài 5.1); ở đây là <code>xchg</code>, ghi giá trị mới và trả về giá trị cũ trong một bước. Cho mỗi thread lặp liên tục: lấy khóa, tăng một biến đếm, nhả. Vùng găng gần như rỗng, nên thêm thread thì tổng số lượt phải giữ nguyên là cùng. Đo trên Ubuntu 24.04 trong WSL2, kernel 6.6.87, 16 CPU ảo (i5-12500H):</p>
+<pre>$ ./khoa tas &lt;số thread&gt; 500        (đã lược bớt cột)
+tas  1 thread  <b>91715.1</b> nghìn/s  ít nhất 45874636  nhiều nhất 45874636  lệch  1.00  đếm đúng
+tas  2 thread  28486.3 nghìn/s  ít nhất  6603577  nhiều nhất  7643588  lệch  1.16  đếm đúng
+tas  4 thread  16109.2 nghìn/s  ít nhất   458107  nhiều nhất  5952249  lệch <b>12.99</b>  đếm đúng
+tas  8 thread   <b>3630.2</b> nghìn/s  ít nhất   187832  nhiều nhất   261639  lệch  1.39  đếm đúng</pre>
+<p>Khóa <b>đúng</b>: biến đếm không mất lần nào. Nhưng từ 1 lên 8 thread, tổng số lượt giảm khoảng 25 lần. Và ở lượt 4 thread này, một thread lấy được khóa gấp 13 lần thread khác.</p>
+<p>"Gấp 13 lần" không phải lượt nào cũng gặp: đo 5 lượt, trung vị độ lệch ở 4 thread là 1,4. Dấu hiệu bất công <b>đều đặn</b> hơn là khóa vừa nhả lại về đúng người vừa nhả: 73–90% số lượt. Bốn người chia đều ngẫu nhiên thì tỷ lệ đó chỉ khoảng 25%.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: test-and-set</h2>
+<pre><span class="kw">static</span> atomic_int khoa;
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">lock</span>(<span class="kw">void</span>) {
+  <span class="kw">while</span> (<span class="f">atomic_exchange_explicit</span>(&amp;khoa, <span class="s">1</span>, memory_order_acquire)) { }
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">unlock</span>(<span class="kw">void</span>) {
+  <span class="f">atomic_store_explicit</span>(&amp;khoa, <span class="s">0</span>, memory_order_release);
+}</pre>
+<p><code>xchg</code> ghi 1 và trả giá trị cũ. Trả 0 nghĩa là mình vừa khóa. Trả 1 nghĩa là người khác đang giữ, và ta ghi đè 1 lên 1.</p>
+<p>Lần ghi "vô hại" đó là chỗ đắt. Muốn ghi, CPU phải giành <b>dòng cache</b> chứa <code>khoa</code> về riêng cho mình và xóa bản của mọi CPU khác (MESI, bài 2.2 khóa Bên dưới lớp vỏ). Người chờ càng đông, dòng càng bị giật liên tục. Người giữ khóa muốn nhả cũng phải xếp sau chính những người đang chờ mình.</p>
+<p>Còn thứ tự vào thì không ai quản. CPU vừa nhả còn giữ dòng trong L1, nên lần <code>xchg</code> kế tiếp của nó thường thắng.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<p>Ba bước, mỗi bước chữa một bệnh:</p>
+<p><b>TTAS</b> (test-and-test-and-set): chờ bằng cách <b>đọc</b>, thấy 0 mới <code>xchg</code>. Người chờ giữ bản chung, không ai giật của ai. Thêm <b>backoff</b>: <code>xchg</code> trượt thì nghỉ một lúc, mỗi lần gấp đôi.</p>
+<p><b>Ticket lock</b>: như lấy số ở phòng khám. <code>so = fetch_add(&amp;next, 1)</code>, rồi chờ tới khi <code>owner == so</code>. Nhả là <code>owner + 1</code>. Ai lấy số trước vào trước.</p>
+<p><b>MCS</b> (Mellor-Crummey và Scott): mỗi người chờ có một <b>nút riêng</b> và quay trên nút đó. Người nhả ghi đúng một nút: của người kế tiếp.</p>
+<h3>Đo cả bảng</h3>
+<p>Trung vị 5 lượt, mỗi lượt 300 ms sau 50 ms khởi động, đơn vị <b>triệu lượt khóa/giây</b>. <code>mutex</code> là <code>pthread_mutex</code> để làm mốc.</p>
+<table>
+<tr><th>loại</th><th>1 thread</th><th>2</th><th>4</th><th>8</th></tr>
+<tr><td>TAS</td><td>88</td><td>24</td><td>10</td><td>3,8</td></tr>
+<tr><td>TTAS</td><td>88</td><td>20</td><td>11</td><td>6,0</td></tr>
+<tr><td>TTAS + backoff</td><td>88</td><td>46</td><td>25</td><td>13</td></tr>
+<tr><td>ticket</td><td>102</td><td>14</td><td>6,1</td><td>1,6</td></tr>
+<tr><td>MCS</td><td>52</td><td>7,6</td><td>7,3</td><td>2,6</td></tr>
+<tr><td>mutex</td><td>48</td><td>15</td><td>13</td><td>10</td></tr>
+</table>
+<p>Tỷ lệ khóa về lại đúng người vừa nhả (2 / 4 / 8 thread): TAS 90 / 79 / 73%, backoff 98 / 92 / 91%, ticket 1 / 0 / 0%, MCS 3 / 0 / 0%. Số lượt của thread nhiều nhất chia thread ít nhất, trong 5 lượt 300 ms của bảng này: ticket và MCS không quá 1,03; TAS lên tới 2,6 (lượt 500 ms ở mục ① còn tới 13).</p>
+<p>Đọc bảng cho đúng, vì nó không giống sách:</p>
+<ul>
+<li><b>TTAS không hơn TAS ở 2 và 4 thread</b>, chỉ hơn rõ ở 8. Vùng găng rỗng nên khóa được nhả liên tục, người chờ đọc xong là lao vào ghi ngay. Đó là suy đoán, máy này không đo được số lần giật dòng.</li>
+<li><b>Backoff nhanh nhất</b> chủ yếu nhờ để một người ôm khóa: 91–98% số lượt không phải chuyển dòng đi đâu. Nhanh vì bớt công bằng.</li>
+<li><b>Ticket và MCS chậm hơn TAS</b>: chia đều nghĩa là gần như lượt nào dòng cache cũng phải sang CPU khác. MCS một thread chỉ nhanh bằng nửa ticket, vì mỗi lượt cần hai lệnh atomic (<code>xchg</code>, <code>cmpxchg</code>) thay vì một.</li>
+<li>Số 8 thread của ticket và MCS dao động mạnh (ticket 0,6–2,5; MCS 0,5–3,8), dù máy có 16 CPU ảo.</li>
+</ul>
+<h3>Khi thread nhiều hơn CPU</h3>
+<p>Ép 4 thread vào 2 CPU:</p>
+<pre>$ taskset -c 0,2 ./khoa &lt;loại&gt; 4 500        (đã lược bớt cột)
+tas     4 thread  12662.2 nghìn/s  nhiều nhất  2032721  lệch 1.77
+ticket  4 thread      <b>0.4</b> nghìn/s  nhiều nhất       51  lệch 1.00
+mcs     4 thread      <b>0.4</b> nghìn/s  nhiều nhất       56  lệch 1.02
+mutex   4 thread  16134.2 nghìn/s  nhiều nhất  2067276  lệch 1.07</pre>
+<p>Ticket và MCS từ hàng triệu rơi xuống <b>vài trăm lượt mỗi giây</b> (các lần chạy lại: 0,2–0,5 nghìn/s), chậm đi hàng chục nghìn lần, và vẫn công bằng tuyệt đối. Với 2 thread trên 2 CPU, chúng vẫn chạy 8–14 triệu.</p>
+<p>Thủ phạm là chính tính FIFO. Người tới lượt đang bị hệ điều hành chiếm CPU thì không ai được vượt. Hai thread đang chạy quay hết lát thời gian của mình để chờ một người không chạy. Thêm <code>getrusage</code> vào chương trình: trong 500 ms mỗi thread bị ép nhường CPU 54–64 lần, còn số lần lấy được khóa chỉ 31–63. Nghĩa là mỗi lần được chạy lại, nó lấy khóa cỡ một lần rồi quay không cho tới khi bị đổi ra. TAS thoát vì ai đang chạy cũng lấy được khóa rảnh.</p>
+<div class="callout">Cách đo cũng từng đánh lừa: khi chưa bỏ 50 ms khởi động, ticket ở cảnh này "đạt" 0,1–1 triệu/s, gần như toàn là số của những thread vào trước khi người khác kịp xếp hàng. Đo khóa thì phải đợi đủ người.</div>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>pause</h3>
+<p>Trong vòng chờ, x86 có lệnh <code>pause</code> (<code>cpu_relax()</code> trong kernel). Nó báo CPU đây là vòng quay chờ: nhường tài nguyên cho luồng SMT cùng nhân, đỡ tốn điện, và tránh bị phạt khi thoát vòng do đã đoán trước nhiều lần đọc. Độ dài của <code>pause</code> khác nhau nhiều giữa các đời CPU, nên hằng số backoff đo ở máy này đừng mang sang máy khác.</p>
+<h3>Ticket: công bằng, nhưng vẫn đọc chung</h3>
+<p><code>next</code> và <code>owner</code> nằm chung trong một từ nhỏ (bản x86 cũ: 2 hoặc 4 byte). Mọi người chờ đọc cùng một dòng. Mỗi lần nhả, <code>owner</code> đổi, mọi bản sao bị hủy, cả N người đọc lại để N−1 người phát hiện chưa tới mình. Giá một lần nhả tăng theo số người chờ. Backoff theo khoảng cách (<code>so − owner</code>) đỡ được một phần.</p>
+<p>x86 Linux dùng ticket lock từ <b>2.6.25</b>. Trước đó khóa là kiểu không công bằng, mã nguồn ghi thẳng là không hứa gì về công bằng.</p>
+<h3>MCS: hàng người, mỗi người một đèn</h3>
+<p>Khóa chỉ còn một con trỏ <code>tail</code>: nút cuối hàng. Lấy khóa:</p>
+<ol>
+<li>Dọn nút của mình: <code>next = NULL</code>, <code>locked = 1</code>.</li>
+<li><code>truoc = xchg(&amp;tail, me)</code>. Một lệnh này định thứ tự FIFO.</li>
+<li><code>truoc == NULL</code>: hàng trống, vào luôn. Ngược lại ghi <code>truoc-&gt;next = me</code> rồi quay trên <code>me-&gt;locked</code>.</li>
+</ol>
+<p>Nhả khóa:</p>
+<ol>
+<li><code>me-&gt;next</code> đã có: ghi <code>next-&gt;locked = 0</code>. Xong.</li>
+<li>Chưa có: <code>cmpxchg(&amp;tail, me, NULL)</code>. Thành công nghĩa là không ai sau mình.</li>
+<li><b>Trượt</b> nghĩa là có người đã <code>xchg</code> nhưng chưa kịp ghi <code>next</code>. Phải chờ <code>next</code> hiện ra rồi mới chuyển đèn. Bỏ đi ở đây là người kia chờ mãi.</li>
+</ol>
+<p>Hai bước ở mỗi phía tạo ra các khe hẹp, chạy thử vài lần hiếm khi gặp. Lab ở mục ⑤ duyệt từng khe.</p>
+<h3>qspinlock: MCS nhét vào 4 byte</h3>
+<p>Spinlock của kernel nằm trong vô số cấu trúc, nên không được phình to như MCS thuần (một con trỏ, cộng nút cho mỗi người chờ). Từ <b>4.2</b>, x86 dùng <code>qspinlock</code>, vẫn 4 byte:</p>
+<table>
+<tr><th>bit</th><th>trường</th><th>ý nghĩa</th></tr>
+<tr><td>0–7</td><td><code>locked</code></td><td>có người đang giữ</td></tr>
+<tr><td>8</td><td><code>pending</code></td><td>đã có một người chờ số một</td></tr>
+<tr><td>16–17</td><td><code>tail</code> (chỉ số)</td><td>nút thứ mấy của CPU đó</td></tr>
+<tr><td>18–31</td><td><code>tail</code> (CPU + 1)</td><td>CPU đứng cuối hàng</td></tr>
+</table>
+<p>(Bố cục khi máy cấu hình dưới 16.384 CPU.) Đường đi của bản <b>native</b> (chạy trên máy thật), theo <code>kernel/locking/qspinlock.c</code> bản 6.6:</p>
+<ul>
+<li><b>Khóa rảnh</b>: một <code>cmpxchg</code> đặt <code>locked</code>.</li>
+<li><b>Người chờ đầu tiên</b>: đặt bit <code>pending</code> rồi quay trên byte <code>locked</code> của chính khóa. Không cần nút nào, đỡ một lần đụng dòng cache khác.</li>
+<li><b>Người thứ ba trở đi</b>: vào hàng MCS. Nút lấy từ mảng <b>per-CPU</b>, mỗi CPU 4 nút cho bốn tầng có thể lồng nhau (task, softirq, ngắt, NMI).</li>
+<li>Chỉ người đứng sau mới quay trên nút riêng. Người <b>đầu hàng</b> quay trên từ khóa, chờ cả <code>locked</code> lẫn <code>pending</code> về 0. Lấy được khóa là báo ngay cho người kế làm đầu hàng.</li>
+<li><b>Nhả</b> chỉ là ghi 0 vào byte <code>locked</code>.</li>
+</ul>
+<p>Vì không được ngủ và không bị chiếm CPU khi giữ khóa, một CPU chỉ chờ tối đa một khóa ở mỗi tầng, nên 4 nút là đủ.</p>
+<h3>Trong kernel: tắt preemption</h3>
+<p><code>spin_lock()</code> gọi <code>preempt_disable()</code> <b>trước</b> khi giành khóa. Người giữ không bị task khác đẩy ra, nên cảnh sụp 4 thread/2 CPU ở trên không xảy ra giữa các task. Đổi lại:</p>
+<ul>
+<li><b>Không được ngủ khi giữ spinlock</b> (<code>kmalloc</code> với <code>GFP_KERNEL</code>, <code>copy_from_user</code>, mutex): xem bài 4.8.</li>
+<li>Trên kernel build cho <b>một CPU</b> (không bật <code>DEBUG_SPINLOCK</code>), <code>spin_lock</code> chỉ còn lại tắt preemption: không có CPU nào khác để mà chờ.</li>
+<li><b>PREEMPT_RT</b>: <code>spinlock_t</code> đổi thành khóa ngủ dựa trên <code>rt_mutex</code>, người giữ bị chiếm CPU được. Chỉ <code>raw_spinlock_t</code> còn quay thật.</li>
+</ul>
+<h3>Dùng chung với ngắt: phải tắt ngắt</h3>
+<p>Tắt preemption không chặn được <b>ngắt</b>. Driver sau sai (đoạn để đọc; <b>chưa biên dịch, chưa chạy</b>, nếu thử thì nạp trong máy ảo riêng, không nạp trên máy thật):</p>
+<pre><span class="kw">static</span> <span class="f">DEFINE_SPINLOCK</span>(khoa);
+
+<span class="kw">static</span> <span class="kw">ssize_t</span> <span class="f">doc</span>(<span class="kw">struct</span> file *f, <span class="kw">char</span> __user *b, <span class="kw">size_t</span> n, loff_t *o)
+{
+        <span class="f">spin_lock</span>(&amp;khoa);            /* SAI: ngắt vẫn bật */
+        /* ... đọc hàng đợi ... */
+        <span class="f">spin_unlock</span>(&amp;khoa);
+        <span class="kw">return</span> <span class="s">0</span>;
+}
+
+<span class="kw">static</span> irqreturn_t <span class="f">xu_ly_ngat</span>(<span class="kw">int</span> irq, <span class="kw">void</span> *d)
+{
+        <span class="f">spin_lock</span>(&amp;khoa);            /* quay mãi nếu cắt ngang <span class="f">doc</span>() */
+        /* ... thêm vào hàng đợi ... */
+        <span class="f">spin_unlock</span>(&amp;khoa);
+        <span class="kw">return</span> IRQ_HANDLED;
+}</pre>
+<p>Ngắt tới đúng CPU đang giữ khóa thì handler quay chờ, mà người giữ chỉ chạy tiếp khi handler trả về. Khóa chết trên <b>một</b> CPU. Sửa trong <code>doc()</code>: <code>spin_lock_irqsave(&amp;khoa, flags)</code> và <code>spin_unlock_irqrestore(&amp;khoa, flags)</code>, tức nhớ trạng thái ngắt, tắt ngắt trên CPU này rồi mới khóa. Ngắt ở CPU khác không sao, nó chờ một lát là được. Dùng chung với softirq thì <code>spin_lock_bh</code> (bài 1.5). <code>lockdep</code> phát hiện lỗi này khi chạy (bài 5.5).</p>
+<h3>Máy ảo: người giữ khóa bị chiếm mà không ai biết</h3>
+<p><code>preempt_disable</code> không ra lệnh được cho máy chủ. vCPU đang giữ khóa vẫn có thể bị hypervisor cho dừng: <b>lock holder preemption</b>. Với khóa FIFO còn tệ hơn, vì người kế tiếp bị dừng cũng làm kẹt cả hàng, đúng cảnh đo ở trên.</p>
+<p>Kernel xử lý theo hai đường:</p>
+<ul>
+<li><b>Paravirt qspinlock</b>: quay một số vòng rồi xin hypervisor cho vCPU ngủ; người nhả khóa "đá" nó dậy. Đường này còn cho phép người mới tới chen lấy khóa rảnh trong lúc đầu hàng chưa sẵn sàng.</li>
+<li>Hypervisor không hỗ trợ: x86 lui về <b>test-and-set</b> đơn giản (<code>virt_spin_lock</code>), chấp nhận bất công để khỏi kẹt hàng.</li>
+</ul>
+<p>Máy đo đi đường thứ nhất: <code>dmesg</code> in <code>Hyper-V: PV spinlocks enabled</code>. Bản paravirt không đi qua bước đặt <code>pending</code> của người thứ hai như ở trên mà xếp hàng luôn, và có hàm nhả riêng. Vậy trong máy ảo này kernel không hẳn FIFO.</p>
+<h3>Vậy có nên tự viết spinlock ở user space</h3>
+<p>Thường là <b>không</b>. Chương trình của bạn không tắt được preemption, không biết người giữ khóa có đang chạy không, và số thread có thể vượt số CPU bất cứ lúc nào (container bị giới hạn 2 CPU là đủ). <code>pthread_mutex</code> cho người chờ đi ngủ: trong bảng trên nó giữ 10–16 triệu ở mọi cảnh đông người. Cách nó làm được thế là futex (bài 5.3). Spinlock chỉ đáng khi vùng găng rất ngắn <b>và</b> mỗi thread có một CPU riêng.</p>
+
+<h2><span class="no">⑤</span>Lab: viết ticket lock và MCS lock</h2>
+<p>Mỗi hàm là một <code>function*</code>. Mỗi thao tác bộ nhớ viết <code>yield</code>, ví dụ <code>const o = yield read(lock, "owner")</code>. Bộ lập lịch của lab chạy 2–8 CPU, cắt ngang giữa <b>mọi</b> cặp thao tác theo nhiều lịch khác nhau, và đếm số lần một CPU phải giành dòng cache. Mỗi đối tượng (<code>lock</code>, một nút) là một dòng.</p>
+<table class=api>
+<tr><th>Có sẵn</th><th>Ý nghĩa</th></tr>
+<tr><td><code>read(o, f)</code></td><td>đọc trường <code>f</code></td></tr>
+<tr><td><code>write(o, f, v)</code></td><td>ghi</td></tr>
+<tr><td><code>xchg(o, f, v)</code></td><td>ghi <code>v</code>, trả giá trị cũ</td></tr>
+<tr><td><code>cas(o, f, cu, moi)</code></td><td>bằng <code>cu</code> thì ghi <code>moi</code>; trả <code>true</code>/<code>false</code></td></tr>
+<tr><td><code>fetchAdd(o, f, n)</code></td><td>cộng, trả giá trị cũ; quay vòng ở 65536</td></tr>
+<tr><td><code>pause()</code></td><td>không làm gì, như <code>cpu_relax</code></td></tr>
+</table>
+<ol>
+<li><code>ticketLock</code>, <code>ticketUnlock</code>: khóa là <code>{ next, owner }</code>, số 16 bit.</li>
+<li><code>ticketTryLock</code>: trả <code>true</code> nếu lấy được; đang bận thì trả <code>false</code> ngay, không để lại dấu vết.</li>
+<li><code>mcsLock(lock, me)</code>, <code>mcsUnlock(lock, me)</code>: khóa là <code>{ tail }</code>, nút là <code>{ next, locked }</code> và được dùng lại.</li>
+</ol>
+<p>Mô hình coi mọi thao tác xảy ra đúng thứ tự viết. Code C thật còn phải chọn <code>acquire</code>/<code>release</code> (bài 5.6).</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: trylock</summary>
+<p>Chỉ được lấy số khi chắc chắn tới lượt ngay. Đọc <code>owner</code> thành <code>o</code>, rồi <code>cas(lock, "next", o, o + 1)</code> (nhớ quay vòng).</p></details>
+<details class="hint"><summary>Gợi ý: thứ tự trong mcsLock</summary>
+<p>Ngay sau <code>xchg</code>, người đến sau đã có thể ghi vào <code>next</code> của bạn, nên <code>next = null</code> phải xong <b>trước</b> <code>xchg</code>. Người đứng trước chỉ thấy bạn sau khi bạn ghi <code>truoc.next</code>, nên <code>locked = 1</code> phải xong trước lần ghi đó.</p></details>
+<details class="hint"><summary>Gợi ý: nhả khi next còn trống</summary>
+<p><code>cas(lock, "tail", me, null)</code>. Trượt thì đọc <code>me.next</code> lặp lại cho tới khi khác <code>null</code>.</p></details>
+<h3>Làm lại trên Linux thật (tùy chọn, 10 phút)</h3>
+<p>Cần <code>gcc</code>, không cần root.</p>
+<div class="lab">
+<ol>
+<li><code>gcc -O1 -Wall -pthread khoa.c -o khoa</code></li>
+<li><code>for n in 1 2 4 8; do ./khoa tas $n; done</code>, rồi đổi <code>tas</code> thành <code>ttas</code>, <code>backoff</code>, <code>ticket</code>, <code>mcs</code>, <code>mutex</code>.</li>
+<li><code>timeout 20 taskset -c 0,2 ./khoa ticket 4</code> và so với <code>ticket 2</code>.</li>
+<li><code>GHIM="0 2 4 6" ./khoa tas 4</code> ghim từng thread vào một CPU; đổi thứ tự số rồi đo lại.</li>
+<li><code>zcat /proc/config.gz | grep SPINLOCK</code> và <code>dmesg | grep -i spinlock</code> để xem kernel của bạn dùng loại nào.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">khoa.c · năm spinlock và pthread_mutex</div>
+<pre>/* khoa.c: đo năm spinlock tự viết và pthread_mutex.  gcc -O1 -Wall -pthread khoa.c -o khoa
+   dùng: ./khoa &lt;tas|ttas|backoff|ticket|mcs|mutex&gt; &lt;số thread&gt; [mili giây đo]  */
+#<span class="kw">define</span> _GNU_SOURCE
+#<span class="kw">include</span> &lt;pthread.h&gt;
+#<span class="kw">include</span> &lt;sched.h&gt;
+#<span class="kw">include</span> &lt;stdatomic.h&gt;
+#<span class="kw">include</span> &lt;stdbool.h&gt;
+#<span class="kw">include</span> &lt;stdio.h&gt;
+#<span class="kw">include</span> &lt;stdlib.h&gt;
+#<span class="kw">include</span> &lt;string.h&gt;
+#<span class="kw">include</span> &lt;time.h&gt;
+#<span class="kw">include</span> &lt;immintrin.h&gt;
+
+#<span class="kw">define</span> DONG <span class="f">_Alignas</span>(<span class="s">128</span>)          /* mỗi thứ một dòng cache riêng */
+#<span class="kw">define</span> TOI_DA <span class="s">64</span>
+
+<span class="kw">struct</span> nut { <span class="f">_Atomic</span>(<span class="kw">struct</span> nut *) next; atomic_int locked; };
+
+DONG <span class="kw">static</span> atomic_int tas_khoa;
+DONG <span class="kw">static</span> <span class="kw">struct</span> { atomic_uint next, owner; } ve;
+DONG <span class="kw">static</span> <span class="f">_Atomic</span>(<span class="kw">struct</span> nut *) duoi;
+DONG <span class="kw">static</span> pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+DONG <span class="kw">static</span> <span class="kw">struct</span> {                /* chỉ người giữ khóa đụng tới, KHÔNG atomic */
+  <span class="kw">long</span> chung, luot, lai, chuoi, dai; /* đếm; số lần khóa về lại đúng người vừa nhả; chuỗi */
+  <span class="kw">long</span> cuoi;
+} trong = { .cuoi = -<span class="s">1</span> };
+DONG <span class="kw">static</span> atomic_bool dung, dang_do;   /* dang_do: đã qua <span class="s">50</span> ms khởi động */
+<span class="kw">static</span> <span class="kw">struct</span> { DONG <span class="kw">struct</span> nut n; DONG atomic_long lan; } rieng[TOI_DA];
+<span class="kw">static</span> pthread_barrier_t rao;
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">tas_lock</span>(<span class="kw">void</span>) {
+  <span class="kw">while</span> (<span class="f">atomic_exchange_explicit</span>(&amp;tas_khoa, <span class="s">1</span>, memory_order_acquire)) { }
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">ttas_lock</span>(<span class="kw">void</span>) {
+  <span class="kw">for</span> (;;) {
+    <span class="kw">while</span> (<span class="f">atomic_load_explicit</span>(&amp;tas_khoa, memory_order_relaxed)) { }   /* chỉ đọc */
+    <span class="kw">if</span> (!<span class="f">atomic_exchange_explicit</span>(&amp;tas_khoa, <span class="s">1</span>, memory_order_acquire)) <span class="kw">return</span>;
+  }
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">backoff_lock</span>(<span class="kw">void</span>) {
+  <span class="kw">int</span> cho = <span class="s">4</span>;
+  <span class="kw">for</span> (;;) {
+    <span class="kw">while</span> (<span class="f">atomic_load_explicit</span>(&amp;tas_khoa, memory_order_relaxed)) <span class="f">_mm_pause</span>();
+    <span class="kw">if</span> (!<span class="f">atomic_exchange_explicit</span>(&amp;tas_khoa, <span class="s">1</span>, memory_order_acquire)) <span class="kw">return</span>;
+    <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; cho; i++) <span class="f">_mm_pause</span>();                          /* trượt: lùi lại */
+    <span class="kw">if</span> (cho &lt; <span class="s">1024</span>) cho *= <span class="s">2</span>;
+  }
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">tas_unlock</span>(<span class="kw">void</span>) { <span class="f">atomic_store_explicit</span>(&amp;tas_khoa, <span class="s">0</span>, memory_order_release); }
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">ticket_lock</span>(<span class="kw">void</span>) {
+  <span class="kw">unsigned</span> so = <span class="f">atomic_fetch_add_explicit</span>(&amp;ve.next, <span class="s">1</span>, memory_order_relaxed);
+  <span class="kw">while</span> (<span class="f">atomic_load_explicit</span>(&amp;ve.owner, memory_order_acquire) != so) <span class="f">_mm_pause</span>();
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">ticket_unlock</span>(<span class="kw">void</span>) {
+  <span class="kw">unsigned</span> o = <span class="f">atomic_load_explicit</span>(&amp;ve.owner, memory_order_relaxed);
+  <span class="f">atomic_store_explicit</span>(&amp;ve.owner, o + <span class="s">1</span>, memory_order_release);
+}
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">mcs_lock</span>(<span class="kw">struct</span> nut *me) {
+  <span class="f">atomic_store_explicit</span>(&amp;me-&gt;next, <span class="kw">NULL</span>, memory_order_relaxed);
+  <span class="f">atomic_store_explicit</span>(&amp;me-&gt;locked, <span class="s">1</span>, memory_order_relaxed);
+  <span class="kw">struct</span> nut *truoc = <span class="f">atomic_exchange_explicit</span>(&amp;duoi, me, memory_order_acq_rel);
+  <span class="kw">if</span> (!truoc) <span class="kw">return</span>;                                  /* hàng trống: khóa là của mình */
+  <span class="f">atomic_store_explicit</span>(&amp;truoc-&gt;next, me, memory_order_release);
+  <span class="kw">while</span> (<span class="f">atomic_load_explicit</span>(&amp;me-&gt;locked, memory_order_acquire)) <span class="f">_mm_pause</span>();
+}
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">mcs_unlock</span>(<span class="kw">struct</span> nut *me) {
+  <span class="kw">struct</span> nut *sau = <span class="f">atomic_load_explicit</span>(&amp;me-&gt;next, memory_order_acquire);
+  <span class="kw">if</span> (!sau) {
+    <span class="kw">struct</span> nut *mong = me;
+    <span class="kw">if</span> (<span class="f">atomic_compare_exchange_strong_explicit</span>(&amp;duoi, &amp;mong, <span class="kw">NULL</span>,
+            memory_order_release, memory_order_relaxed))
+      <span class="kw">return</span>;                                          /* không ai sau mình */
+    <span class="kw">while</span> (!(sau = <span class="f">atomic_load_explicit</span>(&amp;me-&gt;next, memory_order_acquire))) <span class="f">_mm_pause</span>();
+  }
+  <span class="f">atomic_store_explicit</span>(&amp;sau-&gt;locked, <span class="s">0</span>, memory_order_release);
+}
+
+<span class="kw">static</span> <span class="kw">int</span> loai;
+<span class="kw">static</span> <span class="kw">const</span> <span class="kw">char</span> *TEN[] = { <span class="s">"tas"</span>, <span class="s">"ttas"</span>, <span class="s">"backoff"</span>, <span class="s">"ticket"</span>, <span class="s">"mcs"</span>, <span class="s">"mutex"</span> };
+
+<span class="kw">static</span> <span class="kw">void</span> *<span class="f">chay</span>(<span class="kw">void</span> *a) {
+  <span class="kw">long</span> id = (<span class="kw">long</span>)a, lan = <span class="s">0</span>;
+  <span class="kw">struct</span> nut *me = &amp;rieng[id].n;
+  <span class="kw">const</span> <span class="kw">char</span> *g = <span class="f">getenv</span>(<span class="s">"GHIM"</span>);        /* GHIM=<span class="s">"0 2 4 6"</span>: thread thứ i vào CPU thứ i */
+  <span class="kw">if</span> (g) {
+    <span class="kw">int</span> cpu = -<span class="s">1</span>;
+    <span class="kw">for</span> (<span class="kw">long</span> i = <span class="s">0</span>; i &lt;= id; i++) cpu = (<span class="kw">int</span>)<span class="f">strtol</span>(g, (<span class="kw">char</span> **)&amp;g, <span class="s">10</span>);
+    cpu_set_t c; <span class="f">CPU_ZERO</span>(&amp;c); <span class="f">CPU_SET</span>(cpu, &amp;c);
+    <span class="f">pthread_setaffinity_np</span>(<span class="f">pthread_self</span>(), <span class="kw">sizeof</span> c, &amp;c);
+  }
+  <span class="f">pthread_barrier_wait</span>(&amp;rao);
+  <span class="kw">while</span> (!<span class="f">atomic_load_explicit</span>(&amp;dung, memory_order_relaxed)) {   /* chỉ dừng khi KHÔNG ở trong hàng */
+    <span class="kw">switch</span> (loai) {
+      <span class="kw">case</span> <span class="s">0</span>: <span class="f">tas_lock</span>(); <span class="kw">break</span>;       <span class="kw">case</span> <span class="s">1</span>: <span class="f">ttas_lock</span>(); <span class="kw">break</span>;
+      <span class="kw">case</span> <span class="s">2</span>: <span class="f">backoff_lock</span>(); <span class="kw">break</span>;   <span class="kw">case</span> <span class="s">3</span>: <span class="f">ticket_lock</span>(); <span class="kw">break</span>;
+      <span class="kw">case</span> <span class="s">4</span>: <span class="f">mcs_lock</span>(me); <span class="kw">break</span>;     default: <span class="f">pthread_mutex_lock</span>(&amp;mtx);
+    }
+    trong.chung++;
+    <span class="kw">if</span> (<span class="f">atomic_load_explicit</span>(&amp;dang_do, memory_order_relaxed)) {
+      trong.luot++;
+      <span class="kw">if</span> (trong.cuoi == id) { trong.lai++; <span class="kw">if</span> (++trong.chuoi &gt; trong.dai) trong.dai = trong.chuoi; }
+      <span class="kw">else</span> { trong.cuoi = id; trong.chuoi = <span class="s">1</span>; }
+    }
+    <span class="kw">switch</span> (loai) {
+      <span class="kw">case</span> <span class="s">0</span>: <span class="kw">case</span> <span class="s">1</span>: <span class="kw">case</span> <span class="s">2</span>: <span class="f">tas_unlock</span>(); <span class="kw">break</span>;  <span class="kw">case</span> <span class="s">3</span>: <span class="f">ticket_unlock</span>(); <span class="kw">break</span>;
+      <span class="kw">case</span> <span class="s">4</span>: <span class="f">mcs_unlock</span>(me); <span class="kw">break</span>;                default: <span class="f">pthread_mutex_unlock</span>(&amp;mtx);
+    }
+    <span class="f">atomic_store_explicit</span>(&amp;rieng[id].lan, ++lan, memory_order_relaxed);
+  }
+  <span class="kw">return</span> <span class="kw">NULL</span>;
+}
+
+<span class="kw">static</span> <span class="kw">void</span> <span class="f">ngu</span>(<span class="kw">int</span> ms) {
+  <span class="kw">struct</span> timespec t = { ms / <span class="s">1000</span>, (ms % <span class="s">1000</span>) * 1000000L };
+  <span class="f">nanosleep</span>(&amp;t, <span class="kw">NULL</span>);
+}
+<span class="kw">static</span> double <span class="f">giay</span>(<span class="kw">void</span>) {
+  <span class="kw">struct</span> timespec t; <span class="f">clock_gettime</span>(CLOCK_MONOTONIC, &amp;t);
+  <span class="kw">return</span> t.tv_sec + t.tv_nsec / 1e9;
+}
+
+<span class="kw">int</span> <span class="f">main</span>(<span class="kw">int</span> argc, <span class="kw">char</span> **argv) {
+  <span class="kw">if</span> (argc &lt; <span class="s">3</span>) { <span class="f">fprintf</span>(stderr, <span class="s">"dùng: %s &lt;loại&gt; &lt;thread&gt; [ms]\n"</span>, argv[<span class="s">0</span>]); <span class="kw">return</span> <span class="s">2</span>; }
+  <span class="kw">while</span> (loai &lt; <span class="s">6</span> &amp;&amp; <span class="f">strcmp</span>(argv[<span class="s">1</span>], TEN[loai])) loai++;
+  <span class="kw">int</span> n = <span class="f">atoi</span>(argv[<span class="s">2</span>]), ms = argc &gt; <span class="s">3</span> ? <span class="f">atoi</span>(argv[<span class="s">3</span>]) : <span class="s">1000</span>;
+  <span class="kw">if</span> (loai == <span class="s">6</span> || n &lt; <span class="s">1</span> || n &gt; TOI_DA) <span class="kw">return</span> <span class="s">2</span>;
+  pthread_t t[TOI_DA];
+  <span class="f">pthread_barrier_init</span>(&amp;rao, <span class="kw">NULL</span>, n + <span class="s">1</span>);
+  <span class="kw">for</span> (<span class="kw">long</span> i = <span class="s">0</span>; i &lt; n; i++) <span class="f">pthread_create</span>(&amp;t[i], <span class="kw">NULL</span>, chay, (<span class="kw">void</span> *)i);
+  <span class="f">pthread_barrier_wait</span>(&amp;rao);
+  <span class="f">ngu</span>(<span class="s">50</span>);                             /* khởi động: chờ mọi thread vào cuộc */
+  <span class="kw">long</span> dau[TOI_DA], cuoi[TOI_DA];
+  double t0 = <span class="f">giay</span>();
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; n; i++) dau[i] = <span class="f">atomic_load</span>(&amp;rieng[i].lan);
+  <span class="f">atomic_store</span>(&amp;dang_do, true);
+  <span class="f">ngu</span>(ms);
+  <span class="f">atomic_store</span>(&amp;dang_do, false);
+  double t1 = <span class="f">giay</span>();
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; n; i++) cuoi[i] = <span class="f">atomic_load</span>(&amp;rieng[i].lan);
+  <span class="f">atomic_store</span>(&amp;dung, true);
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; n; i++) <span class="f">pthread_join</span>(t[i], <span class="kw">NULL</span>);
+  <span class="kw">long</span> tong = <span class="s">0</span>, tat_ca = <span class="s">0</span>, it = -<span class="s">1</span>, nhieu = <span class="s">0</span>;
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; n; i++) {
+    <span class="kw">long</span> l = cuoi[i] - dau[i]; tong += l; tat_ca += <span class="f">atomic_load</span>(&amp;rieng[i].lan);
+    <span class="kw">if</span> (it &lt; <span class="s">0</span> || l &lt; it) it = l;
+    <span class="kw">if</span> (l &gt; nhieu) nhieu = l;
+  }
+  <span class="f">printf</span>(<span class="s">"%-7s %2d thread  %9.1f nghìn/s  ít nhất %9ld  nhiều nhất %9ld  lệch %5.2f  %s"</span>, TEN[loai], n,
+         tong / (t1 - t0) / 1e3, it, nhieu, it ? (double)nhieu / it : <span class="s">0.0</span>, tat_ca == trong.chung ? <span class="s">"đếm đúng"</span> : <span class="s">"ĐẾM SAI"</span>);
+  <span class="f">printf</span>(<span class="s">"  lại %4.1f%%  chuỗi dài nhất %ld"</span>, <span class="s">100.0</span> * trong.lai / (trong.luot ? trong.luot : <span class="s">1</span>), trong.dai ? trong.dai : <span class="s">1</span>);
+  <span class="f">printf</span>(<span class="s">"  ["</span>);
+  <span class="kw">for</span> (<span class="kw">int</span> i = <span class="s">0</span>; i &lt; n; i++) <span class="f">printf</span>(<span class="s">"%s%ld"</span>, i ? <span class="s">" "</span> : <span class="s">""</span>, cuoi[i] - dau[i]);
+  <span class="f">printf</span>(<span class="s">"]\n"</span>);
+  <span class="kw">return</span> <span class="s">0</span>;
+}</pre>
+<div class="callout">Số CPU trong máy ảo WSL2 là CPU ảo trên một chip có hai loại nhân. Thread nào "may" còn tùy vCPU đang nằm trên nhân nào, nên độ lệch giữa các lượt đo khác nhau nhiều. Xu hướng thì lặp lại, con số thì đừng mang đi.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Operating Systems - Three Easy Pieces.pdf" data-page="322" data-vi="Operating Systems - Three Easy Pieces.vi.mono.pdf">OSTEP · Ticket Locks</a><span class="why">Ticket lock bằng fetch-and-add, từng dòng code và vì sao nó không bỏ đói ai.</span></li>
+<li><a class="book" data-file="Operating Systems - Three Easy Pieces.pdf" data-page="323" data-vi="Operating Systems - Three Easy Pieces.vi.mono.pdf">OSTEP · quay chờ phí CPU</a><span class="why">Người giữ khóa bị ngắt, người chờ đốt cả lát thời gian: đúng cảnh đo ở mục ③.</span></li>
+<li><a class="book" data-file="Linux Kernel Development 3rd Ed (Robert Love).pdf" data-page="212" data-vi="Linux Kernel Development 3rd Ed (Robert Love).vi.mono.pdf">Linux Kernel Development · Spin Locks</a><span class="why">Một CPU thì khóa biến mất khi biên dịch, khóa không đệ quy, và vì sao handler cần tắt ngắt.</span></li>
+<li><a class="book" data-file="Linux Kernel Programming 2nd Ed (Kaiwan Billimoria).pdf" data-page="1054">Linux Kernel Programming · spinlock và ngắt</a><span class="why">Dòng thời gian tự khóa chết giữa driver và handler, và spin_lock_irq (kernel 6.1).</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="237" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · Lock Analysis</a><span class="why">Nhận ra tranh chấp khóa từ profile CPU.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../../thuc-chien/assets/tc-core.js"></script>
+<script src="../assets/ht-3d.js"></script>
+<script src="../../thuc-chien/assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* Sân khấu: đĩa là CPU. Dòng cache là một khối bị giật qua lại; ticket là bảng "đang phục vụ" như phòng khám;
+   MCS là hàng nút, mỗi nút một đèn; chế độ cuối là một CPU với tiến trình và handler ngắt. */
+const X4 = [150, 370, 590, 810], TEN = ["CPU 0", "CPU 1", "CPU 2", "CPU 3"];
+const NX = { A: 200, B: 480, C: 760 };
+HT.scene({
+  el: "#demo", vb: [960, 600], aria: "Dòng cache chuyển giữa các CPU, bảng số của ticket lock, hàng nút MCS và khóa chết do ngắt",
+  legend: [["bo", "đang giữ khóa"], ["coban", "đang chờ"], ["kem", "bản sao chỉ đọc"], ["loi", "phí hoặc hỏng"], ["ok", "được chuyển đúng"]],
+  term: true,
+  modes: [
+    { name: "Test-and-set", sub: "bầy đàn giật dòng", steps: [
+      { m: 1, o: -1, so: 0, v: "Một số nguyên trong một dòng cache", n: "Khóa đang rảnh, dòng chứa nó nằm ở bộ nhớ chung. Muốn ghi, một CPU phải kéo cả dòng về riêng mình.", term: [T("khoa = 0", "p")] },
+      { m: 1, o: 0, giu: 0, so: 1, tu: "ram", v: "CPU 0 xchg được 0: đã khóa", n: "Dòng bay về CPU 0 và ở trạng thái Modified. Lượt này rẻ vì không ai tranh.", term: [T("CPU0: xchg(&khoa, 1) = 0", "ok")] },
+      { m: 1, o: 1, giu: 0, so: 2, tu: 0, v: "CPU 1 xchg: nhận 1, vẫn kéo dòng đi", n: "Lệnh ghi đòi quyền sở hữu dù giá trị không đổi. CPU 0 mất bản của mình.", term: [T("CPU1: xchg = 1  (trượt)", "warn")] },
+      { m: 1, o: 2, giu: 0, so: 3, tu: 1, v: "CPU 2 giật tiếp", n: "Mỗi vòng quay của mỗi người chờ là một lần chuyển dòng. Không ai tiến được bước nào.", term: [T("CPU2: xchg = 1  (trượt)", "warn")] },
+      { m: 1, o: 3, giu: 0, so: 4, tu: 2, bad: 1, v: "CPU 3 giật tiếp: toàn việc vô ích", n: "Đường nối giữa các nhân bận chở một dòng chỉ để báo tin \"chưa được\". Càng đông càng nghẽn.", term: [T("CPU3: xchg = 1  (trượt)", "err")] },
+      { m: 1, o: 0, giu: 0, so: 5, tu: 3, nha: 1, bad: 1, v: "Muốn nhả, CPU 0 phải giành lại dòng", n: "Người giữ khóa xếp chung hàng với những kẻ đang giật dòng. Vùng găng dài ra, ai cũng chờ lâu hơn.", term: [T("CPU0: khoa = 0  (chờ dòng cache)", "err")] },
+      { m: 1, o: -1, giu: 0, so: 0, doc: [1, 2, 3], v: "TTAS: người chờ chỉ đọc bản chung", n: "Làm lại với test-and-test-and-set, đếm từ đầu. Mỗi người chờ giữ một bản Shared và quay trên đó, không ai phát tín hiệu gì.", term: [T("while (khoa) pause();  // đọc L1", "ok")] },
+      { m: 1, o: 2, giu: 2, so: 4, tu: 0, no: 1, v: "Nhả xong, cả bầy lao vào xchg", n: "Lệnh ghi 0 hủy mọi bản sao. Ai đọc thấy 0 đều xchg, một người thắng, số còn lại giật dòng vô ích rồi quay về đọc.", term: [T("3 CPU cùng xchg, 1 thắng", "warn")] },
+    ] },
+    { name: "Ticket lock", sub: "lấy số, chờ gọi", steps: [
+      { m: 2, next: 0, own: 0, ve: ["", "", "", ""], v: "Hai số: next để phát, owner để gọi", n: "next là số sẽ phát cho người đến sau. owner là số đang được phục vụ. Bằng nhau nghĩa là rảnh.", term: [T("next = 0, owner = 0", "p")] },
+      { m: 2, next: 1, own: 0, ve: [0, "", "", ""], giu: 0, lay: [0], v: "CPU 0 lấy số 0 và vào ngay", n: "fetch_add phát số và tăng next trong một lệnh, nên không hai người cùng số.", term: [T("CPU0: xadd(&next, 1) = 0", "ok")] },
+      { m: 2, next: 4, own: 0, ve: [0, 1, 2, 3], giu: 0, lay: [1, 2, 3], v: "Ba người nữa lấy số 1, 2, 3", n: "Thứ tự vào đã chốt ngay lúc lấy số. Người chờ chỉ đọc owner.", term: [T("next = 4, owner = 0", "p")] },
+      { m: 2, next: 4, own: 1, ve: ["", 1, 2, 3], giu: 1, goi: [1, 2, 3], v: "owner = 1: ba CPU đọc lại, một được vào", n: "Một lần ghi owner hủy bản sao của mọi người chờ. Cả ba đọc lại, hai người phát hiện chưa tới mình.", term: [T("CPU0: owner = 1", "p")] },
+      { m: 2, next: 4, own: 2, ve: ["", "", 2, 3], giu: 2, goi: [2, 3], ngu: 2, v: "Tới số 2, nhưng CPU 2 đang bị dừng", n: "vCPU bị máy chủ dừng, hoặc thread bị chiếm CPU. Số của nó đã tới mà nó không chạy.", term: [T("owner = 2, chủ số 2 không chạy", "warn")] },
+      { m: 2, next: 6, own: 2, ve: [4, 5, 2, 3], giu: 2, goi: [0, 1, 3], ngu: 2, lay: [0, 1], bad: 1, d: 3.6, v: "Không ai được vượt: cả hàng đứng yên", n: "CPU khác lấy số 4, 5 rồi quay. Đo thật với 4 thread trên 2 CPU: còn vài trăm lượt mỗi giây.", term: [T("ticket 4 thread / 2 CPU: 0,4 nghìn/s", "err")] },
+    ] },
+    { name: "MCS", sub: "mỗi người một đèn", steps: [
+      { m: 3, tail: "A", nut: { A: "giu" }, v: "A đổi tail, không có ai trước: vào", n: "Khóa chỉ còn một con trỏ tail trỏ vào nút cuối hàng, NULL là rảnh. A xchg nhận về NULL nên vào ngay, không chờ đèn nào.", term: [T("A: xchg(&tail, A) = NULL", "ok")] },
+      { m: 3, tail: "B", nut: { A: "giu", B: "cho" }, noi: ["A"], v: "B đổi tail, rồi nối vào sau A", n: "Hai việc riêng: xchg lấy chỗ trong hàng, sau đó mới ghi A.next = B. B quay trên đèn của chính nó.", term: [T("B: xchg = A;  A.next = B", "p")] },
+      { m: 3, tail: "B", nut: { A: "xong", B: "giu" }, noi: ["A"], chuyen: ["A", "B"], good: 1, v: "A nhả: chỉ ghi đúng đèn của B", n: "Một lần ghi, một người nhận. Các người chờ khác không bị làm phiền, dù hàng dài bao nhiêu.", term: [T("A: B.locked = 0", "ok")] },
+      { m: 3, tail: "C", nut: { B: "giu", C: "chua" }, noi: [], v: "C đã đổi tail, chưa kịp nối", n: "Đây là khe hẹp: theo tail thì C đứng sau B, nhưng B.next vẫn còn NULL.", term: [T("C: xchg = B;  (B.next chưa ghi)", "warn")] },
+      { m: 3, tail: "C", nut: { B: "nha", C: "chua" }, noi: [], casX: 1, bad: 1, v: "B thấy next = NULL, CAS tail thất bại", n: "Nếu B cứ thế bỏ đi thì C chờ mãi. CAS trượt chính là bằng chứng có người sau mình.", term: [T("B: cas(&tail, B, NULL) = false", "err")] },
+      { m: 3, tail: "C", nut: { B: "nha", C: "cho" }, noi: ["B"], ghiNoi: 1, v: "B đứng chờ cho tới khi C ghi B.next", n: "B quay trên B.next. C ghi địa chỉ nút của mình vào đó, rồi mới bắt đầu quay trên đèn của mình.", term: [T("C: B.next = C   (B đang chờ)", "p")] },
+      { m: 3, tail: "C", nut: { B: "xong", C: "giu" }, noi: ["B"], chuyen: ["B", "C"], good: 1, v: "Giờ B mới chuyền đèn cho C", n: "Đã biết người kế là ai, B ghi đúng một ô: đèn của C.", term: [T("B: C.locked = 0", "ok")] },
+      { m: 3, tail: "", nut: { C: "xong" }, cas: 1, good: 1, v: "C nhả: không ai sau, tail về NULL", n: "next là NULL và CAS thành công: hàng trống thật.", term: [T("C: cas(&tail, C, NULL) = true", "ok")] },
+    ] },
+    { name: "Khóa với ngắt", sub: "tự khóa chết", steps: [
+      { m: 4, khoa: "tt", chay: "tt", v: "spin_lock: tắt preemption, ngắt vẫn bật", n: "Đọc từ driver: hàm read giữ khóa để lấy dữ liệu. Không task nào đẩy nó ra được, nhưng ngắt thì được.", term: [T("doc(): spin_lock(&khoa)", "p")] },
+      { m: 4, khoa: "tt", chay: "ng", set: 1, v: "Card mạng ngắt đúng CPU này", n: "CPU bỏ dở hàm read giữa chừng và nhảy sang chạy handler. read chỉ được chạy tiếp khi handler trả về.", term: [T("IRQ → xu_ly_ngat()", "warn")] },
+      { m: 4, khoa: "tt", chay: "ng", quay: 1, v: "Handler xin đúng khóa đó và quay", n: "Khóa đang bị giữ bởi đoạn code vừa bị cắt ngang. Handler không được ngủ, chỉ có quay.", term: [T("handler: spin_lock(&khoa)  …", "warn")] },
+      { m: 4, khoa: "tt", chay: "ng", quay: 1, chet: 1, bad: 1, v: "Người giữ không bao giờ chạy tiếp", n: "read chỉ chạy khi handler trả về, handler chỉ trả về khi read nhả khóa. Một CPU đủ để khóa chết.", term: [T("CPU này đứng mãi", "err")] },
+      { m: 4, khoa: "tt", chay: "tt", tat: 1, cho: 1, v: "spin_lock_irqsave: ngắt phải đợi", n: "Làm lại: CPU tắt ngắt của chính nó trước khi khóa. Tín hiệu từ card mạng nằm chờ.", term: [T("doc(): spin_lock_irqsave(&khoa, flags)", "p")] },
+      { m: 4, khoa: "ng", chay: "ng", set: 1, good: 1, v: "Nhả khóa, bật lại ngắt: handler chạy", n: "Handler lấy được khóa ngay. Giá phải trả là ngắt trễ thêm đúng bằng thời gian giữ khóa, nên giữ thật ngắn.", term: [T("unlock_irqrestore → IRQ → spin_lock OK", "ok")] },
+    ] },
+  ],
+  draw(g, S) { ({ 1: tas, 2: ve, 3: mcs, 4: ngat })[S.m](g, S); },
+});
+function cpu(g, i, y, tn, sub) {
+  g.disk("cpu" + i, X4[i], y, { r: 46, h: 36, tone: tn });
+  g.text("tc" + i, X4[i], y + 76, TEN[i], { size: 19, weight: 800 });
+  if (sub) g.text("ts" + i, X4[i], y + 104, sub, { size: 17, tone: "mo" });
+}
+function tas(g, S) {
+  g.plate("ram", 480, 170, 90, { label: "" });
+  g.text("tram", 480, 62, "bộ nhớ chung", { size: 19, weight: 800 });
+  g.slab("dem", 706, 46, 220, 54, { text: "giật: " + S.so + " lần", tone: S.bad ? "loi" : "kem" });
+  X4.forEach((x, i) => cpu(g, i, 450, S.giu === i ? "bo" : "coban", S.giu === i ? "trong vùng găng" : S.so === 0 && S.o === -1 && !S.doc ? "rảnh" : S.no && i === 0 ? "vừa nhả" : "chờ"));
+  const o = S.o, x = o < 0 ? 480 : X4[o], y = o < 0 ? 165 : 340;
+  const gt = S.so === 0 || S.nha ? "0" : "1";
+  g.block("dong", x, y, { r: 62, h: 40, text: "khoa=" + (S.doc ? "1" : gt), ts: 17, tone: S.nha ? "ok" : S.bad ? "loi" : "bo", lift: 60, at: [.1, .6] });
+  (S.doc || []).forEach(i => {
+    g.block("sao" + i, X4[i], 340, { r: 36, h: 24, text: "đọc", ts: 17, tone: "kem", from: "dong", lift: 30, at: [.15, .7] });
+    g.wire("d" + i, "dong:b", "sao" + i + ":t", { tone: "kem", dash: 1, flow: 0 });
+  });
+  if (o >= 0 && S.tu !== undefined) { g.wire("w", S.tu === "ram" ? "ram:b" : "cpu" + S.tu + ":t", "dong:t", { tone: "bo", dash: 1 }); g.pulse("w", { tone: "bo", at: [.1, .6] }); }
+  if (S.bad) g.shock("dong", { at: [.6, .95] });
+  if (S.no) [1, 2, 3].forEach(i => g.bolt("cpu" + i, "dong", { tone: "loi", at: [.3, .8] }));
+}
+function ve(g, S) {
+  g.slab("next", 40, 56, 220, 60, { text: "next = " + S.next, tone: "kem" });
+  g.slab("own", 350, 46, 260, 80, { text: "đang gọi: " + S.own, ts: 24, tone: S.bad ? "loi" : "bo" });
+  X4.forEach((x, i) => {
+    const ngu = S.ngu === i;
+    cpu(g, i, 440, ngu ? "mo" : S.giu === i ? "bo" : "coban", ngu ? "bị dừng" : S.giu === i ? "đang giữ" : S.ve[i] !== "" ? "quay chờ" : "rảnh");
+    if (S.ve[i] !== "") g.block("ve" + S.ve[i], x, 340, { r: 40, h: 34, text: "số " + S.ve[i], ts: 17, tone: ngu ? "loi" : S.giu === i ? "bo" : "coban", from: "next", lift: 20, at: [.1, .6] });
+  });
+  (S.lay || []).forEach(i => { g.wire("l" + i, "next:b", "ve" + S.ve[i] + ":t", { tone: "kem", dash: 1, flow: 0 }); });
+  (S.goi || []).forEach(i => { g.wire("g" + i, "own:b", "ve" + S.ve[i] + ":t", { tone: "bo" }); g.pulse("g" + i, { tone: i === S.giu ? "ok" : "coban", at: [.3, .85] }); });
+  if (S.bad) g.shock("own", { at: [.55, .95] });
+}
+function mcs(g, S) {
+  g.slab("tail", 350, 36, 260, 60, { text: S.tail ? "tail → " + S.tail : "tail = NULL", tone: S.casX ? "loi" : S.cas ? "ok" : "kem" });
+  for (const k of ["A", "B", "C"]) {
+    const x = NX[k], t = S.nut[k];
+    g.plate("be" + k, x, 420, 78);
+    g.block("n" + k, x, 408, { r: 54, h: 48, text: "nút " + k, ts: 18, tone: t === "giu" || t === "nha" ? "bo" : t === "cho" || t === "chua" ? "coban" : "mo" });
+    g.text("tn" + k, x, 500, t === "giu" ? "trong vùng găng" : t === "cho" ? "quay trên đèn mình" : t === "chua" ? "chưa nối next" : t === "nha" ? "đang nhả" : t === "xong" ? "đã xong" : "ngoài hàng", { size: 18, tone: "mo" });
+  }
+  /* đèn: sáng = được đi */
+  for (const k of ["A", "B", "C"]) {
+    const t = S.nut[k];
+    g.orb("den" + k, NX[k] - 92, 290, { r: 18, on: t === "giu" || t === "nha" });
+  }
+  if (S.tail) g.wire("wt", "tail:b", "n" + S.tail + ":t", { tone: "bo", muiten: 1 });
+  (S.noi || []).forEach(k => g.wire("nx" + k, "n" + k + ":r", "n" + (k === "A" ? "B" : "C") + ":l", { tone: "kem", muiten: 1, label: "next" }));
+  if (S.chuyen) { const [a, b] = S.chuyen; g.block("luot", NX[b], 300, { r: 30, h: 26, text: "đèn", ts: 16, tone: "ok", from: "n" + a, lift: 50, at: [.15, .75] }); g.shock("den" + b, { tone: "ok", at: [.65, .95] }); }
+  if (S.ghiNoi) g.pulse("nxB", { tone: "coban", at: [.2, .8], rev: true });
+  if (S.casX) { g.wire("cx", "nB:t", "tail:b", { tone: "loi", dash: 1 }); g.pulse("cx", { tone: "loi", text: "CAS", at: [.1, .7], stop: .7 }); g.shock("tail", { at: [.55, .9] }); }
+  if (S.cas) { g.wire("cx", "nC:t", "tail:b", { tone: "ok", dash: 1 }); g.pulse("cx", { tone: "ok", text: "CAS", at: [.1, .75] }); }
+}
+function ngat(g, S) {
+  g.slab("khoa", 360, 36, 240, 60, { text: S.khoa === "tt" ? "khóa: read giữ" : "khóa: handler", icon: "khoa", tone: S.chet ? "loi" : "bo" });
+  g.plate("cpu", 330, 405, 135, { tone: "socola" });
+  g.text("tcpu", 330, 518, "một CPU", { size: 19, weight: 800 });
+  g.disk("nic", 800, 330, { r: 54, h: 46, tone: "coban" });
+  g.text("tnic", 800, 415, "card mạng", { size: 19, weight: 800 });
+  g.slab("cờ", 690, 150, 220, 56, { text: S.tat ? "ngắt: TẮT" : "ngắt: bật", tone: S.tat ? "cam" : "kem" });
+  const h = S.chay === "ng";
+  g.block("tt", h ? 110 : 330, h ? 440 : 393, { r: 58, h: 52, text: "read", ts: 19, tone: h ? "mo" : "coban", lift: 30 });
+  if (h) g.text("ttt", 110, 530, S.good ? "read đã nhả khóa" : "read bị cắt ngang", { size: 18, tone: "mo" });
+  if (h) g.block("hd", 330, 393, { r: 58, h: 52, text: "handler", ts: 17, tone: S.chet ? "loi" : S.good ? "ok" : "cam", from: "nic", lift: 80, at: [.2, .7] });
+  if (S.set) g.bolt("nic", h ? "hd" : "cpu", { tone: "bo", at: [.05, .45] });
+  if (S.quay) { g.wire("q", "hd:t", "khoa:b", { tone: S.chet ? "loi" : "cam" }); g.pulse("q", { tone: "loi", text: "quay", at: [.1, .8], stop: .75 }); }
+  else g.wire("g", (S.khoa === "tt" ? "tt" : "hd") + ":t", "khoa:b", { tone: S.good ? "ok" : "bo", muiten: 1, at: [.3, .8] });
+  if (S.chet) g.shock("cpu", { at: [.5, .95] });
+  if (S.cho) { g.wire("nc", "nic:l", "cpu:r", { tone: "bo", dash: 1 }); g.pulse("nc", { tone: "bo", text: "chờ", at: [.15, .8], stop: .5 }); }
+}
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// lock (ticket) = { next, owner }  : số 16 bit, 65535 + 1 = 0
+// lock (MCS)    = { tail }         : nút cuối hàng, hoặc null
+// me            = { next, locked } : nút riêng của CPU, được dùng lại qua các lượt
+// Mỗi thao tác bộ nhớ phải viết: const v = yield read(o, "trường");
+// Có: read, write(o, f, v), xchg(o, f, v) → giá trị cũ, cas(o, f, cũ, mới) → true/false,
+//     fetchAdd(o, f, n) → giá trị cũ, pause()
+
+// Bản này lấy số bằng hai thao tác rời, và nhả không quay vòng.
+function* ticketLock(lock) {
+  const so = yield read(lock, "next");
+  yield write(lock, "next", (so + 1) & 0xffff);
+  while ((yield read(lock, "owner")) !== so) {}
+}
+
+function* ticketUnlock(lock) {
+  const o = yield read(lock, "owner");
+  yield write(lock, "owner", o + 1);
+}
+
+function* ticketTryLock(lock) {
+  return false;
+}
+
+// "MCS" này thật ra vẫn là test-and-set: ai cũng quay trên lock.tail.
+function* mcsLock(lock, me) {
+  while ((yield xchg(lock, "tail", me)) !== null) {}
+}
+
+function* mcsUnlock(lock, me) {
+  yield write(lock, "tail", null);
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function* ticketLock(lock) {
+  const so = yield fetchAdd(lock, "next", 1);        // lấy số: một thao tác nguyên tử
+  while ((yield read(lock, "owner")) !== so) {       // chờ: chỉ đọc
+    yield pause();
+  }
+}
+
+function* ticketUnlock(lock) {
+  const o = yield read(lock, "owner");               // chỉ người giữ mới ghi owner
+  yield write(lock, "owner", (o + 1) & 0xffff);
+}
+
+function* ticketTryLock(lock) {
+  const o = yield read(lock, "owner");
+  // next còn bằng owner nghĩa là không ai giữ, không ai chờ
+  return yield cas(lock, "next", o, (o + 1) & 0xffff);
+}
+
+function* mcsLock(lock, me) {
+  yield write(me, "next", null);                     // dọn nút TRƯỚC khi ai thấy nó
+  yield write(me, "locked", 1);
+  const truoc = yield xchg(lock, "tail", me);
+  if (truoc === null) return;                        // hàng trống
+  yield write(truoc, "next", me);
+  while ((yield read(me, "locked")) === 1) {
+    yield pause();
+  }
+}
+
+function* mcsUnlock(lock, me) {
+  let sau = yield read(me, "next");
+  if (sau === null) {
+    if (yield cas(lock, "tail", me, null)) return;   // đúng là không còn ai
+    while ((sau = yield read(me, "next")) === null) {  // có người, chưa kịp nối
+      yield pause();
+    }
+  }
+  yield write(sau, "locked", 0);
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "ht-lab-5-2", file: "khoa.js", ntests: 10, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const MOD = 65536;
+    /* ---------- thao tác bộ nhớ: hàm chỉ MÔ TẢ thao tác, bộ lập lịch mới làm ---------- */
+    let made = 0, dong = 0;
+    const op = (k, o, f, a, b) => { made++; return { k, o, f, a, b }; };
+    const api = {
+      read: (o, f) => op("read", o, f),
+      write: (o, f, v) => op("write", o, f, v),
+      xchg: (o, f, v) => op("xchg", o, f, v),
+      cas: (o, f, cu, moi) => op("cas", o, f, cu, moi),
+      fetchAdd: (o, f, n) => op("add", o, f, n),
+      pause: () => op("pause"),
+    };
+    const vung = (ten, o) => Object.defineProperties(o, { _id: { value: ++dong }, _ten: { value: ten } });
+    const FN = ["ticketLock", "ticketUnlock", "ticketTryLock", "mcsLock", "mcsUnlock"];
+    function makeEnv(code) { return load(code, FN, api); }
+
+    /* một thế giới: n CPU, mỗi CPU chạy rounds lượt khóa. Mỗi "vùng" nhớ là một dòng cache riêng */
+    function theGioi(fns, c) {
+      const n = c.n, rounds = c.rounds || 2, dau = c.dau || 0;
+      const lock = c.mcs ? vung("lock", { tail: null }) : vung("lock", { next: dau, owner: dau });
+      const data = vung("data", { x: 0 });
+      const lines = new Map();
+      const W = { lock, data, steps: 0, trong: null, hang: [], vao: [], th: [], rmwLock: 0, missMax: 0 };
+      const kiem = g => { if (!g || typeof g.next !== "function") throw { fail: "Các hàm khóa phải viết dạng function* (có dấu sao) và dùng yield." }; return g; };
+      function* chuongTrinh(t) {
+        const L = c.mcs ? fns.mcsLock : fns.ticketLock, U = c.mcs ? fns.mcsUnlock : fns.ticketUnlock;
+        for (let r = 0; r < rounds; r++) {
+          yield { mark: "muon" };
+          if (c.tryLock && c.tryLock(t.i)) {
+            const duoc = yield* kiem(fns.ticketTryLock(lock));
+            yield { mark: "thuxong", duoc };
+            if (!duoc) continue;
+          } else yield* kiem(L(lock, t.node));
+          yield { mark: "vao" };
+          const x = yield api.read(data, "x");
+          for (let k = 0; k < (c.dai || 0); k++) yield api.pause();
+          yield api.write(data, "x", x + 1);
+          yield { mark: "ra" };
+          yield* kiem(U(lock, t.node));
+          yield { mark: "nha" };
+        }
+      }
+      function toi(t, val) {                              // cho t chạy tới thao tác bộ nhớ kế tiếp
+        const truoc = made;
+        let it = t.gen.next(val), rieng = 0;
+        while (!it.done && it.value && it.value.mark) {
+          const m = it.value;
+          if (m.mark === "muon") { t.pha = "lock"; t.miss = 0; t.rmw = 0; t.ghi = 0; t.xep = false; t.thu = 0; }
+          if (m.mark === "thuxong") { t.pha = "ngoai"; ok(typeof m.duoc === "boolean", "ticketTryLock phải trả về true hoặc false."); ok(t.thu <= 4, "ticketTryLock không được chờ: nó phải trả lời sau vài thao tác."); }
+          if (m.mark === "vao") {
+            ok(W.trong === null, "Hai CPU cùng ở trong vùng găng: " + (W.trong !== null ? W.th[W.trong].ten : "") + " và " + t.ten + ".");
+            W.trong = t.i; W.vao.push(t.i); t.pha = "trong"; t.xong++;
+            W.missMax = Math.max(W.missMax, t.miss);
+            W.rmwLock = Math.max(W.rmwLock, t.rmw); W.ghiLock = Math.max(W.ghiLock || 0, t.ghi);
+            if (!(c.tryLock && c.tryLock(t.i))) ok(t.xep, t.ten + " vào vùng găng mà chưa hề xếp hàng bằng một thao tác nguyên tử trên khóa (fetchAdd, xchg hoặc cas).");
+          }
+          if (m.mark === "ra") { W.trong = null; t.pha = "unlock"; }
+          if (m.mark === "nha") t.pha = "ngoai";
+          it = t.gen.next();
+        }
+        ok(made - truoc + rieng <= (it.done ? 0 : 1), "Có lời gọi read/write/xchg/cas/fetchAdd mà không yield: thao tác đó chưa hề chạy.");
+        if (it.done) { t.het = true; t.cho = null; return; }
+        ok(it.value && it.value.k, "yield phải đi kèm một thao tác: read, write, xchg, cas, fetchAdd hoặc pause.");
+        t.cho = it.value;
+      }
+      W.buoc = i => {
+        const t = W.th[i], o = t.cho;
+        let v;
+        W.steps++;
+        if (o.k !== "pause") {
+          ok(o.o && typeof o.o === "object" && o.o._id, t.ten + ": " + o.k + " trên một thứ không phải khóa hay nút (null/undefined?).");
+          ok(o.f in o.o, t.ten + ": " + o.o._ten + " không có trường \"" + o.f + "\".");
+          let l = lines.get(o.o._id); if (!l) lines.set(o.o._id, l = { chu: null, se: new Set() });
+          if (o.k === "read") { if (l.chu !== i && !l.se.has(i)) { t.miss++; if (l.chu !== null) l.se.add(l.chu); l.chu = null; l.se.add(i); } }
+          else { if (l.chu !== i) { t.miss++; l.chu = i; l.se.clear(); } }
+          const cu = o.o[o.f];
+          if (o.k === "read") v = cu;
+          if (o.k === "write") o.o[o.f] = o.a;
+          if (o.k === "xchg") { v = cu; o.o[o.f] = o.a; }
+          if (o.k === "add") { v = cu; o.o[o.f] = (cu + o.a) % MOD; }
+          if (o.k === "cas") { v = cu === o.a; if (v) o.o[o.f] = o.b; }
+          if (t.pha === "lock") {
+            t.thu++;
+            if (o.o === lock && o.k !== "read" && o.k !== "write") t.rmw++;
+            if (o.o === lock && o.k === "write") t.ghi++;
+            if (!t.xep && o.o === lock && (o.k === "add" || o.k === "xchg" || (o.k === "cas" && v))) { t.xep = true; W.hang.push(i); }
+          }
+        }
+        t.lang = o.k === "read" || o.k === "pause" || (o.k === "cas" && !v) ? t.lang + 1 : 0;
+        t.vua = { k: o.k, o: o.o, f: o.f, v };
+        toi(t, v);
+      };
+      for (let i = 0; i < n; i++) {
+        const t = { i, ten: "CPU " + "ABCDEFGH"[i], node: vung("nút của CPU " + "ABCDEFGH"[i], { next: null, locked: 0 }), lang: 0, xong: 0, pha: "ngoai" };
+        W.th.push(t);
+      }
+      W.th.forEach(t => { t.gen = chuongTrinh(t); toi(t); });
+      W.song = () => W.th.filter(t => !t.het).map(t => t.i);
+      W.kiemCuoi = () => {
+        ok(data.x === W.vao.length, "Biến được khóa bảo vệ bị mất cập nhật: " + W.vao.length + " lượt vào mà x = " + data.x + ".");
+        if (c.mcs) ok(lock.tail === null, "Ai cũng đã nhả mà lock.tail vẫn còn trỏ vào một nút: người đến sau sẽ chờ mãi.");
+        else ok(lock.next === lock.owner, "Ai cũng đã nhả mà next = " + lock.next + ", owner = " + lock.owner + ": có số được lấy rồi bỏ, hàng sẽ kẹt.");
+        if (!c.tryLock) ok(W.vao.join() === W.hang.join(), "Sai thứ tự: các CPU xếp hàng theo " + W.hang.map(i => W.th[i].ten.slice(4)).join("") + " nhưng vào theo " + W.vao.map(i => W.th[i].ten.slice(4)).join("") + " (khóa phải FIFO).");
+      };
+      return W;
+    }
+    const TREO = "Treo: chạy rất nhiều bước mà vẫn có CPU chưa xong. Có người đang chờ một tín hiệu không bao giờ tới.";
+
+    /* chạy một lịch: mặc định CPU hiện tại chạy tiếp, chờ suông 4 thao tác thì tới lượt CPU khác;
+       chen = danh sách [bước, CPU] để cắt ngang */
+    function chayLich(fns, c, chen, batDau) {
+      const W = theGioi(fns, c), vet = [];
+      let cur = batDau || 0, j = 0;
+      while (true) {
+        const s = W.song(); if (!s.length) break;
+        ok(W.steps < 1500, TREO);
+        if (j < chen.length && chen[j][0] === W.steps) cur = chen[j++][1];
+        const t = W.th[cur];
+        if (t.het || t.lang >= 4) { t.lang = 0; const sau = s.filter(i => i > cur); cur = sau.length ? sau[0] : s[0]; }
+        vet.push([cur, s]);
+        W.buoc(cur);
+      }
+      W.kiemCuoi();
+      return { W, vet };
+    }
+    /* thử mọi cách cắt ngang tối đa k lần */
+    function vetCan(fns, c, k) {
+      let dem = 0;
+      for (let dau = 0; dau < c.n; dau++) {
+        const di = chen => {
+          const { vet } = chayLich(fns, c, chen, dau); dem++;
+          if (chen.length >= k) return;
+          const tu = chen.length ? chen[chen.length - 1][0] + 1 : 0;
+          for (let s = tu; s < vet.length; s++) for (const q of vet[s][1]) if (q !== vet[s][0]) di([...chen, [s, q]]);
+        };
+        di([]);
+      }
+      return dem;
+    }
+    function ngauNhien(fns, c, lan) {
+      let seed = 12345, missMax = 0, rmw = 0, ghi = 0;
+      const rnd = m => { seed = (seed * 48271) % 2147483647; return seed % m; };
+      for (let r = 0; r < lan; r++) {
+        const W = theGioi(fns, c);
+        let cur = 0;
+        while (true) {
+          const s = W.song(); if (!s.length) break;
+          ok(W.steps < 40000, TREO);
+          if (W.th[cur].het || rnd(100) < 35) cur = s[rnd(s.length)];
+          W.buoc(cur);
+        }
+        W.kiemCuoi();
+        missMax = Math.max(missMax, W.missMax); rmw = Math.max(rmw, W.rmwLock); ghi = Math.max(ghi, W.ghiLock || 0);
+      }
+      return { missMax, rmw, ghi };
+    }
+    /* chạy riêng một CPU cho tới khi điều kiện đúng (tối đa 60 bước) */
+    function cho(W, i, dk, toiDa = 60) { for (let k = 0; k < toiDa; k++) { if (dk()) return true; if (W.th[i].het) return dk(); W.buoc(i); } return dk(); }
+    const xongHet = W => { let i = 0; while (W.song().length) { ok(W.steps < 1500, TREO); const s = W.song(); W.buoc(s[i++ % s.length]); } W.kiemCuoi(); };
+
+    const TESTS = [
+      { name: "Ticket: một CPU lấy rồi nhả", desc: "next và owner cùng tiến một nấc mỗi lượt.", run(e) {
+        const { W } = chayLich(e, { n: 1, rounds: 3 }, []);
+        ok(W.lock.next === 3 && W.lock.owner === 3, "Sau 3 lượt lấy/nhả, next và owner phải cùng bằng 3; đang là " + W.lock.next + " và " + W.lock.owner + ".");
+      } },
+      { name: "Ticket: loại trừ lẫn nhau, không treo", desc: "Mọi cách cắt ngang 2 lần giữa 2 CPU và 3 CPU, cộng 200 lịch ngẫu nhiên.", run(e) {
+        vetCan(e, { n: 2, rounds: 2 }, 2); vetCan(e, { n: 3, rounds: 1 }, 2);
+        ngauNhien(e, { n: 4, rounds: 3 }, 200);
+      } },
+      { name: "Ticket: số quay vòng từ 65535 về 0", desc: "Khóa bắt đầu ở next = owner = 65534.", run(e) {
+        ngauNhien(e, { n: 4, rounds: 3, dau: 65534 }, 80);
+        const { W } = chayLich(e, { n: 1, rounds: 3, dau: 65534 }, []);
+        ok(W.lock.owner === 1, "owner phải quay vòng: 65534 → 65535 → 0 → 1, đang là " + W.lock.owner + ".");
+      } },
+      { name: "Ticket: trong lúc chờ chỉ đọc", desc: "Lấy số đúng một lần, rồi không ghi thêm vào khóa cho tới khi tới lượt.", run(e) {
+        const r = ngauNhien(e, { n: 4, rounds: 2, dai: 20 }, 40);
+        ok(r.rmw <= 1 && r.ghi === 0, "Trong ticketLock có nhiều hơn một lần ghi vào khóa: mỗi lần ghi giật dòng cache của người đang giữ.");
+      } },
+      { name: "ticketTryLock: lấy được hoặc đi luôn", desc: "Trượt thì khóa không đổi; được thì loại trừ đúng.", run(e) {
+        const W = theGioi(e, { n: 2, rounds: 1, tryLock: i => i === 1 });
+        ok(cho(W, 0, () => W.trong === 0), "CPU A không lấy được khóa khi chạy một mình.");
+        const n0 = W.lock.next, o0 = W.lock.owner;
+        cho(W, 1, () => W.th[1].het);
+        ok(W.th[1].het, "Khóa đang có người giữ mà ticketTryLock không chịu trả về: nó đang chờ.");
+        ok(W.th[1].xong === 0, "Khóa đang có người giữ mà ticketTryLock trả true.");
+        ok(W.lock.next === n0 && W.lock.owner === o0, "ticketTryLock trượt mà vẫn đổi khóa: số đã lấy không ai dùng, hàng kẹt.");
+        xongHet(W);
+        const { W: V } = chayLich(e, { n: 1, rounds: 2, tryLock: () => true }, []);
+        ok(V.th[0].xong === 2, "Khóa đang rảnh mà ticketTryLock trả false.");
+        vetCan(e, { n: 2, rounds: 2, tryLock: () => true }, 2);
+        vetCan(e, { n: 3, rounds: 1, tryLock: i => i > 0 }, 2);
+      } },
+      { name: "MCS: một CPU lấy rồi nhả", desc: "Nhả xong tail về null; lượt sau dùng lại đúng nút đó.", run(e) {
+        chayLich(e, { n: 1, rounds: 3, mcs: true }, []);
+      } },
+      { name: "MCS: nhả khi người sau chưa kịp nối", desc: "B đã đổi tail nhưng chưa ghi vào next của A: A phải đợi, không được bỏ đi.", run(e) {
+        const W = theGioi(e, { n: 2, rounds: 1, mcs: true });
+        const A = W.th[0], B = W.th[1];
+        ok(cho(W, 0, () => W.trong === 0), "CPU A không lấy được khóa khi chạy một mình.");
+        ok(cho(W, 1, () => W.lock.tail === B.node), "B phải tự đưa nút của mình vào tail.");
+        ok(A.node.next === null, "B nối vào next của A trước khi đổi tail: lúc đó nó chưa biết ai đứng trước.");
+        cho(W, 0, () => A.het, 25);
+        ok(W.lock.tail === B.node, "A ghi đè tail trong khi B đã xếp vào: B biến khỏi hàng.");
+        ok(!A.het, "A nhả xong trong khi B chưa nối next: không còn ai đánh thức B.");
+        xongHet(W);
+      } },
+      { name: "MCS: người mới chen vào giữa lúc A đang nhả", desc: "A đã đọc next thấy null, rồi B mới xếp hàng và nối xong.", run(e) {
+        const W = theGioi(e, { n: 2, rounds: 2, mcs: true });
+        const A = W.th[0], B = W.th[1];
+        ok(cho(W, 0, () => W.trong === 0), "CPU A không lấy được khóa khi chạy một mình.");
+        cho(W, 0, () => A.pha === "unlock" && A.vua && A.vua.o === A.node && A.vua.f === "next" && A.vua.k === "read");
+        cho(W, 1, () => A.node.next === B.node, 30);
+        cho(W, 1, () => false, 6);
+        xongHet(W);
+      } },
+      { name: "MCS: loại trừ, FIFO, không treo", desc: "Mọi cách cắt ngang 3 lần giữa 2 CPU, 2 lần giữa 3 CPU, cộng 200 lịch ngẫu nhiên.", run(e) {
+        vetCan(e, { n: 2, rounds: 2, mcs: true }, 2); vetCan(e, { n: 2, rounds: 1, mcs: true }, 3);
+        vetCan(e, { n: 3, rounds: 1, mcs: true }, 2);
+        ngauNhien(e, { n: 4, rounds: 3, mcs: true }, 200);
+      } },
+      { name: "MCS: mỗi người chờ trên nút của mình", desc: "Số lần giành dòng cache cho một lượt lấy khóa không tăng theo số CPU.", run(e) {
+        const a = ngauNhien(e, { n: 3, rounds: 3, dai: 30, mcs: true }, 40), b = ngauNhien(e, { n: 8, rounds: 3, dai: 30, mcs: true }, 40);
+        e.so = "giành dòng tối đa mỗi lượt: 3 CPU " + a.missMax + " · 8 CPU " + b.missMax;
+        ok(b.missMax <= 6, "Với 8 CPU, một lượt mcsLock phải giành dòng cache tới " + b.missMax + " lần (3 CPU: " + a.missMax + "). Người chờ đang quay trên một dòng mà người khác ghi vào.");
+      } },
+    ];
+    const metaOf = e => e.so || "";
+  },
+});
+</script>
+</body>
+</html>

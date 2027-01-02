@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6.4 VACUUM và bloat · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="6.4">
+<main>
+<div class="crumb">Phần 6 · Database bên trong · Bài 4</div>
+<h1>VACUUM và bloat: vì sao bảng 60 GB phình lên 500 GB</h1>
+<p class="lede">Bảng <code>sessions</code> có 100 triệu dòng, khoảng 60 GB. Hơn bốn ngày sau nó là 500 GB, số dòng không đổi, autovacuum vẫn chạy đều. Thủ phạm là một kết nối đang ngồi không.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Bảng <code>sessions</code>: 100 triệu dòng, mỗi dòng khoảng 600 byte, tổng cỡ 60 GB. Mỗi request của người dùng cập nhật <code>last_seen_at</code>, trung bình <b>2.000 lần <code>UPDATE</code> mỗi giây</b>, mỗi lần một giao dịch. Cột này có index. Sau 4 ngày 6 giờ, đĩa báo đầy: riêng phần dữ liệu bảng (chưa kể index) đã 500 GB.</p>
+<p>Trong PostgreSQL, <code>UPDATE</code> không ghi đè dòng cũ. Nó viết một <b>bản mới</b> và để bản cũ nằm lại, vì có thể còn giao dịch cần đọc bản đó (MVCC, bài 6.3). <code>VACUUM</code> là việc dọn các bản cũ không còn ai cần. Chạy tay trên bảng này (kết quả minh họa, rút gọn, dạng của PostgreSQL 17):</p>
+<pre>VACUUM (VERBOSE) sessions;                                        ← trước khi sửa
+pages: 0 removed, 61035156 remain                                 ← 61 triệu page 8 KB = 500 GB
+tuples: 0 removed, 834400000 remain,
+        <b>734400000 are dead but not yet removable</b>
+removable cutoff: 91250017, which was <b>734400000 XIDs old</b> when operation ended</pre>
+<ul>
+<li><code>834400000 remain</code>: số bản đang nằm trong bảng. 100 triệu là dòng thật.</li>
+<li><code>734400000 are dead but not yet removable</code>: 734 triệu bản đã chết, nhưng vacuum <b>chưa được phép</b> xóa. Đúng bằng 2.000 × 367.200 giây (4 ngày 6 giờ). 734 triệu × 600 byte ≈ 440 GB phần thừa.</li>
+<li><code>removable cutoff</code>: vacuum chỉ được xóa bản chết trước mốc giao dịch này. Mốc đã cũ 734 triệu giao dịch, tức nó đứng yên từ hơn bốn ngày trước.</li>
+</ul>
+<p>Có ai đó giữ mốc lại. Tìm trong <code>pg_stat_activity</code>:</p>
+<pre>SELECT pid, state, now() - xact_start AS xact_age, age(backend_xmin) AS xmin_age
+FROM pg_stat_activity WHERE backend_xmin IS NOT NULL ORDER BY 4 DESC LIMIT 1;
+
+  pid  |        state        | xact_age        | xmin_age
+ 4711  | <b>idle in transaction</b> | 4 days 06:00:00 | 734400000</pre>
+<p>Một script báo cáo đã <code>BEGIN ISOLATION LEVEL REPEATABLE READ</code>, chạy một câu <code>SELECT</code>, rồi treo ở bước gửi email. Nó không khóa dòng nào và không chặn ai ghi. Nó chỉ giữ một ảnh chụp dữ liệu từ bốn ngày trước, nên mọi bản cũ sinh ra sau đó đều phải được giữ. Ngắt phiên đó rồi vacuum lại:</p>
+<pre>SELECT pg_terminate_backend(4711);
+VACUUM (VERBOSE) sessions;                                        ← sau khi ngắt
+pages: <b>0 removed</b>, 61035156 remain
+tuples: <b>734400000 removed</b>, 100000000 remain, 0 are dead but not yet removable</pre>
+<p>Bản chết đã hết. Nhưng <code>0 removed</code> ở dòng <code>pages</code>: bảng <b>vẫn 500 GB</b>. Chỗ trống nằm bên trong file, dành cho lần ghi sau. Muốn đưa file về khoảng 60 GB phải viết lại bảng (mục ③).</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: VACUUM thêm, hoặc VACUUM FULL ngay</h2>
+<p><b>Đặt cron chạy <code>VACUUM</code> mỗi giờ.</b> Không ăn thua khi mốc bị giữ: chạy bao nhiêu lần cũng ra <code>0 removed</code>, lại tốn I/O để đọc 500 GB.</p>
+<p><b>Chạy <code>VACUUM FULL</code> cho bảng nhỏ lại.</b> Đây là chỗ nhiều người làm sập dịch vụ:</p>
+<ul>
+<li>Nó khóa <code>ACCESS EXCLUSIVE</code> suốt quá trình viết lại. Đọc cũng không được, chứ chưa nói ghi. Với bảng cỡ này, mọi request cần phiên đăng nhập sẽ đứng chờ.</li>
+<li>Nó viết một bản sao mới rồi mới xóa bản cũ, nên cần thêm đĩa cho bản sao và index của nó, đúng lúc đĩa đang đầy.</li>
+<li>Nếu phiên giữ mốc còn đó, bản sao phải mang theo cả những bản chết chưa được xóa. Khóa lâu mà bảng gần như không nhỏ đi.</li>
+</ul>
+<p>Thứ tự đúng: <b>tìm và gỡ thứ giữ mốc → <code>VACUUM</code> thường → rồi mới quyết có cần viết lại bảng không.</b></p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Không để ai giữ mốc quá lâu</h3>
+<pre><span class="kw">ALTER</span> ROLE report <span class="kw">SET</span> idle_in_transaction_session_timeout = <span class="s">'5min'</span>;  <span class="c">-- phiên mới của role report</span></pre>
+<p>Đặt theo role để không cắt nhầm việc khác. PostgreSQL 17 thêm <code>transaction_timeout</code>, giới hạn cả đời giao dịch, kể cả khi đang chạy. Báo cáo dài thì chạy trên bản sao đọc, và nhớ rằng nếu bản sao bật <code>hot_standby_feedback</code>, truy vấn dài ở đó vẫn giữ mốc trên máy chính.</p>
+<p>Cảnh báo khi mốc già đi, đừng đợi đĩa đầy: câu truy vấn ở mục ⑥ gom cả bốn nguồn giữ mốc. Ngưỡng báo động tính từ tốc độ ghi của bạn: ở đây 1 giờ là 7,2 triệu bản chết, khoảng 4 GB.</p>
+<h3>b. Cho autovacuum chạy sớm hơn trên bảng lớn</h3>
+<p>Autovacuum dọn một bảng khi số bản chết vượt <code>50 + 0,2 × số dòng</code>. Với 100 triệu dòng, đó là 20 triệu bản chết: khoảng 12 GB rác, gần 2 giờ 47 phút ở tốc độ này, rồi mới bắt đầu dọn.</p>
+<pre><span class="kw">ALTER</span> <span class="kw">TABLE</span> sessions <span class="kw">SET</span> (
+  autovacuum_vacuum_scale_factor = <span class="s">0.01</span>,     <span class="c">-- 1% thay vì 20%</span>
+  autovacuum_vacuum_threshold    = <span class="s">10000</span>,
+  autovacuum_vacuum_cost_delay   = <span class="s">0</span>         <span class="c">-- chỉ khi đĩa còn dư I/O</span>
+);</pre>
+<p>Ngưỡng mới là 10.000 + 1 triệu = 1.010.000 bản chết, khoảng 0,6 GB, đạt sau chừng 8 phút. Dọn thường xuyên thì mỗi lần ít việc hơn. Lưu ý: chỉnh ngưỡng <b>không</b> giúp gì khi mốc bị giữ.</p>
+<div class="callout">Từ PostgreSQL 18 có thêm trần <code>autovacuum_vacuum_max_threshold</code>, mặc định 100 triệu bản chết. Nó chỉ có tác dụng với bảng từ khoảng 500 triệu dòng trở lên nếu giữ hệ số 0,2.</div>
+<h3>c. Để UPDATE ít sinh rác hơn: HOT</h3>
+<p>Nếu không cột nào có index bị đổi <b>và</b> bản mới vừa vào cùng page, PostgreSQL làm một <b>HOT update</b>: không thêm mục vào index nào, và bản cũ có thể được dọn ngay trong page, không cần đợi vacuum. Bảng này mất HOT vì <code>last_seen_at</code> có index.</p>
+<pre>DROP <span class="kw">INDEX</span> CONCURRENTLY sessions_last_seen_idx;   <span class="c">-- CHỈ khi không truy vấn nào cần nó</span>
+<span class="kw">ALTER</span> <span class="kw">TABLE</span> sessions <span class="kw">SET</span> (fillfactor = <span class="s">85</span>);       <span class="c">-- chừa 15% mỗi page cho bản mới</span></pre>
+<p>15% của 8 KB là khoảng 1,2 KB, vừa hai bản 600 byte. <code>fillfactor</code> chỉ áp dụng cho page được ghi từ sau đó; page cũ giữ nguyên cho tới khi bảng được viết lại. Nếu job dọn phiên hết hạn đang dùng index này, hãy cân nhắc trước: không có index thì nó quét cả bảng 60 GB mỗi lần chạy.</p>
+<h3>d. Lấy lại đĩa: VACUUM FULL, pg_repack, REPACK</h3>
+<table>
+<tr><th></th><th>Khóa chặn đọc và ghi</th><th>Cần gì</th><th>Hợp khi</th></tr>
+<tr><td><code>VACUUM FULL</code></td><td>Suốt quá trình</td><td>Đĩa trống cho bản sao và index</td><td>Có cửa sổ bảo trì</td></tr>
+<tr><td><code>pg_repack</code></td><td>Ngắn, lúc đầu và lúc đổi bảng</td><td>Cài extension; khóa chính hoặc unique NOT NULL; đĩa trống cỡ 2 lần bảng và index</td><td>Phải chạy khi đang phục vụ</td></tr>
+<tr><td><code>REPACK (CONCURRENTLY)</code>, từ PostgreSQL 19</td><td>Ngắn, lúc đổi bảng</td><td>Khóa chính hoặc replica identity theo index; đĩa trống ít nhất bằng bảng và index</td><td>Đã lên bản 19</td></tr>
+</table>
+<p>Tài liệu <code>pg_repack</code> yêu cầu đĩa trống cỡ 2 lần bảng và index. Bản sao mới chỉ chứa dòng sống (sau khi dọn là quanh 60 GB cộng index), nhưng còn cần chỗ cho bảng log thay đổi và WAL, nên đừng tính sát.</p>
+<pre>pg_repack -d shop -t public.sessions --no-kill-backend</pre>
+<p>Mặc định, <code>pg_repack</code> chờ khóa 60 giây rồi <b>hủy hoặc ngắt</b> phiên đang cản. <code>--no-kill-backend</code> bảo nó bỏ cuộc thay vì làm thế. Giao dịch mở lâu cũng làm nó đứng chờ.</p>
+<p>Không phải lúc nào cũng cần viết lại. Sau <code>VACUUM</code>, 440 GB trống sẽ được dùng lại, bảng ngừng lớn. Viết lại khi bạn cần đĩa, hoặc khi quét bảng và backup chậm vì phải đọc qua chỗ trống. Index cũng phình: <code>VACUUM</code> xóa mục trong index nhưng file index hiếm khi nhỏ lại, dùng <code>REINDEX INDEX CONCURRENTLY</code>.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Bản chết nằm ở đâu</h3>
+<p>Bảng là một file gồm các page 8 KB. Mỗi page chứa các bản dòng, mỗi bản ghi <code>xmin</code> (giao dịch tạo ra nó) và <code>xmax</code> (giao dịch xóa hoặc thay nó). <code>DELETE</code> chỉ điền <code>xmax</code>. <code>UPDATE</code> điền <code>xmax</code> cho bản cũ và viết bản mới. Bản của giao dịch bị rollback cũng nằm lại. Tất cả đều nằm <b>ngay trong file của bảng</b>, lẫn với bản sống.</p>
+<h3>VACUUM làm gì</h3>
+<ol>
+<li>Quét các page có thể có rác, ghi lại địa chỉ những bản chết <b>được phép xóa</b>.</li>
+<li>Vào từng index, xóa các mục trỏ tới những địa chỉ đó.</li>
+<li>Quay lại bảng, giải phóng chỗ. Bản sống không chuyển sang page khác.</li>
+<li>Ghi lượng chỗ trống của page vào <b>free space map</b>, để lần <code>INSERT</code> hay <code>UPDATE</code> sau tìm đến.</li>
+<li>Nếu cuối file có một đoạn toàn page trống đủ dài và lấy được khóa độc quyền trong chốc lát, cắt đoạn đó đi. Đây là trường hợp duy nhất file nhỏ lại, và chỉ một page còn một bản sống ở cuối là đủ chặn.</li>
+</ol>
+<p>Vacuum còn đánh dấu trong <b>visibility map</b> những page mà mọi bản đều nhìn thấy được với mọi giao dịch. Lần sau nó bỏ qua các page đó. <code>Index Only Scan</code> cũng dựa vào bản đồ này: page chưa được đánh dấu thì vẫn phải ra bảng kiểm, hiện thành <code>Heap Fetches</code> trong <code>EXPLAIN ANALYZE</code>. Vì vậy <code>INCLUDE</code> ở bài 6.1 chỉ tránh được "phần lớn" lần ra bảng.</p>
+<h3>Mốc horizon</h3>
+<p>Một bản chết xóa được khi giao dịch xóa nó đã commit <b>và</b> <code>xmax</code> nhỏ hơn mốc. Mốc là số giao dịch nhỏ nhất mà còn ai đó có thể cần:</p>
+<table>
+<tr><th>Nguồn giữ mốc</th><th>Xem ở đâu</th><th>Gỡ bằng</th></tr>
+<tr><td>Giao dịch đã ghi (có <code>xid</code>) mà chưa kết thúc</td><td><code>pg_stat_activity.backend_xid</code></td><td><code>COMMIT</code>, <code>ROLLBACK</code>, <code>pg_terminate_backend</code></td></tr>
+<tr><td>Ảnh chụp còn mở: truy vấn đang chạy, giao dịch <code>REPEATABLE READ</code>, cursor</td><td><code>pg_stat_activity.backend_xmin</code></td><td>Như trên</td></tr>
+<tr><td>Prepared transaction bị bỏ quên</td><td><code>pg_prepared_xacts</code></td><td><code>COMMIT PREPARED</code>, <code>ROLLBACK PREPARED</code></td></tr>
+<tr><td>Replication slot của bản sao (kể cả đã tắt) còn ghi <code>xmin</code></td><td><code>pg_replication_slots.xmin</code></td><td>Cho bản sao chạy lại, hoặc <code>pg_drop_replication_slot</code> (bản sao có thể phải dựng lại)</td></tr>
+<tr><td>Bản sao đang nối, bật <code>hot_standby_feedback</code>, không dùng slot</td><td><code>pg_stat_replication.backend_xmin</code></td><td>Dừng truy vấn dài trên bản sao</td></tr>
+</table>
+<p>Ba chi tiết hay nhầm:</p>
+<ul>
+<li><code>idle in transaction</code> không phải lúc nào cũng giữ mốc. Ở <code>READ COMMITTED</code>, phiên chỉ mới <code>SELECT</code> thường nhả ảnh chụp sau mỗi câu. Nó giữ mốc khi đã ghi, khi dùng <code>REPEATABLE READ</code> trở lên, hoặc khi còn cursor mở.</li>
+<li>Giao dịch ở <b>database khác</b> trong cùng cụm không giữ mốc cho bảng thường của database này. Replication slot thì tác động cả cụm.</li>
+<li>Slot logical giữ <code>catalog_xmin</code>, chỉ chặn dọn các bảng catalog. Nó vẫn có thể làm đầy đĩa theo đường khác: giữ WAL.</li>
+</ul>
+<h3>Autovacuum và tốc độ</h3>
+<p>Autovacuum là các tiến trình nền tự chạy <code>VACUUM</code> theo ngưỡng ở mục ③. Nó tự ghìm tốc độ: làm đủ một "hạn mức chi phí" thì ngủ. Với mặc định (hạn mức 200, sửa một page giá 20, ngủ 2 ms), nó sửa tối đa khoảng 40 MB mỗi giây, chia chung cho các worker. Bảng ghi nhanh hơn thế thì rác tích lại dù ngưỡng đã đúng. Theo dõi ở <code>pg_stat_progress_vacuum</code> và <code>pg_stat_user_tables</code> (<code>n_dead_tup</code>, <code>last_autovacuum</code>).</p>
+<h3>HOT và dọn trong page</h3>
+<p>Với HOT, index vẫn trỏ tới bản đầu tiên, từ đó đi theo chuỗi tới bản mới trong cùng page. Khi một phiên chạm vào page sắp đầy, nó có thể <b>tỉa</b> (prune) các bản chết trong chuỗi ngay lúc đó. Tỉa cũng phải tuân mốc horizon: mốc bị giữ thì HOT cũng phình. Xem tỉ lệ HOT bằng <code>n_tup_hot_upd / n_tup_upd</code> trong <code>pg_stat_user_tables</code>.</p>
+<h3>Wraparound: số giao dịch là 32 bit</h3>
+<p>Số giao dịch (XID) quay vòng sau khoảng 4 tỉ, và phép so "cũ hay mới" chỉ đúng trong khoảng 2 tỉ. Vì vậy vacuum phải <b>freeze</b> các bản đủ cũ: đánh dấu chúng là luôn nhìn thấy, không cần so XID nữa. Khi tuổi của bảng vượt <code>autovacuum_freeze_max_age</code> (200 triệu), autovacuum chạy cưỡng bức, kể cả khi đã tắt.</p>
+<p>Freeze cũng không vượt được mốc horizon. Ở sự cố này, mốc già 734 triệu giao dịch: autovacuum chống wraparound đã chạy liên tục từ lâu mà không kéo tuổi xuống được. Nếu không ai can thiệp, ở 2.000 giao dịch mỗi giây còn khoảng 8 ngày nữa thì PostgreSQL ngừng cấp XID mới (khi còn 3 triệu), tức <b>không ghi được gì</b>. Trước đó nó in cảnh báo (từ 40 triệu còn lại ở bản 17, 100 triệu ở bản 19). Theo dõi <code>age(datfrozenxid)</code>.</p>
+
+<h2><span class="no">⑤</span>Lab: viết phần tính mốc và vacuum</h2>
+<p>Viết ba hàm. Giao dịch đánh số tăng dần; lab bỏ qua chuyện quay vòng.</p>
+<p><b>1. <code>horizon(sys)</code></b> trả về mốc.</p>
+<pre>sys = { nextXid, db,                       ← db: database chứa bảng đang dọn
+        backends: [{ db, xid, xmin }],     ← xid, xmin có thể là null
+        prepared: [{ db, xid }],
+        slots:    [{ xmin, catalogXmin }] } ← có thể null; bảng của ta là bảng thường</pre>
+<p>Mốc là số nhỏ nhất trong những gì đang giữ nó (bảng ở mục ④). Không có gì giữ thì là <code>nextXid</code>.</p>
+<p><b>2. <code>vacuum(table, limit, tx)</code></b> dọn <b>tại chỗ</b>, trả về <code>{ removed, notYet }</code>.</p>
+<pre>table = { cap: 4, pages: [ [bản, bản, null, bản], … ] }    ← mỗi page đúng cap ô, null = trống
+bản   = { key, xmin, xmax }                                 ← xmax = 0: chưa ai xóa
+tx    = { aborted: [xid], running: [xid] }                  ← xid khác coi như đã commit</pre>
+<ul>
+<li>Bản do giao dịch bị hủy tạo ra (<code>xmin</code> thuộc <code>aborted</code>): xóa được ngay, không cần xét mốc.</li>
+<li>Bản có <code>xmax</code> đã commit: xóa khi <code>xmax &lt; limit</code>. Chưa được thì tính vào <code>notYet</code>.</li>
+<li><code>xmax</code> bị hủy hoặc đang chạy: dòng chưa bị xóa, giữ, không tính vào <code>notYet</code>.</li>
+<li>Ô được xóa thành <code>null</code>. Bản còn lại <b>không đổi chỗ</b>.</li>
+<li>Sau đó chỉ cắt các page trống <b>ở cuối</b> bảng. (PostgreSQL thật còn đòi đoạn trống đủ dài.)</li>
+</ul>
+<p><b>3. <code>insert(table, row)</code></b> đặt <code>row</code> vào ô trống đầu tiên, tính từ page đầu; hết chỗ mới thêm page. Trả về chỉ số page. (PostgreSQL thật hỏi free space map, không nhất thiết chọn page đầu tiên.)</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: mốc</summary>
+<p>Gom mọi số ứng viên vào một mảng bắt đầu bằng <code>nextXid</code>, lọc bỏ <code>null</code>, rồi lấy <code>Math.min</code>. Chú ý <code>Math.min(5, null)</code> ra 0.</p></details>
+<details class="hint"><summary>Gợi ý: bản nào "đã bị xóa thật"</summary>
+<p><code>xmax</code> khác 0, không nằm trong <code>aborted</code>, không nằm trong <code>running</code>. Chỉ những bản này mới xét mốc.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy <code>docker run -d --name pg -e POSTGRES_PASSWORD=pg postgres:17</code>, chờ sẵn sàng bằng <code>docker exec pg sh -c 'until pg_isready -h 127.0.0.1; do sleep 1; done'</code>, rồi mở <code>docker exec -it pg psql -U postgres</code>.</li>
+<li>Chạy <code>setup.sql</code> ở mục ⑥, ghi lại kích thước bảng.</li>
+<li>Mở cửa sổ thứ hai (cùng lệnh <code>psql</code>): <code>BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM sessions;</code> và để đó.</li>
+<li>Cửa sổ một: chạy <code>UPDATE sessions SET last_seen_at = now();</code> hai lần. Xem kích thước, rồi <code>VACUUM (VERBOSE) sessions;</code>: tìm dòng <code>dead but not yet removable</code>.</li>
+<li>Chạy <code>find-holder.sql</code>. Sang cửa sổ hai gõ <code>COMMIT;</code>, rồi <code>VACUUM (VERBOSE)</code> lại: bản chết bị xóa, kích thước gần như không đổi.</li>
+<li><code>UPDATE</code> thêm một lần: bảng không lớn thêm vì dùng lại chỗ trống.</li>
+<li><code>VACUUM FULL sessions;</code> rồi xem kích thước. Dọn: thoát <code>psql</code>, <code>docker rm -f pg</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">setup.sql · bảng nhỏ để thấy phình (tắt autovacuum cho dễ quan sát)</div>
+<pre><span class="kw">CREATE</span> <span class="kw">TABLE</span> sessions (
+  id           bigint <span class="kw">PRIMARY</span> <span class="kw">KEY</span>,
+  last_seen_at timestamptz <span class="kw">NOT</span> <span class="kw">NULL</span>,
+  data         text <span class="kw">NOT</span> <span class="kw">NULL</span>
+) <span class="kw">WITH</span> (autovacuum_enabled = off);
+<span class="kw">INSERT</span> <span class="kw">INTO</span> sessions <span class="kw">SELECT</span> g, now(), repeat(<span class="s">'x'</span>, <span class="s">500</span>) <span class="kw">FROM</span> generate_series(<span class="s">1</span>, <span class="s">300000</span>) g;
+<span class="kw">CREATE</span> <span class="kw">INDEX</span> sessions_last_seen_idx <span class="kw">ON</span> sessions (last_seen_at);
+VACUUM <span class="kw">ANALYZE</span> sessions;
+<span class="kw">SELECT</span> pg_size_pretty(pg_relation_size(<span class="s">'sessions'</span>));</pre>
+<div class="file">find-holder.sql · ai đang giữ mốc, già nhất lên đầu</div>
+<pre><span class="kw">SELECT</span> <span class="s">'phiên'</span> <span class="kw">AS</span> loai, pid::text <span class="kw">AS</span> ai, state,
+       greatest(age(backend_xid), age(backend_xmin)) <span class="kw">AS</span> tuoi
+<span class="kw">FROM</span> pg_stat_activity
+<span class="kw">WHERE</span> (backend_xid <span class="kw">IS</span> <span class="kw">NOT</span> <span class="kw">NULL</span> <span class="kw">OR</span> backend_xmin <span class="kw">IS</span> <span class="kw">NOT</span> <span class="kw">NULL</span>) <span class="kw">AND</span> pid &lt;&gt; pg_backend_pid()
+UNION ALL
+<span class="kw">SELECT</span> <span class="s">'prepared'</span>, gid, <span class="kw">NULL</span>, age(transaction) <span class="kw">FROM</span> pg_prepared_xacts
+UNION ALL
+<span class="kw">SELECT</span> <span class="s">'slot'</span>, slot_name::text, CASE WHEN active THEN <span class="s">'active'</span> ELSE <span class="s">'inactive'</span> END, age(xmin)
+<span class="kw">FROM</span> pg_replication_slots <span class="kw">WHERE</span> xmin <span class="kw">IS</span> <span class="kw">NOT</span> <span class="kw">NULL</span>
+UNION ALL
+<span class="kw">SELECT</span> <span class="s">'standby'</span>, application_name, state, age(backend_xmin)
+<span class="kw">FROM</span> pg_stat_replication <span class="kw">WHERE</span> backend_xmin <span class="kw">IS</span> <span class="kw">NOT</span> <span class="kw">NULL</span>
+<span class="kw">ORDER</span> <span class="kw">BY</span> tuoi <span class="kw">DESC</span>;
+
+<span class="c">-- tuổi XID của từng database, so với giới hạn khoảng 2,1 tỉ</span>
+<span class="kw">SELECT</span> datname, age(datfrozenxid) <span class="kw">FROM</span> pg_database <span class="kw">ORDER</span> <span class="kw">BY</span> <span class="s">2</span> <span class="kw">DESC</span>;</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="87" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Transaction Horizon</a><span class="why">Mốc horizon được tính từ đâu, và vì sao một giao dịch dài chặn cả database.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="92" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Page Pruning and HOT Updates</a><span class="why">Tỉa trong page, chuỗi HOT và vai trò của fillfactor.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="102" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Vacuum and Autovacuum</a><span class="why">Các pha của vacuum, ngưỡng autovacuum và cách theo dõi.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="123" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Transaction ID Wraparound</a><span class="why">Freeze và vì sao số giao dịch quay vòng là chuyện phải lo.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="135" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Full Vacuuming</a><span class="why">Vì sao vacuum thường không đủ, và các cách viết lại bảng.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+/* page có 4 ô; mỗi ô [chữ, trạng thái] hoặc 0 = trống */
+const PAGE = (g, x, y, name, slots, key) => {
+  g.text(x, y - 10, name, { size: 14, weight: 700 });
+  slots.forEach((s, i) => g.box(x + i * 68, y, 64, 50, { title: s ? s[0] : "", state: s ? s[1] : "ghost", center: true, mono: true, ts: 14, key: key + i + (s ? s[0] : "") }));
+};
+const A = ["A"], B = ["B"], C = ["C"], D = ["D"], E = ["E"], F = ["F"];
+const X = t => [t, "warn"], N = t => [t, "ok"];
+TC.stepper({
+  el: "#demo", vb: [900, 420], aria: "Bản cũ của dòng, mốc horizon, HOT và cách trả đĩa",
+  legend: [["ok", "vừa ghi / được lợi"], ["warn", "bản chết, chờ dọn"], ["fail", "bị chặn"], ["hl", "đang xét"]],
+  term: true,
+  modes: [
+    { name: "Bản cũ nằm đâu", sub: "rác và dùng lại", steps: [
+      { p: [[A, B, C, D], [E, F, 0, 0]], size: "file: 2 page", term: [T("6 dòng, mỗi page 4 ô", "p")],
+        n: "Bảng là một dãy page. Để dễ nhìn, mỗi page ở đây chỉ chứa 4 bản. Sáu dòng nằm trong hai page, còn hai ô trống." },
+      { p: [[X("A"), X("B"), C, D], [E, F, N("A′"), N("B′")]], size: "file: 2 page", term: [T("UPDATE A, B: viết bản mới, bản cũ nằm lại", "warn")],
+        n: "UPDATE không ghi đè. Bản mới A′, B′ vào chỗ trống, bản cũ vẫn chiếm ô và được đánh dấu người đã thay nó. Giao dịch mở trước đó còn đọc được bản cũ." },
+      { p: [[X("A"), X("B"), X("C"), X("D")], [E, F, N("A′"), N("B′")], [N("C′"), N("D′"), 0, 0]], size: "file: 3 page", term: [T("UPDATE C, D: hết ô trống → thêm page", "err")],
+        n: "Hết chỗ trống nên file phải dài thêm một page. Số dòng vẫn là sáu nhưng bảng đã to gấp rưỡi. Đây chính là bloat ở dạng nhỏ nhất." },
+      { p: [[0, 0, 0, 0], [E, F, N("A′"), N("B′")], [N("C′"), N("D′"), 0, 0]], size: "file: vẫn 3 page", term: [T("VACUUM: 4 removed, pages: 0 removed", "p")], v: "Page 1 trống hoàn toàn nhưng không ở cuối: không cắt được", bad: 1,
+        n: "Không ai còn cần bốn bản cũ nên vacuum giải phóng ô của chúng. Page 1 trống trơn, nhưng file chỉ cắt được ở đuôi. Bản sống không bị dời đi chỗ khác." },
+      { p: [[N("G"), N("H"), N("E′"), 0], [X("E"), F, ["A′"], ["B′"]], [["C′"], ["D′"], 0, 0]], size: "file: vẫn 3 page", term: [T("INSERT G, H, UPDATE E: dùng lại page 1", "ok")], v: "Ghi mới lấp vào chỗ trống, file không lớn thêm",
+        n: "Free space map cho biết page 1 còn chỗ, nên các lần ghi sau lấp vào đó. Nếu vacuum chạy đủ đều, bảng đạt một cỡ ổn định: có ít chỗ trống luôn được xoay vòng." },
+      { p: [[["G"], ["H"], ["E′"], 0], [0, F, ["A′"], ["B′"]]], size: "file: còn 2 page", term: [T("DELETE C, D rồi VACUUM: cắt page cuối", "ok")], v: "Trang cuối trống hẳn thì mới trả được cho hệ điều hành",
+        n: "Xóa C và D làm page 3 không còn bản nào. Vì nó ở cuối file, vacuum cắt được. Với bảng lớn, chỉ cần một dòng sống nằm gần cuối là gần như không trả được gì." },
+    ] },
+    { name: "Mốc horizon", sub: "vacuum dọn tới đâu", steps: [
+      { h: 0, dead: [], cut: 99, hz: "nextXid = 100", term: [T("không ai giữ mốc", "ok")],
+        n: "Mốc là số giao dịch cũ nhất còn có người cần. Khi không ai mở gì lâu, mốc bám sát số giao dịch tiếp theo, nên bản vừa chết là xóa được ngay." },
+      { h: 1, dead: [], cut: 0, hz: "mốc đứng ở 100", term: [T("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT …", "p")],
+        n: "Script báo cáo mở giao dịch và chụp ảnh dữ liệu ở thời điểm 100, rồi treo. Ảnh chụp còn sống nên mốc đứng yên ở 100, dù giao dịch chỉ đọc." },
+      { h: 1, dead: [101, 102, 103, 104, 105, 106], cut: 0, hz: "mốc đứng ở 100", term: [T("2.000 UPDATE/s × 4 ngày 6 giờ = 734 triệu bản chết", "err")],
+        n: "Các UPDATE vẫn chạy bình thường và commit. Mỗi lần để lại một bản chết có xmax lớn hơn 100. Với ảnh chụp kia, chúng chưa hề chết." },
+      { h: 1, dead: [101, 102, 103, 104, 105, 106], cut: 0, hz: "mốc đứng ở 100", run: 1, v: "VACUUM: 0 removed, tất cả “not yet removable”", bad: 1, term: [T("0 removed, 734400000 are dead but not yet removable", "err")],
+        n: "Autovacuum vẫn chạy, đọc hết bảng rồi về tay trắng, vì không bản nào có xmax nhỏ hơn mốc. Nhìn last_autovacuum thấy nó mới chạy nên dễ tưởng mọi thứ ổn." },
+      { h: 0, dead: [101, 102, 103, 104, 105, 106], cut: 999, hz: "mốc nhảy lên nextXid", run: 1, v: "Ngắt phiên 4711 rồi VACUUM: dọn sạch", term: [T("pg_terminate_backend(4711) → 734400000 removed", "ok")],
+        n: "Phiên giữ ảnh chụp biến mất, mốc nhảy lên sát hiện tại. Lần vacuum kế tiếp xóa được cả đống. Chỗ trống ở trong file, bảng vẫn 500 GB." },
+    ] },
+    { name: "HOT", sub: "index có phải sửa?", steps: [
+      { pg: [["v1"], ["x"], ["y"], 0], ix: [1, 1], hot: 0, term: [T("index: id, last_seen_at · cả hai trỏ tới v1", "p")],
+        n: "Một dòng, hai index. Mỗi mục index trỏ tới một ô cụ thể trong page. Cột sắp đổi là last_seen_at, đang có index." },
+      { pg: [X("v1"), ["x"], ["y"], N("v2")], ix: [2, 2], hot: 0, st: ["warn", "warn"], v: "Đổi cột có index: mọi index thêm mục mới", bad: 1, term: [T("không HOT", "err")],
+        n: "Giá trị last_seen_at đổi nên index của nó cần mục mới. Khi đó index theo id cũng phải thêm mục trỏ tới v2, dù id không đổi. Rác sinh ra ở cả bảng lẫn index." },
+      { pg: [X("v1"), ["x"], ["y"], N("v2")], ix: [1], hot: 1, st: ["ok"], v: "Bỏ index trên last_seen_at: HOT, không index nào bị sửa", term: [T("HOT update: v1 → v2 trong cùng page", "ok")],
+        n: "Không cột có index nào đổi và page còn chỗ. Index theo id vẫn trỏ vào ô của v1, từ đó đi theo chuỗi sang v2." },
+      { pg: [["→"], ["x"], ["y"], N("v2")], ix: [1], hot: 1, st: ["ok"], v: "Tỉa trong page: không cần chờ vacuum", term: [T("page pruning: bỏ v1, giữ con trỏ chuyển tiếp", "p")],
+        n: "Khi page sắp đầy, phiên đang chạm vào nó có thể tỉa luôn bản chết. Ô đầu chỉ còn con trỏ chuyển tiếp, chỗ của v1 dùng lại được. Mốc bị giữ thì không tỉa được." },
+      { pg: [X("v1"), ["x"], ["y"], ["z"]], ix: [2], hot: 0, full: 1, st: ["warn"], v: "Page đầy: bản mới phải sang page khác, mất HOT", bad: 1, term: [T("hết chỗ trong page → thêm mục index", "warn")],
+        n: "Trường hợp khác: page đã đầy dòng còn sống. v1 chỉ vừa chết bởi chính lần UPDATE này nên chưa tỉa được, bản mới phải sang page khác và index phải thêm mục. fillfactor nhỏ hơn 100 chừa sẵn chỗ để chuyện này ít xảy ra." },
+    ] },
+    { name: "Trả đĩa", sub: "VACUUM, FULL, repack", steps: [
+      { f: "oxxoxxoxxo", term: [T("o: page có dòng sống · ô gạch: page trống", "p")],
+        n: "Sau một đợt phình, page trống nằm xen giữa page còn dữ liệu. Ở đây 4 trên 10 page còn dòng sống." },
+      { f: "oxxoxxoxxo", st: "ok", v: "VACUUM thường: đọc và ghi vẫn chạy, file giữ nguyên 10 page", term: [T("VACUUM: khóa không chặn SELECT/INSERT/UPDATE", "ok")],
+        n: "Vacuum thường ghi chỗ trống vào bản đồ để dùng lại. Page cuối còn dữ liệu nên nó không cắt được gì. Đổi lại, ứng dụng không bị chặn." },
+      { f: "oxxoxxoxxo", g: "oooo", lock: "ACCESS EXCLUSIVE suốt quá trình", st: "bad", v: "VACUUM FULL: còn 4 page, nhưng không ai đọc được bảng", bad: 1, term: [T("VACUUM FULL: chép sang file mới, rồi xóa file cũ", "err")],
+        n: "Bảng được chép sang file mới chỉ gồm dòng còn lại, index dựng lại. Trong suốt thời gian đó mọi câu truy vấn đứng chờ, và đĩa phải đủ cho cả hai bản." },
+      { f: "oxxoxxoxxo", g: "oooo", lock: "chỉ khóa ngắn đầu và cuối", st: "hl", log: 1, v: "pg_repack: vừa chép vừa ghi lại thay đổi", term: [T("trigger ghi thay đổi vào bảng log, áp vào bản mới", "p")],
+        n: "pg_repack chép sang bảng mới trong khi ứng dụng vẫn ghi. Trigger ghi lại mọi thay đổi để áp vào bản mới. Vẫn cần đĩa cho hai bản." },
+      { g: "oooo", st: "ok", v: "Đổi bảng: còn 4 page", term: [T("khóa ACCESS EXCLUSIVE chốc lát để đổi file", "ok")],
+        n: "Đuổi kịp thay đổi thì khóa một lát, đổi bản mới vào chỗ bản cũ và xóa file cũ. Đây là lúc đĩa thật sự được trả lại." },
+    ] },
+    { name: "Ngưỡng và tuổi", sub: "autovacuum, XID", steps: [
+      { t: ["mặc định: 50 + 0,2 × 100 triệu", "20 triệu bản chết ≈ 12 GB", "gần 2 giờ 47 phút mới dọn"], st: "warn", age: 0, term: [T("ngưỡng = 20.000.050", "warn")],
+        n: "Ngưỡng mặc định tỉ lệ với cỡ bảng. Bảng càng lớn thì càng nhiều rác tích lại trước khi có ai dọn." },
+      { t: ["đã chỉnh: 10.000 + 0,01 × 100 triệu", "1,01 triệu bản chết ≈ 0,6 GB", "khoảng 8 phút dọn một lần"], st: "ok", age: 0, term: [T("ngưỡng = 1.010.000", "ok")],
+        n: "Hạ hệ số cho riêng bảng này. Mỗi lần dọn ít hơn nhiều, chỗ trống được xoay vòng sớm, bảng giữ cỡ gần với dữ liệu thật." },
+      { t: ["tuổi XID vượt 200 triệu", "autovacuum chống wraparound", "chạy cưỡng bức"], st: "hl", age: 200, term: [T("autovacuum_freeze_max_age = 200000000", "p")],
+        n: "Số giao dịch chỉ có 32 bit nên bản cũ phải được freeze. Quá 200 triệu, PostgreSQL tự ép vacuum chạy để freeze." },
+      { t: ["tuổi 734 triệu, mốc bị giữ", "vacuum cưỡng bức cũng bó tay", "không freeze qua được mốc"], st: "bad", age: 734, term: [T("age(datfrozenxid) không giảm", "err")],
+        n: "Trong sự cố này, vacuum chống wraparound đã chạy mãi mà tuổi không giảm. Nguyên nhân vẫn là một phiên giữ mốc." },
+      { t: ["còn 3 triệu XID nữa là hết", "PostgreSQL ngừng cấp XID", "mọi lệnh ghi bị từ chối"], st: "bad", age: 2144, term: [T("database is not accepting commands that assign new transaction IDs", "err")],
+        n: "Để thêm khoảng 8 ngày ở tốc độ này thì database chỉ còn đọc được. Gỡ phiên giữ mốc rồi vacuum là đường ra." },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    const verdict = y => S.v && g.text(450, y, S.v, { anchor: "middle", size: 15, weight: 700, color: S.bad ? "bad" : "ok" });
+    if (m === 0) {
+      S.p.forEach((p, k) => PAGE(g, 20 + k * 296, 120, "page " + (k + 1), p.map(s => s || 0), "p" + k));
+      g.text(450, 50, S.size, { anchor: "middle", size: 18, weight: 700, color: "acc", key: "sz" + S.size });
+      verdict(260);
+    } else if (m === 1) {
+      g.box(250, 20, 400, 58, { title: "phiên 4711: báo cáo", sub: S.h ? "idle in transaction, xmin = 100" : "không còn phiên nào giữ", center: true, state: S.h ? "bad" : "ghost", key: "h" + S.h });
+      g.text(450, 120, S.hz, { anchor: "middle", size: 17, weight: 700, color: S.h ? "bad" : "ok", key: "hz" + S.hz });
+      g.text(20, 160, "bản chết, ghi theo xmax", { size: 15, weight: 700 });
+      for (let k = 0; k < 6; k++) {
+        const x = S.dead[k], gone = x && x < S.cut;
+        g.box(20 + k * 146, 176, 136, 56, { title: x ? (gone ? "trống" : "xmax " + x) : "", center: true, mono: true, ts: 14, state: !x ? "ghost" : gone ? "ok" : S.run ? "bad" : "warn", key: "d" + k + x + gone });
+      }
+      g.text(450, 280, "xóa được khi xmax nhỏ hơn mốc", { anchor: "middle", size: 15, color: "mu" });
+      verdict(330);
+    } else if (m === 2) {
+      const names = ["index id", "index last_seen"];
+      S.ix.forEach((n, k) => {
+        g.box(20 + k * 300, 30, 260, 58, { title: names[k], sub: n + " mục cho dòng này", center: true, state: (S.st || [])[k] || "", key: "i" + k + n });
+      });
+      PAGE(g, 20, 190, "", S.pg.map(s => s || 0), "h");
+      g.text(20, 266, "page của dòng (x, y, z là dòng khác)", { size: 14, weight: 700 });
+      const at = s => 52 + s * 68;
+      g.arrow([at(1), 90], [at(0), 186], "", { key: "a0" + i });
+      if (S.ix.length > 1) g.arrow([at(4), 90], [at(0) + 16, 186], "", { key: "a1" + i });
+      if (!S.hot && (S.st || []).length) {
+        if (S.full) { g.box(560, 190, 200, 56, { title: "v2", sub: "ở page khác", center: true, state: "ok", key: "far" }); g.arrow([at(3), 90], [590, 186], "", { bad: true, key: "b2" }); }
+        else { g.arrow([at(2), 90], [at(3) - 10, 186], "", { bad: true, key: "b0" }); g.arrow([at(5), 90], [at(3) + 12, 186], "", { bad: true, key: "b1" }); }
+      }
+      if (S.hot) g.text(154, 294, "chuỗi HOT: ô đầu → v2", { anchor: "middle", size: 14, color: "ok", key: "chain" });
+      verdict(330);
+    } else if (m === 3) {
+      const row = (s, y, label, st) => {
+        g.text(20, y - 10, label, { size: 14, weight: 700 });
+        [...s].forEach((c, k) => g.box(20 + k * 86, y, 80, 50, { title: c === "o" ? "sống" : "", center: true, ts: 14, state: c === "x" ? "ghost" : st, key: label + k + c }));
+      };
+      if (S.f) row(S.f, 60, "file cũ: 10 page", S.g ? "" : S.st);
+      if (S.g) row(S.g, 190, "file mới: 4 page", S.st);
+      if (S.lock) g.text(450, 140, S.lock, { anchor: "middle", size: 16, weight: 700, color: S.log ? "ok" : "bad", key: S.lock });
+      if (S.log) g.box(500, 190, 260, 56, { title: "bảng log", sub: "thay đổi mới", center: true, state: "hl", key: "log" });
+      verdict(300);
+    } else {
+      S.t.forEach((t, k) => g.box(180, 30 + k * 66, 540, 56, { title: t, center: true, state: k === 1 ? S.st : "", key: "t" + k + t }));
+      g.text(20, 276, "tuổi XID (triệu)", { size: 15, weight: 700 });
+      g.box(20, 290, 860, 30, { r: 6, fill: "none" });
+      if (S.age) g.box(20, 290, Math.max(8, 860 * S.age / 2147), 30, { r: 6, state: S.st, key: "bar" + S.age });
+      [[200, "200", "start"], [734, "734", "middle"], [2147, "2.147: hết", "end"]].forEach(([v, t, an]) => {
+        const x = 20 + 860 * v / 2147;
+        g.line([x, 286], [x, 330], { color: "mu" });
+        g.text(x, 354, t, { anchor: an, size: 14, color: "mu" });
+      });
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Bản ngây thơ: mốc là hiện tại, xóa mọi bản có xmax rồi dồn lại cho gọn.
+function horizon(sys) {
+  return sys.nextXid;
+}
+
+function vacuum(table, limit, tx) {
+  const all = table.pages.flat().filter(Boolean);
+  const live = all.filter(r => !r.xmax);
+  table.pages = [];
+  for (let i = 0; i < live.length; i += table.cap) {
+    const page = live.slice(i, i + table.cap);
+    while (page.length < table.cap) page.push(null);
+    table.pages.push(page);
+  }
+  return { removed: all.length - live.length, notYet: 0 };
+}
+
+function insert(table, row) {
+  let page = table.pages[table.pages.length - 1];
+  if (!page || !page.includes(null)) { page = Array(table.cap).fill(null); table.pages.push(page); }
+  page[page.indexOf(null)] = row;
+  return table.pages.length - 1;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function horizon(sys) {
+  const ids = [sys.nextXid];
+  for (const b of sys.backends) if (b.db === sys.db) ids.push(b.xid, b.xmin);
+  for (const p of sys.prepared) if (p.db === sys.db) ids.push(p.xid);
+  for (const s of sys.slots) ids.push(s.xmin);            // slot tính cho cả cụm; catalogXmin không liên quan
+  return Math.min(...ids.filter(x => x != null));
+}
+
+function vacuum(table, limit, tx) {
+  let removed = 0, notYet = 0;
+  for (const page of table.pages) {
+    page.forEach((r, i) => {
+      if (!r) return;
+      const deleted = r.xmax !== 0 && !tx.aborted.includes(r.xmax) && !tx.running.includes(r.xmax);
+      if (tx.aborted.includes(r.xmin) || (deleted && r.xmax < limit)) { page[i] = null; removed++; }
+      else if (deleted) notYet++;
+    });
+  }
+  // chỉ cắt được ở đuôi file
+  while (table.pages.length && table.pages[table.pages.length - 1].every(r => !r)) table.pages.pop();
+  return { removed, notYet };
+}
+
+function insert(table, row) {
+  let p = table.pages.findIndex(page => page.includes(null));
+  if (p < 0) p = table.pages.push(Array(table.cap).fill(null)) - 1;
+  table.pages[p][table.pages[p].indexOf(null)] = row;
+  return p;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-6-4", file: "vacuum.js", ntests: 10, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { return load(code, ["horizon", "vacuum", "insert"]); }
+    const SYS = o => Object.assign({ nextXid: 1000, db: "shop", backends: [], prepared: [], slots: [] }, o);
+    const R = (key, xmin = 1, xmax = 0) => ({ key, xmin, xmax });
+    const TAB = (...pages) => ({ cap: 3, pages: pages.map(p => [0, 1, 2].map(i => p[i] || null)) });
+    const TX = (aborted = [], running = []) => ({ aborted, running });
+    const view = t => t.pages.map(p => p.map(r => r ? r.key : "_").join(" ")).join(" | ");
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const shape = (t, want, what) => { ok(t.pages.every(p => Array.isArray(p) && p.length === t.cap), what + ": mỗi page phải giữ đúng " + t.cap + " ô (ô trống là null)"); eq(view(t), want, what); };
+    const vac = (e, t, limit, tx, removed, notYet, want, what) => { const r = e.vacuum(t, limit, tx || TX()); eq({ removed: r.removed, notYet: r.notYet }, { removed, notYet }, what + " · số đếm"); shape(t, want, what + " · bảng (_ là ô trống)"); };
+    const TESTS = [
+      { name: "Không ai giữ mốc", desc: "Không phiên, không slot, không prepared → mốc là nextXid.",
+        run(e) { eq(e.horizon(SYS()), 1000, "mốc"); eq(e.horizon(SYS({ backends: [{ db: "shop", xid: null, xmin: null }], slots: [{ xmin: null, catalogXmin: null }] })), 1000, "phiên rảnh và slot không giữ gì"); } },
+      { name: "Ảnh chụp và giao dịch đã ghi", desc: "Cả backend_xmin lẫn backend_xid đều giữ mốc; lấy số nhỏ nhất, null không phải là 0.",
+        run(e) { const b = (xid, xmin) => ({ db: "shop", xid, xmin }); eq(e.horizon(SYS({ backends: [b(null, 700)] })), 700, "chỉ đọc, REPEATABLE READ"); eq(e.horizon(SYS({ backends: [b(650, null)] })), 650, "idle in transaction đã ghi"); eq(e.horizon(SYS({ backends: [b(900, 640), b(null, 800)] })), 640, "xmin nhỏ hơn xid"); eq(e.horizon(SYS({ backends: [b(null, 800), b(620, 990)] })), 620, "xid nhỏ hơn xmin"); } },
+      { name: "Database khác", desc: "Phiên và prepared transaction ở database khác không giữ mốc của bảng này.",
+        run(e) { eq(e.horizon(SYS({ backends: [{ db: "khac", xid: 100, xmin: 90 }, { db: "shop", xid: null, xmin: 800 }], prepared: [{ db: "khac", xid: 50 }] })), 800, "mốc"); } },
+      { name: "Prepared và replication slot", desc: "Prepared transaction giữ mốc; slot giữ bằng xmin (cả cụm), còn catalogXmin không chặn bảng thường.",
+        run(e) { eq(e.horizon(SYS({ prepared: [{ db: "shop", xid: 300 }] })), 300, "prepared"); eq(e.horizon(SYS({ slots: [{ xmin: 400, catalogXmin: null }] })), 400, "slot vật lý"); eq(e.horizon(SYS({ slots: [{ xmin: null, catalogXmin: 10 }] })), 1000, "slot logical"); eq(e.horizon(SYS({ backends: [{ db: "shop", xid: null, xmin: 500 }], prepared: [{ db: "shop", xid: 450 }], slots: [{ xmin: 480, catalogXmin: 20 }, { xmin: 420, catalogXmin: null }] })), 420, "nhiều nguồn cùng lúc"); } },
+      { name: "Biên của mốc", desc: "Chỉ xóa khi xmax < mốc. xmax bằng mốc vẫn phải giữ và được đếm vào notYet.",
+        run(e) { vac(e, TAB([R("a", 1, 99), R("b", 1, 100), R("c", 1, 101)], [R("d")]), 100, TX(), 1, 2, "_ b c | d _ _", "mốc 100"); } },
+      { name: "Giao dịch bị hủy và đang chạy", desc: "Bản do giao dịch bị hủy tạo ra xóa ngay. xmax bị hủy hoặc đang chạy thì dòng còn sống.",
+        run(e) { vac(e, TAB([R("rac", 500), R("a", 1, 30), R("b", 1, 40)], [R("c", 1, 500), R("d", 500, 600), R("e")]), 100, TX([500, 30], [40]), 2, 0, "_ a b | c _ e", "hủy và đang chạy"); vac(e, TAB([R("a", 1, 200), R("b", 1, 201), R("c", 1, 202)]), 100, TX([201], [202]), 0, 1, "a b c", "trên mốc"); } },
+      { name: "Không dời dòng, giữ page giữa", desc: "Page trống nằm giữa vẫn còn đó, bản sống không đổi ô.",
+        run(e) { vac(e, TAB([R("a", 1, 5), R("b"), R("c", 1, 5)], [R("d", 1, 5), R("e", 1, 5)], [R("f", 1, 5), R("g")]), 100, TX(), 5, 0, "_ b _ | _ _ _ | _ g _", "bảng thủng"); } },
+      { name: "Cắt đuôi", desc: "Nhiều page trống liền ở cuối bị cắt hết; page trống ở đầu thì không. Trống hết thì còn 0 page.",
+        run(e) { vac(e, TAB([R("x", 1, 5)], [R("a")], [R("b", 1, 5)], [R("c", 1, 5), R("d", 1, 5)]), 100, TX(), 4, 0, "_ _ _ | a _ _", "cắt hai page cuối"); const t = TAB([R("a", 1, 5)], [R("b", 1, 5)]); e.vacuum(t, 100, TX()); eq(t.pages.length, 0, "số page khi trống hết"); vac(e, TAB(), 100, TX(), 0, 0, "", "bảng rỗng"); } },
+      { name: "Ghi mới dùng lại chỗ trống", desc: "insert lấp ô trống đầu tiên tính từ page đầu; hết sạch mới thêm page.",
+        run(e) { const t = TAB([R("a"), null, R("c")], [R("d"), R("e"), R("f")], [R("g")]); eq(e.insert(t, R("1")), 0, "page được chọn lần 1"); eq(e.insert(t, R("2")), 2, "page được chọn lần 2"); eq(e.insert(t, R("3")), 2, "page được chọn lần 3"); eq(e.insert(t, R("4")), 3, "page được chọn lần 4"); shape(t, "a 1 c | d e f | g 2 3 | 4 _ _", "bảng sau bốn lần ghi"); const empty = TAB(); eq(e.insert(empty, R("z")), 0, "bảng rỗng"); shape(empty, "z _ _", "bảng rỗng sau khi ghi"); } },
+      { name: "Sự cố đầy đủ", desc: "Mốc bị giữ: vacuum không xóa gì, bảng phình. Gỡ phiên: dọn được, ghi mới không làm bảng lớn thêm, file cũng không nhỏ đi.",
+        run(e) { const t = TAB([R("a"), R("b"), R("c")]); const hold = SYS({ backends: [{ db: "shop", xid: null, xmin: 100 }] }); let xid = 100; const update = (key) => { const id = ++xid; for (const p of t.pages) for (const r of p) if (r && r.key === key && !r.xmax) r.xmax = id; e.insert(t, R(key, id)); }; const round = () => ["a", "b", "c"].forEach(update); round(); round(); eq(t.pages.length, 3, "số page sau hai vòng UPDATE"); let r = e.vacuum(t, e.horizon(hold), TX()); eq([r.removed, r.notYet], [0, 6], "vacuum khi mốc bị giữ [removed, notYet]"); r = e.vacuum(t, e.horizon(SYS()), TX()); eq([r.removed, r.notYet], [6, 0], "vacuum sau khi gỡ [removed, notYet]"); eq(t.pages.length, 3, "số page sau vacuum (page cuối còn dòng sống)"); round(); eq(t.pages.length, 3, "số page sau vòng UPDATE nữa"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

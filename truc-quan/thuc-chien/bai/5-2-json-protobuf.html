@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5.2 JSON và Protobuf · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="5.2">
+<main>
+<div class="crumb">Phần 5 · API và giao tiếp giữa dịch vụ · Bài 2</div>
+<h1>JSON và Protobuf: đóng gói và giải mã tốn bao nhiêu CPU</h1>
+<p class="lede">Flame graph của một dịch vụ chuyển tiếp cho thấy phần logic chỉ chiếm 9% CPU, còn 38% là đọc và ghi JSON. Dịch vụ này gần như chỉ làm một việc: đổi byte thành đối tượng, rồi đổi đối tượng trở lại thành byte.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Dịch vụ <code>feed-gateway</code> nhận danh sách bài viết từ <code>feed</code>, thêm vài trường rồi trả cho client. Nó chạy 24 pod và lúc nào cũng thiếu CPU:</p>
+<pre>$ go tool pprof -top cpu.pb.gz        (rút gọn)
+   21%  encoding/json.(*decodeState).object
+   17%  encoding/json.(*encodeState).marshal…
+   14%  runtime.mallocgc                      ← phần lớn do JSON tạo đối tượng tạm
+    9%  main.enrich                           ← logic thật sự</pre>
+<p>Vì sao JSON đắt? Xem một bản ghi nhỏ và những gì bộ đọc phải làm:</p>
+<pre>{"user_id":123456,"name":"An","active":true}        <b>44 byte</b></pre>
+<ul>
+<li><b>Tên trường lặp lại</b> trong mỗi bản ghi. Danh sách 1.000 người mang 1.000 lần chữ <code>"user_id"</code>.</li>
+<li><b>Phải soi từng byte</b> để tìm dấu <code>"</code>, <code>,</code>, <code>}</code>, ký tự thoát. Không thể nhảy tới trường thứ ba mà chưa đọc hai trường đầu.</li>
+<li><b>Số viết bằng chữ:</b> <code>123456</code> là 6 ký tự, phải nhân cộng từng chữ số để ra số nguyên, và làm ngược lại khi ghi.</li>
+<li><b>Tra tên trường:</b> với mỗi khóa đọc được, tìm trường tương ứng của struct.</li>
+</ul>
+<p>Còn một lỗi không nằm ở tốc độ. JSON không quy định độ chính xác của số, và JavaScript đọc mọi số thành số thực 64 bit. ID <code>9007199254740993</code> qua <code>JSON.parse</code> thành <code>9007199254740992</code>: sai một đơn vị, không báo lỗi. Vì vậy nhiều API trả ID lớn dưới dạng chuỗi.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: giữ JSON, bỏ việc thừa</h2>
+<p>Trước khi đổi định dạng, hãy xem có bao nhiêu phần việc không cần làm:</p>
+<ol>
+<li><b>Đừng giải mã thứ mình chỉ chuyển tiếp.</b> Go có <code>json.RawMessage</code>: giữ nguyên đoạn byte của trường không đụng tới, chỉ đọc phần cần sửa.</li>
+<li><b>Trả ít trường hơn</b> (bài 5.1) và <b>phân trang</b> (bài 5.4). Byte rẻ nhất là byte không gửi.</li>
+<li><b>Dùng lại bộ đệm</b> (<code>sync.Pool</code>), đọc thẳng vào struct có kiểu thay vì <code>map[string]any</code>: ít cấp phát hơn, GC nhẹ hơn (bài 2.3, 2.4).</li>
+<li><b>Thư viện nhanh hơn:</b> simdjson (C++), sonic (Go), orjson (Python) xử lý nhiều byte trong một lệnh CPU. Thường nhanh hơn vài lần mà không đổi giao thức.</li>
+<li><b>Nén</b> (gzip, zstd) bớt phần tên trường lặp lại, nhưng nén cũng tốn CPU: lợi khi mạng chậm, có thể lỗ trong data center.</li>
+</ol>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: Protobuf, hợp đồng nằm ngoài dữ liệu</h2>
+<p>Cả hai bên đều có file <code>.proto</code>, nên trên dây không cần tên trường, chỉ cần số thứ tự. Cùng bản ghi trên:</p>
+<pre>08 C0 C4 07   12 02 41 6E   18 01                   <b>10 byte</b>
+user_id=123456  name="An"     active=true</pre>
+<table>
+<tr><th></th><th>JSON</th><th>Protobuf</th></tr>
+<tr><td>Kích thước ví dụ</td><td>44 byte</td><td>10 byte</td></tr>
+<tr><td>Đọc được bằng mắt</td><td>Có</td><td>Không, cần <code>.proto</code></td></tr>
+<tr><td>Đọc bản ghi</td><td>Soi từng ký tự</td><td>Đọc số trường, biết ngay kiểu và độ dài</td></tr>
+<tr><td>Thêm trường mới</td><td>Bên cũ bỏ qua khóa lạ</td><td>Bên cũ bỏ qua số lạ (và giữ lại khi ghi ra)</td></tr>
+<tr><td>Đổi tên trường</td><td>Phá vỡ bên đọc</td><td>Không sao: tên không có trên dây</td></tr>
+<tr><td>Số nguyên 64 bit</td><td>Tùy ngôn ngữ, JavaScript mất chính xác</td><td>Có kiểu rõ ràng</td></tr>
+</table>
+<p>Mức lợi thật tùy dữ liệu: bản ghi toàn chuỗi dài thì hai bên gần bằng nhau, vì chuỗi vẫn là chuỗi. Nhiều số nhỏ và nhiều trường ngắn thì Protobuf nhỏ hơn hẳn. Hãy đo trên dữ liệu của bạn.</p>
+<h3>a. Luật tiến hóa</h3>
+<ul>
+<li><b>Không bao giờ dùng lại số trường.</b> Xóa trường 4 thì ghi <code>reserved 4;</code>. Dùng lại số 4 cho ý nghĩa khác, bản cũ sẽ đọc dữ liệu mới theo nghĩa cũ mà không có lỗi nào.</li>
+<li>Số trường 1–15 tốn 1 byte cho phần đầu, 16–2047 tốn 2 byte: dành số nhỏ cho trường dùng nhiều.</li>
+<li>Trong proto3, <code>int32 qty = 5</code> bằng 0 không được ghi ra dây: không phân biệt được “bằng 0” với “không gửi”. Cần phân biệt thì khai báo <code>optional</code>.</li>
+</ul>
+<h3>b. Các lựa chọn khác</h3>
+<ul>
+<li><b>MessagePack, CBOR:</b> JSON dạng nhị phân, không cần schema, vẫn mang tên trường.</li>
+<li><b>Avro:</b> không ghi cả số trường, bên đọc cần schema của bên ghi. Hay gặp trong Kafka cùng schema registry.</li>
+<li><b>FlatBuffers, Cap'n Proto:</b> bố cục trên dây giống bố cục trong bộ nhớ, đọc một trường mà không giải mã cả bản ghi.</li>
+</ul>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Varint: số nhỏ tốn ít byte</h3>
+<p>Mỗi byte mang 7 bit dữ liệu, bit cao nhất báo “còn byte nữa”. Nhóm 7 bit thấp đi trước:</p>
+<pre>150      = 1 0010110            → 0010110 (còn nữa) , 1 (hết)      → 96 01
+123456   = 111 1000100 1000000  → C0 C4 07</pre>
+<p>Số từ 0 tới 127 tốn 1 byte. Số âm kiểu <code>int32</code> tốn tới 10 byte, vì được mở rộng dấu thành 64 bit: trường hay âm thì dùng <code>sint32</code> (mã hóa zigzag: 0, −1, 1, −2 thành 0, 1, 2, 3).</p>
+<h3>Mỗi trường: thẻ, rồi giá trị</h3>
+<p><code>thẻ = (số trường &lt;&lt; 3) | kiểu dây</code>, bản thân thẻ cũng là varint.</p>
+<table>
+<tr><th>Kiểu dây</th><th>Dùng cho</th><th>Theo sau là</th></tr>
+<tr><td>0</td><td><code>int32</code>, <code>int64</code>, <code>bool</code>, <code>enum</code></td><td>Một varint</td></tr>
+<tr><td>1</td><td><code>double</code>, <code>fixed64</code></td><td>8 byte</td></tr>
+<tr><td>2</td><td><code>string</code>, <code>bytes</code>, message con</td><td>Varint độ dài, rồi bấy nhiêu byte</td></tr>
+<tr><td>5</td><td><code>float</code>, <code>fixed32</code></td><td>4 byte</td></tr>
+</table>
+<p>Bên đọc gặp số trường lạ vẫn biết phải nhảy qua bao nhiêu byte nhờ kiểu dây. Đây là toàn bộ bí mật của việc “bản cũ đọc được dữ liệu của bản mới”.</p>
+
+<h2><span class="no">⑤</span>Lab: viết bộ mã hóa Protobuf</h2>
+<p>Lab chỉ dùng kiểu dây 0 (số nguyên không âm) và 2 (chuỗi). Byte biểu diễn bằng mảng số 0–255.</p>
+<table class=api>
+<tr><th>Hàm</th><th>Quy tắc</th></tr>
+<tr><td><code>encodeVarint(n)</code></td><td>Mảng byte varint của số nguyên không âm <code>n</code>, tới 2^53 − 1. Toán tử bit của JavaScript chỉ có 32 bit: dùng <code>% 128</code> và <code>Math.floor(n / 128)</code></td></tr>
+<tr><td><code>encode(schema, obj)</code></td><td><code>schema = [{ no, name, type }]</code>, <code>type</code> là <code>"int"</code> hoặc <code>"string"</code>. Duyệt theo thứ tự schema. Trường <code>undefined</code>, số 0, chuỗi rỗng thì <b>không ghi</b> (luật proto3). Chuỗi mã hóa UTF-8 bằng hàm có sẵn <code>utf8(s)</code></td></tr>
+<tr><td><code>decode(schema, bytes)</code></td><td>Trả đối tượng. Trường vắng mặt nhận mặc định 0 hoặc <code>""</code>. Số trường lạ thì <b>bỏ qua</b> đúng số byte của nó. Đổi byte thành chuỗi bằng <code>fromUtf8(bytes)</code></td></tr>
+</table>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý 1: encodeVarint</summary>
+<p>Lặp: <code>b = n % 128; n = Math.floor(n / 128)</code>. Còn <code>n &gt; 0</code> thì đẩy <code>b + 128</code>, hết thì đẩy <code>b</code> và dừng. Nhớ <code>encodeVarint(0)</code> là <code>[0]</code>.</p></details>
+<details class="hint"><summary>Gợi ý 2: decode</summary>
+<p>Giữ vị trí <code>i</code>. Viết hàm con <code>readVarint()</code> nhân dần <code>128</code>. Mỗi vòng: đọc thẻ, <code>no = Math.floor(tag / 8)</code>, <code>wire = tag % 8</code>; đọc giá trị theo <code>wire</code> <em>trước</em>, rồi mới xem số trường có trong schema không.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 25 phút)</h3>
+<div class="lab">
+<ol>
+<li><code>echo 'user_id: 123456 name: "An" active: true' | protoc --encode=User user.proto | xxd</code>: phải ra đúng 10 byte ở mục ③.</li>
+<li><code>… | protoc --decode_raw</code>: đọc được số trường và giá trị mà không cần schema, đúng như bộ <code>decode</code> của bạn khi gặp trường lạ.</li>
+<li>Viết benchmark Go cho <code>json.Marshal</code> và <code>proto.Marshal</code> với bản ghi thật của bạn, chạy <code>go test -bench . -benchmem</code>, xem cả cột <code>allocs/op</code>.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">user.proto</div>
+<pre><span class="kw">syntax</span> = <span class="s">"proto3"</span>;
+
+<span class="kw">message</span> User {
+  <span class="kw">reserved</span> <span class="s">4</span>;                    <span class="c">// từng là "phone": không bao giờ dùng lại số 4</span>
+  int64  user_id = <span class="s">1</span>;
+  string name    = <span class="s">2</span>;
+  bool   active  = <span class="s">3</span>;
+  <span class="kw">optional</span> int32 age = <span class="s">5</span>;        <span class="c">// optional: phân biệt "0 tuổi" với "không có"</span>
+}</pre>
+<div class="file">passthrough.go · giữ JSON, nhưng không giải mã phần chỉ chuyển tiếp</div>
+<pre><span class="kw">type</span> Post <span class="kw">struct</span> {
+    ID      <span class="kw">string</span>          <span class="s">`json:"id"`</span>       <span class="c">// chuỗi: an toàn với số lớn ở JavaScript</span>
+    Content json.RawMessage <span class="s">`json:"content"`</span>  <span class="c">// giữ nguyên byte, không tạo đối tượng</span>
+    Badge   <span class="kw">string</span>          <span class="s">`json:"badge"`</span>
+}
+
+<span class="kw">func</span> <span class="f">enrich</span>(raw []<span class="kw">byte</span>) ([]<span class="kw">byte</span>, <span class="kw">error</span>) {
+    <span class="kw">var</span> posts []Post
+    <span class="kw">if</span> <span class="kw">err</span> := json.<span class="f">Unmarshal</span>(raw, &amp;posts); <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">nil</span>, <span class="kw">err</span> }
+    <span class="kw">for</span> i := <span class="kw">range</span> posts { posts[i].Badge = <span class="f">badgeOf</span>(posts[i].ID) }
+    <span class="kw">return</span> json.<span class="f">Marshal</span>(posts)
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="134" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA · Formats for Encoding Data</a><span class="why">JSON, MessagePack, Thrift, Protocol Buffers, Avro: cùng một bản ghi tốn bao nhiêu byte.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="139" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">DDIA · Thrift and Protocol Buffers</a><span class="why">Số trường, và luật tương thích xuôi, ngược.</span></li>
+<li><a class="book" data-file="Distributed Services with Go (Travis Jeffery).pdf" data-page="25" data-vi="Distributed Services with Go (Travis Jeffery).vi.mono.pdf">Distributed Services with Go · Chương 2: Structure Data with Protocol Buffers</a><span class="why">Viết và biên dịch .proto cho dự án Go.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const BX = i => 24 + i * 85.4, BW = 80;
+function cells(g, y, title, arr, key) {
+  g.text(24, y - 12, title, { size: 14, weight: 700 });
+  (arr || []).forEach((c, i) => c && g.box(BX(i), y, BW * (c[2] || 1) + 5.4 * ((c[2] || 1) - 1), 46, { title: c[0], state: c[1], mono: true, center: true, ts: 14, key: key + i + c[0] }));
+}
+TC.stepper({
+  el: "#demo", vb: [900, 330], aria: "Đọc JSON từng ký tự, mã hóa Protobuf từng byte, và bỏ qua trường lạ",
+  legend: [["ent", "chưa đọc"], ["hl", "đang xử lý"], ["ok", "đã ra giá trị"], ["warn", "bỏ qua"]],
+  term: true,
+  modes: [
+    { name: "Đọc JSON", sub: "soi từng ký tự", steps: [
+      { a: ["Dòng byte: {\"user_id\":123456,\"name\":\"An\",…", [["{", "hl"], ["\"", "hl"], ["u", "hl"], ["s", "hl"], ["e", "hl"], ["r", "hl"], ["_", ""], ["i", ""], ["d", ""], ["\"", ""]]],
+        term: [T("tìm dấu \" kết thúc, kiểm ký tự thoát ở từng byte", "p")],
+        n: "Bộ đọc JSON không biết trước điều gì. Nó đi từng byte, tìm dấu nháy đóng để biết tên trường dài bao nhiêu, và kiểm mỗi byte xem có phải ký tự thoát không." },
+      { a: ["Tên trường đọc xong: đi tìm trong struct", [["\"user_id\"", "hl", 3], null, null, [":", ""], ["1", ""], ["2", ""], ["3", ""], ["4", ""], ["5", ""], ["6", ""]]], b: ["Các trường của struct", [["UserID", "ok", 2], null, ["Name", "", 2], null, ["Active", "", 2]]],
+        term: [T("\"user_id\" → trường UserID", "p")],
+        n: "Có tên trường rồi, nó tra xem struct có trường nào tên như vậy. Việc này lặp lại cho mọi khóa của mọi bản ghi, dù 1.000 bản ghi đều có cùng các khóa." },
+      { a: ["Số viết bằng chữ: ghép từng chữ số", [["\"user_id\"", "ok", 3], null, null, [":", "ok"], ["1", "hl"], ["2", "hl"], ["3", "hl"], ["4", "hl"], ["5", "hl"], ["6", "hl"]]], b: ["Giá trị", [["123456", "ok", 2]]],
+        v: "17 byte cho một số nguyên, chạm vào từng byte",
+        term: [T("((((1×10+2)×10+3)×10+4)×10+5)×10+6 = 123456", "warn")],
+        n: "Số 123456 là sáu ký tự, phải nhân mười và cộng sáu lần mới thành số nguyên. Riêng trường này tốn 17 byte (tính cả dấu phẩy), và byte nào cũng phải xem." },
+    ] },
+    { name: "Ghi Protobuf", sub: "thẻ, rồi giá trị", steps: [
+      { a: ["user_id = 1, kiểu dây 0 → thẻ = 1 × 8 + 0", [["08", "hl"]]], b: ["Bản ghi", [["user_id=123456", "hl", 3], null, null, ["name=\"An\"", "", 2], null, ["active", "", 2]]],
+        term: [T("thẻ = (1 << 3) | 0 = 0x08", "p")],
+        n: "Hai bên cùng có file .proto nên không gửi tên trường. Thẻ gộp số trường và kiểu dữ liệu vào một byte: trường số 1, theo sau là một varint." },
+      { a: ["123456 cắt thành nhóm 7 bit, nhóm thấp đi trước", [["08", "ok"], ["C0", "hl"], ["C4", "hl"], ["07", "hl"]]], b: ["Nhóm 7 bit (bit đầu 1 = còn nữa)", [["1 1000000", "hl", 2], null, ["1 1000100", "hl", 2], null, ["0 0000111", "hl", 2]]],
+        term: [T("123456 = 7×128² + 68×128 + 64", "p")],
+        n: "Số 123456 cắt thành ba nhóm 7 bit. Bit đầu của mỗi byte báo còn byte tiếp theo hay không. Ba byte là đủ, và đọc lại chỉ cần dịch bit." },
+      { a: ["name: thẻ 12, độ dài 2, rồi byte của chuỗi", [["08", "ok"], ["C0", "ok"], ["C4", "ok"], ["07", "ok"], ["12", "hl"], ["02", "hl"], ["41", "hl"], ["6E", "hl"]]], b: ["Bản ghi", [["user_id=123456", "ok", 3], null, null, ["name=\"An\"", "hl", 2], null, ["active", "", 2]]],
+        term: [T("thẻ = (2 << 3) | 2 = 0x12 · độ dài 2 · 'A' 'n'", "p")],
+        n: "Chuỗi thì ghi độ dài trước. Bên đọc biết ngay phải lấy 2 byte, không cần đi tìm dấu nháy đóng hay lo ký tự thoát." },
+      { a: ["Xong: 10 byte", [["08", "ok"], ["C0", "ok"], ["C4", "ok"], ["07", "ok"], ["12", "ok"], ["02", "ok"], ["41", "ok"], ["6E", "ok"], ["18", "ok"], ["01", "ok"]]], b: ["Bản ghi", [["user_id=123456", "ok", 3], null, null, ["name=\"An\"", "ok", 2], null, ["active", "ok", 2]]],
+        good: 1, v: "10 byte thay vì 44 byte",
+        term: [T("JSON 44 byte → Protobuf 10 byte", "ok")],
+        n: "Trường active số 3 tốn hai byte. Cả bản ghi 10 byte thay vì 44. Đổi lại, nhìn vào dãy byte này không ai biết nó là gì nếu thiếu file .proto." },
+    ] },
+    { name: "Bản cũ đọc bản mới", sub: "trường lạ", steps: [
+      { a: ["Bản mới thêm trường 6: city = \"Huế\"", [["08", ""], ["07", ""], ["32", "warn"], ["05", "warn"], ["48", "warn"], ["75", "warn"], ["E1…", "warn"], ["18", ""], ["01", ""]]],
+        term: [T("bên đọc còn chạy .proto cũ: chỉ biết trường 1, 2, 3", "p")],
+        n: "Dịch vụ gửi đã nâng cấp và thêm trường số 6. Dịch vụ nhận vẫn chạy bản cũ, chưa từng nghe tới số 6." },
+      { a: ["Thẻ 32: trường 6, kiểu dây 2 → đọc độ dài, nhảy qua", [["08", "ok"], ["07", "ok"], ["32", "hl"], ["05", "hl"], ["48", "warn"], ["75", "warn"], ["E1…", "warn"], ["18", ""], ["01", ""]]],
+        term: [T("0x32 = (6 << 3) | 2 → lạ, nhưng biết là có độ dài", "warn")],
+        n: "Bên đọc không biết trường 6 là gì, nhưng kiểu dây 2 cho biết byte tiếp theo là độ dài. Nó nhảy qua đúng chừng đó byte và tới thẻ kế tiếp." },
+      { a: ["Đọc tiếp bình thường", [["08", "ok"], ["07", "ok"], ["32", "warn"], ["05", "warn"], ["48", "warn"], ["75", "warn"], ["E1…", "warn"], ["18", "ok"], ["01", "ok"]]], b: ["Kết quả ở bản cũ", [["user_id=7", "ok", 2], null, ["name=\"\"", "ok", 2], null, ["active", "ok", 2]]],
+        good: 1, v: "Thêm trường mới không làm vỡ bên chưa nâng cấp",
+        n: "Trường active vẫn đọc đúng, trường name không có trên dây nên nhận giá trị mặc định. Hai dịch vụ có thể nâng cấp vào hai thời điểm khác nhau, miễn là không ai dùng lại số trường cũ." },
+    ] },
+  ],
+  draw(g, S) {
+    if (S.a) cells(g, 60, S.a[0], S.a[1], "a");
+    if (S.b) cells(g, 180, S.b[0], S.b[1], "b");
+    if (S.v) g.text(450, 300, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Có sẵn: utf8(chuỗi) → mảng byte · fromUtf8(mảng byte) → chuỗi
+function encodeVarint(n) {
+  // TODO: 7 bit mỗi byte, nhóm thấp trước, byte còn tiếp thì cộng 128
+  return [n];
+}
+
+function encode(schema, obj) {
+  const out = [];
+  // TODO: thẻ = no * 8 + kiểu dây (int: 0, string: 2); bỏ giá trị mặc định
+  return out;
+}
+
+function decode(schema, bytes) {
+  const obj = {};
+  // TODO: mặc định cho mọi trường, đọc thẻ + giá trị, bỏ qua số trường lạ
+  return obj;
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function encodeVarint(n) {
+  const out = [];
+  do {
+    const b = n % 128;
+    n = Math.floor(n / 128);
+    out.push(n > 0 ? b + 128 : b);
+  } while (n > 0);
+  return out;
+}
+
+function encode(schema, obj) {
+  const out = [];
+  for (const { no, name, type } of schema) {
+    const v = obj[name];
+    if (v === undefined || v === 0 || v === "") continue;      // luật proto3
+    if (type === "int") {
+      out.push(...encodeVarint(no * 8 + 0), ...encodeVarint(v));
+    } else {
+      const b = utf8(v);
+      out.push(...encodeVarint(no * 8 + 2), ...encodeVarint(b.length), ...b);
+    }
+  }
+  return out;
+}
+
+function decode(schema, bytes) {
+  const obj = {}, byNo = new Map();
+  for (const f of schema) { byNo.set(f.no, f); obj[f.name] = f.type === "int" ? 0 : ""; }
+  let i = 0;
+  const readVarint = () => {
+    let n = 0, mul = 1, b;
+    do { b = bytes[i++]; n += (b % 128) * mul; mul *= 128; } while (b >= 128);
+    return n;
+  };
+  while (i < bytes.length) {
+    const tag = readVarint(), f = byNo.get(Math.floor(tag / 8));
+    if (tag % 8 === 0) {
+      const v = readVarint();
+      if (f) obj[f.name] = v;
+    } else {
+      const len = readVarint(), part = bytes.slice(i, i + len);
+      i += len;
+      if (f) obj[f.name] = fromUtf8(part);
+    }
+  }
+  return obj;
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-5-2", file: "protobuf.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const utf8 = s => [...new TextEncoder().encode(s)], fromUtf8 = b => new TextDecoder().decode(new Uint8Array(b));
+    function makeEnv(code) { return load(code, ["encodeVarint", "encode", "decode"], { utf8, fromUtf8 }); }
+    const hex = a => (a || []).map(x => (+x).toString(16).padStart(2, "0")).join(" ");
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const USER = [{ no: 1, name: "user_id", type: "int" }, { no: 2, name: "name", type: "string" }, { no: 3, name: "active", type: "int" }];
+    const TESTS = [
+      { name: "Varint", desc: "0 → 00, 127 → 7f, 128 → 80 01, 150 → 96 01, 123456 → c0 c4 07.",
+        run(e) { eq([0, 127, 128, 150, 123456].map(n => hex(e.encodeVarint(n))), ["00", "7f", "80 01", "96 01", "c0 c4 07"], "encodeVarint"); } },
+      { name: "Số lớn hơn 32 bit", desc: "2^35 → 80 80 80 80 80 01: toán tử << và >> của JavaScript sẽ sai ở đây.",
+        run(e) { eq(hex(e.encodeVarint(2 ** 35)), "80 80 80 80 80 01", "encodeVarint(2^35)"); } },
+      { name: "Bản ghi trong bài", desc: "user_id 123456, name \"An\", active 1 → đúng 10 byte.",
+        run(e) { eq(hex(e.encode(USER, { user_id: 123456, name: "An", active: 1 })), "08 c0 c4 07 12 02 41 6e 18 01", "encode"); } },
+      { name: "Bỏ giá trị mặc định", desc: "user_id 5, name rỗng, active 0 → chỉ 08 05.",
+        run(e) { eq(hex(e.encode(USER, { user_id: 5, name: "", active: 0 })), "08 05", "encode"); } },
+      { name: "Tiếng Việt và số trường lớn", desc: "Độ dài tính theo BYTE UTF-8: \"Huế\" là 5 byte. Số trường 16 cần thẻ 2 byte.",
+        run(e) { eq(hex(e.encode([{ no: 16, name: "city", type: "string" }], { city: "Huế" })), "82 01 05 48 75 e1 ba bf", "encode"); } },
+      { name: "Đọc lại", desc: "decode(encode(x)) phải ra x; trường vắng mặt nhận 0 hoặc \"\".",
+        run(e) { const x = { user_id: 9007199254740991, name: "Nguyễn An", active: 1 }; eq(e.decode(USER, e.encode(USER, x)), x, "khứ hồi"); eq(e.decode(USER, [0x18, 0x01]), { user_id: 0, name: "", active: 1 }, "vắng mặt"); } },
+      { name: "Bỏ qua trường lạ", desc: "Dữ liệu của bản mới có trường 6 (chuỗi) và 7 (số) ở giữa: vẫn đọc đúng trường 1 và 3.",
+        run(e) { eq(e.decode(USER, [0x08, 0x07, 0x32, 0x02, 0x18, 0x63, 0x38, 0x96, 0x01, 0x18, 0x01]), { user_id: 7, name: "", active: 1 }, "decode"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>10.6 USE và RED · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="10.6">
+<main>
+<div class="crumb">Phần 10 · Đo hiệu năng cho đúng · Bài 6</div>
+<h1>Phương pháp USE và RED: tìm nút cổ chai có hệ thống</h1>
+<p class="lede">14:00, p99 của trang đặt hàng nhảy từ 260 ms lên 1,65 giây. Đĩa database “100% bận”, một dịch vụ khác đang ăn 75% CPU. Cả hai đều không liên quan. Bài này là cách đi từ triệu chứng tới nguyên nhân mà không phải đoán.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Đường đặt hàng gồm bốn chỗ: <code>checkout</code> gọi <code>pricing</code> để tính giá, rồi gọi <code>inventory</code> để giữ hàng. <code>inventory</code> (chạy một bản, pool tối đa 10 connection) đọc ghi PostgreSQL và hỏi một API của kho bên ngoài. Lúc 14:00 cảnh báo kêu (mọi số trong bài là minh họa, nhưng khớp nhau):</p>
+<pre>                      hôm qua 14:30     hôm nay 14:30
+checkout  request/s       125               125
+checkout  p99             260 ms            <b>1.650 ms</b>
+checkout  lỗi             0,01%             0,2%          ← gateway cắt ở 2 giây</pre>
+<p>Số request không đổi. Vậy đây không phải chuyện đông khách: có thứ gì đó trong hệ thống đã khác đi. Cả đội mở dashboard và thấy ngay hai đồ thị đỏ:</p>
+<pre>$ iostat -xz 1                       # máy PostgreSQL, rút bớt cột
+Device     r/s   rkB/s  r_await    w/s  w_await  aqu-sz  %util
+nvme0n1   4200  537600     0.35    800     0.60    1.95  <b>98.0</b>
+
+pricing: CPU 3,0 / 4 core                                <b>75%</b></pre>
+<p>Hai giả thuyết ra đời trong năm phút: “đĩa đầy tải” và “pricing thiếu CPU”. Đội dời bản sao lưu đang chạy trên máy database sang đêm, rồi thêm hai bản sao cho <code>pricing</code>. p99 của <code>checkout</code> sau một tiếng: <b>vẫn 1,65 giây</b>. Không đỡ, nên cả hai thay đổi được trả lại như cũ.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: nhìn đồ thị rồi đoán</h2>
+<p>Cách vừa rồi có tên trong sách của Brendan Gregg, và tên nào cũng là tên của lỗi:</p>
+<ul>
+<li><b>Đèn đường (streetlight):</b> tìm ở chỗ có sẵn đồ thị và công cụ quen, như người tìm chìa khóa dưới cột đèn vì chỗ đó sáng. Thứ không có dashboard (hàng chờ connection, chẳng hạn) thì không ai nhìn.</li>
+<li><b>Đổi đại (random change):</b> đổi một thứ, xem có đỡ không, không đỡ thì đổi thứ khác. Mỗi lần đổi tốn một lần deploy, có khi thêm một lỗi mới, và nếu may mà đỡ thì cũng không biết vì sao.</li>
+</ul>
+<p>Cả hai đỏ đèn mà không ai hỏi ba câu: nó <b>khác hôm qua</b> không, nó có <b>làm ai phải chờ</b> không, và nó có <b>nằm trên đường</b> của request chậm không.</p>
+<table>
+<tr><th>Đồ thị đỏ</th><th>Hỏi lại</th><th>Kết quả</th></tr>
+<tr><td>Đĩa database <code>%util</code> 98%</td><td>Request đọc đĩa có chậm đi không?</td><td><code>r_await</code> 0,35 ms, hôm qua 0,34 ms. Truy vấn của <code>inventory</code> vẫn trung bình 12 ms</td></tr>
+<tr><td><code>pricing</code> CPU 75%</td><td>Hôm qua là bao nhiêu? <code>pricing</code> có chậm đi không?</td><td>Hôm qua cũng 75%. p99 của <code>pricing</code> vẫn 70 ms</td></tr>
+</table>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: RED tìm chỗ, USE tìm lý do</h2>
+<p>Hai danh sách câu hỏi, dùng theo thứ tự.</p>
+<table>
+<tr><th></th><th>RED</th><th>USE</th></tr>
+<tr><td>Hỏi về</td><td>Từng <b>dịch vụ</b></td><td>Từng <b>tài nguyên</b></td></tr>
+<tr><td>Ba số</td><td><b>R</b>ate (request/s), <b>E</b>rrors (request lỗi), <b>D</b>uration (thời gian xử lý)</td><td><b>U</b>tilization (bận bao nhiêu), <b>S</b>aturation (việc đang phải chờ), <b>E</b>rrors (sự kiện lỗi)</td></tr>
+<tr><td>Trả lời</td><td><b>Chỗ nào</b> chậm</td><td><b>Vì sao</b> chỗ đó chậm</td></tr>
+</table>
+<p>RED do Tom Wilkie đề xuất cho microservice. USE của Brendan Gregg ra đời cho máy chủ. RED nhìn từ phía người dùng, USE nhìn từ phía máy.</p>
+<h3>a. RED: đi từ ngoài vào</h3>
+<p>Bắt đầu ở dịch vụ người dùng chạm vào. Ở mỗi dịch vụ, xem nó gọi ai, rồi đi theo lời gọi <b>tăng nhiều nhất so với hôm trước</b>. Không phải lời gọi lâu nhất: API của kho lúc nào cũng mất 62 ms, nó lâu nhưng không đổi.</p>
+<pre>trung bình mỗi request        hôm qua    hôm nay
+checkout                       120 ms     404 ms     (+284)
+  └ pricing                     30         30        (  0)
+  └ inventory                   82        366        (+284)   ← đi vào đây
+      └ gọi kho                 62         62        (  0)
+      └ DB, inventory đo        12        296        (+284)   ← gồm cả lúc chờ connection
+      └ DB, PostgreSQL đo       12         12        (  0)</pre>
+<p>Hai dòng cuối là chỗ quyết định. <code>inventory</code> nói “gọi database mất 296 ms”, còn PostgreSQL nói “tôi chạy truy vấn mất 12 ms”. 284 ms chênh nhau nằm <b>phía người gọi</b>: chờ lấy connection từ pool, hoặc mạng. Chỗ cần soi là <code>inventory</code>, không phải database.</p>
+<div class="callout">Ở bảng trên dùng <b>trung bình</b> vì cần cộng trừ thời gian con vào thời gian cha. Percentile không cộng trừ được: p99 của <code>checkout</code> trừ p99 của <code>inventory</code> không ra phần thời gian của riêng <code>checkout</code> (bài 10.2). Cảnh báo và mô tả triệu chứng thì dùng p99; chia thời gian thì dùng trung bình, hoặc tốt hơn là xem từng trace chậm (Phần 13). Phép trừ cũng chỉ đúng khi các lời gọi con chạy lần lượt; chạy song song thì phải xem trace.</div>
+<h3>b. USE: chỉ soi chỗ RED đã chỉ</h3>
+<p>Liệt kê <b>mọi tài nguyên</b> mà <code>inventory</code> dùng, rồi hỏi ba câu cho từng cái. Cái hay của danh sách: chỗ chưa có số liệu hiện ra là ô trống, thay vì bị quên.</p>
+<table>
+<tr><th>Tài nguyên của <code>inventory</code></th><th>U</th><th>S (đang chờ)</th><th>E</th></tr>
+<tr><td>CPU (quota 2 core)</td><td>38%</td><td>0,1% chu kỳ bị bóp</td><td>0</td></tr>
+<tr><td>Bộ nhớ</td><td>45%</td><td>không swap, PSI 0</td><td>0</td></tr>
+<tr><td>Đĩa (chỉ ghi log)</td><td>3%</td><td>0</td><td>0</td></tr>
+<tr><td>Mạng</td><td>6%</td><td>0 retransmit đáng kể</td><td>0</td></tr>
+<tr><td>File descriptor</td><td>900 / 65.536</td><td>không có hàng chờ</td><td>0</td></tr>
+<tr><td>Connection pool (10)</td><td><b>10/10</b></td><td><b>36 request đang chờ</b></td><td>450 lần quá hạn trong 30 phút</td></tr>
+</table>
+<p>CPU thấp mà vẫn chậm, vì request không chờ CPU. Nó chờ một connection. Thư viện database thường có sẵn các số này; trong Go là <code>db.Stats()</code>:</p>
+<pre>              InUse   Idle   WaitCount tăng   WaitDuration tăng
+hôm qua 14:30     2      8            0/s          0 s mỗi giây
+hôm nay 14:30    10      0          114/s       35,5 s mỗi giây   <b>← 35,5 request đứng chờ cùng lúc</b></pre>
+<h3>c. Từ “tài nguyên nào” tới “vì sao”</h3>
+<p>USE chỉ ra pool. Nó chưa nói vì sao pool hết. Tải không đổi, vậy hẳn mỗi connection bị giữ <b>lâu hơn</b>. Giả thuyết này bác bỏ được bằng một câu lệnh: nếu database là chỗ chậm, các connection đang giữ phải ở trạng thái <code>active</code>.</p>
+<pre>SELECT state, wait_event, count(*) FROM pg_stat_activity
+WHERE application_name = 'inventory' GROUP BY 1, 2;
+
+ state               | wait_event | count
+ idle in transaction | ClientRead |     <b>8</b>    ← mở transaction rồi ngồi chờ ứng dụng
+ active              |            |     2</pre>
+<p>Database không bận: nó đang chờ <code>inventory</code> gửi câu tiếp theo. Trace của một request chậm cho thấy <code>inventory</code> đang làm gì trong lúc đó: <b>gọi API kho giữa <code>BEGIN</code> và <code>COMMIT</code></b>. Bản deploy lúc 14:00 dời lời gọi này vào trong transaction để “khỏi bán quá số hàng”.</p>
+<p>Con số khớp: trước, mỗi connection bị giữ 16 ms (12 ms truy vấn, 4 ms cho <code>BEGIN</code>, <code>COMMIT</code> và đường mạng), 125 request/s × 0,016 s = <b>2</b> connection bận. Sau, giữ 16 + 62 = 78 ms, 125 × 0,078 = <b>9,75</b> trên 10. Pool gần kín thì hàng chờ dài ra rất nhanh (bài 10.5): mô hình hàng đợi M/M/10 cho chờ trung bình khoảng 284 ms, p99 khoảng 1,4 giây. Mô hình này giả định thời gian giữ dao động nhiều (phân phối mũ); nếu lần nào cũng gần đúng 78 ms thì thời gian chờ chỉ khoảng một nửa.</p>
+<h3>d. Sửa một thứ, đo lại</h3>
+<p>Đưa lời gọi kho ra ngoài transaction, không đổi gì khác (code ở mục ⑥). Đo lại đúng những số đã đo:</p>
+<pre>                        trước sửa        sau sửa
+checkout p99            1.650 ms         260 ms
+checkout lỗi            0,2%             0,01%
+pool InUse              10/10            2/10
+request chờ connection  36               0
+idle in transaction     8                0</pre>
+<p>Tăng pool lên 40 thì sao? Ở mức tải này hàng chờ cũng hết. Nhưng database phải chịu nhiều connection hơn, nhân với số bản sao của <code>inventory</code> (bài 6.7), mỗi transaction vẫn mở suốt 62 ms không làm gì, và khi API kho chậm đi vài lần thì 40 cũng cạn. Đó là mua thêm chỗ chờ, không phải bớt chờ.</p>
+<h3>e. Nút cổ chai dời đi chỗ khác</h3>
+<p>Sửa xong không có nghĩa hệ thống hết giới hạn. Đội bơm tải thử 150 request/s (hơn hiện tại 20%), và lặp lại đúng quy trình:</p>
+<pre>RED:  checkout p99 260 → 520 ms → pricing p99 70 → 340 ms. inventory không đổi.
+USE:  pricing, CPU 3,6 / 4 core (90% trung bình)
+      cpu.stat trong 60 s:  nr_periods +600   nr_throttled <b>+228</b>   (38% chu kỳ bị bóp)</pre>
+<p>Đồ thị “pricing 75% CPU” lúc nãy là manh mối sai cho sự cố hôm nay, và là giới hạn thật của ngày mai. Cách xử lý throttling: bài 3.8 và 12.4.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Utilization, saturation, errors: ba thứ khác nhau</h3>
+<ul>
+<li><b>Utilization</b> là tỉ lệ thời gian tài nguyên bận, hoặc phần dung lượng đã dùng. Bận 100% chưa chắc đã có ai phải chờ.</li>
+<li><b>Saturation</b> là phần việc tới mà chưa được phục vụ: hàng chờ, thời gian chờ, lần bị bóp. Đây là thứ làm request chậm.</li>
+<li><b>Errors</b> là sự kiện hỏng: gói mất, lỗi đĩa, lấy connection quá hạn, <code>EMFILE</code>. Lỗi được retry âm thầm vẫn làm chậm, nên xem trước vì đọc nhanh nhất.</li>
+</ul>
+<p>Utilization trung bình còn che được đợt bão hòa. CPU dùng 90% trong một phút có thể là chạy đều 90%, cũng có thể là 54 giây kín mít có hàng chờ và 6 giây rảnh. Vì vậy phải xem số đo hàng chờ, không chỉ phần trăm.</p>
+<h3>Danh sách tài nguyên: cả phần cứng lẫn phần mềm</h3>
+<table>
+<tr><th>Tài nguyên</th><th>U</th><th>S</th><th>E</th></tr>
+<tr><td>CPU</td><td><code>vmstat 1</code>: <code>us</code>+<code>sy</code>+<code>st</code>; từng core: <code>mpstat -P ALL 1</code></td><td><code>r</code> lớn hơn số core; PSI cpu</td><td>hiếm, xem <code>dmesg</code></td></tr>
+<tr><td>Bộ nhớ</td><td><code>free -m</code>: cột <code>available</code></td><td><code>vmstat</code>: <code>si</code>, <code>so</code>; PSI memory</td><td>OOM kill trong <code>dmesg</code></td></tr>
+<tr><td>Đĩa</td><td><code>iostat -xz 1</code>: <code>%util</code></td><td><code>r_await</code>, <code>w_await</code> tăng; <code>aqu-sz</code>; PSI io</td><td>lỗi I/O trong <code>dmesg</code></td></tr>
+<tr><td>Mạng</td><td><code>sar -n DEV 1</code> so với băng thông</td><td><code>sar -n ETCP 1</code>: <code>retrans/s</code>; <code>ss -lnt</code>: hàng accept đầy</td><td><code>sar -n EDEV 1</code></td></tr>
+<tr><td>cgroup (container)</td><td><code>cpu.stat</code>: <code>usage_usec</code></td><td><code>nr_throttled</code> / <code>nr_periods</code>; <code>cpu.pressure</code></td><td><code>memory.events</code>: <code>oom_kill</code></td></tr>
+<tr><td>Connection pool</td><td>đang dùng / tối đa</td><td>số chờ, thời gian chờ</td><td>lấy connection quá hạn</td></tr>
+<tr><td>Thread / worker pool</td><td>worker bận / tổng</td><td>độ dài hàng việc</td><td>việc bị từ chối</td></tr>
+<tr><td>Khóa (mutex, row lock)</td><td>tỉ lệ thời gian bị giữ</td><td>số đang chờ, thời gian chờ</td><td>deadlock, lock timeout</td></tr>
+<tr><td>File descriptor</td><td><code>ls /proc/&lt;pid&gt;/fd | wc -l</code> so với <code>Max open files</code></td><td>thường không có hàng chờ</td><td><code>EMFILE</code> (bài 3.2)</td></tr>
+</table>
+<h3>Đọc đúng từng cột</h3>
+<pre>$ vmstat 1                                   # máy PostgreSQL 8 core, lúc đang sao lưu
+procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu-------
+ r  b   swpd    free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
+ 2  2      0  812340  90112 9100000    0    0 537600 9800 9000 15000 14  6 72  8  0</pre>
+<ul>
+<li><code>r</code>: tiến trình đang chạy <b>cộng</b> đang chờ CPU. Chỉ đáng lo khi lớn hơn số core. Ở đây 2 trên 8.</li>
+<li><code>b</code>: tiến trình ngủ không ngắt được, thường là chờ đĩa. Ở đây là 2 tiến trình đang đọc đĩa, do bản sao lưu.</li>
+<li><code>si</code>, <code>so</code>: đọc vào và đẩy ra swap. Khác 0 liên tục là thiếu bộ nhớ.</li>
+<li><code>wa</code>: CPU <b>rảnh</b> trong lúc có I/O chưa xong. Nó là một kiểu <code>id</code>, không phải CPU bận. <code>wa</code> cao không tự nói rằng đĩa chậm.</li>
+<li><b>Dòng đầu tiên</b> của <code>vmstat</code> và báo cáo đầu của <code>iostat</code> là trung bình từ lúc khởi động máy. Bỏ qua.</li>
+</ul>
+<p>Với <code>iostat -x</code>:</p>
+<ul>
+<li><code>%util</code>: tỉ lệ thời gian có <b>ít nhất một</b> request đang chờ thiết bị trả lời. Đĩa quay làm mỗi lần một việc nên 100% nghĩa là kín. SSD NVMe phục vụ hàng chục request song song, nên 98% có thể mới dùng một phần nhỏ khả năng.</li>
+<li><code>r_await</code>, <code>w_await</code>: thời gian trung bình một request đọc, ghi, gồm cả chờ trong hàng. Đây là số ứng dụng cảm thấy.</li>
+<li><code>aqu-sz</code>: số request trung bình đang nằm trong hàng <b>kể cả đang được phục vụ</b>. 1,95 trên NVMe không phải là bão hòa. Nó khớp với 4200 × 0,00035 + 800 × 0,0006 ≈ 1,95.</li>
+</ul>
+<p><b>Load average</b> trên Linux đếm cả tiến trình đang chạy, chờ CPU, <b>và</b> ngủ không ngắt được (trạng thái D). Máy database có load khoảng 4 (<code>r</code> + <code>b</code>) trên 8 core. Một máy kẹt NFS có thể load 200 trong khi CPU rảnh hoàn toàn. Load nói “có việc đang đợi”, không nói đợi cái gì.</p>
+<p><b>PSI</b> trả lời thẳng câu đó (Linux 4.20 trở lên, một số bản phân phối tắt sẵn):</p>
+<pre>$ cat /proc/pressure/io
+some avg10=7.90 avg60=7.40 avg300=3.10 total=912345678
+full avg10=5.20 avg60=4.90 avg300=2.00 total=604112233</pre>
+<p><code>some</code> là phần trăm thời gian có ít nhất một tác vụ phải đứng chờ tài nguyên này. <code>full</code> là phần trăm thời gian <b>mọi</b> tác vụ đang muốn chạy đều phải chờ. <code>avg10</code>, <code>avg60</code> là cửa sổ 10 và 60 giây; <code>total</code> cộng dồn theo microgiây. Có <code>/proc/pressure/cpu</code>, <code>memory</code>, <code>io</code>, và trong cgroup v2 có <code>cpu.pressure</code>, <code>memory.pressure</code>, <code>io.pressure</code> cho riêng container.</p>
+<p><b>Container:</b> <code>vmstat</code> và load average chạy trong container thường cho số của <b>cả máy</b>. Giới hạn thật của container nằm ở cgroup:</p>
+<pre>$ cat /sys/fs/cgroup/cpu.stat        # chạy trong container, cgroup v2
+usage_usec 8112004311
+nr_periods 912004
+nr_throttled 1021
+throttled_usec 40981223</pre>
+<p>Đây là số cộng dồn. Đọc hai lần cách nhau 60 giây rồi lấy hiệu. <code>throttled_usec</code> có thể cộng gộp từ nhiều CPU, đừng chia cho 60 giây để ra phần trăm; dùng <code>nr_throttled</code> / <code>nr_periods</code>.</p>
+<p><b><code>ss -lnt</code>:</b> với socket đang <code>LISTEN</code>, <code>Recv-Q</code> là số kết nối đã bắt tay xong đang chờ <code>accept()</code>, <code>Send-Q</code> là trần của hàng đó (bài 4.1). Với socket đã kết nối (<code>ss -nt</code>), hai cột này lại là số byte chưa đọc và chưa được xác nhận.</p>
+<h3>Khi RED và USE đều không ra</h3>
+<p>Mọi tài nguyên sạch mà dịch vụ vẫn chậm thì phần thời gian đó nằm trong code: tính toán nhiều hơn, thuật toán tệ hơn, ngủ chờ một thứ không nằm trong danh sách. Lúc này dùng profiling và flame graph (bài 2.8), gồm cả off-CPU. Đừng chọn đại một tài nguyên có phần trăm cao để gọi là nguyên nhân.</p>
+<h3>Quy trình mỗi vòng</h3>
+<ol>
+<li><b>Phát biểu vấn đề</b> bằng số: cái gì chậm, từ lúc nào, so với gì.</li>
+<li><b>Giả thuyết</b> gắn với một số đo. “Database chậm” chưa đủ; “thời gian chạy truy vấn đã tăng” thì kiểm được.</li>
+<li>Nghĩ ra <b>phép thử có thể bác bỏ</b> nó trước khi sửa. Nếu database chậm thì connection phải ở <code>active</code>. Chúng <code>idle in transaction</code>, giả thuyết sai.</li>
+<li><b>Đổi một thứ.</b> Đổi hai thứ cùng lúc thì không biết cái nào có tác dụng.</li>
+<li><b>Đo lại đúng những số cũ.</b> Chưa về mức hôm trước thì còn nguyên nhân khác.</li>
+</ol>
+
+<h2><span class="no">⑤</span>Lab: viết bộ chẩn đoán</h2>
+<p>Viết <code>diagnose(service)</code> đi theo đúng hai bước trên. Dữ liệu vào:</p>
+<pre>service  = { name, ms, base,            <span class="c">// thời gian trung bình ở phía server: hiện tại, hôm trước</span>
+             calls: [ { to: service, n, baseN, ms, base } ],   <span class="c">// ms, base: MỘT lời gọi, người gọi đo</span>
+             resources: [ { name, util, sat, satOk, errors, waitsOn } ] }</pre>
+<p><code>n</code> là số lần gọi trong mỗi request (thiếu thì là 1), <code>baseN</code> là số lần hôm trước (thiếu thì bằng <code>n</code>). <code>calls</code>, <code>resources</code> có thể vắng. <code>null</code> nghĩa là <b>không có số liệu</b>, khác với 0.</p>
+<p>Trả về <code>{ status, path, causes, symptoms, missing }</code>:</p>
+<ul>
+<li><code>status</code>: <code>"ok"</code> (không chậm), <code>"found"</code> (tìm ra), <code>"unknown"</code> (chưa đủ bằng chứng).</li>
+<li><code>path</code>: tên các dịch vụ đã đi qua, từ ngoài vào.</li>
+<li><code>causes</code>: mảng <code>{ name, sat, errors }</code> của các tài nguyên là nguyên nhân (bằng chứng đi kèm).</li>
+<li><code>symptoms</code>: mảng tên tài nguyên bão hòa chỉ vì đang chờ tài nguyên khác.</li>
+<li><code>missing</code>: thiếu số liệu gì, dạng <code>"tên-dịch-vụ"</code> hoặc <code>"tên-dịch-vụ/tên-tài-nguyên"</code>.</li>
+</ul>
+<p><b>RED.</b> Dịch vụ đầu vào có <code>ms</code> hoặc <code>base</code> là <code>null</code> thì <code>unknown</code>. <code>ms &lt; 1.5 × base</code> thì <code>ok</code>. (1,5 là ngưỡng của lab; hệ thật lấy từ SLO.) Sau đó, tại mỗi dịch vụ, với <code>delta = ms − base</code>:</p>
+<ol>
+<li>Mức tăng của một lời gọi = <code>n × ms − baseN × base</code>. Chọn lời gọi tăng nhiều nhất trong những cái có đủ <code>ms</code> và <code>base</code> (không có cái nào thì coi như trường hợp “dưới một nửa” ở bước 2); bằng nhau thì lấy <code>to.name</code> đứng trước theo bảng chữ cái.</li>
+<li>Nếu mức tăng đó <b>dưới một nửa</b> <code>delta</code>: dừng tại đây. Nhưng nếu còn lời gọi thiếu số liệu thì chưa được dừng: trả <code>unknown</code>, <code>missing</code> là tên các dịch vụ bị gọi đó.</li>
+<li>Ngược lại nhìn phía server của con: <code>n × to.ms − baseN × to.base</code>. Con không có số liệu thì <code>unknown</code>. Nếu phía server tăng <b>dưới một nửa</b> mức người gọi đo được: dừng ở <b>người gọi</b>.</li>
+<li>Không thì đi vào con. Con đã có trong <code>path</code> (gọi vòng) thì dừng.</li>
+</ol>
+<p><b>USE</b>, chỉ cho dịch vụ đã dừng:</p>
+<ul>
+<li>Một tài nguyên <b>bão hòa</b> khi <code>sat &gt; satOk</code> (thiếu <code>satOk</code> là 0) hoặc <code>errors &gt; 0</code>. <code>util</code> không phải bằng chứng.</li>
+<li>Không bão hòa mà <code>sat</code> hoặc <code>errors</code> là <code>null</code> thì <b>chưa biết</b>; ghi vào <code>missing</code>. Chưa biết không ngăn kết luận từ tài nguyên khác.</li>
+<li><code>waitsOn</code> là tên tài nguyên mà nó đang đứng chờ (ví dụ connection bị giữ trong lúc chờ khóa). Tài nguyên bão hòa mà <code>waitsOn</code> trỏ tới một tài nguyên cũng bão hòa thì là <b>triệu chứng</b>. Trỏ tới tài nguyên khỏe (hoặc không có) thì chính nó là <b>nguyên nhân</b>. Trỏ tới tài nguyên chưa biết thì <code>unknown</code>.</li>
+<li>Có ít nhất một nguyên nhân, không rơi vào trường hợp <code>unknown</code> ở trên, thì <code>found</code>. Không có nguyên nhân nào (kể cả khi các tài nguyên chờ nhau thành vòng) thì <code>unknown</code>.</li>
+<li>Với <code>unknown</code> ở bước USE, <code>causes</code> để rỗng, còn <code>symptoms</code> và <code>missing</code> vẫn điền đủ.</li>
+</ul>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: cấu trúc bước RED</summary>
+<p>Một vòng <code>for (;;)</code>, giữ <code>node</code> và <code>path</code>. Mỗi vòng chỉ có ba kết cục: trả <code>unknown</code>, <code>break</code> (dừng tại <code>node</code>), hoặc gán <code>node = con</code>.</p></details>
+<details class="hint"><summary>Gợi ý: nguyên nhân và triệu chứng</summary>
+<p>Với mỗi tài nguyên bão hòa, tìm <code>target</code> theo tên trong <code>waitsOn</code>. <code>target</code> bão hòa → triệu chứng. <code>target</code> chưa biết → unknown. Còn lại → nguyên nhân. Không cần đệ quy: tài nguyên cuối chuỗi tự rơi vào nhóm nguyên nhân.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 15 phút)</h3>
+<p>Dùng <code>pgbench</code> giả lập pool: 10 client là 10 connection, <code>-R 125</code> bắn đều 125 transaction/s, <code>\sleep</code> là lúc ứng dụng ôm connection đi gọi nơi khác.</p>
+<pre>docker run -d --name usered -e POSTGRES_PASSWORD=pg postgres:<span class="s">17</span>
+until docker exec usered pg_isready -h <span class="s">127.0.0.1</span> -U postgres; do sleep <span class="s">1</span>; done
+
+docker exec usered sh -c <span class="s">"printf 'BEGIN;\nSELECT 1;\n\\\\sleep 76 ms\nCOMMIT;\n' &gt; /tmp/giu_lau.sql"</span>
+docker exec usered sh -c <span class="s">"printf 'BEGIN;\nSELECT 1;\n\\\\sleep 14 ms\nCOMMIT;\n' &gt; /tmp/giu_ngan.sql"</span>
+
+docker exec usered pgbench -n -h <span class="s">127.0.0.1</span> -U postgres -c <span class="s">10</span> -j <span class="s">2</span> -R <span class="s">125</span> -T <span class="s">60</span> -f /tmp/giu_lau.sql postgres</pre>
+<p>Trong lúc nó chạy, mở cửa sổ thứ hai:</p>
+<pre>docker exec usered psql -U postgres -c <span class="s">"SELECT state, wait_event, count(*) FROM pg_stat_activity WHERE application_name = 'pgbench' GROUP BY 1,2"</span>
+docker exec usered cat /sys/fs/cgroup/cpu.stat
+docker exec usered cat /proc/pressure/cpu</pre>
+<p>Xem dòng <code>rate limit schedule lag</code> trong kết quả: đó là thời gian chờ có connection rảnh. Chạy lại với <code>giu_ngan.sql</code> và so. Độ trễ đo được sẽ thấp hơn 284 ms của bài khá nhiều: <code>\sleep</code> giữ đúng một khoảng cố định (không phải phân phối mũ), và 76 ms cho tải nhẹ hơn một chút. Cách viết <code>\\\\sleep</code> trong lệnh là cho bash/sh; PowerShell sẽ không rút gọn nó. Dọn: <code>docker rm -f usered</code>.</p>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">giu_hang.go · trước: gọi ra ngoài trong lúc ôm connection</div>
+<pre>tx, <span class="kw">err</span> := db.<span class="f">BeginTx</span>(ctx, <span class="kw">nil</span>)                 <span class="c">// lấy 1 connection khỏi pool</span>
+<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+<span class="kw">defer</span> tx.<span class="f">Rollback</span>()
+ok, <span class="kw">err</span> := warehouse.<span class="f">Check</span>(ctx, sku, qty)       <span class="c">// 62 ms, connection nằm không</span>
+<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+<span class="kw">if</span> !ok { <span class="kw">return</span> ErrOutOfStock }
+<span class="kw">if</span> _, <span class="kw">err</span> := tx.<span class="f">ExecContext</span>(ctx,
+    <span class="s">`UPDATE stock SET qty = qty - $2 WHERE sku = $1`</span>, sku, qty); <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+<span class="kw">return</span> tx.<span class="f">Commit</span>()</pre>
+<div class="file">giu_hang.go · sau: gọi trước, transaction chỉ làm việc với database</div>
+<pre>ok, <span class="kw">err</span> := warehouse.<span class="f">Check</span>(ctx, sku, qty)       <span class="c">// chưa giữ gì cả</span>
+<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+<span class="kw">if</span> !ok { <span class="kw">return</span> ErrOutOfStock }
+
+res, <span class="kw">err</span> := db.<span class="f">ExecContext</span>(ctx,                 <span class="c">// điều kiện qty &gt;= $2 chặn bán quá</span>
+    <span class="s">`UPDATE stock SET qty = qty - $2 WHERE sku = $1 AND qty &gt;= $2`</span>, sku, qty)
+<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+n, <span class="kw">err</span> := res.<span class="f">RowsAffected</span>()
+<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="kw">return</span> <span class="kw">err</span> }
+<span class="kw">if</span> n == <span class="s">0</span> { <span class="kw">return</span> ErrOutOfStock }
+<span class="kw">return</span> <span class="kw">nil</span></pre>
+<p>Điều kiện <code>qty &gt;= $2</code> bảo vệ số hàng trong database của mình: hai request cùng mua món cuối thì chỉ một cái sửa được dòng. Nó không bảo vệ số hàng bên kho ngoài; nếu kho ngoài cần giữ chỗ thì phải có bước đặt giữ và hủy giữ riêng.</p>
+<div class="file">metrics.go · đưa saturation của pool ra ngoài để lần sau nhìn thấy</div>
+<pre>prev := db.<span class="f">Stats</span>()
+<span class="kw">for</span> <span class="kw">range</span> time.<span class="f">Tick</span>(<span class="s">10</span> * time.Second) {
+    s := db.<span class="f">Stats</span>()
+    log.<span class="f">Printf</span>(<span class="s">"pool inuse=%d/%d waits=%d wait=%s"</span>,
+        s.InUse, s.MaxOpenConnections,
+        s.WaitCount-prev.WaitCount, s.WaitDuration-prev.WaitDuration)
+    prev = s
+}</pre>
+<div class="file">use.sh · lượt quét đầu trên một máy Linux (cần gói sysstat)</div>
+<pre>uptime                                  <span class="c"># load: xu hướng 1, 5, 15 phút</span>
+dmesg -T | tail -n <span class="s">20</span>                   <span class="c"># OOM kill, lỗi đĩa, lỗi card mạng</span>
+vmstat <span class="s">1</span> <span class="s">5</span>                              <span class="c"># r, b, si, so, us, sy, wa</span>
+mpstat -P ALL <span class="s">1</span> <span class="s">3</span>                       <span class="c"># một core kín bị trung bình che</span>
+iostat -xz <span class="s">1</span> <span class="s">3</span>                          <span class="c"># await, aqu-sz, %util</span>
+free -m                                 <span class="c"># cột available</span>
+sar -n DEV <span class="s">1</span> <span class="s">3</span>; sar -n ETCP <span class="s">1</span> <span class="s">3</span>         <span class="c"># băng thông, retransmit</span>
+ss -lnt                                 <span class="c"># hàng chờ accept</span>
+grep . /proc/pressure/*                 <span class="c"># PSI</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="81" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · Streetlight và Random Change</a><span class="why">Hai cách đoán mò, mô tả ngắn và đủ để nhận ra mình đang làm.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="83" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · Problem Statement và Scientific Method</a><span class="why">Phát biểu vấn đề, giả thuyết, phép thử.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="86" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · The USE Method</a><span class="why">Định nghĩa U, S, E, danh sách tài nguyên phần cứng và phần mềm.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="92" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · The RED Method</a><span class="why">Ba số cho mỗi dịch vụ, và quan hệ với USE.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="834" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · Phụ lục A: USE cho Linux</a><span class="why">Bảng tra: mỗi tài nguyên lấy U, S, E bằng lệnh nào.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const P = (g, s, ok) => g.text(450, 394, s, { anchor: "middle", size: 16, weight: 700, color: ok ? "ok" : "bad" });
+const node = (g, x, y, w, t, sub, st) => g.box(x, y, w, 58, { title: t, sub, state: st || "", center: true, key: t });
+const RES = [["CPU máy", "cpu"], ["quota CPU", "quota"], ["bộ nhớ", "mem"], ["đĩa", "disk"], ["mạng", "net"], ["file descriptor", "fd"], ["khóa trong app", "lock"], ["worker", "worker"], ["connection pool", "pool"]];
+TC.stepper({
+  el: "#demo", vb: [900, 410], aria: "Điều tra p99 tăng: đoán mò, rồi RED, USE, sửa và đo lại",
+  legend: [["hl", "đang soi"], ["ok", "bình thường"], ["warn", "đỏ nhưng lạc hướng"], ["fail", "vấn đề"]],
+  term: true,
+  modes: [
+    { name: "Đoán mò", sub: "nhìn chỗ sáng", steps: [
+      { st: ["", ""], act: "chưa đổi gì", p99: "1.650 ms", term: [T("checkout p99 260 ms → 1.650 ms, request/s không đổi", "err")],
+        n: "Cảnh báo lúc 14:00. Chưa ai biết gì ngoài việc trang đặt hàng chậm. Phản xạ đầu tiên là mở dashboard và tìm xem đồ thị nào đang đỏ." },
+      { st: ["warn", ""], act: "dời bản sao lưu", p99: "1.650 ms", term: [T("nvme0n1 %util 98.0   r_await 0.35", "p"), T("sau khi dời sao lưu: p99 vẫn 1.650 ms", "err")],
+        n: "Đĩa database 98% bận, nhìn rất đáng nghi. Nhưng mỗi lần đọc vẫn mất 0,35 ms như hôm qua: đĩa NVMe làm nhiều việc song song, bận không có nghĩa là có ai phải chờ." },
+      { st: ["warn", "warn"], act: "pricing thêm bản sao", p99: "1.650 ms", term: [T("pricing CPU 75% (hôm qua cũng 75%)", "p"), T("sau khi thêm bản sao: p99 vẫn 1.650 ms", "err")],
+        n: "Tới lượt pricing. 75% CPU là con số có từ hôm qua, lúc hệ thống vẫn khỏe. Thứ không đổi thì khó là nguyên nhân của một thay đổi." },
+      { st: ["warn", "warn"], act: "hết đồ thị đỏ", p99: "1.650 ms", term: [T("# chỗ hỏng không có trên dashboard nào", "err")],
+        n: "Đã hai lần đổi đại, một tiếng trôi qua. Cả đội chỉ tìm ở nơi có đồ thị. Chỗ hỏng thật chưa có đồ thị nào, nên phải đi theo một danh sách thay vì đi theo màu đỏ." },
+    ] },
+    { name: "RED", sub: "chỗ nào chậm", steps: [
+      { hl: ["checkout"], v: ["120 → 404 ms"], say: "bắt đầu từ nơi người dùng chạm vào", term: [T("checkout: rate 125/s, lỗi 0,2%, trung bình 120 → 404 ms", "p")],
+        n: "RED đi từ ngoài vào. Rate không đổi nên không phải do đông khách. Duration trung bình tăng 284 ms: đó là phần phải giải thích cho hết." },
+      { hl: ["pricing", "inventory"], v: ["", "30 → 30 ms", "82 → 366 ms"], say: "inventory tăng đúng 284 ms", term: [T("pricing +0 ms   inventory +284 ms", "p")],
+        n: "Xem hai dịch vụ được gọi. So mức tăng chứ không so độ lớn. pricing đứng yên, inventory tăng đúng bằng phần checkout tăng, nên đi vào inventory." },
+      { hl: ["postgres", "kho"], v: ["", "", "", "12 → 12 ms", "62 → 62 ms"], say: "hai nơi inventory gọi đều không đổi", term: [T("PostgreSQL đo: truy vấn 12 ms   API kho: 62 ms", "p")],
+        n: "Kho ngoài lâu nhất nhưng hôm nào cũng thế. PostgreSQL tự đo thì truy vấn vẫn 12 ms. Cả hai nơi bị gọi đều không chậm đi." },
+      { hl: ["inventory"], v: ["", "", "chờ DB: 296 ms", "tự đo: 12 ms", ""], say: "thời gian nằm ở phía người gọi: inventory", term: [T("inventory đo lời gọi DB: 296 ms   PostgreSQL đo: 12 ms", "err")],
+        n: "Đây là manh mối chính: người gọi thấy 296 ms, nơi được gọi chỉ thấy 12 ms. Khoảng chênh là thời gian chờ ở ngay trong inventory. RED xong: biết chỗ, chưa biết lý do." },
+    ] },
+    { name: "USE", sub: "vì sao chậm", steps: [
+      { m: {}, say: "liệt kê đủ tài nguyên của inventory trước", term: [T("# U, S, E cho từng ô", "p")],
+        n: "USE bắt đầu bằng một danh sách, gồm cả tài nguyên phần mềm. Viết danh sách ra trước để ô chưa có số liệu lộ ra, thay vì bị bỏ quên." },
+      { m: { cpu: "ok", quota: "ok", mem: "ok", disk: "ok", net: "ok" }, say: "phần cứng và quota đều sạch", term: [T("CPU 38%, throttled 0,1%, swap 0, retrans ~0", "ok")],
+        n: "Không hàng chờ, không lỗi. CPU thấp mà chậm là dấu hiệu quen: request đang đứng chờ một thứ không tốn CPU." },
+      { m: { cpu: "ok", quota: "ok", mem: "ok", disk: "ok", net: "ok", fd: "ok", lock: "ok", worker: "ok", pool: "bad" }, say: "pool: 10/10 đang dùng, 36 đang chờ", term: [T("db.Stats: InUse=10 Idle=0, chờ 35,5 s mỗi giây", "err")],
+        n: "Pool có cả ba: kín chỗ, hàng chờ dài và lỗi quá hạn. Hàng chờ mới là bằng chứng, riêng 10/10 thì chưa đủ. Câu tiếp theo: vì sao mỗi connection bị giữ lâu hơn?" },
+      { m: { cpu: "ok", quota: "ok", mem: "ok", disk: "ok", net: "ok", fd: "ok", lock: "ok", worker: "ok", pool: "bad" }, say: "8 connection idle in transaction", term: [T("pg_stat_activity: idle in transaction × 8, active × 2", "err")],
+        n: "Nếu database chậm, connection phải đang chạy truy vấn. Chúng lại mở transaction rồi ngồi chờ ứng dụng. Giả thuyết database chậm bị bác bỏ, và trace cho biết ứng dụng đang gọi kho." },
+    ] },
+    { name: "Giữ bao lâu", sub: "16 ms so với 78 ms", steps: [
+      { in: 0, v: "125/s × 0,016 s = 2 trên 10 connection", ok: 1, term: [T("trước 14:00: giữ connection 16 ms", "ok")],
+        n: "Bản cũ hỏi kho xong mới mở transaction. Connection chỉ bị giữ lúc làm việc với database. Trung bình 2 connection bận, không ai chờ." },
+      { in: 1, v: "125/s × 0,078 s = 9,75 trên 10 connection", term: [T("sau 14:00: giữ connection 78 ms", "err")],
+        n: "Bản mới dời lời gọi kho vào giữa BEGIN và COMMIT. Tổng việc của một request không đổi, nhưng connection bị giữ gần gấp năm lần." },
+      { in: 1, v: "chờ trung bình ≈ 284 ms, p99 ≈ 1,4 s", term: [T("mô hình M/M/10: ρ = 0,975", "warn")],
+        n: "Pool gần kín thì chỉ một đợt request dồn lại cũng phải xếp hàng rất lâu mới tan. Vì vậy một thay đổi 62 ms thành đuôi hơn một giây (bài 10.5)." },
+      { in: 0, v: "đưa lời gọi ra ngoài: lại còn 2 connection bận", ok: 1, term: [T("sửa: gọi kho trước, rồi mới UPDATE", "ok")],
+        n: "Sửa đúng một thứ. Kho vẫn mất 62 ms, request vẫn phải chờ nó, nhưng không còn giữ thứ gì người khác cần trong lúc chờ." },
+    ] },
+    { name: "Đo lại", sub: "nút cổ chai dời", steps: [
+      { a: ["1.650 ms", "10/10, chờ 36", "3,0/4 core"], s: ["bad", "bad", ""], h: "trước khi sửa, 125 request/s", term: [T("checkout p99 1.650 ms", "err")],
+        n: "Ghi lại đúng những số sẽ đo sau khi sửa. Không có bản ghi trước thì sau này chỉ còn cảm giác là đỡ hơn." },
+      { a: ["260 ms", "2/10, chờ 0", "3,0/4 core"], s: ["ok", "ok", ""], h: "sau khi sửa, 125 request/s", term: [T("checkout p99 260 ms, lỗi 0,01%", "ok")],
+        n: "p99 về đúng mức hôm qua và hàng chờ biến mất. Giả thuyết được xác nhận bằng số, không chỉ bằng việc hết cảnh báo." },
+      { a: ["520 ms", "2,4/10, chờ 0", "3,6/4 core"], s: ["bad", "ok", "bad"], h: "bơm tải thử 150 request/s", term: [T("pricing p99 70 → 340 ms, nr_throttled 228/600", "err")],
+        n: "Tăng tải 20% thì pricing thành giới hạn mới: trung bình 90% quota, 38% chu kỳ bị bóp. Manh mối sai hôm nay là việc phải làm trước đợt khuyến mãi." },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    if (m === 0) {
+      g.text(20, 30, "dashboard", { size: 15, weight: 700 });
+      node(g, 20, 44, 280, "đĩa DB: 98%", "iostat %util", S.st[0]);
+      node(g, 310, 44, 280, "pricing CPU: 75%", "3,0 trên 4 core", S.st[1]);
+      node(g, 600, 44, 280, "inventory CPU: 38%", "trông rất ổn");
+      g.text(450, 180, "việc đã làm", { anchor: "middle", size: 14, color: "mu" });
+      g.box(250, 194, 400, 50, { title: S.act, center: true, state: "hl", key: "a" + S.act });
+      g.box(250, 292, 400, 58, { title: "checkout p99: " + S.p99, sub: "hôm qua: 260 ms", center: true, state: "bad", key: "p" });
+    } else if (m === 1) {
+      const st = k => (S.hl || []).includes(k) ? (i === 3 && k === "inventory" ? "bad" : "hl") : "";
+      const v = k => S.v[k] || "";
+      g.line([450, 78], [180, 150]); g.line([450, 78], [700, 150]);
+      g.line([700, 208], [550, 290]); g.line([700, 208], [790, 290]);
+      node(g, 320, 20, 260, "checkout", v(0) || "404 ms", st("checkout"));
+      node(g, 40, 150, 280, "pricing", v(1) || "30 ms", st("pricing"));
+      node(g, 560, 150, 280, "inventory", v(2) || "366 ms", st("inventory"));
+      node(g, 445, 290, 210, "PostgreSQL", v(3) || "?", st("postgres"));
+      node(g, 685, 290, 210, "API kho", v(4) || "?", st("kho"));
+      P(g, S.say, i === 3);
+    } else if (m === 2) {
+      g.text(20, 30, "tài nguyên của inventory", { size: 15, weight: 700 });
+      const sub = { cpu: "r thấp, PSI ~0", quota: "bị bóp 0,1%", mem: "không swap", disk: "chỉ ghi log", net: "không mất gói", fd: "900 / 65.536", lock: "không ai chờ", worker: "không hàng việc", pool: "10/10, chờ 36" };
+      RES.forEach(([t, k], n) => node(g, 20 + (n % 3) * 290, 50 + Math.floor(n / 3) * 84, 280, t, S.m[k] ? sub[k] : "chưa xem", S.m[k]));
+      P(g, S.say, i < 2);
+    } else if (m === 3) {
+      g.text(20, 34, "một request ở inventory, theo thời gian", { size: 15, weight: 700 });
+      const inside = S.in;
+      g.box(20, 100, 450, 58, { title: "gọi kho: 62 ms", sub: inside ? "đang ôm connection" : "chưa giữ gì", center: true, state: inside ? "bad" : "ok", key: "k" + inside });
+      g.box(490, 100, 250, 58, { title: "DB: 16 ms", sub: "query và commit", center: true, state: "hl", key: "d" });
+      const x = inside ? 20 : 490;
+      g.line([x, 190], [740, 190], { color: inside ? "bad" : "ok", width: 6 });
+      g.line([x, 176], [x, 204], { color: inside ? "bad" : "ok", width: 3 });
+      g.line([740, 176], [740, 204], { color: inside ? "bad" : "ok", width: 3 });
+      g.text(450, 236, inside ? "connection bị giữ 78 ms" : "connection bị giữ 16 ms", { anchor: "middle", size: 16, weight: 700, color: inside ? "bad" : "ok" });
+      g.text(20, 288, "pool 10 connection", { size: 15, weight: 700 });
+      for (let k = 0; k < 10; k++) g.box(20 + k * 87, 302, 77, 44, { state: k < (inside ? 10 : 2) ? (inside ? "bad" : "ok") : "ghost", key: "c" + k });
+      P(g, S.v, S.ok);
+    } else {
+      g.text(450, 34, S.h, { anchor: "middle", size: 17, weight: 700, color: "acc", key: "h" + S.h });
+      g.text(20, 96, "checkout p99", { size: 15, weight: 700 });
+      g.text(310, 96, "pool inventory", { size: 15, weight: 700 });
+      g.text(600, 96, "CPU pricing", { size: 15, weight: 700 });
+      S.a.forEach((t, k) => g.box(20 + k * 290, 110, 280, 60, { title: t, center: true, state: S.s[k], key: "r" + k + t }));
+      g.text(450, 240, ["nguyên nhân đang gây chậm: pool", "đã sửa: giữ connection ngắn lại", "giới hạn kế tiếp: quota CPU của pricing"][i], { anchor: "middle", size: 16, weight: 700, color: i === 1 ? "ok" : "bad" });
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// “Cái nào phần trăm cao nhất thì là nút cổ chai.” Viết lại cho đúng.
+function diagnose(service) {
+  const path = [];
+  let worst = null;
+  const walk = s => {
+    if (path.includes(s.name)) return;
+    path.push(s.name);
+    for (const r of s.resources || []) if (!worst || r.util > worst.util) worst = r;
+    for (const c of s.calls || []) walk(c.to);
+  };
+  walk(service);
+  return { status: worst ? "found" : "unknown", path, causes: worst ? [{ name: worst.name, sat: worst.sat, errors: worst.errors }] : [], symptoms: [], missing: [] };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+const has = x => x.ms != null && x.base != null;
+const out = (status, path, causes = [], symptoms = [], missing = []) => ({ status, path, causes, symptoms, missing });
+const saturated = r => (r.sat != null && r.sat > (r.satOk ?? 0)) || (r.errors != null && r.errors > 0);
+const unknown = r => !saturated(r) && (r.sat == null || r.errors == null);
+const times = (c, now, before) => (c.n ?? 1) * now - (c.baseN ?? c.n ?? 1) * before;
+
+function diagnose(service) {
+  if (!has(service)) return out("unknown", [service.name], [], [], [service.name]);
+  if (service.ms < 1.5 * service.base) return out("ok", [service.name]);
+
+  // RED: đi từ ngoài vào
+  let node = service;
+  const path = [node.name];
+  for (;;) {
+    const delta = node.ms - node.base;
+    const calls = node.calls || [];
+    const known = calls.filter(has)
+      .map(c => ({ c, inc: times(c, c.ms, c.base) }))
+      .sort((a, b) => b.inc - a.inc || a.c.to.name.localeCompare(b.c.to.name));
+    const top = known[0];
+    if (!top || top.inc < delta / 2) {
+      const blind = calls.filter(c => !has(c)).map(c => c.to.name);
+      if (blind.length) return out("unknown", path, [], [], blind);
+      break;                                   // thời gian nằm trong chính node
+    }
+    const child = top.c.to;
+    if (!has(child)) return out("unknown", path, [], [], [child.name]);
+    if (times(top.c, child.ms, child.base) < top.inc / 2) break;   // chờ ở phía người gọi
+    if (path.includes(child.name)) break;
+    node = child;
+    path.push(node.name);
+  }
+
+  // USE: chỉ tài nguyên của node
+  const list = node.resources || [];
+  const missing = list.filter(unknown).map(r => node.name + "/" + r.name);
+  const causes = [], symptoms = [];
+  let blocked = false;
+  for (const r of list.filter(saturated)) {
+    const target = list.find(t => t.name === r.waitsOn);
+    if (target && saturated(target)) symptoms.push(r.name);
+    else if (target && unknown(target)) blocked = true;
+    else causes.push({ name: r.name, sat: r.sat, errors: r.errors });
+  }
+  if (blocked || !causes.length) return out("unknown", path, [], symptoms, missing);
+  return out("found", path, causes, symptoms, missing);
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-10-6", file: "diagnose.js", ntests: 12, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const R = (name, sat = 0, errors = 0, extra = {}) => ({ name, util: 20, sat, errors, ...extra });
+    const S = (name, base, ms, resources = [], calls = []) => ({ name, base, ms, resources, calls });
+    const C = (to, base, ms, extra = {}) => ({ to, base, ms, ...extra });
+    function makeEnv(code) { const { diagnose } = load(code, ["diagnose"]); return { diagnose(tree) { const r = diagnose(tree); ok(r && typeof r === "object", "diagnose() phải trả về một object"); for (const k of ["path", "causes", "symptoms", "missing"]) ok(Array.isArray(r[k]), k + " phải là mảng"); last = r; return r; } }; }
+    const list = a => JSON.stringify(a);
+    const set = (got, want, what) => ok(list([...got].sort()) === list([...want].sort()), what + ": nhận " + list(got) + ", phải là " + list(want));
+    const expect = (r, status, path, causes, label) => {
+      ok(r.status === status, label + ": status phải là " + status + ", nhận " + r.status);
+      ok(list(r.path) === list(path), label + ": path phải là " + list(path) + ", nhận " + list(r.path));
+      set(r.causes.map(c => c && c.name), causes, label + " · causes");
+    };
+    // sự cố trong bài
+    const shop = (pool = [36, 450]) => {
+      const pg = S("postgres", 12, 12, [R("đĩa", 0, 0, { util: 98 })]);
+      const kho = S("kho", 62, 62);
+      const inv = S("inventory", 82, 366, [R("cpu", 0.1, 0, { satOk: 5, util: 38 }), R("db-pool", pool[0], pool[1], { util: 100 })], [C(kho, 62, 62), C(pg, 12, 296)]);
+      const pri = S("pricing", 30, 30, [R("cpu", 0, 0, { util: 75 })]);
+      return S("checkout", 120, 404, [R("cpu", 0, 0, { util: 40 })], [C(pri, 30, 30), C(inv, 82, 366)]);
+    };
+    const chain = (resources) => S("api", 50, 250, [], [C(S("svc", 40, 240, resources), 40, 240)]);
+    const TESTS = [
+      { name: "Sự cố trong bài", desc: "checkout → inventory, dừng ở người gọi database, chỉ ra db-pool kèm bằng chứng; đĩa 98% và CPU 75% không bị tính.",
+        run(e) { const r = e.diagnose(shop()); expect(r, "found", ["checkout", "inventory"], ["db-pool"], "sự cố"); ok(r.causes[0].sat === 36 && r.causes[0].errors === 450, "causes phải mang theo sat và errors làm bằng chứng"); set(r.symptoms, [], "symptoms"); set(r.missing, [], "missing"); } },
+      { name: "Không chậm thì không kết luận", desc: "ms dưới 1,5 × base → ok, dù có tài nguyên đang có hàng chờ. Đúng 1,5 × base thì phải điều tra.",
+        run(e) { expect(e.diagnose(S("a", 100, 149, [R("cpu", 9)])), "ok", ["a"], [], "149/100"); expect(e.diagnose(S("a", 100, 150, [R("cpu", 9)])), "found", ["a"], ["cpu"], "150/100"); } },
+      { name: "Tăng nhiều nhất, không phải lâu nhất", desc: "Lời gọi luôn mất 350 ms không phải thủ phạm; lời gọi từ 20 lên 300 ms mới là.",
+        run(e) { const slow = S("a", 350, 350, [R("cpu", 7)]), bad = S("b", 20, 300, [R("lock", 4)]); const top = S("top", 390, 670, [], [C(slow, 350, 350), C(bad, 20, 300)]); expect(e.diagnose(top), "found", ["top", "b"], ["lock"], "kết quả"); const tiny = S("tiny", 1, 30, [R("x", 1)]), big = S("big", 60, 230, [R("y", 1)]); expect(e.diagnose(S("top", 100, 300, [], [C(tiny, 1, 30), C(big, 60, 230)])), "found", ["top", "big"], ["y"], "tăng gấp 30 lần nhưng chỉ thêm 29 ms"); } },
+      { name: "Số lần gọi", desc: "Mỗi lần gọi không chậm hơn bao nhiêu nhưng gọi 40 lần thay vì 2 (N+1): tính n × ms − baseN × base.",
+        run(e) { const db = S("db", 5, 6, [R("cpu", 3)]); const other = S("other", 10, 70, [R("fd", 1)]); const top = S("top", 40, 320, [], [C(other, 10, 70), C(db, 5, 6, { n: 40, baseN: 2 })]); expect(e.diagnose(top), "found", ["top", "db"], ["cpu"], "kết quả"); const db2 = S("db", 5, 50, [R("cpu", 3)]); const big = S("big", 10, 100, [R("fd", 1)]); expect(e.diagnose(S("top", 60, 350, [], [C(big, 10, 100), C(db2, 5, 50, { n: 6 })])), "found", ["top", "db"], ["cpu"], "n = 6, thiếu baseN"); const many = C(S("many", 4, 4, [R("x", 1)]), 4, 4, { n: 50 }); expect(e.diagnose(S("top", 220, 340, [], [many, C(S("late", 10, 130, [R("y", 1)]), 10, 130)])), "found", ["top", "late"], ["y"], "n = 50 như hôm trước"); } },
+      { name: "Chậm ở người gọi và chậm trong thân", desc: "Người gọi thấy chậm mà server của con không đổi → dừng ở người gọi. Không lời gọi nào chiếm nửa mức tăng → dừng tại chỗ. Đúng một nửa thì đi tiếp.",
+        run(e) { const kid = () => S("kid", 10, 10, [R("cpu", 5)]); expect(e.diagnose(S("top", 100, 300, [R("pool", 3)], [C(kid(), 10, 210)])), "found", ["top"], ["pool"], "server của con không đổi"); expect(e.diagnose(S("top", 100, 300, [R("gc", 3)], [C(S("kid", 10, 100, [R("cpu", 5)]), 10, 100)])), "found", ["top"], ["gc"], "con chỉ giải thích 90/200"); expect(e.diagnose(S("top", 100, 300, [R("gc", 3)], [C(S("kid", 10, 110, [R("cpu", 5)]), 10, 110)])), "found", ["top", "kid"], ["cpu"], "đúng một nửa"); expect(e.diagnose(S("top", 100, 300, [R("pool", 3)], [C(S("kid", 10, 110, [R("cpu", 5)]), 10, 210)])), "found", ["top", "kid"], ["cpu"], "server tăng đúng nửa mức người gọi"); const deep = S("b", 10, 130, [R("cpu", 5)]); const mid = S("a", 50, 250, [R("gc", 3)], [C(deep, 10, 130)]); expect(e.diagnose(S("top", 100, 400, [], [C(mid, 50, 250)])), "found", ["top", "a", "b"], ["cpu"], "tầng 2 so với mức tăng của chính nó (200), không phải của đầu vào (300)"); } },
+      { name: "Hai lời gọi bằng nhau", desc: "Tăng bằng nhau thì lấy tên đứng trước, đảo thứ tự khai báo không đổi kết quả.",
+        run(e) { const a = () => C(S("alpha", 10, 110, [R("x", 1)]), 10, 110), b = () => C(S("beta", 10, 110, [R("y", 1)]), 10, 110); for (const calls of [[a(), b()], [b(), a()]]) expect(e.diagnose(S("top", 30, 230, [], calls)), "found", ["top", "alpha"], ["x"], "kết quả"); } },
+      { name: "Thiếu số đo thời gian", desc: "null không phải 0. Thiếu số liệu ở chỗ có thể giấu thủ phạm → unknown và nói thiếu gì. Thiếu ở chỗ không liên quan thì vẫn kết luận.",
+        run(e) { let r = e.diagnose(S("top", 100, null, [R("cpu", 9)])); expect(r, "unknown", ["top"], [], "không có ms đầu vào"); set(r.missing, ["top"], "missing"); r = e.diagnose(S("top", null, 500, [R("cpu", 9)])); expect(r, "unknown", ["top"], [], "không có base đầu vào"); r = e.diagnose(S("top", 100, 300, [R("cpu", 9)], [C(S("dark", 10, 10), 10, null), C(S("dim", null, null), null, 5), C(S("fine", 10, 10), 10, 10)])); expect(r, "unknown", ["top"], [], "lời gọi mù"); set(r.missing, ["dark", "dim"], "missing"); r = e.diagnose(S("top", 100, 300, [R("cpu", 9)], [C(S("kid", null, null), 10, 210)])); expect(r, "unknown", ["top"], [], "con không có số server"); set(r.missing, ["kid"], "missing"); r = e.diagnose(S("top", 100, 300, [], [C(S("dark", 10, 10), 10, null), C(S("hot", 10, 210, [R("cpu", 4)]), 10, 210)])); expect(r, "found", ["top", "hot"], ["cpu"], "thiếu ở nhánh không liên quan"); } },
+      { name: "Phần trăm cao không phải bằng chứng", desc: "util 100% mà không hàng chờ, không lỗi thì không phải nguyên nhân. sat phải vượt satOk. Có lỗi là đủ.",
+        run(e) { let r = e.diagnose(chain([R("đĩa", 0, 0, { util: 100 }), R("cpu", 5, 0, { satOk: 5, util: 95 })])); expect(r, "unknown", ["api", "svc"], [], "chỉ util cao"); set(r.missing, [], "missing"); expect(e.diagnose(chain([R("đĩa", 0, 0, { util: 100 }), R("cpu", 6, 0, { satOk: 5 })])), "found", ["api", "svc"], ["cpu"], "vượt ngưỡng"); expect(e.diagnose(chain([R("net", 0, 12, { util: 2 })])), "found", ["api", "svc"], ["net"], "chỉ có lỗi"); expect(e.diagnose(chain([])), "unknown", ["api", "svc"], [], "không có tài nguyên nào"); } },
+      { name: "Thiếu số đo tài nguyên", desc: "sat hoặc errors là null → ghi vào missing. Không có gì bão hòa thì unknown; có thì vẫn kết luận.",
+        run(e) { let r = e.diagnose(chain([R("cpu"), R("pool", null, 0, { util: 100 }), R("fd", 0, null)])); expect(r, "unknown", ["api", "svc"], [], "mù một phần"); set(r.missing, ["svc/pool", "svc/fd"], "missing"); r = e.diagnose(chain([R("pool", null, 0), R("lock", 8), R("net", null, 3)])); expect(r, "found", ["api", "svc"], ["lock", "net"], "có bằng chứng"); set(r.missing, ["svc/pool"], "missing"); } },
+      { name: "Nguyên nhân và triệu chứng", desc: "pool chờ lock, lock chờ đĩa: chỉ đĩa là nguyên nhân, dù khai báo theo thứ tự nào. waitsOn tới tài nguyên khỏe thì tự nó là nguyên nhân.",
+        run(e) { const a = () => R("pool", 30, 2, { waitsOn: "lock" }), b = () => R("lock", 9, 0, { waitsOn: "đĩa" }), c = () => R("đĩa", 40, 0, { satOk: 10 }); for (const res of [[a(), b(), c()], [c(), b(), a()]]) { const r = e.diagnose(chain(res)); expect(r, "found", ["api", "svc"], ["đĩa"], "chuỗi chờ"); set(r.symptoms, ["pool", "lock"], "symptoms"); } const r = e.diagnose(chain([R("pool", 30, 0, { waitsOn: "cpu" }), R("cpu")])); expect(r, "found", ["api", "svc"], ["pool"], "cpu khỏe"); set(r.symptoms, [], "symptoms"); } },
+      { name: "Chờ vào chỗ mù, chờ thành vòng", desc: "waitsOn tới tài nguyên chưa có số liệu → unknown. Hai tài nguyên chờ nhau → unknown.",
+        run(e) { let r = e.diagnose(chain([R("pool", 30, 0, { waitsOn: "lock" }), R("lock", null, null), R("net", 4)])); expect(r, "unknown", ["api", "svc"], [], "chờ chỗ mù"); set(r.missing, ["svc/lock"], "missing"); r = e.diagnose(chain([R("a", 3, 0, { waitsOn: "b" }), R("b", 3, 0, { waitsOn: "a" })])); expect(r, "unknown", ["api", "svc"], [], "vòng"); set(r.symptoms, ["a", "b"], "symptoms"); } },
+      { name: "Gọi vòng và không sửa dữ liệu", desc: "Dịch vụ gọi ngược lại nhau không làm treo; dữ liệu đầu vào giữ nguyên thứ tự.",
+        run(e) { const a = S("a", 10, 100, [R("cpu", 2)]), b = S("b", 10, 100, [R("lock", 2)]); a.calls = [C(b, 10, 100)]; b.calls = [C(a, 10, 100)]; expect(e.diagnose(a), "found", ["a", "b"], ["lock"], "vòng gọi"); const t = shop(); const inv = t.calls[1].to; const before = list([t.calls.map(c => c.to.name), inv.calls.map(c => c.to.name), inv.resources.map(x => x.name)]); e.diagnose(t); ok(list([t.calls.map(c => c.to.name), inv.calls.map(c => c.to.name), inv.resources.map(x => x.name)]) === before && inv.resources.length === 2, "không được sắp xếp hay xóa trên dữ liệu vào"); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

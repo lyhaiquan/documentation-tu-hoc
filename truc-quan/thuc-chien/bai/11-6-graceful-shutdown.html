@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11.6 Graceful shutdown · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="11.6">
+<main>
+<div class="crumb">Phần 11 · Độ tin cậy khi chạy thật · Bài 6</div>
+<h1>Graceful shutdown: tắt pod mà không làm rơi request</h1>
+<p class="lede">Lần deploy nào dashboard cũng nhú lên một nhúm <code>502</code> và <code>connection reset</code>, rồi tự hết. Code mới không lỗi. Thứ làm rơi request là vài giây lúc pod cũ <b>đang tắt</b>, khi load balancer vẫn còn gửi việc cho nó.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Dịch vụ <code>shop-api</code> chạy 3 pod sau một load balancer (LB), nhận <b>200 request/giây</b>: 95% mất 100 ms, 5% mất 1,5 giây. Deploy thay từng pod: pod mới sẵn sàng, rồi pod cũ bị tắt. App không xử lý tín hiệu tắt, tức nhận lệnh là chết.</p>
+<p>Sự cố này dựng lại được trên một máy bằng <code>tatpod.js</code> (mục ⑥): tiến trình cha đóng vai LB, mỗi pod là một tiến trình con, và LB chỉ gỡ pod cũ <b>2 giây</b> sau khi lệnh tắt được gửi. Số đo trên máy người viết:</p>
+<pre>$ node tatpod.js ngay
+cach=ngay  gui 6000  ok 5669  <b>loi 331</b>  (khong_noi_duoc 299 · dut_ket_noi 32 · khac 0)</pre>
+<ul>
+<li><code>gui 6000</code>: 30 giây × 200 request/giây, trong đó ba pod cũ lần lượt bị thay.</li>
+<li><code>khong_noi_duoc 299</code>: LB mở kết nối mới tới một tiến trình đã chết. Lúc đang thay có 4 pod trong danh sách, mỗi pod nhận khoảng 50 request/giây, 2 giây mù × 3 pod ≈ <b>300</b>. LB thật trả <code>502</code> cho những request này.</li>
+<li><code>dut_ket_noi 32</code>: request đang làm dở, hoặc vừa gửi lên một kết nối cũ, thì tiến trình biến mất.</li>
+</ul>
+<p>Cùng tải đó, sau khi pod biết tắt đúng cách (mục ③):</p>
+<pre>$ node tatpod.js cho
+cach=cho   gui 6000  ok 6000  <b>loi 0</b>     (khong_noi_duoc 0 · dut_ket_noi 0 · khac 0)</pre>
+<div class="callout">Đây là mô phỏng, không phải cụm Kubernetes. Độ trễ 2 giây là số tự đặt để thấy rõ, cụm thật tùy kích thước và loại LB. LB trong script <b>không retry</b>. Proxy thật có thể retry và che bớt lỗi, nhưng không an toàn cho request có tác dụng phụ. Lệnh tắt đi qua IPC thay cho <code>SIGTERM</code> vì máy đo chạy Windows.</div>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: bắt SIGTERM rồi đóng cổng</h2>
+<p>Khi Kubernetes muốn tắt một pod, tiến trình chính nhận <code>SIGTERM</code>: lời đề nghị tự dọn rồi thoát. Hết <b>thời gian ân hạn</b> (<code>terminationGracePeriodSeconds</code>, mặc định 30 giây) mà còn sống thì nhận <code>SIGKILL</code>, không bắt được, không dọn được.</p>
+<p>Phản xạ tự nhiên: bắt <code>SIGTERM</code>, đóng listener ngay, chờ việc đang làm xong rồi thoát. Server HTTP nào cũng có sẵn hàm làm đúng việc đó.</p>
+<pre>$ node tatpod.js dong
+cach=dong  gui 6000  ok 5699  <b>loi 301</b>   (khong_noi_duoc 301 · dut_ket_noi 0 · khac 0)</pre>
+<p>Được một nửa: <code>dut_ket_noi</code> về 0, việc đang làm không còn bị cắt. Nhưng <code>khong_noi_duoc</code> <b>y nguyên khoảng 300</b>, vì cổng đóng ngay còn LB thì vẫn mù đúng 2 giây như cũ. Tổng lỗi chỉ giảm từ 331 xuống 301. Chạy lại con số lệch một ít, có lần thêm một <code>dut_ket_noi</code>: LB gửi đúng lúc pod đóng một kết nối rảnh.</p>
+<p>Lý do: <b>SIGTERM tới pod trước khi mọi người ngừng gửi request cho nó.</b></p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: chờ rồi mới đóng, theo đúng thứ tự</h2>
+<h3>a. Hai việc chạy song song</h3>
+<p>Xóa một pod khởi động hai dây chuyền cùng lúc, không cái nào đợi cái nào:</p>
+<table>
+<tr><th>Trên node chạy pod</th><th>Phía mạng</th></tr>
+<tr><td>Chạy <code>preStop</code> nếu có</td><td>Đánh dấu pod hết sẵn sàng trong EndpointSlice</td></tr>
+<tr><td>Gửi <code>SIGTERM</code></td><td><code>kube-proxy</code> trên <b>mọi</b> node cập nhật luật iptables / IPVS</td></tr>
+<tr><td>Đếm ân hạn, hết thì <code>SIGKILL</code></td><td>Ingress, cloud LB, service mesh cập nhật danh sách của riêng nó</td></tr>
+</table>
+<p>Dây chuyền bên phải đi qua nhiều thành phần nên mất từ dưới một giây tới hàng chục giây (cloud LB thường chậm nhất). Request tới muộn có <b>hai nguồn</b>:</p>
+<ul>
+<li><b>Kết nối mới</b>, mở từ một danh sách chưa cập nhật.</li>
+<li><b>Kết nối keep-alive đã mở sẵn</b> (bài 4.3). Sửa luật iptables không đụng tới kết nối đang có, nên client cứ gửi tiếp trên đó.</li>
+</ul>
+<p>Vì vậy nhận <code>SIGTERM</code> xong phải <b>tiếp tục phục vụ</b> thêm vài giây.</p>
+<h3>b. Thứ tự đúng</h3>
+<ol>
+<li><b>Báo not ready</b> và <b>ngừng kéo tin mới</b> từ hàng đợi. Cổng vẫn mở.</li>
+<li><b>Chờ lan truyền</b>, ở đây 5 giây. Request tới trong lúc này được phục vụ bình thường, câu trả lời kèm <code>Connection: close</code> để phía kia bỏ kết nối đó.</li>
+<li><b>Đóng listener</b>, đóng các kết nối keep-alive còn rảnh. HTTP/2 thì gửi <code>GOAWAY</code>: đừng mở thêm stream trên kết nối này.</li>
+<li><b>Chờ việc đang chạy, có hạn</b>, ở đây tối đa 20 giây. Xong sớm thì đi sớm.</li>
+<li>Quá hạn thì <b>hủy</b> phần còn lại, cho nó một nhịp ngắn để rollback.</li>
+<li><b>Đóng tài nguyên</b> ngược thứ tự đã mở, pool database <b>sau cùng</b> vì việc nào cũng có thể đang cần nó.</li>
+</ol>
+<h3>c. Ngân sách phải nằm trong ân hạn</h3>
+<table class=api>
+<tr><th>Pha</th><th>Tối đa</th></tr>
+<tr><td>Chờ lan truyền</td><td>5 s</td></tr>
+<tr><td>Chờ việc đang chạy</td><td>20 s</td></tr>
+<tr><td>Chờ việc bị hủy dừng lại</td><td>1 s</td></tr>
+<tr><td>Đóng consumer, đóng database</td><td>2 × 1 s</td></tr>
+<tr><td><b>Tổng</b></td><td><b>28 s</b> trong ân hạn 30 s</td></tr>
+</table>
+<p>2 giây dư là để không đụng <code>SIGKILL</code>. Ba con số 5, 20, 30 là giả định của bài: chờ lan truyền lấy theo LB chậm nhất của bạn (đo bằng cách xem pod còn nhận request bao lâu sau <code>SIGTERM</code>), còn hạn xử nốt lấy theo request dài nhất bạn muốn cứu.</p>
+<h3>d. Chờ ở app hay ở preStop</h3>
+<p>Nhiều nơi không sửa code mà thêm hook <code>preStop</code> ngủ 5 giây. <code>preStop</code> chạy <b>trước</b> <code>SIGTERM</code>, nên trong lúc đó app chưa biết mình sắp tắt và vẫn phục vụ.</p>
+<table>
+<tr><th></th><th>Chờ trong app</th><th><code>preStop</code> ngủ</th></tr>
+<tr><td>Sửa code</td><td>Có</td><td>Không</td></tr>
+<tr><td><code>Connection: close</code> trong lúc chờ</td><td>Gửi được</td><td>Không, app chưa biết</td></tr>
+<tr><td>Ân hạn</td><td>Tính vào</td><td>Cũng tính vào</td></tr>
+</table>
+<p>Chọn <b>một</b>. Bật cả hai thì hai lần chờ cộng lại: 5 + 28 = 33 giây, vượt 30. <code>preStop</code> kiểu <code>exec: sleep</code> cần image có lệnh <code>sleep</code>; image distroless không có (bài 1.7). Các bản Kubernetes mới có kiểu <code>preStop.sleep</code> dựng sẵn.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Tín hiệu có tới được app không</h3>
+<p>Tất cả ở trên vô nghĩa nếu app không nhận được <code>SIGTERM</code>. Kubernetes gửi nó cho PID 1 của container. Nếu PID 1 là shell (<code>CMD</code> dạng chuỗi nối nhiều lệnh, hay script khởi động quên <code>exec</code>) thì shell thường không chuyển tín hiệu cho app. Chương trình làm PID 1 mà không tự cài handler còn không được kernel áp hành động mặc định, nên <code>SIGTERM</code> có thể bị bỏ qua. Dùng <code>CMD</code> dạng mảng, <code>exec</code> ở dòng cuối script, hoặc một init như <code>tini</code>. Chi tiết ở bài 1.6.</p>
+<p>Dấu hiệu nhận ra: pod nào tắt cũng mất <b>đúng</b> 30 giây, mã thoát 137.</p>
+<h3>Readiness không phải thứ gỡ pod khi xóa</h3>
+<p>Pod đang bị xóa được Kubernetes đánh dấu hết sẵn sàng dù probe trả gì. Trả <code>503</code> ở <code>/readyz</code> có ích cho LB <b>tự gọi</b> health check vào pod. Đừng cho liveness hỏng theo, kubelet sẽ tưởng app chết (bài 11.7).</p>
+<h3>Keep-alive và HTTP/2</h3>
+<p>Đóng một kết nối rảnh đúng lúc phía kia đang gửi request trên nó thì request đó nhận reset. Vì thế báo trước bằng <code>Connection: close</code> trong lúc chờ, rồi mới đóng những cái còn lại. Với HTTP/2 và gRPC, <code>GOAWAY</code> kèm ID stream cuối cùng server đã nhận, nên client biết stream nào gửi lại được. <code>GracefulStop()</code> của gRPC chờ không giới hạn: tự đặt đồng hồ rồi gọi <code>Stop()</code>.</p>
+<h3>WebSocket, SSE, stream dài</h3>
+<p>Những kết nối này không tự xong. <code>Shutdown</code> của Go không đóng cũng không chờ kết nối đã chuyển sang WebSocket. Stream SSE thì ngược lại: handler chưa thoát, <code>Shutdown</code> chờ tới hết hạn.</p>
+<ul>
+<li>Tự giữ danh sách kết nối đang mở.</li>
+<li>Sang pha 3 thì gửi close frame mã <code>1001</code> (WebSocket), hoặc kết thúc stream (SSE); client nối lại và được đưa sang pod khác.</li>
+<li>Đóng rải ra trong vài giây, và client chờ ngẫu nhiên trước khi nối lại. Đóng một loạt là tự tạo connection storm (bài 11.8).</li>
+<li>Client phải nối tiếp được từ chỗ đã nhận (bài 5.6).</li>
+</ul>
+<h3>Consumer và job nền</h3>
+<p>Consumer không đi qua LB nên không phải chờ gì: ngừng kéo tin <b>ngay</b> khi nhận <code>SIGTERM</code>. Tin đang làm thì làm xong rồi mới commit offset / ack. Tin chưa làm xong thì đừng commit, hoặc trả lại hàng đợi, để nó được giao lại. Giao lại nghĩa là có thể làm hai lần, nên consumer phải idempotent (bài 9.1). Job định kỳ: không khởi động lượt mới.</p>
+<h3>Quá hạn thì sao</h3>
+<p>Sẽ có lúc việc không kịp xong: ân hạn hết, node chết, OOM killer (bài 3.7). Client thấy đứt kết nối và <b>không biết</b> server đã làm tới đâu. Graceful shutdown chỉ làm chuyện đó hiếm đi.</p>
+<ul>
+<li>Việc ghi: gộp trong transaction, và nhận idempotency key để client gửi lại an toàn (bài 5.5).</li>
+<li>Việc dài hơn ân hạn (xuất báo cáo 5 phút): đừng kéo ân hạn lên cho vừa, mỗi lần deploy sẽ chậm theo. Đưa nó vào hàng đợi, làm theo từng đoạn có lưu tiến độ.</li>
+<li><code>context</code> bị hủy chỉ có tác dụng nếu code truyền nó xuống lời gọi database và HTTP (bài 5.8).</li>
+</ul>
+<div class="callout">Thay bao nhiêu pod một lúc, giữ bao nhiêu pod sẵn sàng là chuyện của rolling update (Phần 12). Tắt êm chỉ lo cho từng pod.</div>
+
+<h2><span class="no">⑤</span>Lab: viết bộ điều phối tắt</h2>
+<p><code>createShutdown(env, opt)</code> trả về <code>{ handle, shutdown }</code>. Mọi request và tin từ hàng đợi đều chạy qua <code>handle</code>.</p>
+<table class=api>
+<tr><th>Thứ được đưa vào</th><th>Ý nghĩa</th></tr>
+<tr><td><code>env.now()</code></td><td>Giờ hiện tại (ms)</td></tr>
+<tr><td><code>env.sleep(ms)</code></td><td>Đồng hồ ảo. Chỉ dùng nó, không dùng <code>setTimeout</code></td></tr>
+<tr><td><code>env.setReady(false)</code></td><td>Báo not ready</td></tr>
+<tr><td><code>env.stopFetching()</code></td><td>Ngừng kéo tin mới</td></tr>
+<tr><td><code>env.stopAccepting()</code></td><td>Đóng listener</td></tr>
+<tr><td><code>env.closeIdle()</code></td><td>Đóng kết nối rảnh</td></tr>
+<tr><td><code>env.resources</code></td><td><code>[{ name, close() }]</code> theo thứ tự <b>đã mở</b>. <code>close</code> có thể ném lỗi hoặc treo</td></tr>
+<tr><td><code>opt.waitMs</code></td><td>Chờ lan truyền</td></tr>
+<tr><td><code>opt.drainMs</code></td><td>Chờ việc đang chạy, tối đa</td></tr>
+<tr><td><code>opt.abortMs</code></td><td>Chờ việc bị hủy dừng lại, tối đa</td></tr>
+<tr><td><code>opt.closeMs</code></td><td>Chờ đóng <b>mỗi</b> tài nguyên, tối đa</td></tr>
+<tr><td><code>opt.totalMs</code></td><td>Trần cho cả quá trình</td></tr>
+</table>
+<p><b><code>handle(fn)</code></b> gọi <code>fn(signal)</code> và trả về <code>{ value, close }</code>. <code>close</code> là <code>true</code> nếu lúc việc <b>xong</b> đã bắt đầu tắt (tầng HTTP sẽ gắn <code>Connection: close</code>). Lỗi của <code>fn</code> giữ nguyên. Sau khi listener đã đóng thì reject với <code>code: "CLOSED"</code> và không gọi <code>fn</code>.</p>
+<p><b><code>shutdown()</code></b> trả về Promise <code>{ aborted, stuck, failed }</code>:</p>
+<ol>
+<li>Báo not ready và ngừng kéo tin.</li>
+<li>Chờ đủ <code>waitMs</code>, kể cả khi đang không có việc nào.</li>
+<li>Đóng listener, đóng kết nối rảnh.</li>
+<li>Chờ tới khi hết việc, tối đa <code>drainMs</code>. Nhưng phải dừng đủ sớm để trong <code>totalMs</code> còn chỗ cho <code>abortMs</code> và <code>closeMs</code> của <b>từng</b> tài nguyên.</li>
+<li>Còn việc: hủy <code>signal</code>, chờ chúng dừng, tối đa <code>abortMs</code>. <code>aborted</code> là số việc bị hủy, <code>stuck</code> là số vẫn chưa dừng.</li>
+<li>Đóng tài nguyên <b>ngược</b> thứ tự mở, từng cái một. Cái nào lỗi hoặc quá <code>closeMs</code> thì ghi tên vào <code>failed</code> và đi tiếp.</li>
+</ol>
+<p><b>Gọi <code>shutdown()</code> lần hai</b> (người vận hành gửi <code>SIGTERM</code> nữa) nghĩa là thôi chờ lan truyền và thôi chờ xử nốt. Vẫn hủy, vẫn cho <code>abortMs</code>, vẫn đóng tài nguyên đúng một lần. Cả hai lời gọi nhận cùng kết quả.</p>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: làm sao biết “hết việc”</summary>
+<p>Giữ một biến đếm trong <code>handle</code>, giảm trong <code>finally</code>. Khi về 0 thì gọi các <code>resolve</code> đang đợi. Hàm <code>whenIdle()</code> trả Promise xong ngay nếu đếm đang là 0.</p></details>
+<details class="hint"><summary>Gợi ý: chờ “cái nào tới trước”</summary>
+<p><code>Promise.race([whenIdle(), env.sleep(ms), lanHai])</code>, với <code>lanHai</code> là một Promise mà lời gọi <code>shutdown()</code> thứ hai resolve.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 15 phút)</h3>
+<div class="lab">
+<p>Cần Node (bài đo trên bản 24) và Go, không cài thêm thư viện.</p>
+<ol>
+<li>Lưu <code>tatpod.js</code> ở mục ⑥, chạy lần lượt <code>node tatpod.js ngay</code>, <code>dong</code>, <code>cho</code>. Mỗi lần khoảng nửa phút trở lên.</li>
+<li>Đổi <code>CHO</code> thành 1000 (ngắn hơn độ trễ 2 giây của LB). Dự đoán lỗi nào quay lại rồi mới chạy.</li>
+<li>Lưu <code>shutdown.go</code>, chạy <code>go build shutdown.go</code> rồi <code>./shutdown</code> (Windows: <code>.\shutdown.exe</code>). Mở terminal khác: <code>curl -i "localhost:8080/cham?ms=8000"</code>, rồi bấm Ctrl+C ở terminal đầu. Đọc log từng pha. Trên Windows PowerShell gõ <code>curl.exe</code>.</li>
+<li>Trong 5 giây chờ, chạy <code>curl -i localhost:8080/readyz</code>: thấy <code>503</code> và <code>Connection: close</code>.</li>
+<li>Làm lại với <code>ms=50000</code>: xem pha hủy. Lần nữa, bấm Ctrl+C hai lần.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<h3>Server Go</h3>
+<div class="file">shutdown.go · năm pha, có hạn, database sau cùng</div>
+<pre><span class="c">// go build shutdown.go &amp;&amp; ./shutdown</span>
+<span class="c">// Ngân sách (trong terminationGracePeriodSeconds: 30): chờ 5 s, xử nốt 20 s, hủy 1 s, đóng 2 × 1 s, còn dư 2 s.</span>
+<span class="kw">package</span> main
+
+<span class="kw">import</span> (
+	<span class="s">"context"</span>
+	<span class="s">"errors"</span>
+	<span class="s">"io"</span>
+	<span class="s">"log"</span>
+	<span class="s">"net"</span>
+	<span class="s">"net/http"</span>
+	<span class="s">"os"</span>
+	<span class="s">"os/signal"</span>
+	<span class="s">"strconv"</span>
+	<span class="s">"sync/atomic"</span>
+	<span class="s">"syscall"</span>
+	<span class="s">"time"</span>
+)
+
+<span class="kw">type</span> gia <span class="kw">struct</span>{ ten <span class="kw">string</span> } <span class="c">// đứng thay cho consumer, database thật</span>
+
+<span class="kw">func</span> (g gia) <span class="f">Close</span>() <span class="kw">error</span> { log.<span class="f">Println</span>(<span class="s">"đóng"</span>, g.ten); <span class="kw">return</span> <span class="kw">nil</span> }
+
+<span class="kw">func</span> <span class="f">main</span>() {
+	<span class="kw">var</span> dangTat atomic.Bool
+	<span class="kw">var</span> db, mq io.Closer = gia{<span class="s">"database"</span>}, gia{<span class="s">"consumer"</span>}
+	viecCtx, huyViec := context.<span class="f">WithCancel</span>(context.<span class="f">Background</span>())   <span class="c">// cha của mọi request</span>
+	nhanCtx, ngungNhan := context.<span class="f">WithCancel</span>(context.<span class="f">Background</span>()) <span class="c">// chỉ cho việc KÉO tin mới</span>
+	nenDung := <span class="f">make</span>(<span class="kw">chan</span> <span class="kw">struct</span>{})                                 <span class="c">// đóng khi consumer đã xử lý xong</span>
+	<span class="kw">go</span> <span class="f">consume</span>(nhanCtx, viecCtx, nenDung)
+
+	mux := http.<span class="f">NewServeMux</span>()
+	mux.<span class="f">HandleFunc</span>(<span class="s">"/readyz"</span>, <span class="kw">func</span>(w http.ResponseWriter, r *http.Request) {
+		<span class="kw">if</span> dangTat.<span class="f">Load</span>() {
+			w.<span class="f">WriteHeader</span>(http.StatusServiceUnavailable)
+		}
+	})
+	mux.<span class="f">HandleFunc</span>(<span class="s">"/cham"</span>, <span class="kw">func</span>(w http.ResponseWriter, r *http.Request) {
+		ms, _ := strconv.<span class="f">Atoi</span>(r.URL.<span class="f">Query</span>().<span class="f">Get</span>(<span class="s">"ms"</span>))
+		<span class="kw">select</span> {
+		<span class="kw">case</span> &lt;-time.<span class="f">After</span>(time.<span class="f">Duration</span>(ms) * time.Millisecond):
+			io.<span class="f">WriteString</span>(w, <span class="s">"xong\n"</span>)
+		<span class="kw">case</span> &lt;-r.<span class="f">Context</span>().<span class="f">Done</span>(): <span class="c">// bị hủy: code thật truyền ctx này xuống database</span>
+			http.<span class="f">Error</span>(w, <span class="s">"đang tắt, hãy thử lại"</span>, http.StatusServiceUnavailable)
+		}
+	})
+
+	srv := &amp;http.Server{
+		Addr:        <span class="s">":8080"</span>,
+		BaseContext: <span class="kw">func</span>(net.Listener) context.Context { <span class="kw">return</span> viecCtx },
+		Handler: http.<span class="f">HandlerFunc</span>(<span class="kw">func</span>(w http.ResponseWriter, r *http.Request) {
+			<span class="kw">if</span> dangTat.<span class="f">Load</span>() {
+				w.<span class="f">Header</span>().<span class="f">Set</span>(<span class="s">"Connection"</span>, <span class="s">"close"</span>) <span class="c">// HTTP/1.1: đóng sau câu trả lời; HTTP/2: Go gửi GOAWAY</span>
+			}
+			mux.<span class="f">ServeHTTP</span>(w, r)
+		}),
+	}
+	sig := <span class="f">make</span>(<span class="kw">chan</span> os.Signal, <span class="s">2</span>)
+	signal.<span class="f">Notify</span>(sig, syscall.SIGTERM, os.Interrupt)
+	<span class="kw">go</span> <span class="kw">func</span>() {
+		<span class="kw">if</span> <span class="kw">err</span> := srv.<span class="f">ListenAndServe</span>(); !errors.<span class="f">Is</span>(<span class="kw">err</span>, http.ErrServerClosed) {
+			log.<span class="f">Fatal</span>(<span class="kw">err</span>)
+		}
+	}() <span class="c">// ListenAndServe trả về NGAY khi Shutdown được gọi: main không được thoát theo nó</span>
+
+	&lt;-sig
+	tong, boQua := context.<span class="f">WithTimeout</span>(context.<span class="f">Background</span>(), <span class="s">28</span>*time.Second)
+	<span class="kw">defer</span> <span class="f">boQua</span>()
+	<span class="kw">go</span> <span class="kw">func</span>() { &lt;-sig; log.<span class="f">Println</span>(<span class="s">"tín hiệu lần hai: thôi chờ"</span>); <span class="f">boQua</span>() }()
+
+	log.<span class="f">Println</span>(<span class="s">"1. báo not ready, ngừng kéo tin mới"</span>)
+	dangTat.<span class="f">Store</span>(<span class="kw">true</span>)
+	<span class="f">ngungNhan</span>()
+
+	log.<span class="f">Println</span>(<span class="s">"2. chờ load balancer gỡ pod, cổng vẫn mở"</span>)
+	<span class="kw">select</span> {
+	<span class="kw">case</span> &lt;-time.<span class="f">After</span>(<span class="s">5</span> * time.Second):
+	<span class="kw">case</span> &lt;-tong.<span class="f">Done</span>():
+	}
+
+	log.<span class="f">Println</span>(<span class="s">"3. đóng cổng, chờ việc đang chạy"</span>)
+	han, cancel := context.<span class="f">WithTimeout</span>(tong, <span class="s">20</span>*time.Second)
+	<span class="kw">defer</span> <span class="f">cancel</span>()
+	<span class="kw">err</span> := srv.<span class="f">Shutdown</span>(han)
+	<span class="kw">select</span> {
+	<span class="kw">case</span> &lt;-nenDung:
+	<span class="kw">case</span> &lt;-han.<span class="f">Done</span>():
+		<span class="kw">err</span> = han.<span class="f">Err</span>()
+	}
+
+	<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+		log.<span class="f">Println</span>(<span class="s">"4. quá hạn: hủy phần còn lại"</span>)
+		<span class="f">huyViec</span>()
+		c, cancel := context.<span class="f">WithTimeout</span>(context.<span class="f">Background</span>(), time.Second)
+		<span class="kw">defer</span> <span class="f">cancel</span>()
+		<span class="kw">if</span> srv.<span class="f">Shutdown</span>(c) != <span class="kw">nil</span> {
+			srv.<span class="f">Close</span>()
+		}
+		<span class="kw">select</span> {
+		<span class="kw">case</span> &lt;-nenDung:
+		<span class="kw">case</span> &lt;-c.<span class="f">Done</span>():
+		}
+	}
+
+	log.<span class="f">Println</span>(<span class="s">"5. đóng tài nguyên, database sau cùng"</span>)
+	<span class="kw">for</span> _, r := <span class="kw">range</span> []io.Closer{mq, db} {
+		<span class="f">dong</span>(r, time.Second)
+	}
+}
+
+<span class="c">// consume: kéo từng tin, xử lý xong mới commit. Ngừng kéo khi nhan bị hủy.</span>
+<span class="kw">func</span> <span class="f">consume</span>(nhan, viec context.Context, xong <span class="kw">chan</span>&lt;- <span class="kw">struct</span>{}) {
+	<span class="kw">defer</span> <span class="f">close</span>(xong)
+	<span class="kw">for</span> nhan.<span class="f">Err</span>() == <span class="kw">nil</span> {
+		<span class="kw">select</span> {
+		<span class="kw">case</span> &lt;-time.<span class="f">After</span>(<span class="s">300</span> * time.Millisecond): <span class="c">// xử lý một tin</span>
+			<span class="c">// commit offset / ack ở đây, sau khi xử lý xong</span>
+		<span class="kw">case</span> &lt;-viec.<span class="f">Done</span>():
+			<span class="kw">return</span> <span class="c">// chưa commit: broker sẽ giao lại (consumer phải idempotent)</span>
+		}
+	}
+}
+
+<span class="c">// dong: một tài nguyên treo không được giữ chân cả tiến trình.</span>
+<span class="kw">func</span> <span class="f">dong</span>(r io.Closer, toiDa time.Duration) {
+	c := <span class="f">make</span>(<span class="kw">chan</span> <span class="kw">error</span>, <span class="s">1</span>)
+	<span class="kw">go</span> <span class="kw">func</span>() { c &lt;- r.<span class="f">Close</span>() }()
+	<span class="kw">select</span> {
+	<span class="kw">case</span> <span class="kw">err</span> := &lt;-c:
+		<span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> {
+			log.<span class="f">Println</span>(<span class="s">"đóng lỗi:"</span>, <span class="kw">err</span>)
+		}
+	<span class="kw">case</span> &lt;-time.<span class="f">After</span>(toiDa):
+		log.<span class="f">Println</span>(<span class="s">"đóng quá hạn, bỏ qua"</span>)
+	}
+}</pre>
+<h3>Kubernetes</h3>
+<div class="file">deployment.yaml · phần liên quan tới tắt pod</div>
+<pre><span class="kw">spec</span>:
+  <span class="kw">terminationGracePeriodSeconds</span>: <span class="s">30</span>    <span class="c"># phải lớn hơn tổng ngân sách trong app (28 s)</span>
+  <span class="kw">containers</span>:
+  - <span class="kw">name</span>: api
+    <span class="kw">image</span>: shop-api:<span class="s">2</span>
+    <span class="kw">command</span>: [<span class="s">"/app/server"</span>]           <span class="c"># dạng mảng: app là PID 1, nhận SIGTERM</span>
+    <span class="kw">readinessProbe</span>:
+      <span class="kw">httpGet</span>: { path: /readyz, port: <span class="s">8080</span> }
+      <span class="kw">periodSeconds</span>: <span class="s">5</span>
+    <span class="c"># Không sửa được app thì dùng khối dưới THAY cho 5 giây chờ trong code, đừng dùng cả hai.</span>
+    <span class="c"># lifecycle:</span>
+    <span class="c">#   preStop:</span>
+    <span class="c">#     exec: { command: ["sleep", "5"] }</span></pre>
+<h3>Mô phỏng</h3>
+<div class="file">tatpod.js · load balancer và pod trong một file, sinh ra các số ở mục ① và ②</div>
+<pre><span class="c">// node tatpod.js &lt;ngay|dong|cho&gt;   (chỉ cần Node, không cài gì)</span>
+<span class="c">// Tiến trình cha đóng vai load balancer kiêm người gọi; mỗi pod là một tiến trình con.</span>
+<span class="c">// Cha thay lần lượt 3 pod cũ bằng 3 pod mới, giống một lần deploy.</span>
+<span class="kw">const</span> { fork } = <span class="f">require</span>(<span class="s">"child_process"</span>);
+<span class="kw">const</span> http = <span class="f">require</span>(<span class="s">"http"</span>);
+<span class="kw">const</span> sleep = ms =&gt; <span class="kw">new</span> <span class="f">Promise</span>(r =&gt; <span class="f">setTimeout</span>(r, ms));
+<span class="kw">const</span> LAN_TRUYEN = <span class="s">2000</span>;   <span class="c">// LB chỉ gỡ pod cũ sau khi ta ra lệnh tắt chừng này ms (số tự đặt)</span>
+<span class="kw">const</span> CHO = <span class="s">5000</span>;          <span class="c">// pod "cho" giữ cổng mở thêm chừng này ms</span>
+
+<span class="kw">if</span> (process.argv[<span class="s">2</span>] === <span class="s">"pod"</span>) {
+  <span class="kw">const</span> cach = process.argv[<span class="s">3</span>];
+  <span class="kw">let</span> dangTat = <span class="kw">false</span>;
+  <span class="kw">const</span> server = http.<span class="f">createServer</span>((req, res) =&gt; {
+    <span class="f">setTimeout</span>(() =&gt; {
+      <span class="kw">if</span> (dangTat) res.<span class="f">setHeader</span>(<span class="s">"Connection"</span>, <span class="s">"close"</span>);   <span class="c">// báo LB: đừng dùng lại kết nối này</span>
+      res.<span class="f">end</span>(<span class="s">"ok"</span>);
+    }, +req.url.<span class="f">slice</span>(<span class="s">1</span>));
+  });
+  server.<span class="f">listen</span>(<span class="s">0</span>, () =&gt; process.<span class="f">send</span>(server.<span class="f">address</span>().port));
+  <span class="kw">const</span> dong = () =&gt; server.<span class="f">close</span>(() =&gt; process.<span class="f">exit</span>(<span class="s">0</span>));  <span class="c">// ngừng nhận mới, đóng kết nối rảnh, chờ việc dở</span>
+  <span class="c">// Lệnh tắt đi qua IPC, đóng vai SIGTERM: trên Windows, kill("SIGTERM") giết luôn, handler không chạy.</span>
+  process.<span class="f">on</span>(<span class="s">"message"</span>, () =&gt; {
+    <span class="kw">if</span> (cach === <span class="s">"ngay"</span>) process.<span class="f">exit</span>(<span class="s">143</span>);                <span class="c">// như một app không xử lý SIGTERM</span>
+    <span class="kw">if</span> (cach === <span class="s">"dong"</span>) { dangTat = <span class="kw">true</span>; <span class="kw">return</span> <span class="f">dong</span>(); }
+    dangTat = <span class="kw">true</span>;                                        <span class="c">// "cho"</span>
+    <span class="f">setTimeout</span>(dong, CHO);
+  });
+} <span class="kw">else</span> {
+  <span class="f">main</span>(process.argv[<span class="s">2</span>] || <span class="s">"ngay"</span>);
+}
+
+<span class="kw">async</span> <span class="kw">function</span> <span class="f">main</span>(cach) {
+  <span class="kw">if</span> (![<span class="s">"ngay"</span>, <span class="s">"dong"</span>, <span class="s">"cho"</span>].<span class="f">includes</span>(cach)) <span class="kw">throw</span> <span class="kw">new</span> <span class="f">Error</span>(<span class="s">"chọn: ngay | dong | cho"</span>);
+  <span class="kw">const</span> taoPod = () =&gt; <span class="kw">new</span> <span class="f">Promise</span>(r =&gt; {
+    <span class="kw">const</span> con = <span class="f">fork</span>(__filename, [<span class="s">"pod"</span>, cach]);
+    con.<span class="f">once</span>(<span class="s">"message"</span>, port =&gt; <span class="f">r</span>({ con, port, agent: <span class="kw">new</span> http.<span class="f">Agent</span>({ keepAlive: <span class="kw">true</span> }) }));
+  });
+  <span class="kw">const</span> pool = [<span class="kw">await</span> <span class="f">taoPod</span>(), <span class="kw">await</span> <span class="f">taoPod</span>(), <span class="kw">await</span> <span class="f">taoPod</span>()];
+  <span class="kw">const</span> dem = { gui: <span class="s">0</span>, ok: <span class="s">0</span>, moi: <span class="s">0</span>, cu: <span class="s">0</span>, khac: <span class="s">0</span> };
+  <span class="kw">let</span> n = <span class="s">0</span>, dangBay = <span class="s">0</span>;
+
+  <span class="kw">function</span> <span class="f">goi</span>() {
+    <span class="kw">const</span> pod = pool[n % pool.length];
+    <span class="kw">const</span> ms = n % <span class="s">20</span> === <span class="s">0</span> ? <span class="s">1500</span> : <span class="s">100</span>;                  <span class="c">// 5% request chậm</span>
+    n++; dem.gui++; dangBay++;
+    <span class="kw">let</span> xong = <span class="kw">false</span>;
+    <span class="kw">const</span> ket = k =&gt; { <span class="kw">if</span> (!xong) { xong = <span class="kw">true</span>; dangBay--; dem[k]++; } };
+    <span class="kw">const</span> req = http.<span class="f">get</span>({ port: pod.port, path: <span class="s">"/"</span> + ms, agent: pod.agent }, res =&gt; {
+      res.<span class="f">resume</span>();
+      res.<span class="f">on</span>(<span class="s">"end"</span>, () =&gt; <span class="f">ket</span>(res.statusCode === <span class="s">200</span> ? <span class="s">"ok"</span> : <span class="s">"khac"</span>));
+      res.<span class="f">on</span>(<span class="s">"error"</span>, () =&gt; <span class="f">ket</span>(<span class="s">"cu"</span>));
+    });
+    <span class="c">// lỗi trên kết nối dùng lại, hoặc đứt giữa chừng ("cu"); không mở được kết nối ("moi")</span>
+    req.<span class="f">on</span>(<span class="s">"error"</span>, e =&gt; <span class="f">ket</span>(e.code === <span class="s">"ECONNREFUSED"</span> ? <span class="s">"moi"</span> : e.code === <span class="s">"ECONNRESET"</span> || e.code === <span class="s">"EPIPE"</span> ? <span class="s">"cu"</span> : <span class="s">"khac"</span>));
+    req.<span class="f">setTimeout</span>(<span class="s">10000</span>, () =&gt; { <span class="f">ket</span>(<span class="s">"khac"</span>); req.<span class="f">destroy</span>(); });
+  }
+  <span class="kw">const</span> t0 = Date.<span class="f">now</span>();
+  <span class="kw">const</span> may = <span class="f">setInterval</span>(() =&gt; { <span class="kw">while</span> (dem.gui &lt; Math.<span class="f">min</span>(Date.<span class="f">now</span>() - t0, <span class="s">30000</span>) / <span class="s">5</span>) <span class="f">goi</span>(); }, <span class="s">5</span>);   <span class="c">// 200 request/giây, trong 30 giây</span>
+
+  <span class="kw">await</span> <span class="f">sleep</span>(<span class="s">2000</span>);
+  <span class="kw">for</span> (<span class="kw">const</span> cu <span class="kw">of</span> pool.<span class="f">slice</span>()) {
+    pool.<span class="f">push</span>(<span class="kw">await</span> <span class="f">taoPod</span>());                             <span class="c">// pod mới sẵn sàng trước</span>
+    <span class="kw">const</span> daThoat = <span class="kw">new</span> <span class="f">Promise</span>(r =&gt; cu.con.<span class="f">once</span>(<span class="s">"exit"</span>, r));
+    cu.con.<span class="f">send</span>(<span class="s">"tat"</span>);                                    <span class="c">// rồi mới tắt pod cũ...</span>
+    <span class="f">setTimeout</span>(() =&gt; pool.<span class="f">splice</span>(pool.<span class="f">indexOf</span>(cu), <span class="s">1</span>), LAN_TRUYEN);   <span class="c">// ...còn LB biết muộn hơn</span>
+    <span class="kw">const</span> kill = <span class="f">setTimeout</span>(() =&gt; cu.con.<span class="f">kill</span>(<span class="s">"SIGKILL"</span>), <span class="s">30000</span>);
+    <span class="kw">await</span> daThoat; <span class="f">clearTimeout</span>(kill);
+    <span class="kw">await</span> <span class="f">sleep</span>(LAN_TRUYEN + <span class="s">500</span>);                         <span class="c">// đợi LB gỡ xong rồi mới thay pod kế</span>
+  }
+  <span class="kw">await</span> <span class="f">sleep</span>(Math.<span class="f">max</span>(<span class="s">0</span>, <span class="s">30500</span> - (Date.<span class="f">now</span>() - t0)));
+  <span class="f">clearInterval</span>(may);
+  <span class="kw">while</span> (dangBay) <span class="kw">await</span> <span class="f">sleep</span>(<span class="s">50</span>);
+  console.<span class="f">log</span>(<span class="s">`cach=${cach}  gui ${dem.gui}  ok ${dem.ok}  loi ${dem.gui - dem.ok}`</span> +
+    <span class="s">`  (khong_noi_duoc ${dem.moi} · dut_ket_noi ${dem.cu} · khac ${dem.khac})`</span>);
+  pool.<span class="f">forEach</span>(p =&gt; { p.agent.<span class="f">destroy</span>(); p.con.<span class="f">kill</span>(); });
+}</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="The Linux Programming Interface (Kerrisk).pdf" data-page="437" data-vi="The Linux Programming Interface (Kerrisk).vi.mono.pdf">The Linux Programming Interface · SIGTERM và SIGKILL</a><span class="why">Tín hiệu nào bắt được, và vì sao chương trình tử tế phải xử lý SIGTERM.</span></li>
+<li><a class="book" data-file="HTTP The Definitive Guide (Gourley, Totty).pdf" data-page="123" data-vi="HTTP The Definitive Guide (Gourley, Totty).vi.mono.pdf">HTTP: The Definitive Guide · The Mysteries of Connection Close</a><span class="why">Đóng một nửa, đóng cả hai chiều, và vì sao đóng vội thì phía kia nhận reset.</span></li>
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="246" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · GOAWAY</a><span class="why">Cách HTTP/2 báo ngừng mở stream mới mà không cắt stream đang chạy.</span></li>
+<li><a class="book" data-file="Network Programming with Go (Adam Woodbeck).pdf" data-page="236">Network Programming with Go · Shutdown</a><span class="why">Server Go bắt tín hiệu, gọi Shutdown và đợi nó xong.</span></li>
+<li><a class="book" data-file="Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf" data-page="208">Cloud Native Go · Disposability</a><span class="why">Dịch vụ trên cloud phải tắt được bất cứ lúc nào: trả việc về hàng đợi, đóng kết nối.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const X0 = [20, 315, 610], W3 = 270;
+const tx = t => 20 + t * 860 / 30;
+/* một bước: t = giây từ lúc xóa pod; k, l = [dòng phụ, trạng thái] của Kubernetes và LB;
+   a = nguồn việc [kết nối mới, keep-alive, consumer]; p = trong pod [cổng, đang chạy, database] */
+const F = (t, k, l, a, p, n, term, x) => ({ t, k, l, a, p, n, term, ...x });
+TC.stepper({
+  el: "#demo", vb: [900, 450], aria: "Một pod bị tắt: request đến muộn, thứ tự các pha và ngân sách 30 giây",
+  legend: [["hl", "đang làm"], ["ok", "an toàn"], ["warn", "đang đóng dần"], ["fail", "rơi request"]],
+  term: true,
+  modes: [
+    { name: "Tắt ngay", sub: "không bắt tín hiệu", steps: [
+      F(0, ["xóa pod A", "hl"], ["vẫn thấy A, B, C", ""], [["đang tới A", "", 1], ["đang dùng A", "", 1], ["đang kéo tin", "", 1]], [["đang mở", "ok"], ["11 request", "hl"], ["đang mở", "ok"]],
+        "Lệnh xóa vừa tới. Kubernetes gửi SIGTERM xuống node và đồng thời báo cho phía mạng. Hai việc này không đợi nhau.", [T("$ kubectl delete pod shop-api-a", "p")]),
+      F(0.1, ["đã gửi SIGTERM", "hl"], ["chưa cập nhật", "warn"], [["đang tới A", "bad", 1], ["đang dùng A", "bad", 1], ["tin chưa commit", "warn", 0]], [["đã chết", "bad"], ["11 cái bị cắt", "bad"], ["đứt ngang", "bad"]],
+        "App không bắt SIGTERM nên chết ngay. Request đang làm dở mất câu trả lời, giao dịch đang mở bị database hủy. Tin đang xử lý sẽ được giao lại.", [T("11 request đang chạy → connection reset", "err")]),
+      F(1, ["pod A đã thoát", ""], ["vẫn gửi cho A", "bad"], [["bị từ chối", "bad", 1], ["bị reset", "bad", 1], ["ngừng", "ghost", 0]], [["không ai nghe", "bad"], ["trống", "ghost"], ["đã mất", "ghost"]],
+        "LB chưa biết pod đã chết nên vẫn chia việc cho nó. Mỗi request mới vào A là một lỗi. Đây là phần lớn số lỗi đo được: 299 trên 331.", [T("LB → A: connect refused → 502", "err")]),
+      F(2, ["pod A đã thoát", ""], ["đã gỡ A", "ok"], [["sang B, C", "ok", 0], ["sang B, C", "ok", 0], ["pod khác nhận", "", 0]], [["đã tắt", "ghost"], ["trống", "ghost"], ["đã mất", "ghost"]],
+        "Hai giây sau danh sách mới cập nhật xong (số của mô phỏng). Lỗi tự hết, nên rất dễ bị bỏ qua cho tới lần deploy sau.", [T("đo cả đợt deploy: 331 lỗi / 6000", "err")], { cut: 1 }),
+    ] },
+    { name: "Đóng cổng ngay", sub: "bắt SIGTERM, vội", steps: [
+      F(0, ["xóa pod A", "hl"], ["vẫn thấy A, B, C", ""], [["đang tới A", "", 1], ["đang dùng A", "", 1], ["đang kéo tin", "", 1]], [["đang mở", "ok"], ["11 request", "hl"], ["đang mở", "ok"]],
+        "Cùng lệnh xóa. Lần này app có bắt SIGTERM và gọi hàm tắt của server HTTP ngay lập tức.", [T("SIGTERM → server.close()", "p")]),
+      F(0.1, ["đã gửi SIGTERM", "hl"], ["chưa cập nhật", "warn"], [["bị từ chối", "bad", 1], ["có thể trúng reset", "warn", 1], ["ngừng kéo", "ok", 0]], [["đã đóng", "bad"], ["xử nốt 11", "hl"], ["đang mở", "ok"]],
+        "Việc đang làm được giữ lại, đó là tiến bộ. Nhưng cổng đã đóng trong khi LB còn gửi kết nối mới tới. Kết nối rảnh bị đóng cũng có thể đúng lúc LB đang gửi trên nó.", [T("LB → A: connect refused → 502", "err")]),
+      F(1.6, ["pod A đã thoát", ""], ["vẫn gửi cho A", "bad"], [["bị từ chối", "bad", 1], ["bị từ chối", "bad", 1], ["pod khác nhận", "", 0]], [["đã đóng", "ghost"], ["xong hết", "ok"], ["đã đóng", "ok"]],
+        "Request dài nhất 1,5 giây, nên giây 1,6 đã xong việc, đóng database, thoát mã 0. Trông rất gọn. Nhưng LB chưa cập nhật và vẫn gửi việc tới một cổng không còn ai nghe.", [T("exit 0 · LB → A: connect refused → 502", "err")]),
+      F(2, ["pod A đã thoát", ""], ["đã gỡ A", "ok"], [["sang B, C", "ok", 0], ["sang B, C", "ok", 0], ["pod khác nhận", "", 0]], [["đã đóng", "ghost"], ["trống", "ghost"], ["đã đóng", "ghost"]],
+        "LB cập nhật xong thì hết lỗi. Số request bị từ chối bằng gần đúng kiểu tắt ngay: 301 so với 299. Phần thiếu là vài giây chờ trước khi đóng cổng.", [T("đo cả đợt deploy: 301 lỗi / 6000", "err")], { cut: 1 }),
+    ] },
+    { name: "Đúng thứ tự", sub: "chờ rồi mới đóng", steps: [
+      F(0, ["đã gửi SIGTERM", "hl"], ["chưa cập nhật", "warn"], [["vẫn phục vụ", "ok", 1], ["vẫn phục vụ", "ok", 1], ["ngừng kéo", "warn", 0]], [["vẫn mở", "ok"], ["11 request", "hl"], ["đang mở", "ok"]],
+        "Pha 1: báo not ready và ngừng kéo tin mới. Cổng vẫn mở. Consumer không đi qua LB nên dừng được ngay.", [T("1. not ready, ngừng kéo tin", "p")]),
+      F(1, ["đang chờ A thoát", ""], ["vẫn gửi cho A", "warn"], [["trả lời + close", "ok", 1], ["trả lời + close", "ok", 1], ["làm nốt, commit", "ok", 0]], [["vẫn mở", "ok"], ["có export 6 s", "hl"], ["đang mở", "ok"]],
+        "Pha 2: chờ lan truyền. Request đến muộn được phục vụ như thường, kèm Connection: close để LB bỏ kết nối đó. Trong số đó có một lệnh xuất file mất 6 giây, tới ở giây thứ 1.", [T("2. chờ 5 s, vẫn phục vụ", "p")]),
+      F(2, ["đang chờ A thoát", ""], ["đã gỡ A", "ok"], [["sang B, C", "ok", 0], ["sang B, C", "ok", 0], ["đã commit", "ok", 0]], [["vẫn mở", "warn"], ["export 6 s", "hl"], ["đang mở", "ok"]],
+        "LB đã gỡ A nhưng app không biết lúc nào chuyện đó xảy ra, nên nó chờ đủ 5 giây kể cả khi đang rảnh. 5 giây phải dài hơn LB chậm nhất.", [T("LB cập nhật xong ở giây thứ 2", "ok")], { cut: 1 }),
+      F(5, ["đang chờ A thoát", ""], ["đã gỡ A", "ok"], [["không còn", "ghost", 0], ["đã đóng", "ghost", 0], ["đã dừng", "ghost", 0]], [["đã đóng", "warn"], ["export còn 2 s", "hl"], ["đang mở", "ok"]],
+        "Pha 3 và 4: đóng listener và kết nối rảnh, rồi chờ việc đang chạy, tối đa 20 giây. Lệnh xuất file còn chạy tới giây 7, database vẫn mở vì nó đang dùng.", [T("3. đóng cổng · 4. chờ việc, tối đa 20 s", "p")], { cut: 1 }),
+      F(7, ["pod A đã thoát", "ok"], ["đã gỡ A", "ok"], [["không còn", "ghost", 0], ["không còn", "ghost", 0], ["đã đóng", "ok", 0]], [["đã đóng", "ghost"], ["xong hết", "ok"], ["đóng sau cùng", "ok"]],
+        "Xuất file xong ở giây thứ 7 thì đi tiếp luôn, không chờ đủ 25. Pha 6: đóng consumer, rồi database sau cùng. Thoát mã 0, còn xa mốc SIGKILL.", [T("6. đóng database · exit 0", "ok"), T("đo cả đợt deploy: 0 lỗi / 6000", "ok")], { cut: 1 }),
+    ] },
+    { name: "Quá hạn", sub: "báo cáo 60 giây", steps: [
+      F(5, ["đang chờ A thoát", ""], ["đã gỡ A", "ok"], [["không còn", "ghost", 0], ["còn 1 chờ kết quả", "hl", 1], ["đã dừng", "ghost", 0]], [["đã đóng", "warn"], ["báo cáo 60 s", "hl"], ["đang mở", "ok"]],
+        "Cùng thứ tự đúng, nhưng có một báo cáo cần 60 giây. Nó không thể vừa trong ân hạn 30 giây.", [T("4. chờ việc, tối đa 20 s", "p")], { cut: 1 }),
+      F(25, ["đếm: còn 5 s", "warn"], ["đã gỡ A", "ok"], [["không còn", "ghost", 0], ["nhận 503", "warn", 1], ["đã dừng", "ghost", 0]], [["đã đóng", "ghost"], ["bị hủy, rollback", "warn"], ["đang mở", "ok"]],
+        "Pha 5: hết 20 giây thì app chủ động hủy. Truy vấn được dừng, giao dịch rollback, client nhận lỗi rõ ràng và gửi lại được nếu request có idempotency key.", [T("5. quá hạn: hủy, chờ tối đa 1 s", "warn")], { cut: 1 }),
+      F(26, ["đếm: còn 4 s", ""], ["đã gỡ A", "ok"], [["không còn", "ghost", 0], ["đã trả lời", "ok", 0], ["đã đóng", "ok", 0]], [["đã đóng", "ghost"], ["trống", "ok"], ["đóng sau cùng", "ok"]],
+        "Đóng tài nguyên sau khi việc bị hủy đã dừng, mỗi cái tối đa 1 giây. Xong trước giây 28, còn 2 giây dư.", [T("6. đóng tài nguyên · exit 0", "ok")], { cut: 1 }),
+      F(30, ["SIGKILL", "bad"], ["đã gỡ A", "ok"], [["không còn", "ghost", 0], ["bị reset", "bad", 1], ["không kịp đóng", "bad", 0]], [["đã đóng", "ghost"], ["đứt ngang", "bad"], ["đứt ngang", "bad"]],
+        "Nếu app chờ không giới hạn, tới giây 30 kernel giết nó. Không rollback chủ động, không commit offset, client chỉ thấy đứt kết nối và không biết báo cáo đã làm tới đâu.", [T("nếu không đặt hạn: exit 137", "err")], { cut: 1 }),
+    ] },
+  ],
+  draw(g, S) {
+    const box = (x, y, w, title, c, key) => g.box(x, y, w, 60, { title, sub: c[0], state: c[1], center: true, key: key + c[0] });
+    box(20, 14, W3, "Kubernetes", S.k, "k");
+    box(610, 14, W3, "Load balancer", S.l, "l");
+    g.arrow([294, 44], [606, 44], S.cut ? "đã báo" : "đang báo", { ok: !!S.cut, color: S.cut ? "" : "warn", key: "u" + S.cut });
+    ["kết nối mới", "keep-alive cũ", "consumer"].forEach((t, i) => {
+      const [sub, st, flow] = S.a[i];
+      box(X0[i], 124, W3, t, [sub, st], "a" + i);
+      if (flow) g.arrow([X0[i] + 135, 188], [X0[i] + 135, 250], "", { bad: st === "bad", ok: st === "ok", key: "f" + i + st });
+    });
+    g.text(20, 240, "pod A", { size: 15, weight: 700 });
+    ["cổng 8080", "đang chạy", "pool database"].forEach((t, i) => box(X0[i], 254, W3, t, S.p[i], "p" + i));
+    g.text(20, 346, "ân hạn 30 giây, hiện ở giây " + String(S.t).replace(".", ","), { size: 15, weight: 700 });
+    g.box(tx(0), 358, tx(5) - tx(0) - 2, 40, { title: "chờ 5 s", center: true, r: 4, state: S.t < 5 ? "hl" : "", key: "w" });
+    g.box(tx(5), 358, tx(25) - tx(5) - 2, 40, { title: "xử nốt, tối đa 20 s", center: true, r: 4, state: S.t >= 5 && S.t < 25 ? "hl" : "", key: "d" });
+    g.box(tx(25), 358, tx(28) - tx(25) - 2, 40, { r: 4, state: S.t >= 25 && S.t < 28 ? "warn" : "", key: "c" });
+    g.box(tx(28), 358, tx(30) - tx(28) - 3, 40, { r: 4, state: S.t >= 30 ? "bad" : "ghost", key: "s" });
+    const mx = Math.max(23, Math.min(877, tx(S.t)));
+    g.line([mx, 400], [mx, 414], { color: S.t >= 30 ? "bad" : "acc", width: 6 });
+    g.text(880, 432, "cuối thanh: hủy 1 s, đóng 2 s, dư 2 s", { anchor: "end", size: 14, color: "mu" });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Bản “tắt vội”: đóng cổng rồi đóng luôn tài nguyên. Viết lại cho đúng.
+function createShutdown(env, opt) {
+  async function handle(fn) {
+    const value = await fn(new AbortController().signal);
+    return { value, close: false };
+  }
+  async function shutdown() {
+    env.stopAccepting();
+    for (const r of env.resources) await r.close();
+    return { aborted: 0, stuck: 0, failed: [] };
+  }
+  return { handle, shutdown };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function createShutdown(env, opt) {
+  const huy = new AbortController();
+  let dangChay = 0, dongCong = false, ketQua = null, lanHai;
+  const voi = new Promise(r => (lanHai = r));          // resolve khi shutdown() được gọi lần hai
+  let choHet = [];
+  const hetViec = () => (dangChay ? new Promise(r => choHet.push(r)) : Promise.resolve());
+
+  async function handle(fn) {
+    if (dongCong) throw Object.assign(new Error("đã đóng"), { code: "CLOSED" });
+    dangChay++;
+    try {
+      const value = await fn(huy.signal);
+      return { value, close: ketQua !== null };         // xét lúc việc XONG
+    } finally {
+      if (--dangChay === 0) choHet.splice(0).forEach(r => r());
+    }
+  }
+
+  async function chay() {
+    const t0 = env.now();
+    env.setReady(false);
+    env.stopFetching();
+    await Promise.race([env.sleep(opt.waitMs), voi]);   // đủ thời gian, kể cả khi đang rảnh
+
+    dongCong = true;
+    env.stopAccepting();
+    env.closeIdle();
+
+    const deDanh = opt.abortMs + opt.closeMs * env.resources.length;
+    const han = Math.max(0, Math.min(opt.drainMs, t0 + opt.totalMs - deDanh - env.now()));
+    await Promise.race([hetViec(), env.sleep(han), voi]);
+
+    const aborted = dangChay;
+    if (aborted) {
+      huy.abort();
+      await Promise.race([hetViec(), env.sleep(opt.abortMs)]);
+    }
+    const stuck = dangChay;
+
+    const failed = [];
+    for (const r of [...env.resources].reverse()) {
+      const xong = await Promise.race([
+        new Promise(res => res(r.close())).then(() => true, () => false),
+        env.sleep(opt.closeMs).then(() => false),
+      ]);
+      if (!xong) failed.push(r.name);
+    }
+    return { aborted, stuck, failed };
+  }
+
+  function shutdown() {
+    if (ketQua) { lanHai(); return ketQua; }
+    ketQua = chay();
+    return ketQua;
+  }
+  return { handle, shutdown };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-11-6", file: "shutdown.js", ntests: 13, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = "";
+    const OPT = { waitMs: 5000, drainMs: 20000, abortMs: 1000, closeMs: 1000, totalMs: 28000 };
+    function makeEnv(code) {
+      const { createShutdown } = load(code, ["createShutdown"]);
+      const log = [];
+      const note = what => log.push([now(), what]);
+      return {
+        log,
+        // res: tên, hoặc { name, ms, hang, boom: "throw" | "reject" }
+        make(extra = {}, res = ["db", "kafka"]) {
+          const resources = res.map(x => typeof x === "string" ? { name: x } : x).map(c => ({
+            name: c.name,
+            close() {
+              note("close " + c.name);
+              if (c.boom === "throw") throw new Error("boom");
+              if (c.boom === "reject") return Promise.reject(new Error("boom"));
+              if (c.hang) return new Promise(() => {});
+              return sleep(c.ms || 0).then(() => { note("closed " + c.name); });
+            },
+          }));
+          const env = { now, sleep, resources,
+            setReady: v => note("ready " + v), stopFetching: () => note("stopFetching"),
+            stopAccepting: () => note("stopAccepting"), closeIdle: () => note("closeIdle") };
+          const sd = createShutdown(env, { ...OPT, ...extra });
+          ok(sd && typeof sd.handle === "function" && typeof sd.shutdown === "function", "createShutdown() phải trả về { handle, shutdown }");
+          return sd;
+        },
+        // một việc mất ms; bị hủy thì dừng sau rollback ms (o.deaf: lờ lệnh hủy)
+        job(ms, o = {}) {
+          const st = { called: false, abortedAt: null };
+          st.fn = async signal => {
+            st.called = true;
+            if (o.deaf) { await sleep(ms); return "xong"; }
+            const cancel = new Promise(r => {
+              const f = () => { if (!st.done) { st.abortedAt = now(); r("abort"); } };
+              signal.aborted ? f() : signal.addEventListener("abort", f);
+            });
+            if (await Promise.race([sleep(ms).then(() => { if (st.abortedAt === null) st.done = true; return "done"; }), cancel]) === "abort") { await sleep(o.rollback || 0); throw new Error("aborted"); }
+            return "xong";
+          };
+          return st;
+        },
+        at: t => sleep(t - now()),
+      };
+    }
+    // bọc promise để không có lỗi nào bị bỏ rơi
+    const track = p => { const s = { done: false }; s.p = Promise.resolve(p).then(v => { s.done = true; s.v = v; s.t = now(); return s; }, e => { s.done = true; s.e = e; s.t = now(); return s; }); return s; };
+    const times = (e, what) => e.log.filter(x => x[1] === what).map(x => x[0]);
+    const when = (e, what, t, label) => {
+      const got = times(e, what);
+      ok(got.length === 1, label + ": “" + what + "” phải được gọi đúng 1 lần, thực tế " + got.length + " lần");
+      ok(Math.abs(got[0] - t) <= 60, label + ": “" + what + "” phải ở mốc " + t + " ms, thực tế " + got[0] + " ms");
+    };
+    const report = (s, aborted, stuck, failed) => {
+      ok(!s.e, "shutdown() bị reject: " + (s.e && s.e.message));
+      const r = s.v; last = JSON.stringify(r);
+      ok(r && r.aborted === aborted && r.stuck === stuck && JSON.stringify(r.failed) === JSON.stringify(failed),
+        "kết quả phải là " + JSON.stringify({ aborted, stuck, failed }) + ", nhận " + JSON.stringify(r));
+    };
+    const TESTS = [
+      { name: "Báo trước, đóng sau", desc: "Không có việc nào: vẫn chờ đủ 5 giây rồi mới đóng cổng. Đóng kafka xong mới đóng db.",
+        async run(e) { const sd = e.make({}, [{ name: "db", ms: 300 }, { name: "kafka", ms: 300 }]); const s = await track(sd.shutdown()).p;
+          when(e, "ready false", 0, "lúc bắt đầu"); when(e, "stopFetching", 0, "lúc bắt đầu");
+          when(e, "stopAccepting", 5000, "sau khi chờ"); when(e, "closeIdle", 5000, "sau khi chờ");
+          when(e, "close kafka", 5000, "tài nguyên mở sau đóng trước"); when(e, "close db", 5300, "db sau cùng");
+          report(s, 0, 0, []); } },
+      { name: "Đến trong lúc lan truyền", desc: "Việc tới ở 4,8 giây vẫn được làm, có close = true, và được chờ xong. Trước khi tắt thì close = false.",
+        async run(e) { const sd = e.make(); const a = await track(sd.handle(e.job(100).fn)).p;
+          ok(!a.e && a.v.value === "xong" && a.v.close === false, "trước khi tắt: handle phải trả { value: \"xong\", close: false }");
+          const s = track(sd.shutdown()); await e.at(4800); const j = e.job(700); const h = track(sd.handle(j.fn));
+          await h.p; ok(!h.e && h.v.value === "xong", "việc đến trong lúc chờ phải được phục vụ, lại nhận lỗi: " + (h.e && h.e.message));
+          ok(h.v.close === true, "đang tắt thì close phải là true"); await s.p; report(s, 0, 0, []);
+          when(e, "close kafka", 5500, "chờ việc này xong"); } },
+      { name: "Đóng cổng rồi thì từ chối", desc: "Sau 5 giây, việc mới bị reject với code CLOSED và không được chạy, cả khi còn đang xử nốt lẫn khi đã tắt xong.",
+        async run(e) { const sd = e.make(); const long = track(sd.handle(e.job(9000).fn)); const s = track(sd.shutdown());
+          for (const t of [5200, 12000]) { await e.at(t); const j = e.job(100); const h = track(sd.handle(j.fn)); await h.p;
+            ok(h.e && h.e.code === "CLOSED", "lúc " + t + " ms: phải reject với code \"CLOSED\""); ok(!j.called, "lúc " + t + " ms: không được gọi fn"); }
+          await s.p; await long.p; report(s, 0, 0, []); } },
+      { name: "Chờ việc dở, xong là đi", desc: "Hai việc xong ở 8 và 12 giây: đóng tài nguyên lúc 12 giây, không sớm hơn, không đợi tới hết hạn.",
+        async run(e) { const sd = e.make(); const x = e.job(8000), y = e.job(12000); const a = track(sd.handle(x.fn)), b = track(sd.handle(y.fn));
+          const s = await track(sd.shutdown()).p; await a.p; await b.p; report(s, 0, 0, []);
+          when(e, "close kafka", 12000, "ngay khi hết việc"); ok(x.abortedAt === null && y.abortedAt === null, "không việc nào được bị hủy");
+          ok(!b.e && b.v.close === true, "việc bắt đầu trước nhưng xong khi đang tắt: close phải là true"); } },
+      { name: "Việc lỗi vẫn đếm xong", desc: "fn ném lỗi ngay hoặc reject: lỗi giữ nguyên, bộ đếm vẫn giảm, không phải chờ tới hết hạn.",
+        async run(e) { const sd = e.make(); const boom = new Error("hỏng");
+          const a = track(sd.handle(() => { throw boom; })); const b = track(sd.handle(async () => { await sleep(7000); throw boom; }));
+          const s = await track(sd.shutdown()).p; await a.p; await b.p;
+          ok(a.e === boom && b.e === boom, "handle phải reject đúng lỗi mà fn ném ra"); report(s, 0, 0, []); when(e, "close kafka", 7000, "sau khi việc lỗi kết thúc"); } },
+      { name: "Hết hạn thì hủy", desc: "Việc 60 giây bị hủy ở 25 giây (5 chờ + 20 xử nốt). Việc 12 giây vẫn xong bình thường.",
+        async run(e) { const sd = e.make(); const slow = e.job(60000), fast = e.job(12000); const a = track(sd.handle(slow.fn)), b = track(sd.handle(fast.fn));
+          const s = await track(sd.shutdown()).p; await a.p; await b.p; report(s, 1, 0, []);
+          ok(slow.abortedAt !== null && Math.abs(slow.abortedAt - 25000) <= 60, "phải hủy ở mốc 25000 ms, thực tế " + slow.abortedAt);
+          ok(fast.abortedAt === null && !b.e, "việc xong kịp hạn không được hỏng"); when(e, "close kafka", 25000, "việc đã dừng là đóng ngay"); } },
+      { name: "drainMs tính từ lúc đóng cổng", desc: "drainMs = 8000: hạn xử nốt là 5 + 8 = 13 giây.",
+        async run(e) { const sd = e.make({ drainMs: 8000 }); const j = e.job(60000); const a = track(sd.handle(j.fn)); const s = await track(sd.shutdown()).p; await a.p;
+          report(s, 1, 0, []); ok(j.abortedAt !== null && Math.abs(j.abortedAt - 13000) <= 60, "phải hủy ở mốc 13000 ms, thực tế " + j.abortedAt); } },
+      { name: "Chờ rollback rồi mới đóng", desc: "Việc cần 600 ms để dừng sau khi bị hủy: tài nguyên chỉ được đóng sau đó.",
+        async run(e) { const sd = e.make(); const a = track(sd.handle(e.job(60000, { rollback: 600 }).fn)); const s = await track(sd.shutdown()).p; await a.p;
+          report(s, 1, 0, []); when(e, "close kafka", 25600, "sau khi rollback xong"); } },
+      { name: "Việc không nghe lời", desc: "Việc lờ lệnh hủy: chờ thêm đúng abortMs rồi vẫn đóng, báo stuck = 1.",
+        async run(e) { const sd = e.make(); track(sd.handle(e.job(90000, { deaf: true }).fn)); const s = await track(sd.shutdown()).p;
+          report(s, 1, 1, []); when(e, "close kafka", 26000, "hết abortMs"); } },
+      { name: "Trần cho cả quá trình", desc: "waitMs = 15000 thì chỉ còn xử nốt tới 25 giây. Ba tài nguyên thì phải dừng ở 24 giây.",
+        async run(e) { let sd = e.make({ waitMs: 15000 }); let j = e.job(90000); let a = track(sd.handle(j.fn)); let s = await track(sd.shutdown()).p; await a.p;
+          report(s, 1, 0, []); ok(j.abortedAt !== null && Math.abs(j.abortedAt - 25000) <= 60, "waitMs 15000: phải hủy ở 25000 ms, thực tế " + j.abortedAt);
+          const t0 = now(); sd = e.make({ waitMs: 15000 }, ["db", "redis", "kafka"]); j = e.job(90000); a = track(sd.handle(j.fn)); s = await track(sd.shutdown()).p; await a.p;
+          report(s, 1, 0, []); ok(j.abortedAt !== null && Math.abs(j.abortedAt - t0 - 24000) <= 60, "3 tài nguyên: phải hủy sau 24000 ms, thực tế " + (j.abortedAt - t0)); } },
+      { name: "Tài nguyên hỏng không chặn cái khác", desc: "Một cái treo, một cái ném lỗi, một cái reject: cái còn lại vẫn được đóng, tên ghi theo thứ tự đóng.",
+        async run(e) { const sd = e.make({}, ["db", { name: "es", boom: "reject" }, { name: "redis", boom: "throw" }, { name: "kafka", hang: true }]); const s = await track(sd.shutdown()).p;
+          report(s, 0, 0, ["kafka", "redis", "es"]); when(e, "close kafka", 5000, "mở sau cùng đóng trước"); when(e, "close redis", 6000, "bỏ cuộc sau closeMs"); when(e, "close db", 6000, "db vẫn được đóng"); } },
+      { name: "SIGTERM lần hai khi đang chờ", desc: "Gọi lại ở 2 giây: đóng cổng và hủy ngay, vẫn chờ rollback, đóng mỗi thứ một lần, hai lời gọi cùng kết quả.",
+        async run(e) { const sd = e.make(); const j = e.job(90000, { rollback: 400 }); const a = track(sd.handle(j.fn)); const s1 = track(sd.shutdown());
+          await e.at(2000); const s2 = track(sd.shutdown()); await s1.p; await s2.p; await a.p; report(s1, 1, 0, []); report(s2, 1, 0, []);
+          when(e, "ready false", 0, "không chạy lại từ đầu"); when(e, "stopFetching", 0, "không chạy lại từ đầu"); when(e, "stopAccepting", 2000, "thôi chờ");
+          ok(j.abortedAt !== null && Math.abs(j.abortedAt - 2000) <= 60, "phải hủy ngay ở 2000 ms, thực tế " + j.abortedAt); when(e, "close kafka", 2400, "sau rollback"); when(e, "close db", 2400, "đóng một lần"); } },
+      { name: "SIGTERM lần hai khi đang xử nốt", desc: "Gọi lại ở 9 giây: hủy ngay, việc lờ lệnh hủy được chờ thêm abortMs rồi bỏ.",
+        async run(e) { const sd = e.make(); const j = e.job(90000); const a = track(sd.handle(j.fn)); track(sd.handle(e.job(90000, { deaf: true }).fn)); const s1 = track(sd.shutdown());
+          await e.at(9000); const s2 = track(sd.shutdown()); await s1.p; await s2.p; report(s1, 2, 1, []); report(s2, 2, 1, []);
+          ok(j.abortedAt !== null && Math.abs(j.abortedAt - 9000) <= 60, "phải hủy ngay ở 9000 ms, thực tế " + j.abortedAt);
+          when(e, "stopAccepting", 5000, "pha trước giữ nguyên"); when(e, "close kafka", 10000, "hết abortMs"); when(e, "close db", 10000, "đóng một lần"); } },
+    ];
+    function metaOf() { const s = last; last = ""; return s; }
+  },
+});
+</script>
+</body>
+</html>

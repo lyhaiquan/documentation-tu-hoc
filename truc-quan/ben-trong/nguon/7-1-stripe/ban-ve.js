@@ -1,0 +1,62 @@
+/* Bản vẽ bài 7.1 Stripe */
+const BAI=(()=>{const A1="M390 244V556",SA="M454 620H832",AB="M950 620H1106";return{
+the:true,CHON:"idem",TOAN:[-10,-30,1920,1430],
+/* id: [ký hiệu, tên, nhịp vào, nhịp ra, [[nhịp,x,y]…], lời giải thích, sinh từ bài toán, loại nguồn] */
+N:{
+ khach:["nguoi","Người mua",0,99,[[0,130,130],[.1,130,130],[.7,390,130],[26,390,130],[27,130,130]],"Trình duyệt chạy Stripe.js. Số thẻ đi thẳng từ đây tới Stripe, không qua shop.","mọi bài toán","Stripe công bố"],
+ shop:["maychu","Shop",0,99,[[0,130,620],[.1,130,620],[.7,390,620],[26,390,620],[27,130,620]],"Chỉ giữ token và mã đơn hàng. Gửi kèm Idempotency-Key, và nhận webhook.","1, 2, 5","Stripe công bố"],
+ cu:["cong","Cổng cũ",1,1,[[0,780,620]]],
+ tok:["tokenizer","Tokenizer",3,99,[[0,640,130]],"Nhận số thẻ, cất vào kho, trả về token.","1","Stripe công bố"],
+ kho:["khothe","Kho thẻ",3,99,[[0,890,130]],"Số thẻ mã hóa AES-256, khóa giải mã ở máy khác, môi trường AWS tách riêng. Các server khác chỉ nhờ nó gửi thẻ đi được thôi.","1","Stripe công bố"],
+ lb:["lb","Load balancer",27,99,[[0,390,620]],"Chia yêu cầu cho nhiều máy chủ API. Một máy chết thì bỏ qua máy đó.","9","Mình suy luận"],
+ rl:["khien","Rate limiter",27,99,[[0,640,620]],"Mỗi shop một xô token. Hết token thì trả 429. Khi nguy cấp thì bỏ bớt việc ít quan trọng trước.","9","Stripe công bố"],
+ redis:["redis","Redis",27,99,[[0,640,890]],"Giữ số đếm của các xô token, để mọi máy chủ dùng chung một con số.","9","Stripe công bố"],
+ ver:["version","Lớp version",30,99,[[0,640,370]],"Đi lùi qua từng thay đổi để trả về đúng dạng dữ liệu của phiên bản mà shop được ghim.","10","Stripe công bố"],
+ api:["maychu","API server",2,99,[[0,890,620]],"Kiểm khóa API, giành idempotency key, rồi gọi dịch vụ bên trong. Không giữ trạng thái nên thêm bao nhiêu máy cũng được.","2, 9","Stripe công bố"],
+ idem:["bangkhoa","Bảng khóa",6,99,[[0,890,370]],"Mỗi Idempotency-Key một dòng duy nhất, kèm câu trả lời đầu tiên và chặng đã làm xong.","2, 3","Stripe công bố, vị trí là suy luận"],
+ pay:["thanhtoan","Thanh toán",12,99,[[0,1170,620]],"Giữ máy trạng thái PaymentIntent, giống nhau cho mọi cách trả tiền.","4","Stripe công bố, cách chia dịch vụ là suy luận"],
+ radar:["ml","Radar",21,99,[[0,1170,370]],"Mạng nơ-ron chấm điểm gian lận từ hơn 1.000 đặc điểm, dưới 100 ms.","7","Stripe công bố"],
+ noi:["bonoi","Bộ nối",12,99,[[0,1450,620]],"Dịch yêu cầu chung sang định dạng riêng của từng mạng thẻ và ngân hàng.","4","Mình suy luận"],
+ bank:["nganhang","Ngân hàng",0,99,[[0,1760,620],[.1,1760,620],[.7,1170,620],[11.1,1170,620],[11.6,1760,620]],"Giữ tiền thật. Stripe không kiểm soát được nó: có lúc chậm, có lúc báo sai.","3, 4","Stripe công bố"],
+ visa:["the","Mạng thẻ",12,99,[[0,1760,400]],"Visa, Mastercard và các mạng khác, đứng giữa Stripe và ngân hàng phát hành thẻ.","4","Stripe công bố"],
+ ach:["chuyen","ACH, iDEAL",12,99,[[0,1760,840]],"Các cách trả không dùng thẻ: kết quả tới sau vài ngày, hoặc cần người mua xác nhận ở trang khác.","4","Stripe công bố"],
+ don:["dongho","Completer",9,99,[[0,1170,890],[11,1170,890],[12,1450,890]],"Chạy theo giờ, tìm các thanh toán còn dở và làm tiếp từ chặng cuối đã ghi.","3","Người trong nghề kể"],
+ px:["proxy","DB proxy",24,99,[[0,1170,890]],"Viết bằng Go. Nhận truy vấn, tra bảng chunk, gửi tới đúng shard, gộp kết quả.","8","Stripe công bố"],
+ chunk:["bang","Bảng chunk",24,99,[[0,890,890]],"Ghi chunk nào nằm ở shard nào, kèm số version để đóng cổng lúc chuyển nhà.","8","Stripe công bố"],
+ db1:["db","Database",4,23,[[0,1170,1160]]],
+ db:["shard","DocDB",24,99,[[0,1170,1160]],"Xây trên MongoDB. Hơn 2.000 shard, mỗi shard có một máy chính và vài máy sao.","8","Stripe công bố"],
+ q:["hangdoi","Hàng đợi",15,99,[[0,890,1160]],"Giữ các sự kiện chờ gửi cho shop, để thanh toán không phải đợi shop.","5","Mình suy luận"],
+ wk:["worker","Worker",15,99,[[0,640,1160]],"Gửi webhook có chữ ký. Lỗi thì thử lại, giãn dần, tới ba ngày.","5","Stripe công bố, vị trí là suy luận"],
+ kafka:["hangdoi","Kafka",18,99,[[0,1450,1160]],"Nhận mọi thay đổi từ các shard (CDC). Nhờ nó việc chép dữ liệu không đè lên shard đang bận.","6, 8","Stripe công bố, đường sang Ledger là suy luận"],
+ so:["so","Ledger",18,99,[[0,1760,1275]],"Sổ kép chỉ ghi thêm. Tài khoản trung gian phải về 0, khác 0 là báo động.","6","Stripe công bố"],
+ s3:["xo","Object store",24,99,[[0,1760,1060]],"Lưu lâu dài các thay đổi, để chép bù dữ liệu cũ mà không cần hỏi lại shard.","8","Stripe công bố"]},
+/* [đường, nhịp vào, nhịp ra, loại]: d gọi và chờ, b gửi rồi thôi, t đỏ, c xanh, x hỏng */
+E:[["M130 244V556",0,0,"d"],["M390 244V556",1,2,"t"],["M390 244V556",3,26,"d"],["M130 244V556",27,99,"d"],
+["M454 620H716",1,1,"t"],["M844 620H1106",1,1,"t"],["M454 620H832",2,2,"t"],["M454 620H832",3,26,"d"],["M950 620H1106",2,2,"t"],["M950 620H1106",3,11,"d"],
+["M450 130H572",3,26,"t"],["M190 130H572",27,99,"t"],["M708 130H834",3,99,"t"],["M946 130H1170V556",3,11,"t"],["M946 130H1450V556",12,99,"t"],
+["M890 734V1160H1118",4,11,"d"],["M890 556V488",6,99,"d"],["M1170 824V738",9,11,"d"],["M1170 1008V1096",9,11,"d"],["M1450 824V738",12,99,"d"],["M1388 925L1232 1105",12,23,"d"],["M1390 890H1240",24,99,"d"],
+["M950 620H1102",12,99,"d"],["M1238 620H1382",12,99,"d"],["M1518 620H1696",12,99,"d"],["M1512 585L1692 425",12,99,"t"],["M1512 655L1692 812",12,99,"d"],["M1170 734V1096",12,23,"d"],["M1170 734V828",24,99,"d"],["M1170 1006V1100",24,99,"d"],
+["M832 660H456",14,14,"x"],["M1114 1160H962",15,99,"b"],["M822 1160H702",15,99,"b"],["M578 1160H390V738",15,26,"b"],["M578 1160H130V738",27,99,"b"],
+["M1234 1160H1380",18,99,"b"],["M1520 1172H1620V1275H1700",18,99,"b"],["M1520 1148H1620V1060H1698",24,99,"b"],["M1170 556V492",21,99,"d"],["M1102 890H952",24,99,"d"],
+["M192 620H326",27,99,"d"],["M454 620H584",27,99,"d"],["M696 620H832",27,99,"d"],["M640 734V828",27,99,"d"],["M836 576L708 398",30,99,"d"]],
+/* nhịp: [x,y] của khối bị đánh dấu hỏng */
+LOI:{2:[390,620],5:[1170,620],8:[890,620],11:[890,620],14:[390,620],17:[1170,1160],20:[1760,620],23:[1170,1160],26:[890,620],29:[390,620]},
+/* nhịp: [[đường, loại chấm y|g|t|c|x, trễ giây, dừng ở (0..1)]…] */
+CHAY:{0:[["M130 244V556","y",0]],1:[[A1,"t",0],["M454 620H716","t",.9],["M844 620H1106","t",1.6]],2:[[A1,"t",0],[SA,"t",.9],[AB,"t",1.9]],3:[["M450 130H572","t",0],["M708 130H834","t",.5],["M946 130H1170V556","t",1.1],[A1,"y",.9],[SA,"y",1.8]],
+4:[[SA,"y",0],[AB,"y",1],["M832 620H454","x",1.6,.5]],5:[[SA,"y",0],[SA,"y",.35],[AB,"y",1.1],[AB,"x",1.45]],6:[[SA,"y",0],["M890 556V488","y",1],[AB,"y",1.4],[SA,"y",1.7],["M890 556V488","g",2.7]],
+7:[[AB,"y",0],["M890 734V1160H1118","x",.6,.3]],8:[[AB,"y",0],["M890 734V1160H1118","x",.6,.3]],9:[["M1170 1096V1008","g",0],["M1170 824V738","y",.5],["M1170 1008V1096","g",1.1]],
+10:[[AB,"y",0]],11:[[SA,"y",0],[AB,"x",1,.6]],12:[["M950 620H1102","y",0],["M1238 620H1382","y",.5],["M1512 585L1692 425","y",1],["M1518 620H1696","y",1],["M1512 655L1692 812","y",1]],
+13:[[SA,"y",0],[SA,"y",.5],[SA,"y",1],[SA,"y",1.5]],14:[["M832 660H456","x",0,.8],["M832 660H456","x",.6,.7]],15:[["M1114 1160H962","g",0],["M822 1160H702","g",.5],["M578 1160H390V738","g",1]],
+16:[["M1170 734V1096","y",0]],17:[["M1170 734V1096","x",0],["M1170 734V1096","y",.6]],18:[["M1170 734V1096","y",0],["M1234 1160H1380","g",.9],["M1520 1172H1620V1275H1700","g",1.4]],
+19:[["M950 620H1102","y",0],["M1238 620H1382","y",.5],["M1518 620H1696","y",1]],20:[["M950 620H1102","x",0],["M1238 620H1382","x",.5],["M1518 620H1696","x",1]],21:[["M950 620H1102","y",0],["M1170 556V492","y",.5],["M1170 492V556","g",.9],["M1238 620H1382","y",1.3]],
+22:[["M1170 734V1096","y",0],["M1170 734V1096","y",.3],["M1170 734V1096","y",.6]],23:[["M1170 734V1096","x",0,.7],["M1170 734V1096","x",.4,.8]],24:[["M1170 734V828","y",0],["M1102 890H952","y",.4],["M1170 1006V1100","y",1],["M1234 1160H1380","g",1.4],["M1520 1148H1620V1060H1698","g",1.9]],
+25:[[SA,"x",0],[SA,"x",.2],[SA,"x",.4],[SA,"x",.6],[SA,"x",.8]],26:[[SA,"x",0],[SA,"x",.2],[SA,"x",.4],[SA,"y",.6,.8],[SA,"x",.8]],27:[["M192 620H326","y",0],["M454 620H584","y",.4],["M640 734V828","g",.8],["M696 620H832","y",1.2],["M192 620H326","x",.3],["M454 620H584","x",.7]],
+28:[["M454 620H584","y",0],["M696 620H832","y",.5]],29:[["M832 620H696","x",0],["M584 620H454","x",.5]],30:[["M836 576L708 398","y",0],["M708 398L836 576","g",.6],["M832 620H696","g",1.1],["M584 620H454","g",1.5]],
+31:[["M190 130H572","t",0],["M708 130H834","t",1],["M130 244V556","y",1],["M192 620H326","y",1.8],["M454 620H584","y",2.2],["M696 620H832","y",2.6],["M890 556V488","y",3],["M950 620H1102","y",3.3],["M1170 556V492","y",3.7],["M1238 620H1382","y",4],["M946 130H1450V556","t",2.6],["M1512 585L1692 425","y",4.5],["M1170 734V828","y",4.9],["M1170 1006V1100","y",5.3],["M1234 1160H1380","g",5.7],["M1520 1172H1620V1275H1700","g",6.1],["M1114 1160H962","g",5.7],["M822 1160H702","g",6.1],["M578 1160H130V738","g",6.5]]},
+/* [đường viền, tên, x, y, nhịp vào, màu, căn giữa] */
+VUNG:[["M560 10H988Q1004 10 1004 26V236Q1004 252 988 252H560Q544 252 544 236V26Q544 10 560 10Z","Vùng PCI",560,46,3,"do"],["M1676 288H1868Q1884 288 1884 304V938Q1884 954 1868 954H1676Q1660 954 1660 938V304Q1660 288 1676 288Z","Đối tác",1772,324,12,"chu2",1]],
+/* khung nhìn theo nhịp [x,y,rộng,cao]; HEP là khung riêng cho màn hẹp */
+KH:{1:[284,-10,986,800],4:[284,270,986,1010],5:[284,270,986,1010],6:[284,270,986,1010],7:[700,470,800,820],9:[700,270,800,1010],10:[700,250,800,600],12:[1060,270,850,700],13:[284,500,986,780],16:[1070,520,830,860],19:[790,270,1120,700],21:[790,270,800,700],22:[790,760,1110,640],23:[790,760,1110,640],24:[790,760,1110,640],25:[284,400,986,620],27:[22,420,976,620],28:[258,400,1014,620],30:[258,250,1014,620]},
+HEP:Object.fromEntries([[19,[790,270,800,700]],[20,[790,270,800,700]],...[22,23,24].map(i=>[i,[780,760,800,640]])]),
+KYHIEU:[["nguoi","Người dùng"],["maychu","Máy chủ"],["lb","Load balancer"],["khien","Rate limiter"],["thanhtoan","Dịch vụ (microservice)"],["db","Database"],["shard","Database chia shard"],["redis","Cache trong RAM"],["khothe","Kho mã hóa"],["hangdoi","Hàng đợi, luồng sự kiện"],["worker","Worker chạy nền"],["dongho","Việc chạy theo giờ"],["xo","Object storage"],["so","Sổ cái"],["ml","Mô hình học máy"],["nganhang","Hệ thống bên ngoài"]]
+}})();

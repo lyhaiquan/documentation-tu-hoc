@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>8.2 Vô hiệu hóa cache · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="8.2">
+<main>
+<div class="crumb">Phần 8 · Cache · Bài 2</div>
+<h1>Vô hiệu hóa cache: một trong hai việc khó nhất của khoa học máy tính</h1>
+<p class="lede">Database ghi giá 400.000. Code đã xóa key cache sau khi ghi, đúng như sách dạy. 39 giây sau khách vẫn thấy 500.000, và sẽ còn thấy gần một tiếng nữa.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Trang sản phẩm đọc giá theo <b>cache-aside</b> (bài 8.1): hỏi Redis trước, trống thì đọc database rồi đặt vào Redis với TTL 3.600 giây. Đường ghi: cập nhật database, commit, rồi <code>DEL</code> key. Người vận hành hạ giá sản phẩm 42 từ 500.000 xuống 400.000. Khách vẫn thấy giá cũ, còn lúc thanh toán (đọc thẳng database) lại ra giá mới. Kiểm tra hai nơi:</p>
+<pre>$ psql -c "SELECT price, version FROM product WHERE id = 42"
+ 400000 |       8
+$ redis-cli GET product:42
+"{\"price\":500000,\"ver\":7}"
+$ redis-cli TTL product:42
+(integer) <b>3561</b>            ← còn 59 phút nữa key mới tự hết hạn</pre>
+<p>Không có lỗi nào trong log, lệnh <code>DEL</code> đã chạy. Ghép log của hai request theo thời gian (số liệu minh họa) thì thấy chuyện gì đã xảy ra:</p>
+<pre>10:00:00.001  A  GET product:42            → (nil)
+10:00:00.003  A  SELECT ...                → price 500000, version 7
+10:00:00.005  B  UPDATE ... price = 400000
+10:00:00.012  B  COMMIT                    (version 8)
+10:00:00.013  B  DEL product:42            → <b>(integer) 0</b>   ← chưa có gì để xóa
+10:00:00.042  A  SET product:42 {500000, v7} EX 3600    <b>← giá cũ vào cache SAU lệnh xóa</b></pre>
+<p><code>(integer) 0</code> nghĩa là lúc B xóa, key không tồn tại. Request A đã đọc database <b>trước</b> khi B commit, nhưng đặt vào cache <b>sau</b> khi B xóa. Giữa hai việc đó A bị dừng khoảng 40 ms: một lần GC, một gói tin phải gửi lại, CPU bị cgroup bóp. Lệnh xóa đã đi qua, không còn gì dọn bản cũ ngoài TTL.</p>
+<p>Sau khi sửa bằng <b>lease</b> (mục ③), cùng một thứ tự request cho kết quả khác:</p>
+<pre>10:00:00.001  A  GET → (nil), giữ lease 9f3a
+10:00:00.003  A  SELECT                    → 500000, version 7
+10:00:00.012  B  COMMIT                    (version 8)
+10:00:00.013  B  DEL product:42 lease:product:42   → <b>(integer) 1</b>   ← xóa được lease của A
+10:00:00.042  A  đặt giá, kèm lease 9f3a   → <b>0: bị từ chối</b>
+... 39 giây sau (đã có một request khác nạp lại) ...
+$ redis-cli GET product:42
+"{\"price\":400000,\"ver\":8}"</pre>
+<p>Vô hiệu hóa cache khó vì cache là <b>bản sao</b> mà không ai giữ cho đồng bộ hộ bạn. Database và Redis không chung transaction. Việc đọc, ghi, xóa của nhiều request xen kẽ theo mọi thứ tự, và tiến trình có thể chết giữa hai lệnh. Bản cũ cũng không báo lỗi: nó được trả về nhanh và trơn tru như bản đúng.</p>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: đổi thứ tự hai lệnh</h2>
+<p>Mọi cách ở mục này đều chỉ sắp lại lệnh ghi database và lệnh sửa cache.</p>
+<table>
+<tr><th>Cách</th><th>Hỏng khi nào</th></tr>
+<tr><td>Ghi database, rồi <b>ghi đè</b> cache</td><td>Hai người ghi: database nhận 400k rồi 450k, cache nhận 450k rồi 400k. Cache sai dù không lệnh nào lỗi</td></tr>
+<tr><td><b>Xóa</b> cache, rồi ghi database</td><td>Một lần đọc chen vào giữa sẽ nạp lại giá cũ. Khe hở dài bằng cả giao dịch ghi</td></tr>
+<tr><td>Ghi database, commit, rồi <b>xóa</b></td><td>Lần đọc bắt đầu trước commit và đặt cache sau lệnh xóa (log ở trên). Hoặc tiến trình chết trước khi xóa</td></tr>
+<tr><td>Xóa, ghi, ngủ 500 ms, xóa lại</td><td>Đoán rằng không lần đọc nào chậm quá 500 ms, và tiến trình sống đủ lâu để xóa lần hai</td></tr>
+</table>
+<p>Trong bốn cách, <b>ghi database, commit, rồi xóa</b> là mặc định tốt nhất:</p>
+<ul>
+<li>Xóa làm mấy lần cũng cho cùng một kết quả, nên gửi lại thoải mái. Ghi đè thì phụ thuộc thứ tự.</li>
+<li>Người đọc kế tiếp tự dựng lại giá trị, nên đường ghi không cần biết object trong cache ghép từ những gì.</li>
+<li>Cuộc đua còn lại cần hai điều cùng lúc: key đang trống, và khoảng “đọc database → đặt cache” của người đọc trùm lên khoảng “commit → xóa xong” của người ghi. Cả hai khoảng thường chỉ cỡ một lượt mạng nên không dễ trùng, và một cú dừng 40 ms làm cửa sổ rộng ra. Với hàng nghìn lần miss mỗi giây thì hiếm vẫn xảy ra.</li>
+</ul>
+<div class="callout">“Xóa sau khi ghi” nghĩa là sau khi <b>commit</b>. Lệnh <code>DEL</code> nằm trong transaction, hoặc trong hook chạy trước commit của ORM, thực chất là “xóa trước”: người đọc chen vào vẫn thấy giá cũ trong database và nạp nó lại.</div>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: cache phải biết từ chối</h2>
+<p>Xếp lại lệnh không đủ, vì người đọc không biết dữ liệu trên tay mình đã cũ. Phải để <b>cache</b> kiểm tại đúng lúc đặt, bằng một thao tác nguyên tử (trong Redis là script Lua).</p>
+<h3>a. Lease: được phép đặt, cho tới khi có người xóa</h3>
+<p>Cách Facebook mô tả cho memcached của họ (Nishtala và cộng sự, <em>Scaling Memcache at Facebook</em>, NSDI 2013):</p>
+<ol>
+<li>Đọc miss: cache đưa cho người đọc một <b>lease</b>, là một mã gắn với key.</li>
+<li>Người đọc lấy dữ liệu từ database, rồi đặt vào cache kèm mã đó.</li>
+<li>Lệnh xóa key <b>xóa luôn lease</b>, kể cả khi key chưa có giá trị.</li>
+<li>Lúc đặt, mã không còn khớp thì cache từ chối. Người đọc vẫn trả kết quả cho client, chỉ là không lưu lại.</li>
+</ol>
+<p>Lease cũng giúp chống stampede vì chỉ một người được đi nạp (bài 8.3). Redis không có sẵn lease như vậy, ta tự dựng bằng <code>SET NX</code> và Lua (mục ⑥).</p>
+<h3>b. So phiên bản: chỉ đặt thứ mới hơn</h3>
+<p>Mỗi dòng có cột <code>version</code>, tăng trong chính câu <code>UPDATE</code> (<code>version = version + 1 ... RETURNING version</code>). Cache chỉ nhận giá trị có phiên bản lớn hơn thứ đang giữ. Cái bẫy: <code>DEL</code> vứt luôn con số để so, nên bản cũ đặt vào key trống vẫn lọt. Khi ghi phải làm một trong hai:</p>
+<ul>
+<li>đặt thẳng giá trị mới kèm phiên bản (ghi đè lúc này an toàn, vì có so), hoặc</li>
+<li>đặt một <b>mốc đã xóa</b> <code>{ver: 8}</code> không có dữ liệu, sống lâu hơn thời gian một người đọc có thể giữ bản cũ trên tay.</li>
+</ul>
+<table>
+<tr><th></th><th>Lease</th><th>So phiên bản</th></tr>
+<tr><td>Cần gì ở database</td><td>Không gì</td><td>Cột phiên bản</td></tr>
+<tr><td>Key bị đẩy khỏi cache (evict)</td><td>An toàn: mất lease thì lệnh đặt bị từ chối</td><td>Hở: mất mốc thì bản cũ lọt lại</td></tr>
+<tr><td>Đọc từ replica trễ</td><td>Không chặn được</td><td>Chặn được khi mốc mới còn đó</td></tr>
+<tr><td>Object ghép từ nhiều dòng</td><td>Được</td><td>Khó: một số phiên bản không phủ hết</td></tr>
+</table>
+<p>Dùng phiên bản của database, không dùng đồng hồ máy ứng dụng: hai máy lệch giờ vài mili giây là đủ đảo thứ tự.</p>
+<h3>c. Người ghi chết: cần một người xóa không chết theo</h3>
+<p>Lease và phiên bản đều không giúp khi tiến trình ghi chết <b>sau commit, trước khi xóa</b> (deploy, OOM, mất mạng tới Redis). Không ai gửi lệnh xóa thì cache không có gì để từ chối. Lời giải là để lệnh xóa đi ra từ chính database: một tiến trình đọc log thay đổi (CDC, bài 7.7) và xóa key tương ứng, gửi hỏng thì gửi lại. Facebook làm đúng việc này bằng một daemon đọc commit log của MySQL.</p>
+<table>
+<tr><th>Lỗi</th><th>Xóa sau commit</th><th>Lease hoặc phiên bản</th><th>CDC xóa key</th><th>TTL</th></tr>
+<tr><td>Người đọc đặt bản cũ sau lệnh xóa</td><td>không chặn</td><td><b>chặn</b></td><td>không chặn</td><td>chỉ giới hạn</td></tr>
+<tr><td>Người ghi chết trước khi xóa</td><td>không chặn</td><td>không chặn</td><td><b>chặn</b>, sau độ trễ CDC</td><td>chỉ giới hạn</td></tr>
+<tr><td>Script hay job sửa thẳng database</td><td>không chặn</td><td>không chặn</td><td><b>chặn</b>, sau độ trễ CDC</td><td>chỉ giới hạn</td></tr>
+</table>
+<p>Vì vậy bộ đầy đủ gồm: xóa ngay sau commit (người ghi đọc lại thấy liền), lease hoặc phiên bản (chặn cuộc đua), CDC (không quên lệnh xóa nào), và TTL (lưới đỡ khi cả ba có lỗi).</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>TTL là lưới đỡ, không phải cách vô hiệu hóa</h3>
+<p>TTL đếm từ lúc <b>đặt</b>, không phải lúc đọc database. Bản cũ sống tối đa khoảng “thời gian nạp + TTL”. TTL ngắn thì sai ngắn nhưng database chịu nhiều hơn. Ví dụ 10.000 key, key nào cũng được đọc liên tục:</p>
+<table>
+<tr><th>TTL</th><th>Cũ tối đa (xấp xỉ)</th><th>Số lần nạp lại mỗi giây</th></tr>
+<tr><td>3.600 s</td><td>1 giờ</td><td>khoảng 2,8</td></tr>
+<tr><td>60 s</td><td>1 phút</td><td>khoảng 167</td></tr>
+<tr><td>5 s</td><td>5 giây</td><td>2.000</td></tr>
+</table>
+<p>Đừng gia hạn TTL mỗi lần hit: key nóng có bản cũ sẽ không bao giờ hết hạn. Nhiều key cùng hết hạn thì xem bài 8.3.</p>
+<h3>Lease cần gì để đúng</h3>
+<ul>
+<li>Lấy lease <b>trước</b> khi đọc database. Lấy sau thì lệnh xóa có thể đã đi qua mà không để lại dấu.</li>
+<li>Lệnh xóa phải xóa cả giá trị lẫn lease, trong một lệnh.</li>
+<li>So mã và đặt giá trị phải nguyên tử. Tách thành <code>GET</code> rồi <code>SET</code> là mở lại đúng cuộc đua vừa đóng.</li>
+<li>Mã phải khác nhau giữa <b>mọi</b> tiến trình: UUID, không phải biến đếm trong bộ nhớ.</li>
+<li>Lease có TTL ngắn, để người giữ có chết thì người khác còn lấy được. Ai không lấy được lease thì đọc database và không đặt.</li>
+</ul>
+<h3>CDC xóa: nhớ hai điều</h3>
+<p>Log thay đổi giao ít nhất một lần, có thể giao lại bản tin cũ (bài 7.7). Lệnh <code>DEL</code> chịu được chuyện đó, còn “đặt giá trị lấy từ bản tin” thì không, trừ khi có so phiên bản. Và nếu người đọc nạp cache từ replica, lệnh xóa phải chạy sau khi replica đó đã áp dụng thay đổi. Cách đơn giản hơn: nạp cache từ primary (bài 6.9).</p>
+<h3>Khóa có phiên bản trong tên</h3>
+<p>Thay vì xóa, đổi tên: <code>product:42:v8</code>. Bản cũ không còn ai hỏi và tự rời đi theo TTL hoặc eviction. Không có cuộc đua, vì giá trị của một key không bao giờ đổi, miễn là đặt theo <code>version</code> của chính dòng vừa đọc. Đặt theo phiên bản mình đi hỏi thì một replica trễ có thể để dữ liệu v7 nằm dưới tên v8 (bài 6.9). Cái giá: người đọc phải biết phiên bản hiện tại. Nếu nó nằm sẵn trên một dòng bạn đã đọc (ví dụ <code>updated_version</code> của đơn hàng, giỏ hàng) thì tốt. Nếu phải cất riêng trong cache, bạn lại phải vô hiệu hóa chính con số đó, chỉ là nhỏ hơn. Cách này cũng hợp khi đổi schema của object: thêm tiền tố <code>s3:</code> lúc deploy, bản cũ và mới không đọc nhầm của nhau.</p>
+<h3>Vô hiệu hóa theo nhóm (tag)</h3>
+<p>Shop 9 đổi tỷ giá, 3.000 key giá đều sai. Đi tìm từng key để xóa vừa chậm vừa dễ sót key được tạo trong lúc đang xóa. Đặt một <b>số thế hệ</b> cho nhóm:</p>
+<pre>gen = GET shop:9:gen                      → 17
+GET product:42:g17                        ← số thế hệ nằm trong tên key
+đổi tỷ giá:  COMMIT, rồi INCR shop:9:gen  → 18, cả nhóm thành miss cùng lúc</pre>
+<ul>
+<li>Đọc <code>gen</code> <b>trước</b> khi đọc database, và đặt vào đúng key mang số đó. Lấy số sau khi đọc dữ liệu là dán dữ liệu cũ vào thế hệ mới.</li>
+<li>Mỗi lần đọc tốn thêm một lượt tới Redis.</li>
+<li>Counter bị evict rồi đếm lại từ đầu sẽ làm key cũ sống dậy. Đừng cho nó bị đẩy ra, hoặc dùng giá trị không lặp lại thay cho số đếm.</li>
+<li>Cả nhóm miss một lượt, database phải chịu được đợt nạp lại (bài 8.3). Purge theo tag ở CDN là bài 8.7.</li>
+</ul>
+<h3>Hai tầng: bộ nhớ tiến trình và Redis</h3>
+<p>Thêm cache trong tiến trình (L1) thì có 20 máy ứng dụng là 20 bản sao nữa. <code>DEL</code> ở Redis không đụng tới chúng.</p>
+<pre>ghi: COMMIT → DEL ở Redis → PUBLISH "inval product:42" → mỗi máy tự xóa L1
+                  ▲ Redis trước. Ngược lại, máy vừa xóa L1 sẽ nạp lại bản cũ từ Redis</pre>
+<ul>
+<li>Redis Pub/Sub không giữ tin cho máy đang mất kết nối. Nối lại được thì <b>xóa sạch L1</b>.</li>
+<li>L1 luôn có TTL ngắn, ví dụ 5 giây. Đó là mức cũ tối đa khi tin bị lạc, cộng thêm mức cũ sẵn có ở Redis.</li>
+<li>Đặt vào L1 cũng có cuộc đua giữa đọc và xóa, chỉ là hẹp hơn. TTL ngắn là thứ giới hạn nó.</li>
+<li>Redis 6 trở lên có client-side caching (<code>CLIENT TRACKING</code>): server tự báo key nào đã đổi cho client đã đọc nó. Vẫn phải xử lý lúc mất kết nối.</li>
+</ul>
+<h3>Chấp nhận cũ bao lâu</h3>
+<p>Câu này hỏi người làm sản phẩm trước, rồi mới chọn kỹ thuật.</p>
+<table>
+<tr><th>Dữ liệu</th><th>Cũ chấp nhận được (ví dụ)</th><th>Cách làm</th></tr>
+<tr><td>Mô tả sản phẩm, ảnh</td><td>vài phút</td><td>TTL, thêm xóa khi ghi</td></tr>
+<tr><td>Giá hiển thị, còn hàng</td><td>vài giây</td><td>xóa sau commit, lease, CDC, TTL</td></tr>
+<tr><td>Giá và tồn kho lúc đặt hàng, số dư, quyền truy cập vừa thu hồi</td><td>0</td><td><b>không đọc từ cache</b>; kiểm trong transaction của database</td></tr>
+</table>
+<p>Ngay cả với đủ lease và CDC vẫn có khe từ lúc commit tới lúc <code>DEL</code> chạy xong: người khác đọc được giá cũ trong vài mili giây. Cache-aside không cho bạn tính linearizable.</p>
+
+<h2><span class="no">⑤</span>Lab: viết đường đọc, đường ghi và bộ nghe CDC</h2>
+<p>Viết ba hàm. Bộ kiểm chạy chúng cùng lúc theo <b>mọi thứ tự xen kẽ</b> (code dùng quá nhiều lệnh thì dừng ở 4.000 lịch mỗi cảnh, và dòng kết quả ghi rõ), giết tiến trình giữa chừng, rồi kiểm giá cũ có nằm lại không.</p>
+<ul>
+<li><code>get(id, env)</code> trả về dòng <code>{ id, price, ver }</code>, hoặc <code>null</code> nếu không có.</li>
+<li><code>update(id, price, env)</code> đổi giá.</li>
+<li><code>onChange(change, env)</code> được bộ CDC gọi sau mỗi lần commit, <code>change = { id, price, ver }</code>. Nó chạy trễ, và có thể giao lại bản tin cũ.</li>
+</ul>
+<p><code>env</code> gồm (mọi lệnh đều phải <code>await</code>):</p>
+<table class=api>
+<tr><th>Lệnh</th><th>Tác dụng</th></tr>
+<tr><td><code>db.read(id)</code></td><td>đọc dòng từ primary, hoặc <code>null</code></td></tr>
+<tr><td><code>db.write(id, price)</code></td><td>ghi và commit, tăng <code>ver</code>, trả dòng mới</td></tr>
+<tr><td><code>cache.get(key)</code></td><td>giá trị đang lưu, hoặc <code>null</code></td></tr>
+<tr><td><code>cache.set(key, value, ttl)</code></td><td>đặt, <code>ttl</code> tính bằng giây, bắt buộc từ 1 tới 3600</td></tr>
+<tr><td><code>cache.del(key)</code></td><td>xóa</td></tr>
+<tr><td><code>cache.atomic(key, fn, ttl)</code></td><td>như một script Lua: gọi <code>fn(giá trị cũ hoặc null)</code> không ai chen được. <code>fn</code> trả <code>undefined</code> thì giữ nguyên, <code>null</code> thì xóa, khác thì lưu. Trả về giá trị sau cùng</td></tr>
+<tr><td><code>uid()</code></td><td>mã không trùng giữa mọi tiến trình</td></tr>
+</table>
+<p>Luật:</p>
+<ul>
+<li>Mỗi request nạp code của bạn riêng, như 20 máy khác nhau. Biến toàn cục không chia sẻ được gì.</li>
+<li>Người ghi chết thì CDC vẫn chạy. CDC cũng đứng thì giá cũ được phép sống, nhưng không quá 3.600 giây, kể cả khi key được đọc liên tục.</li>
+<li><code>update</code> trả về rồi thì lần <code>get</code> sau đó phải thấy giá mới, không đợi CDC.</li>
+<li>Không viết vòng lặp chờ. Không được phép đặt thì đọc database và trả về. Dấu giữ chỗ (lease) để lại trong cache nên có TTL không quá 10 giây.</li>
+</ul>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: cache trống thì để lại gì trước khi đọc database</summary>
+<p>Một dấu giữ chỗ mang mã của riêng bạn, ví dụ <code>{ lease: token }</code>. Lúc đặt giá, dùng <code>atomic</code> kiểm dấu đó còn là của bạn. Lệnh xóa làm dấu biến mất, nên bạn tự bị từ chối.</p></details>
+<details class="hint"><summary>Gợi ý: đi theo đường phiên bản</summary>
+<p>Lưu <code>{ ver, row }</code>. Chỉ đặt khi <code>ver</code> mới hơn thứ đang có. Đừng dùng <code>del</code> khi ghi: để lại mốc <code>{ ver }</code> không có <code>row</code>, và nhớ rằng mốc đó phải cho phép đặt <code>row</code> cùng phiên bản.</p></details>
+<details class="hint"><summary>Gợi ý: đọc dòng lỗi</summary>
+<p>Mỗi lỗi kèm lịch xen kẽ. <code>A</code> là người đọc, <code>B</code> và <code>C</code> là request khác, <code>CDC</code> là bộ nghe. Đọc từ trái sang và tìm lệnh đặt nằm sau lệnh xóa.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<ol>
+<li>Chạy <code>race.sh</code> dưới đây bằng bash (Git Bash trên Windows cũng được). Nó dựng Redis và PostgreSQL, tự sắp các lệnh theo đúng thứ tự gây lỗi, rồi làm lại với lease.</li>
+<li>Phần một in ra database <code>400000</code>, Redis <code>500000</code> và TTL gần 3600. Phần hai: lệnh đặt trả <code>0</code> và <code>GET</code> ra dòng trống.</li>
+<li>Thử bỏ <code>"$L"</code> khỏi lệnh <code>DEL</code> ở phần hai và xem giá cũ quay lại.</li>
+</ol>
+</div>
+<div class="file">race.sh · tái hiện cuộc đua bằng tay</div>
+<pre>docker run -d --name c82-redis redis:<span class="s">7</span>
+docker run -d --name c82-pg -e POSTGRES_PASSWORD=pg postgres:<span class="s">17</span>
+until docker exec c82-pg pg_isready -h <span class="s">127.0.0.1</span> -U postgres; do sleep <span class="s">1</span>; done
+until docker exec c82-redis redis-cli ping; do sleep <span class="s">1</span>; done
+R() { docker exec c82-redis redis-cli <span class="s">"$@"</span>; }
+Q() { docker exec c82-pg psql -U postgres -Atc <span class="s">"$1"</span>; }
+K=<span class="s">'{product:42}'</span>; L=<span class="s">'lease:{product:42}'</span>
+Q "CREATE TABLE product(id int PRIMARY KEY, price int NOT NULL, version bigint NOT NULL);
+   INSERT INTO product VALUES (<span class="s">42</span>, <span class="s">500000</span>, <span class="s">7</span>)"
+
+echo <span class="s">"--- phần 1: xóa sau khi ghi"</span>
+R GET <span class="s">"$K"</span>                                              <span class="c"># A: miss</span>
+OLD=$(Q <span class="s">"SELECT price FROM product WHERE id = 42"</span>)      <span class="c"># A: đọc giá cũ</span>
+Q <span class="s">"UPDATE product SET price = 400000, version = version + 1 WHERE id = 42"</span>   <span class="c"># B</span>
+R DEL <span class="s">"$K"</span>                                              <span class="c"># B: xóa, trả 0</span>
+R SET <span class="s">"$K"</span> <span class="s">"$OLD"</span> EX <span class="s">3600</span>                               <span class="c"># A: đặt muộn</span>
+Q <span class="s">"SELECT price FROM product WHERE id = 42"</span>; R GET <span class="s">"$K"</span>; R TTL <span class="s">"$K"</span>
+
+echo <span class="s">"--- phần 2: lease"</span>
+FILL="if redis.call(<span class="s">'GET'</span>, KEYS[<span class="s">2</span>]) ~= ARGV[<span class="s">1</span>] then return <span class="s">0</span> end
+redis.call(<span class="s">'SET'</span>, KEYS[<span class="s">1</span>], ARGV[<span class="s">2</span>], <span class="s">'EX'</span>, <span class="s">3600</span>)
+redis.call(<span class="s">'DEL'</span>, KEYS[<span class="s">2</span>])
+return <span class="s">1</span>"
+Q <span class="s">"UPDATE product SET price = 500000, version = version + 1 WHERE id = 42"</span>; R DEL <span class="s">"$K"</span>
+R SET <span class="s">"$L"</span> t1 NX EX <span class="s">60</span>                                  <span class="c"># A: miss, giữ lease</span>
+OLD=$(Q <span class="s">"SELECT price FROM product WHERE id = 42"</span>)
+Q <span class="s">"UPDATE product SET price = 400000, version = version + 1 WHERE id = 42"</span>   <span class="c"># B</span>
+R DEL <span class="s">"$K"</span> <span class="s">"$L"</span>                                         <span class="c"># B: xóa cả hai</span>
+R EVAL <span class="s">"$FILL"</span> <span class="s">2</span> <span class="s">"$K"</span> <span class="s">"$L"</span> t1 <span class="s">"$OLD"</span>                    <span class="c"># A: trả 0</span>
+R GET <span class="s">"$K"</span>                                              <span class="c"># trống</span>
+
+docker rm -f c82-redis c82-pg</pre>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">product.go · đường đọc có lease và đường ghi (go-redis v9)</div>
+<pre><span class="kw">var</span> fill = redis.<span class="f">NewScript</span>(<span class="s">`
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+redis.call('DEL', KEYS[2])
+return 1`</span>)
+
+<span class="c">// {…} là hash tag: trong Redis Cluster hai key phải cùng slot</span>
+<span class="kw">func</span> <span class="f">keys</span>(id int64) (<span class="kw">string</span>, <span class="kw">string</span>) {
+    k := fmt.<span class="f">Sprintf</span>(<span class="s">"{product:%d}"</span>, id)
+    <span class="kw">return</span> k, <span class="s">"lease:"</span> + k
+}
+
+<span class="kw">func</span> (s *Store) <span class="f">Get</span>(ctx context.Context, id int64) ([]<span class="kw">byte</span>, <span class="kw">error</span>) {
+    k, lk := <span class="f">keys</span>(id)
+    v, <span class="kw">err</span> := s.rdb.<span class="f">Get</span>(ctx, k).<span class="f">Bytes</span>()
+    <span class="kw">if</span> <span class="kw">err</span> == <span class="kw">nil</span> {
+        <span class="kw">return</span> v, <span class="kw">nil</span>
+    }
+    <span class="kw">if</span> <span class="kw">err</span> != redis.Nil { <span class="c">// Redis lỗi: đọc database, không đặt</span>
+        <span class="kw">return</span> s.<span class="f">loadFromPrimary</span>(ctx, id)
+    }
+    token := uuid.<span class="f">NewString</span>()
+    mine, <span class="kw">err</span> := s.rdb.<span class="f">SetNX</span>(ctx, lk, token, <span class="s">5</span>*time.Second).<span class="f">Result</span>() <span class="c">// trước khi đọc DB</span>
+    v, dbErr := s.<span class="f">loadFromPrimary</span>(ctx, id)
+    <span class="kw">if</span> dbErr != <span class="kw">nil</span> || <span class="kw">err</span> != <span class="kw">nil</span> || !mine {
+        <span class="kw">return</span> v, dbErr
+    }
+    ttl := time.Hour - time.<span class="f">Duration</span>(rand.<span class="f">Int63n</span>(<span class="f">int64</span>(<span class="s">6</span>*time.Minute))) <span class="c">// jitter, bài 8.3</span>
+    <span class="kw">if</span> e := fill.<span class="f">Run</span>(ctx, s.rdb, []<span class="kw">string</span>{k, lk}, token, v, ttl.<span class="f">Milliseconds</span>()).<span class="f">Err</span>(); e != <span class="kw">nil</span> {
+        log.<span class="f">Printf</span>(<span class="s">"fill %s: %v"</span>, k, e) <span class="c">// không đặt được thì chỉ là miss lần nữa</span>
+    }
+    <span class="kw">return</span> v, <span class="kw">nil</span>
+}
+
+<span class="c">// gọi SAU khi commit, và gọi lại từ consumer CDC</span>
+<span class="kw">func</span> (s *Store) <span class="f">Invalidate</span>(ctx context.Context, id int64) <span class="kw">error</span> {
+    k, lk := <span class="f">keys</span>(id)
+    <span class="kw">return</span> s.rdb.<span class="f">Del</span>(ctx, k, lk).<span class="f">Err</span>()
+}</pre>
+<div class="file">update.go · đường ghi và consumer CDC</div>
+<pre><span class="kw">func</span> (s *Store) <span class="f">SetPrice</span>(ctx context.Context, id, price int64) <span class="kw">error</span> {
+    _, <span class="kw">err</span> := s.db.<span class="f">ExecContext</span>(ctx,
+        <span class="s">`UPDATE product SET price = $1, version = version + 1 WHERE id = $2`</span>, price, id)
+    <span class="kw">if</span> <span class="kw">err</span> != <span class="kw">nil</span> { <span class="c">// lỗi commit có thể mơ hồ: xóa thừa thì vô hại</span>
+        _ = s.<span class="f">Invalidate</span>(context.<span class="f">WithoutCancel</span>(ctx), id)
+        <span class="kw">return</span> <span class="kw">err</span>
+    }
+    <span class="c">// client bỏ đi thì ctx bị hủy, nhưng lệnh xóa vẫn phải chạy (Go 1.21+)</span>
+    <span class="kw">if</span> <span class="kw">err</span> := s.<span class="f">Invalidate</span>(context.<span class="f">WithoutCancel</span>(ctx), id); <span class="kw">err</span> != <span class="kw">nil</span> {
+        log.<span class="f">Printf</span>(<span class="s">"invalidate %d: %v"</span>, id, <span class="kw">err</span>) <span class="c">// CDC sẽ làm lại</span>
+    }
+    <span class="kw">return</span> <span class="kw">nil</span>
+}
+
+<span class="c">// Với mỗi bản tin thay đổi của bảng product (bài 7.7)</span>
+<span class="kw">func</span> (s *Store) <span class="f">OnChange</span>(ctx context.Context, id int64) <span class="kw">error</span> {
+    <span class="kw">return</span> s.<span class="f">Invalidate</span>(ctx, id) <span class="c">// trả lỗi thì KHÔNG commit offset, để giao lại</span>
+}</pre>
+<div class="file">set-newer.lua · biến thể so phiên bản</div>
+<pre>-- KEYS[1] = key (hash: ver, val)   ARGV = ver, val ("" là mốc đã xóa), ttl giây
+local cur = tonumber(redis.call('HGET', KEYS[1], 'ver') or '-1')
+local ver = tonumber(ARGV[1])
+if ver &lt; cur then return 0 end
+if ver == cur and ARGV[2] == '' then return 0 end   -- mốc không đè lên dữ liệu
+redis.call('HSET', KEYS[1], 'ver', ver, 'val', ARGV[2])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+return 1</pre>
+<div class="callout">Ba đoạn trên là phần lõi, không phải chương trình đầy đủ: <code>Store</code>, <code>loadFromPrimary</code> và phần import do bạn viết theo dự án. Đo trước khi tin: đếm số lần <code>fill</code> bị từ chối, độ trễ CDC, và định kỳ lấy mẫu vài key đem so với database. Lỗi vô hiệu hóa không tự hiện ra trong log.</div>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="474" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Keeping Systems in Sync</a><span class="why">Ghi hai nơi: hai kiểu lỗi, đua thứ tự và ghi được một nửa.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="476" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Change Data Capture</a><span class="why">Lấy thay đổi từ log của database để cập nhật cache và các bản sao khác.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="352" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Relying on Linearizability</a><span class="why">Lúc nào đọc dữ liệu cũ là vô hại, lúc nào là sai.</span></li>
+<li><a class="book" data-file="System Design Interview Vol 1 2nd Ed (Alex Xu).pdf" data-page="15" data-vi="System Design Interview Vol 1 2nd Ed (Alex Xu).vi.mono.pdf">System Design Interview · Cache tier</a><span class="why">TTL, nhất quán giữa cache và database, eviction; dẫn tới bài memcache của Facebook.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const L4 = h => [170, 350, 600, 800].map((x, i) => ({ x, t: h[i] }));
+const A1 = ["GET: trống", 0, 2, "", "0 ms"], A2 = ["SELECT", 0, 3, "", "+1 ms"], A3 = ["500k, v7", 3, 0, "", "+3 ms"];
+const B1 = ["UPDATE 400k", 1, 3, "", "+5 ms"], B2 = ["DEL: 0 key", 1, 2, "", "+13 ms"], A4 = ["SET 500k", 0, 2, "bad", "+42 ms"], A5 = ["GET: 500k", 2, 0, "bad", "+39 s"];
+const H = (c, d, a = "A đọc", b = "B ghi") => [a, b, "cache: " + c, "DB: " + d];
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Thứ tự đọc, ghi và xóa làm giá cũ nằm lại trong cache",
+  legend: [["hit", "đúng"], ["fail", "làm cache sai"]],
+  term: true,
+  modes: [
+    { name: "Đọc chen ghi", sub: "xóa sau commit", steps: [
+      { h: H("trống", "500k"), msgs: [A1], n: "A xin giá sản phẩm 42. Cache trống, nên A phải tự đi lấy từ database rồi đặt vào. Từ đây A mang một lời hứa: sẽ đặt thứ mình đọc được.",
+        term: [T("A  GET product:42 → (nil)", "p")] },
+      { h: H("trống", "500k"), msgs: [A1, A2, A3], n: "A đọc được 500k, phiên bản 7. Ngay sau đó A bị dừng 40 ms vì GC. Bản A đang cầm trong bộ nhớ không ai biết tới, kể cả cache.",
+        term: [T("A  SELECT → 500000, v7 (rồi bị GC dừng)", "warn")] },
+      { h: H("trống", "400k"), msgs: [A1, A2, A3, B1], n: "Trong lúc A đứng, B đổi giá và commit. Database giờ là 400k, phiên bản 8. Bản trên tay A đã cũ mà A không có cách nào hay.",
+        term: [T("B  COMMIT price = 400000, v8", "p")] },
+      { h: H("trống", "400k"), msgs: [A1, A2, A3, B1, B2], n: "B làm đúng sách: xóa key sau commit. Nhưng key chưa tồn tại, nên lệnh xóa không xóa gì và cũng không để lại dấu vết nào cho người đến sau.",
+        term: [T("B  DEL product:42 → (integer) 0", "warn")] },
+      { h: H("500k", "400k"), msgs: [A1, A2, A3, B1, B2, A4], v: "Giá cũ vào cache sau lệnh xóa", n: "A tỉnh dậy và đặt 500k với TTL một giờ. Redis nhận vì SET thường không hỏi gì. Không lệnh nào lỗi, không log nào đỏ.",
+        term: [T("A  SET product:42 500000 EX 3600 → OK", "err")] },
+      { h: H("500k", "400k"), msgs: [A1, A2, A3, B1, B2, A4, A5], v: "Còn sai thêm 3.561 giây", n: "Mọi lần đọc sau đều hit và trả giá cũ. Lần xóa duy nhất đã qua rồi. Chỉ TTL, hoặc lần sửa giá kế tiếp, mới dọn được.",
+        term: [T("TTL product:42 → (integer) 3561", "err")] },
+    ] },
+    { name: "Hai thứ tự sai", sub: "xóa trước, ghi đè", steps: [
+      { h: H("trống", "500k"), msgs: [["DEL", 1, 2]], n: "Thử đảo lại: B xóa cache trước, rồi mới ghi database. Cache trống trong suốt thời gian giao dịch ghi đang chạy, có thể kéo dài nếu phải chờ khóa.",
+        term: [T("B  DEL product:42", "p")] },
+      { h: H("500k", "500k"), msgs: [["DEL", 1, 2], ["GET: trống", 0, 2], ["SELECT: 500k", 3, 0], ["SET 500k", 0, 2, "bad"]], n: "A đọc đúng lúc đó. Database chưa commit nên A thấy 500k, rồi đặt lại vào cache. A chẳng cần chậm gì cả, khe hở đủ rộng cho một lần đọc bình thường.",
+        term: [T("A  miss → SELECT 500000 → SET", "warn")] },
+      { h: H("500k", "400k"), msgs: [["DEL", 1, 2], ["GET: trống", 0, 2], ["SELECT: 500k", 3, 0], ["SET 500k", 0, 2, "bad"], ["UPDATE 400k", 1, 3]], v: "Xóa trước: giá cũ nằm lại", n: "B commit, và không xóa nữa vì đã xóa rồi. Cache giữ 500k cho tới hết TTL.",
+        term: [T("B  COMMIT 400000 (không còn lệnh xóa nào)", "err")] },
+      { h: H("trống", "400k", "B ghi", "C ghi"), msgs: [["UPDATE 400k", 0, 3]], n: "Thử cách khác: không xóa, ghi đè luôn giá mới. Giờ có hai người ghi. B đổi thành 400k và commit trước.",
+        term: [T("B  COMMIT 400000 (v8)", "p")] },
+      { h: H("450k", "450k", "B ghi", "C ghi"), msgs: [["UPDATE 400k", 0, 3], ["UPDATE 450k", 1, 3], ["SET 450k", 1, 2, "ok"]], n: "C đổi thành 450k, commit sau B, và kịp ghi cache trước. Lúc này mọi thứ còn khớp.",
+        term: [T("C  COMMIT 450000 (v9) → SET 450000", "ok")] },
+      { h: H("400k", "450k", "B ghi", "C ghi"), msgs: [["UPDATE 400k", 0, 3], ["UPDATE 450k", 1, 3], ["SET 450k", 1, 2, "ok"], ["SET 400k", 0, 2, "bad"]], v: "Ghi đè: thứ tự ở cache ngược ở DB", n: "Lệnh SET của B đến muộn và đè lên. Database quyết định thứ tự là B rồi C, cache lại nhận C rồi B. Xóa thì không gặp chuyện này, vì xóa hai lần theo thứ tự nào cũng như nhau.",
+        term: [T("B  SET 400000 → OK", "err")] },
+    ] },
+    { name: "Chết sau commit", sub: "CDC cứu", steps: [
+      { h: ["ứng dụng", "CDC", "cache: 500k", "DB: 400k"], msgs: [["UPDATE 400k", 0, 3, "ok"]], n: "Cache đang giữ 500k. Một máy ứng dụng commit giá mới. Việc tiếp theo của nó là gửi DEL.",
+        term: [T("COMMIT 400000 (v8)", "p")] },
+      { h: ["ứng dụng", "CDC", "cache: 500k", "DB: 400k"], msgs: [["UPDATE 400k", 0, 3, "ok"], null], st: { 0: "bad" }, v: "✕ chết trước khi gửi DEL", n: "Pod bị tắt giữa hai dòng code. Không có transaction nào bao cả database lẫn Redis, nên không gì làm lại lệnh đã mất. Lease cũng vô ích: chẳng có ai đang đặt để mà từ chối.",
+        term: [T("SIGKILL trước DEL", "err")] },
+      { h: ["ứng dụng", "CDC", "cache: 500k", "DB: 400k"], msgs: [["UPDATE 400k", 0, 3, "ok"], null, ["GET: 500k", 2, 0, "bad"]], v: "Không CDC: sai tới hết TTL", n: "Các máy khác đọc và hit bản cũ. Không có người xóa nào khác thì TTL là thứ duy nhất giới hạn thời gian sai.",
+        term: [T("GET → 500000 · TTL 3561", "err")] },
+      { h: ["ứng dụng", "CDC", "cache: trống", "DB: 400k"], msgs: [["UPDATE 400k", 0, 3, "ok"], null, ["GET: 500k", 2, 0, "bad"], ["có v8", 3, 1], ["DEL", 1, 2, "ok"]], good: 1, v: "CDC xóa sau độ trễ của nó", n: "Thay đổi đã nằm trong log của database từ lúc commit. Tiến trình CDC đọc log và xóa key. Nó chết thì khởi động lại đọc tiếp từ offset cũ, nên lệnh xóa bị chậm chứ không mất.",
+        term: [T("CDC: product 42 đổi → DEL → 1", "ok")] },
+      { h: ["ứng dụng", "CDC", "cache: 400k", "DB: 400k"], msgs: [["UPDATE 400k", 0, 3, "ok"], null, ["GET: 500k", 2, 0, "bad"], ["có v8", 3, 1], ["DEL", 1, 2, "ok"], ["GET: trống", 0, 2], ["SELECT: 400k", 3, 0, "ok"]], good: 1, v: "Lần đọc sau nạp giá mới", n: "Đọc miss, lấy từ primary, đặt vào. CDC vẫn cần lease bên cạnh: một người đọc chậm hơn cả độ trễ CDC vẫn đặt được bản cũ.",
+        term: [T("miss → SELECT 400000 → SET", "ok")] },
+    ] },
+    { name: "Lease", sub: "từ chối lệnh đặt muộn", steps: [
+      { h: H("chờ t1", "500k"), msgs: [["GET: trống, t1", 0, 2]], n: "Cùng kịch bản đầu. Lần này cache trống thì để lại một lease t1 cho A, trước khi A đụng vào database.",
+        term: [T("A  SET lease:product:42 t1 NX → OK", "p")] },
+      { h: H("chờ t1", "400k"), msgs: [["GET: trống, t1", 0, 2], ["SELECT: 500k", 3, 0], ["UPDATE 400k", 1, 3]], n: "A đọc 500k rồi bị dừng. B commit 400k. Cho tới đây y hệt cuộc đua cũ.",
+        term: [T("B  COMMIT 400000", "p")] },
+      { h: H("trống", "400k"), msgs: [["GET: trống, t1", 0, 2], ["SELECT: 500k", 3, 0], ["UPDATE 400k", 1, 3], ["DEL giá và lease", 1, 2, "ok"]], n: "Khác ở đây: lệnh xóa của B nhắm cả hai key. Giá chưa có, nhưng lease của A thì có và bị xóa. Lệnh xóa đã để lại được tác dụng.",
+        term: [T("B  DEL product:42 lease:product:42 → 1", "ok")] },
+      { h: H("trống", "400k"), msgs: [["GET: trống, t1", 0, 2], ["SELECT: 500k", 3, 0], ["UPDATE 400k", 1, 3], ["DEL giá và lease", 1, 2, "ok"], ["SET t1: từ chối", 0, 2, "ok"]], good: 1, v: "Bị từ chối, giá cũ không vào được", n: "A tỉnh dậy, đặt kèm t1. Script thấy lease không còn là t1 nên trả 0. A vẫn trả 500k cho request của mình, nhưng không để lại cho ai khác.",
+        term: [T("A  fill(t1) → 0", "ok")] },
+      { h: H("chờ t2", "400k", "A, C đọc"), msgs: [["GET: trống, t1", 0, 2], ["SELECT: 500k", 3, 0], ["UPDATE 400k", 1, 3], ["DEL giá và lease", 1, 2, "ok"], ["SET t1: từ chối", 0, 2, "ok"], ["GET: trống, t2", 0, 2], ["SELECT: 400k", 3, 0, "ok"]], n: "Request sau bị miss, lấy lease mới t2 rồi đọc database. Mã t2 khác t1, nên nếu A còn gửi lại lệnh đặt cũ thì vẫn bị từ chối.",
+        term: [T("C  lease t2 → SELECT 400000", "p")] },
+      { h: H("400k", "400k", "A, C đọc"), msgs: [["GET: trống, t1", 0, 2], ["SELECT: 500k", 3, 0], ["UPDATE 400k", 1, 3], ["DEL giá và lease", 1, 2, "ok"], ["SET t1: từ chối", 0, 2, "ok"], ["GET: trống, t2", 0, 2], ["SELECT: 400k", 3, 0, "ok"], ["SET, t2 khớp", 0, 2, "ok"]], good: 1, v: "Cache khớp database", n: "Không ai xóa giữa lúc lấy t2 và lúc đặt, nên lệnh đặt được nhận. Lease đúng khi mọi lệnh xóa đều đến. Lệnh xóa bị mất là việc của CDC và TTL.",
+        term: [T("C  fill(t2) → 1", "ok")] },
+    ] },
+    { name: "Phiên bản", sub: "xóa phải để lại mốc", steps: [
+      { h: H("trống", "400k v8"), msgs: [["GET: trống", 0, 2], ["SELECT: v7", 3, 0], ["UPDATE: v8", 1, 3]], n: "Cách thứ hai: cache so phiên bản. A cầm bản v7, B đã commit v8. Muốn từ chối v7, cache phải còn biết con số 8.",
+        term: [T("A đọc v7 · B commit v8", "p")] },
+      { h: H("v7", "400k v8"), msgs: [["GET: trống", 0, 2], ["SELECT: v7", 3, 0], ["UPDATE: v8", 1, 3], ["DEL", 1, 2, "bad"], ["SET nếu mới hơn", 0, 2, "bad"]], v: "DEL làm mất con số để so", n: "Nếu B dùng DEL thì cache trống trơn. Với một key trống, v7 là thứ mới nhất nó từng thấy, nên nó nhận. So phiên bản mà vẫn DEL thì không chặn được gì.",
+        term: [T("A  set-if-newer v7 vào key trống → 1", "err")] },
+      { h: H("mốc v8", "400k v8"), msgs: [["GET: trống", 0, 2], ["SELECT: v7", 3, 0], ["UPDATE: v8", 1, 3], ["đặt mốc v8", 1, 2, "ok"]], n: "Làm lại: B không xóa mà đặt một mốc chỉ có phiên bản 8, không có dữ liệu. Người đọc thấy mốc thì vẫn coi là miss.",
+        term: [T("B  set-if-newer v8 (mốc) → 1", "p")] },
+      { h: H("mốc v8", "400k v8"), msgs: [["GET: trống", 0, 2], ["SELECT: v7", 3, 0], ["UPDATE: v8", 1, 3], ["đặt mốc v8", 1, 2, "ok"], ["SET v7: từ chối", 0, 2, "ok"]], good: 1, v: "7 < 8 nên bản cũ bị loại", n: "Lệnh đặt muộn của A thua mốc. Lần đọc sau lấy v8 và được đặt, vì dữ liệu cùng phiên bản được phép lấp vào mốc. Mốc phải còn đó lâu hơn thời gian A có thể cầm bản cũ.",
+        term: [T("A  set-if-newer v7 → 0", "ok")] },
+    ] },
+  ],
+  draw(g, S) { seq(g, S, L4(S.h), { h: 440, w: 170 }); },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Cache-aside quen thuộc. Chạy được, nhưng giá cũ có thể nằm lại.
+const TTL = 3600;
+const key = id => "product:" + id;
+
+async function get(id, { cache, db, uid }) {
+  const hit = await cache.get(key(id));
+  if (hit !== null) return hit;
+  const row = await db.read(id);
+  await cache.set(key(id), row, TTL);
+  return row;
+}
+
+async function update(id, price, { cache, db }) {
+  await db.write(id, price);
+  await cache.del(key(id));
+}
+
+async function onChange(change, { cache }) {
+  // bộ CDC gọi hàm này sau mỗi lần commit: chưa làm gì
+}
+`;
+const LAB_SOL = `// Lời giải mẫu: lease + CDC xóa + TTL
+const TTL = 3600, LEASE_TTL = 10;
+const key = id => "product:" + id;
+
+async function get(id, { cache, db, uid }) {
+  const k = key(id);
+  let entry = await cache.get(k);
+  if (entry && "row" in entry) return entry.row;          // row có thể là null
+
+  // giữ chỗ TRƯỚC khi đọc database; đã có người giữ thì thôi
+  const token = uid();
+  entry = await cache.atomic(k, cur => cur ? undefined : { lease: token }, LEASE_TTL);
+  if ("row" in entry) return entry.row;
+
+  const row = await db.read(id);
+  if (entry.lease === token) {
+    // so mã và đặt trong MỘT thao tác nguyên tử
+    await cache.atomic(k, cur => cur && cur.lease === token ? { row } : undefined, TTL);
+  }
+  return row;
+}
+
+async function update(id, price, { cache, db }) {
+  await db.write(id, price);              // commit trước
+  await cache.del(key(id));               // xóa cả giá lẫn lease
+}
+
+async function onChange(change, { cache }) {
+  await cache.del(key(change.id));        // xóa thì giao lại mấy lần cũng được
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-8-2", file: "cache.js", ntests: 11, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = "";
+    const TTL_MAX = 3600, MAX_STEPS = 45, MAX_RUNS = 4000;
+    const copy = v => v === undefined || v === null ? null : JSON.parse(JSON.stringify(v));
+    const P = v => v === null ? "trống" : v.row !== undefined ? (v.row === null ? "không có" : v.row.price / 1000 + "k") : v.price !== undefined ? v.price / 1000 + "k" : v.lease !== undefined ? "giữ chỗ" : "mốc";
+    function world(code) {
+      const W = { clock: 0, reads: 0, queue: [], trace: [], log: [], code };
+      const mem = new Map(), rows = new Map([[42, { id: 42, price: 500000, ver: 7 }]]);
+      const peek = k => { const e = mem.get(k); if (e && W.clock >= e.exp) { mem.delete(k); return null; } return e ? JSON.parse(e.v) : null; };
+      const put = (k, v, ttl) => {
+        if (v === null) { mem.delete(k); return; }
+        ok(typeof ttl === "number" && ttl >= 1 && ttl <= TTL_MAX, "Mọi giá trị đặt vào cache phải có TTL từ 1 tới 3600 giây, nhận " + ttl);
+        mem.set(k, { v: JSON.stringify(v), exp: W.clock + ttl });
+      };
+      W.evict = () => mem.clear();
+      W.price = id => rows.has(id) ? rows.get(id).price : null;
+      W.commit = (id, price) => { const old = rows.get(id); const row = { id, price, ver: (old ? old.ver : 0) + 1 }; rows.set(id, row); W.log.push(row); return row; };
+      W.actor = (name) => {
+        const op = (run, ready) => new Promise((res, rej) => W.queue.push({ name, run, res, rej, ready }));
+        const say = s => W.trace.push(name + " " + s);
+        const env = {
+          uid: (() => () => "t" + (W.uid = (W.uid || 0) + 1))(),
+          db: {
+            read: id => op(() => { W.reads++; const r = copy(rows.get(id)); say("đọc DB " + (r ? r.price / 1000 + "k" : "∅")); return r; }),
+            write: (id, price) => op(() => { const r = W.commit(id, price); say("commit " + price / 1000 + "k"); return copy(r); }),
+          },
+          cache: {
+            get: k => op(() => { const v = peek(k); say("GET " + P(v)); return v; }),
+            set: (k, v, ttl) => op(() => { v = copy(v); put(k, v, ttl); say("SET " + P(v)); }),
+            del: k => op(() => { mem.delete(k); say("DEL"); }),
+            atomic: (k, fn, ttl) => op(() => {
+              const cur = peek(k), next = fn(copy(cur));
+              ok(!(next && typeof next.then === "function"), "fn trong atomic phải là hàm thường, không async");
+              if (next !== undefined) put(k, copy(next), ttl);
+              const now = peek(k); say(next === undefined ? "atomic giữ " + P(now) : "atomic đặt " + P(now)); return now;
+            }),
+          },
+        };
+        const fns = load(code, ["get", "update", "onChange"], { sleep: () => op(() => { say("ngủ"); }) });
+        const row = v => { ok(v === null || (v && typeof v.price === "number"), name + ": get() phải trả dòng { id, price, ver } hoặc null, nhận " + JSON.stringify(v)); return v === null ? null : v.price; };
+        return { name, env, get: id => fns.get(id, env).then(row), update: (id, p) => fns.update(id, p, env), onChange: c => fns.onChange(copy(c), env), next: i => op(() => copy(W.log[i]), () => W.log.length > i) };
+      };
+      W.why = () => " · Lịch: " + W.trace.join(" → ");
+      W.step = i => { const x = W.queue.splice(i, 1)[0]; try { x.res(x.run()); } catch (err) { x.rej(err); } };
+      // chạy riêng một request tới khi xong, mọi request khác đứng yên
+      W.solo = async (fn, name = "Sau") => {
+        const a = W.actor(name); let done = false, val, err;
+        fn(a).then(v => { done = true; val = v; }, e => { done = true; err = e; });
+        for (let n = 0; ; n++) {
+          await sleep(0);
+          if (done) break;
+          const i = W.queue.findIndex(x => x.name === name);
+          ok(i >= 0, name + " bị treo: đang chờ một thứ không phải lệnh của env" + W.why());
+          ok(n < MAX_STEPS, name + " chạy quá " + MAX_STEPS + " lệnh: lab không cho viết vòng lặp chờ");
+          W.step(i);
+        }
+        if (err) throw err.fail ? { fail: err.fail + W.why() } : err;
+        return val;
+      };
+      W.expect = async (id, price, label) => { const got = await W.solo(a => a.get(id)); ok(got === price, label + ": đọc ra " + (got === null ? "null" : got / 1000 + "k") + ", phải là " + (price === null ? "null" : price / 1000 + "k") + W.why()); };
+      return W;
+    }
+    // Chạy mọi thứ tự xen kẽ của các request. sc: { setup, actors: [[tên, hàm]], cdc, kill, check }
+    async function explore(e, sc) {
+      const pick = [], arity = [];
+      let runs = 0;
+      for (;;) {
+        const W = world(e.code);
+        if (sc.setup) await sc.setup(W);
+        W.trace.length = 0;
+        const procs = sc.actors.map(([name, fn]) => {
+          const a = W.actor(name), p = { name, done: false };
+          fn(a, W).then(v => { p.done = true; p.val = v; }, err => { p.done = true; p.err = err; });
+          return p;
+        });
+        if (sc.cdc) {
+          const a = W.actor("CDC"), from = W.log.length;
+          (async () => { for (let i = from; ; i++) await a.onChange(await a.next(i)); })().catch(err => procs.push({ name: "CDC", done: true, err }));
+        }
+        let dead = null, n = 0;
+        arity.length = 0;
+        for (;;) {
+          await sleep(0);
+          const bad = procs.find(p => p.err);
+          if (bad) throw { fail: (bad.err.fail || bad.name + " lỗi: " + bad.err.message) + W.why() };
+          const opts = [];
+          W.queue.forEach((x, i) => { if (!x.ready || x.ready()) { opts.push([i, false]); if (!dead && x.name === sc.kill) opts.push([i, true]); } });
+          if (!opts.length) break;
+          ok(n < MAX_STEPS, "Một lịch chạy quá " + MAX_STEPS + " lệnh: lab không cho viết vòng lặp chờ" + W.why());
+          const c = pick[n] || 0;
+          arity[n] = opts.length; n++;
+          const [i, kill] = opts[c];
+          if (kill) { dead = sc.kill; W.trace.push("✕ " + dead + " chết"); W.queue = W.queue.filter(x => x.name !== dead); }
+          else W.step(i);
+        }
+        const stuck = procs.find(p => !p.done && p.name !== dead);
+        ok(!stuck, (stuck && stuck.name) + " bị treo: đang chờ một thứ không phải lệnh của env" + W.why());
+        const lich = W.why();
+        try { await sc.check(W, procs); }
+        catch (x) { if (x.fail) throw { fail: x.fail.split(" · Lịch:")[0] + lich + " → rồi đọc lại" }; throw x; }
+        runs++;
+        let k = n - 1;
+        while (k >= 0 && (pick[k] || 0) + 1 >= arity[k]) k--;
+        if (k < 0) break;
+        if (runs >= MAX_RUNS) { e.capped = true; break; }
+        pick.length = k + 1;
+        for (let j = 0; j <= k; j++) pick[j] = pick[j] || 0;
+        pick[k]++;
+      }
+      e.runs += runs;
+      last = "đã thử " + e.runs + " lịch" + (e.capped ? " (chạm trần: chưa phải mọi thứ tự)" : "");
+    }
+    const R = ["A", a => a.get(42)], R2 = ["C", a => a.get(42)];
+    const WR = (name, price) => [name, a => a.update(42, price)];
+    const warm = W => W.solo(a => a.get(42), "Trước");
+    const settled = async W => { await W.expect(42, W.price(42), "Mọi request đã xong mà giá cũ vẫn nằm lại"); };
+    const seen = (p, list) => ok(list.includes(p.val), p.name + ": get() trả giá " + p.val + " chưa từng có trong database");
+    function makeEnv(code) { load(code, ["get", "update", "onChange"]); last = ""; return { code, runs: 0 }; }
+    const TESTS = [
+      { name: "Cache có tác dụng", desc: "Đọc lần hai không đụng database, kể cả sau 50 giây. Sản phẩm không tồn tại trả null.",
+        async run(e) { const W = world(e.code); await W.expect(42, 500000, "Lần đọc đầu"); let n = W.reads; await W.expect(42, 500000, "Lần đọc hai"); ok(W.reads === n, "Lần đọc thứ hai vẫn đụng database: cache không có tác dụng"); W.clock = 50; await W.expect(42, 500000, "Sau 50 giây"); ok(W.reads === n, "Mới 50 giây mà đã phải đọc lại database"); await W.expect(7, null, "Sản phẩm không tồn tại"); await W.expect(7, null, "Sản phẩm không tồn tại, lần hai"); } },
+      { name: "Ghi xong đọc lại thấy ngay", desc: "CDC chưa chạy, update() vừa trả về thì get() đã thấy giá mới, và cache dùng lại được.",
+        async run(e) { const W = world(e.code); await warm(W); for (const p of [400000, 450000]) { await W.solo(a => a.update(42, p), "B"); await W.expect(42, p, "Ngay sau update()"); const n = W.reads; await W.expect(42, p, "Đọc lần nữa"); ok(W.reads === n, "Sau một lần ghi và một lần đọc, lần đọc kế vẫn đụng database: cache không nạp lại được"); } } },
+      { name: "Đọc chen giữa ghi", desc: "Một người đọc và một người ghi, mọi thứ tự xen kẽ, CDC chưa tới. Cache lúc đầu trống hoặc đã có giá.",
+        async run(e) { for (const setup of [null, warm]) await explore(e, { setup, actors: [R, WR("B", 400000)], check: async (W, ps) => { seen(ps[0], [500000, 400000]); await settled(W); } }); } },
+      { name: "Thêm người đọc thứ hai", desc: "Hai người đọc chen một người ghi: lệnh đặt của người cũ không được ăn theo chỗ giữ của người mới.",
+        async run(e) { await explore(e, { actors: [R, WR("B", 400000), R2], check: async (W, ps) => { seen(ps[0], [500000, 400000]); seen(ps[2], [500000, 400000]); await settled(W); } }); } },
+      { name: "Hai người ghi", desc: "Hai lần đổi giá và một lần đọc xen nhau. Cache phải theo thứ tự của database.",
+        async run(e) { for (const setup of [null, warm]) await explore(e, { setup, actors: [WR("B", 400000), WR("C", 450000), R], check: settled }); } },
+      { name: "Người ghi chết giữa chừng", desc: "Giết người ghi trước mỗi lệnh của nó. CDC vẫn chạy: không giá cũ nào được nằm lại.",
+        async run(e) { for (const setup of [null, warm]) await explore(e, { setup, actors: [R, WR("B", 400000)], cdc: true, kill: "B", check: settled }); } },
+      { name: "Sửa thẳng database", desc: "Một script đổi giá không qua update(). Chỉ có CDC biết, và có người đọc chen vào.",
+        async run(e) { const script = ["Script", (a, W) => a.env.db.write(42, 400000)]; for (const setup of [null, warm]) await explore(e, { setup, actors: [R, script], cdc: true, check: settled }); } },
+      { name: "CDC giao lại bản tin cũ", desc: "Bản tin v8 đến lần nữa sau khi đã có v9, lúc cache đang đầy hoặc vừa bị evict.",
+        async run(e) { for (const evict of [false, true]) { const W = world(e.code); await W.solo(a => a.update(42, 400000), "B"); await W.solo(a => a.update(42, 450000), "C"); await warm(W); for (const c of W.log) await W.solo(a => a.onChange(c), "CDC"); if (evict) W.evict(); else await warm(W); await W.solo(a => a.onChange(W.log[0]), "CDC"); await W.expect(42, 450000, "Sau bản tin cũ"); await W.expect(42, 450000, "Đọc lần nữa"); } } },
+      { name: "CDC cũng đứng: còn TTL", desc: "Người ghi chết ngay sau commit, CDC không chạy, key được đọc đều. Quá 3.600 giây thì giá cũ phải biến mất.",
+        async run(e) { const W = world(e.code); await warm(W); const a = W.actor("B"); a.update(42, 400000).catch(() => {}); for (let n = 0; !W.log.length; n++) { await sleep(0); const i = W.queue.findIndex(x => x.name === "B"); ok(i >= 0 && n < MAX_STEPS, "update() không ghi database"); W.step(i); } W.queue = W.queue.filter(x => x.name !== "B"); W.trace.push("✕ B chết"); for (const t of [1000, 2000, 3000, 3599]) { W.clock = t; await W.solo(x => x.get(42)); } W.clock = 3601; await W.expect(42, 400000, "Sau 3.601 giây (không được gia hạn TTL khi hit)"); } },
+      { name: "Người đọc chết giữa chừng", desc: "Người đọc chết ở bất kỳ lệnh nào. Sau 11 giây key phải nạp và cache lại được.",
+        async run(e) { await explore(e, { actors: [R], kill: "A", check: async W => { await W.expect(42, 500000, "Sau khi người đọc chết"); W.clock += 11; await W.expect(42, 500000, "11 giây sau"); const n = W.reads; await W.expect(42, 500000, "Đọc lần nữa"); ok(W.reads === n, "Người đọc đã chết vẫn làm key không cache lại được sau 11 giây: chỗ giữ cần TTL ngắn"); } }); } },
+      { name: "Sản phẩm mới tạo", desc: "Đã cache “không có” thì tạo mới phải xóa được nó, kể cả khi đọc chen giữa lúc tạo.",
+        async run(e) { const make = ["B", a => a.update(7, 90000)], read = ["A", a => a.get(7)]; for (const setup of [null, W => W.solo(a => a.get(7), "Trước")]) await explore(e, { setup, actors: [read, make], check: async W => { await W.expect(7, 90000, "Sản phẩm vừa tạo"); } }); } },
+    ];
+    function metaOf() { return last; }
+  },
+});
+</script>
+</body>
+</html>

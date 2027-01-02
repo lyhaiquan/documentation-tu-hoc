@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7.3 Backfill theo lô · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="7.3">
+<main>
+<div class="crumb">Phần 7 · Tiến hóa dữ liệu và migration · Bài 3</div>
+<h1>Backfill theo lô: cập nhật trăm triệu dòng mà không đè chết database</h1>
+<p class="lede">Bảng <code>users</code> có 100 triệu dòng và một cột mới <code>locale</code> còn trống. Một câu <code>UPDATE</code> điền được hết. Nó cũng giữ khóa hơn một giờ, đẩy replica trễ gần 20 phút, và nếu bị hủy giữa chừng thì mất sạch công.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Bạn vừa thêm cột <code>users.locale</code> theo kiểu expand–contract (bài 7.1). Code mới đã ghi <code>locale</code> cho người đăng ký mới và cho ai đổi ngôn ngữ trong cài đặt. Còn lại là 100 triệu dòng cũ: đoán <code>locale</code> từ <code>country</code>. Bảng nặng 40 GB, mỗi dòng khoảng 400 byte.</p>
+<pre><span class="kw">UPDATE</span> users <span class="kw">SET</span> locale = CASE country WHEN <span class="s">'VN'</span> THEN <span class="s">'vi-VN'</span>
+                                       WHEN <span class="s">'JP'</span> THEN <span class="s">'ja-JP'</span> ELSE <span class="s">'en-US'</span> END
+<span class="kw">WHERE</span> locale <span class="kw">IS</span> <span class="kw">NULL</span>;</pre>
+<p>Trên máy dev với 10.000 dòng, câu này xong trong một giây. Trên production, 75 phút sau khi bấm Enter (số minh họa):</p>
+<pre>=# SELECT pid, wait_event_type, wait_event, now() - query_start AS waiting, query
+   FROM pg_stat_activity WHERE wait_event_type = 'Lock';
+ pid  | wait_event_type |  wait_event   | waiting  | query
+ 8812 | Lock            | transactionid | 00:52:07 | UPDATE users SET last_login = now() …
+ …                                                  <b>← người dùng đăng nhập, đứng chờ</b>
+
+=# SELECT application_name, replay_lag FROM pg_stat_replication;
+ replica-1 | 00:18:45                               <b>← đọc từ replica thấy dữ liệu của 19 phút trước</b></pre>
+<ul>
+<li><code>transactionid</code>: request không chờ bảng, nó chờ <b>giao dịch</b> backfill kết thúc. Dòng nào đã bị sửa thì khóa tới lúc <code>COMMIT</code>. Đọc vẫn được, ghi thì không.</li>
+<li><code>replay_lag</code>: replica phát lại WAL chậm hơn tốc độ primary sinh ra, nên càng chạy càng tụt.</li>
+</ul>
+<p>Phút thứ 75, đã sửa 90 triệu dòng, người trực buộc phải <code>pg_cancel_backend</code> để trang web sống lại. Rollback gần như tức thì, nhưng không dòng nào được điền, còn 90 triệu bản dòng vừa viết thành rác nằm trong bảng. Vacuum sẽ dọn, nhưng lại thêm một đợt I/O nặng. Ngay sau khi hủy:</p>
+<pre> n_live_tup | n_dead_tup | pg_table_size
+  100000000 |   90000000 | 76 GB                    <b>← trước khi chạy: 40 GB</b></pre>
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: chạy vào ban đêm, hoặc lặp <code>LIMIT</code></h2>
+<p><b>Chạy lúc 2 giờ sáng</b> chỉ đổi số người phải chờ. WAL, rác và độ trễ replica vẫn y nguyên, và lỗi hay lệnh hủy ở phút 75 vẫn mất hết.</p>
+<p><b>Chia nhỏ bằng <code>LIMIT</code></b> là bước đi đúng hướng, nhưng hai cách viết hay gặp đều hỏng:</p>
+<table>
+<tr><th>Cách viết</th><th>Hỏng ở đâu</th></tr>
+<tr><td><code>WHERE locale IS NULL ORDER BY id LIMIT 5000 OFFSET k*5000</code></td><td>Lô trước vừa điền nên dòng đó rời khỏi tập <code>IS NULL</code>, <code>OFFSET</code> nhảy qua đầu các dòng chưa làm. Khoảng <b>một nửa bảng bị bỏ sót</b></td></tr>
+<tr><td><code>WHERE id IN (SELECT id … WHERE locale IS NULL LIMIT 5000)</code></td><td>Đúng, nhưng lô nào cũng phải dò lại từ đầu, qua phần đã điền và qua rác chưa dọn. Càng về sau càng chậm</td></tr>
+</table>
+<p>Bỏ <code>IS NULL</code> đi mà vẫn dùng <code>OFFSET</code> thì không sót, nhưng lô thứ k phải đọc rồi vứt <code>k × 5000</code> dòng. Cộng 20.000 lô lại là khoảng 1.000 tỉ lượt đọc dòng cho một bảng 100 triệu dòng.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: đi theo khóa chính, mỗi lô một transaction</h2>
+<p>Bốn ý, thiếu ý nào cũng có chỗ hỏng:</p>
+<ol>
+<li><b>Keyset:</b> nhớ <code>id</code> cuối đã làm, lô sau lấy <code>id &gt; last ORDER BY id LIMIT 5000</code> (bài 5.4). Index khóa chính nhảy thẳng tới đó.</li>
+<li><b>Mỗi lô một transaction</b>, và điểm dừng <code>last</code> được lưu <b>trong cùng transaction</b> đó. Tiến trình chết lúc nào thì chạy lại cũng tiếp đúng chỗ.</li>
+<li><b>Chỉ điền dòng còn trống</b> (<code>AND locale IS NULL</code>): chạy lại không hại gì, và không đè lựa chọn người dùng vừa lưu.</li>
+<li><b>Tự điều tốc:</b> replica trễ quá ngưỡng thì dừng chờ, lô chạy lâu thì thu nhỏ, giữa hai lô thì nghỉ.</li>
+</ol>
+<pre>lô  8.000 · id ≤ 41.207.331 · quét 5.000, điền 4.996 · 240 ms · replica trễ 0,4 s
+lô  8.001 · id ≤ 41.212.386 · quét 5.000, điền 5.000 · 244 ms · replica trễ 0,5 s
+
+=# pg_stat_activity, wait_event_type = 'Lock'   → không ai chờ quá một lô (~0,25 s)
+=# replay_lag                                   → 00:00:00.5
+=# pg_table_size('users')                       → 43 GB</pre>
+<p><code>quét 5.000, điền 4.996</code>: 4 dòng trong khoảng đó ứng dụng đã ghi trước, backfill để yên.</p>
+<p>Cái giá là thời gian. Câu <code>UPDATE</code> đơn, nếu chạy được tới cùng, xong sau khoảng 83 phút (20.000 dòng/giây). Bản chia lô chạy 250 ms rồi nghỉ 250 ms, tức 10.000 dòng/giây, mất khoảng <b>2 giờ 47 phút</b>. Chậm gấp đôi, đổi lại không ai phải chờ.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Một lô gồm những gì</h3>
+<pre><span class="kw">BEGIN</span>;
+<span class="kw">SELECT</span> last_id <span class="kw">FROM</span> backfill_progress <span class="kw">WHERE</span> job = <span class="s">'users.locale'</span>;          <span class="c">-- $last</span>
+<span class="kw">SELECT</span> max(id) <span class="kw">FROM</span> (<span class="kw">SELECT</span> id <span class="kw">FROM</span> users <span class="kw">WHERE</span> id &gt; $last
+                     <span class="kw">ORDER</span> <span class="kw">BY</span> id <span class="kw">LIMIT</span> <span class="s">5000</span>) b;                           <span class="c">-- $hi</span>
+<span class="kw">UPDATE</span> users <span class="kw">SET</span> locale = CASE country WHEN <span class="s">'VN'</span> THEN <span class="s">'vi-VN'</span>
+                                       WHEN <span class="s">'JP'</span> THEN <span class="s">'ja-JP'</span> ELSE <span class="s">'en-US'</span> END
+<span class="kw">WHERE</span> id &gt; $last <span class="kw">AND</span> id &lt;= $hi <span class="kw">AND</span> locale <span class="kw">IS</span> <span class="kw">NULL</span>;
+<span class="kw">UPDATE</span> backfill_progress <span class="kw">SET</span> last_id = $hi <span class="kw">WHERE</span> job = <span class="s">'users.locale'</span>;
+<span class="kw">COMMIT</span>;</pre>
+<ul>
+<li><b>Đừng tính <code>hi = last + 5000</code>.</b> <code>id</code> có lỗ (dòng đã xóa, sequence nhảy), lô sẽ lúc rỗng lúc đầy.</li>
+<li><b>Tiến theo khoảng đã quét</b>, không theo số dòng đã sửa. Lô sửa 0 dòng không có nghĩa là hết. Hết là khi không còn <code>id</code> nào lớn hơn <code>last</code>.</li>
+<li><b>Dừng ở đâu:</b> ghi lại <code>max(id)</code> lúc bắt đầu làm mốc cuối cũng được. Dòng sinh sau đã có <code>locale</code> vì ứng dụng ghi rồi.</li>
+</ul>
+<table>
+<tr><th>Lưu điểm dừng</th><th>Chết giữa chừng thì</th></tr>
+<tr><td>Trước khi sửa dữ liệu, ở transaction riêng</td><td><b>Mất dòng:</b> điểm dừng đã vượt qua một lô chưa hề được điền</td></tr>
+<tr><td>Sau, ở transaction riêng</td><td>Làm lại một lô. Không sai nhờ <code>IS NULL</code>, chỉ tốn</td></tr>
+<tr><td>Cùng transaction</td><td>Dữ liệu và điểm dừng cùng có hoặc cùng không</td></tr>
+</table>
+<h3>Đụng với ghi đang diễn ra</h3>
+<p>Trong một câu <code>UPDATE</code> ở mức <code>READ COMMITTED</code> mặc định, nếu người dùng đang sửa đúng dòng đó, backfill chờ họ commit rồi <b>kiểm lại</b> <code>WHERE</code> trên bản mới. <code>locale</code> không còn <code>NULL</code> nên dòng được bỏ qua.</p>
+<p>Nguy hiểm khi giá trị được tính ở ứng dụng (gọi thư viện, giải mã): <code>SELECT</code> ra code, tính, rồi <code>UPDATE … WHERE id = $1</code>. Giữa hai bước đó người dùng có thể đã chọn <code>fr-FR</code>, và bạn đè mất. Điều kiện <code>AND locale IS NULL</code> phải nằm trong chính câu <code>UPDATE</code>.</p>
+<p>Cách này chỉ đúng khi <b>mọi</b> instance ghi đã chạy code mới. Còn một instance cũ đổi <code>country</code> mà không ghi <code>locale</code> thì giá trị backfill đoán ra có thể cũ.</p>
+<p>Đừng dùng <code>FOR UPDATE SKIP LOCKED</code> rồi vẫn tiến điểm dừng: dòng bị bỏ qua sẽ không bao giờ được quay lại. Đặt <code>lock_timeout</code> ngắn (bài 7.2) và thử lại cả lô.</p>
+<h3>Điều tốc</h3>
+<table>
+<tr><th>Tín hiệu</th><th>Phản ứng trong bài</th><th>Ngưỡng phụ thuộc vào</th></tr>
+<tr><td>Replica trễ > 2 s</td><td>Không bắt đầu lô mới</td><td>Ứng dụng chịu đọc cũ bao lâu (bài 6.9), mất bao nhiêu dữ liệu khi failover</td></tr>
+<tr><td>Không thấy replica</td><td>Dừng, coi như chưa biết</td><td></td></tr>
+<tr><td>Một lô > 250 ms</td><td>Chia đôi cỡ lô</td><td>Request ghi chịu chờ khóa bao lâu</td></tr>
+<tr><td>Một lô &lt; 125 ms</td><td>Nhân đôi, không quá trần</td><td></td></tr>
+</table>
+<p>Vì sao replica trễ: trong ví dụ, mỗi dòng sửa sinh khoảng 1 KB WAL (bản dòng mới, mục index, ảnh cả page sau checkpoint) và replica phát lại được 15 MB/s. Một <code>UPDATE</code> sinh 20 MB/s, nên cứ mỗi giây tụt thêm 0,25 giây: sau 4.500 giây là 1.125 giây, đúng 18 phút 45. Bản chia lô sinh 10 MB/s, replica theo kịp. Số trên máy bạn sẽ khác.</p>
+<p>Đọc độ trễ cẩn thận. Replica mất kết nối thì <code>pg_stat_replication</code> <b>không còn dòng nào</b> của nó, <code>max(replay_lag)</code> ra <code>NULL</code>. Đừng coi đó là 0. Ngược lại, replica còn kết nối mà đã phát lại hết và đang rảnh cũng có thể hiện <code>NULL</code>.</p>
+<p>Và không bao giờ <code>sleep</code> khi transaction còn mở: khóa giữ nguyên suốt lúc ngủ.</p>
+<h3>Cho vacuum kịp dọn</h3>
+<p>Mỗi dòng được sửa để lại một bản chết (bài 6.3, 6.4). Transaction ngắn thì vacuum dọn được và lô sau dùng lại chỗ trống. Một transaction dài thì không, và còn giữ mốc dọn của <b>cả database</b>.</p>
+<pre><span class="kw">ALTER</span> <span class="kw">TABLE</span> users <span class="kw">SET</span> (autovacuum_vacuum_scale_factor = <span class="s">0.01</span>);  <span class="c">-- RESET sau khi xong</span></pre>
+<p>Mặc định autovacuum đợi khoảng 20 triệu bản chết (8 GB) mới chạy. Với 1% là khoảng 1 triệu, cỡ 0,4 GB, tức mỗi 100 giây ở tốc độ này nếu lượt dọn chạy kịp.</p>
+<p><code>locale</code> chưa có index nên bản mới có thể đi đường HOT khi còn chỗ trong page: không phải thêm mục vào index nào. Cần index trên <code>locale</code> thì tạo <b>sau</b> khi backfill xong, bằng <code>CREATE INDEX CONCURRENTLY</code>.</p>
+<h3>Ước lượng trước khi chạy</h3>
+<pre>thời gian ≈ số dòng ÷ cỡ lô × (thời gian một lô + thời gian nghỉ) + thời gian chờ replica
+          = 100.000.000 ÷ 5.000 × (0,25 + 0,25) s = 10.000 s ≈ 2 giờ 47 phút + chờ</pre>
+<p>Chạy thử 100 lô trên bản sao của production để lấy hai số thời gian. In tiến độ theo <code>id</code> để biết còn bao lâu.</p>
+<div class="callout">Mỗi dòng được sửa cũng kích trigger (<code>updated_at</code>), và đẩy một sự kiện qua CDC nếu có (bài 7.7). Kiểm trước khi bắn 100 triệu sự kiện vào hệ phía sau. Còn nếu mọi dòng nhận cùng một hằng số thì không cần backfill: từ PostgreSQL 11, <code>ADD COLUMN … DEFAULT 'x'</code> không viết lại bảng.</div>
+
+<h2><span class="no">⑤</span>Lab: viết hàm backfill chịu được chết giữa chừng</h2>
+<p>Viết <code>backfill(db, opt)</code>. Database là bản giả chạy bằng đồng hồ ảo. Người chấm sẽ giết tiến trình ở mọi thời điểm rồi chạy lại, cho người dùng đổi <code>locale</code> xen vào, làm replica trễ và làm database chậm đi.</p>
+<table class=api>
+<tr><th>Hàm</th><th>Làm gì</th></tr>
+<tr><td><code>db.tx(async t =&gt; …)</code></td><td>Một transaction. Hàm trả về thì commit, ném lỗi thì rollback. Trả lại giá trị của hàm</td></tr>
+<tr><td><code>t.checkpoint()</code></td><td>Điểm dừng đã lưu, ban đầu là <code>0</code></td></tr>
+<tr><td><code>t.saveCheckpoint(id)</code></td><td>Lưu điểm dừng, có hiệu lực khi commit</td></tr>
+<tr><td><code>t.select({ gt, limit })</code></td><td>Tối đa <code>limit</code> dòng có <code>id &gt; gt</code>, theo thứ tự <code>id</code>: <code>{ id, country, locale }</code>. Không khóa</td></tr>
+<tr><td><code>t.update({ gt, lte, where, set })</code></td><td>Sửa các dòng <code>gt &lt; id &lt;= lte</code>. <code>where(row)</code> và <code>set(row)</code> nhận dòng <b>hiện tại</b>. Khóa dòng tới khi commit, trả về số dòng đã sửa</td></tr>
+<tr><td><code>db.lag()</code></td><td>Replica trễ bao nhiêu giây, <code>null</code> là không thấy replica</td></tr>
+<tr><td><code>guessLocale(country)</code>, <code>now()</code>, <code>sleep(ms)</code></td><td>Đoán locale; đồng hồ (ms); ngủ</td></tr>
+</table>
+<p><code>opt = { batch, minBatch, maxBatch, targetMs, maxLag }</code>. Cần làm được:</p>
+<ul>
+<li>Điền hết dòng trống, không đè dòng đã có giá trị.</li>
+<li>Chết ở bất kỳ đâu, gọi lại <code>backfill</code> thì tiếp tục, không làm lại từ đầu.</li>
+<li>Không bắt đầu lô nào khi replica trễ quá <code>maxLag</code> giây hoặc không thấy replica.</li>
+<li>Cỡ lô (<code>limit</code>) luôn trong <code>[minBatch, maxBatch]</code>, bắt đầu từ <code>batch</code>, nhỏ đi khi một lô lâu hơn <code>targetMs</code>, lớn lại khi database nhanh.</li>
+<li>Không <code>sleep</code> bên trong transaction.</li>
+</ul>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: khung của vòng lặp</summary>
+<p>Chờ replica → đo giờ → một <code>db.tx</code> (đọc điểm dừng, lấy một lô, sửa, lưu điểm dừng) → chỉnh cỡ lô → nghỉ. Thoát khi <code>select</code> trả về mảng rỗng.</p></details>
+<details class="hint"><summary>Gợi ý: chỗ nào phải là vòng lặp</summary>
+<p>Replica có thể trễ rất lâu. Kiểm một lần rồi ngủ một lần là chưa đủ, phải kiểm lại cho tới khi ổn. Và nhớ <code>null &lt;= 2</code> trong JavaScript là <code>true</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 25 phút)</h3>
+<div class="lab">
+<ol>
+<li><code>docker run -d --name bf -e POSTGRES_PASSWORD=pg postgres:17</code>, rồi <code>until docker exec bf pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done</code></li>
+<li>Lưu <code>setup.sql</code> và <code>backfill.sql</code> ở mục ⑥. Chạy <code>docker exec -i bf psql -U postgres &lt; setup.sql</code> (bash).</li>
+<li>Mở <code>docker exec -it bf psql -U postgres</code>. Gõ <code>BEGIN; UPDATE users SET locale = 'en-US';</code> và để nguyên. Ở phiên thứ hai: <code>SET lock_timeout = '2s'; UPDATE users SET last_login = now() WHERE id = 1;</code> → lỗi vì lock timeout. Quay lại phiên đầu, <code>ROLLBACK;</code>, rồi xem ngay <code>SELECT pg_size_pretty(pg_table_size('users'));</code> (để lâu thì autovacuum có thể cắt bớt phần rác ở đuôi file).</li>
+<li>Làm lại từ đầu (<code>setup.sql</code>). Chạy <code>docker exec -i bf psql -U postgres &lt; backfill.sql</code>. Trong lúc nó chạy, lặp lại lệnh <code>UPDATE</code> ở phiên thứ hai: lần này qua ngay.</li>
+<li>Giết giữa chừng từ phiên khác: <code>SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'CALL backfill%';</code>. Xem <code>SELECT * FROM backfill_progress;</code>, rồi chạy <code>backfill.sql</code> lần nữa: nó tiếp từ đó.</li>
+<li>Dọn: <code>docker rm -f bf</code>. Lab này chỉ có một máy nên không thử được phần độ trễ replica.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">setup.sql · 2 triệu dòng</div>
+<pre>DROP <span class="kw">TABLE</span> IF EXISTS users, backfill_progress;
+DROP PROCEDURE IF EXISTS backfill_locale;
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> users (id bigint <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, country text <span class="kw">NOT</span> <span class="kw">NULL</span>, locale text,
+                    last_login timestamptz, pad text);
+<span class="kw">INSERT</span> <span class="kw">INTO</span> users
+<span class="kw">SELECT</span> g, (ARRAY[<span class="s">'VN'</span>,<span class="s">'JP'</span>,<span class="s">'US'</span>])[<span class="s">1</span> + g % <span class="s">3</span>], <span class="kw">NULL</span>, now(), repeat(<span class="s">'x'</span>, <span class="s">300</span>)
+<span class="kw">FROM</span> generate_series(<span class="s">1</span>, <span class="s">2000000</span>) g;
+VACUUM <span class="kw">ANALYZE</span> users;
+<span class="kw">CREATE</span> <span class="kw">TABLE</span> backfill_progress (job text <span class="kw">PRIMARY</span> <span class="kw">KEY</span>, last_id bigint <span class="kw">NOT</span> <span class="kw">NULL</span>);
+<span class="kw">INSERT</span> <span class="kw">INTO</span> backfill_progress <span class="kw">VALUES</span> (<span class="s">'users.locale'</span>, <span class="s">0</span>);</pre>
+<div class="file">backfill.sql · thủ tục có COMMIT sau mỗi lô (không gọi bên trong BEGIN)</div>
+<pre><span class="kw">CREATE</span> <span class="kw">OR</span> REPLACE PROCEDURE backfill_locale(batch int, pause float) LANGUAGE plpgsql <span class="kw">AS</span> $$
+DECLARE cur bigint; hi bigint;
+<span class="kw">BEGIN</span>
+  LOOP
+    <span class="kw">SELECT</span> last_id <span class="kw">INTO</span> cur <span class="kw">FROM</span> backfill_progress <span class="kw">WHERE</span> job = <span class="s">'users.locale'</span> <span class="kw">FOR</span> <span class="kw">UPDATE</span>;
+    <span class="kw">SELECT</span> max(id) <span class="kw">INTO</span> hi <span class="kw">FROM</span> (<span class="kw">SELECT</span> id <span class="kw">FROM</span> users <span class="kw">WHERE</span> id &gt; cur <span class="kw">ORDER</span> <span class="kw">BY</span> id <span class="kw">LIMIT</span> batch) b;
+    EXIT WHEN hi <span class="kw">IS</span> <span class="kw">NULL</span>;
+    <span class="kw">UPDATE</span> users <span class="kw">SET</span> locale = CASE country WHEN <span class="s">'VN'</span> THEN <span class="s">'vi-VN'</span> WHEN <span class="s">'JP'</span> THEN <span class="s">'ja-JP'</span> ELSE <span class="s">'en-US'</span> END
+    <span class="kw">WHERE</span> id &gt; cur <span class="kw">AND</span> id &lt;= hi <span class="kw">AND</span> locale <span class="kw">IS</span> <span class="kw">NULL</span>;
+    <span class="kw">UPDATE</span> backfill_progress <span class="kw">SET</span> last_id = hi <span class="kw">WHERE</span> job = <span class="s">'users.locale'</span>;
+    <span class="kw">COMMIT</span>;                           <span class="c">-- nhả khóa, lưu cả dữ liệu lẫn điểm dừng</span>
+    PERFORM pg_sleep(pause);           <span class="c">-- transaction mới, chưa giữ khóa dòng nào</span>
+  END LOOP;
+END $$;
+CALL backfill_locale(<span class="s">5000</span>, <span class="s">0.1</span>);</pre>
+<div class="file">backfill.py · thêm điều tốc theo replica (psycopg 3)</div>
+<pre><span class="kw">import</span> time, psycopg
+
+LAG = <span class="s">""</span>"SELECT <span class="f">count</span>(*), <span class="f">coalesce</span>(<span class="f">max</span>(<span class="f">extract</span>(epoch FROM replay_lag)), <span class="s">0</span>)
+         FROM pg_stat_replication WHERE state = <span class="s">'streaming'</span><span class="s">""</span>"   <span class="c"># cần quyền pg_monitor; nhiều replica thì so count với số phải có</span>
+NEXT = <span class="s">"SELECT max(id) FROM (SELECT id FROM users WHERE id &gt; %s ORDER BY id LIMIT %s) b"</span>
+FILL = <span class="s">""</span>"UPDATE users SET locale = CASE country WHEN <span class="s">'VN'</span> THEN <span class="s">'vi-VN'</span> WHEN <span class="s">'JP'</span> THEN <span class="s">'ja-JP'</span> ELSE <span class="s">'en-US'</span> END
+          WHERE id &gt; %s AND id &lt;= %s AND locale IS NULL<span class="s">""</span>"
+
+<span class="kw">def</span> <span class="f">run</span>(dsn, size=<span class="s">5000</span>, lo=<span class="s">500</span>, top=<span class="s">20000</span>, target=<span class="s">0.25</span>, max_lag=<span class="s">2.0</span>):
+    <span class="kw">with</span> psycopg.<span class="f">connect</span>(dsn, autocommit=<span class="kw">True</span>) <span class="kw">as</span> db:
+        db.<span class="f">execute</span>(<span class="s">"SET lock_timeout = '1s'"</span>)
+        <span class="kw">while</span> <span class="kw">True</span>:
+            replicas, lag = db.<span class="f">execute</span>(LAG).<span class="f">fetchone</span>()
+            <span class="kw">if</span> replicas == <span class="s">0</span> <span class="kw">or</span> lag &gt; max_lag:        <span class="c"># không thấy replica cũng dừng</span>
+                time.<span class="f">sleep</span>(<span class="s">1</span>); continue
+            start = time.<span class="f">monotonic</span>()
+            <span class="kw">try</span>:
+                <span class="kw">with</span> db.<span class="f">transaction</span>():
+                    last = db.<span class="f">execute</span>(<span class="s">"SELECT last_id FROM backfill_progress WHERE job = 'users.locale' FOR UPDATE"</span>).<span class="f">fetchone</span>()[<span class="s">0</span>]
+                    hi = db.<span class="f">execute</span>(NEXT, (last, size)).<span class="f">fetchone</span>()[<span class="s">0</span>]
+                    <span class="kw">if</span> hi is <span class="kw">None</span>:
+                        <span class="kw">return</span>
+                    db.<span class="f">execute</span>(FILL, (last, hi))
+                    db.<span class="f">execute</span>(<span class="s">"UPDATE backfill_progress SET last_id = %s WHERE job = 'users.locale'"</span>, (hi,))
+            <span class="kw">except</span> (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected):
+                time.<span class="f">sleep</span>(<span class="s">1</span>); continue               <span class="c"># cả lô đã rollback, làm lại</span>
+            took = time.<span class="f">monotonic</span>() - start
+            <span class="kw">if</span> took &gt; target: size = <span class="f">max</span>(lo, size // <span class="s">2</span>)
+            <span class="kw">elif</span> took &lt; target / <span class="s">2</span>: size = <span class="f">min</span>(top, size * <span class="s">2</span>)
+            time.<span class="f">sleep</span>(took)                          <span class="c"># nghỉ ngoài transaction</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="210" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Row-Level Locks</a><span class="why">Khóa dòng ghi ngay trên dòng, giữ tới hết giao dịch, người sau chờ theo mã giao dịch.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="92" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Page Pruning và HOT</a><span class="why">Khi nào UPDATE không phải đụng index và page tự dọn được.</span></li>
+<li><a class="book" data-file="PostgreSQL 14 Internals (Egor Rogov).pdf" data-page="111" data-vi="PostgreSQL 14 Internals (Egor Rogov).vi.mono.pdf">PostgreSQL 14 Internals · Bảng nào cần vacuum</a><span class="why">Ngưỡng autovacuum tính thế nào, để chỉnh trước khi backfill.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="151" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Dataflow Through Databases</a><span class="why">Dữ liệu sống lâu hơn code, và vì sao viết lại cả bảng là việc đắt.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="183" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Problems with Replication Lag</a><span class="why">Người dùng thấy gì khi replica tụt lại.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+/* sơ đồ tuần tự: L = các cột {x, t}; msgs = [nhãn, từ cột, tới cột, "ok"|"bad"|"", mốc giờ]; bars = [cột, từ dòng, tới dòng, màu] */
+function seq(g, S, L, o) {
+  const DY = o.dy || 40, Y0 = 80, w = o.w || 200, y = i => Y0 + i * DY;
+  for (const [c, a, b, color] of S.bars || []) g.line([L[c].x, y(a)], [L[c].x, y(b)], { color: color || "warn", width: 12, key: "b" + c + a + b });
+  L.forEach((l, i) => { g.line([l.x, 56], [l.x, o.h - 42], { dash: "4 4" }); g.box(l.x - w / 2, 12, w, 44, { title: l.t, ts: 14, center: true, state: (S.st || {})[i], key: "l" + i + (S.st || {})[i] }); });
+  (S.msgs || []).forEach((m, i) => { if (!m) return;
+    const [lab, a, b, st, time] = m;
+    g.arrow([L[a].x, y(i)], [L[b].x, y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(L[0].x - 14, y(i) + 19, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.v) g.text(450, o.h - 14, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const T = (t, c) => [t, c];
+const TEN = [...Array(10).keys()];
+TC.stepper({
+  el: "#demo", vb: [900, 440], aria: "Backfill bằng một câu UPDATE so với chia lô theo khóa chính",
+  legend: [["hl", "đang làm"], ["ok", "đã commit"], ["warn", "đang khóa hoặc đang chờ"], ["fail", "mất công hoặc sai"]],
+  term: true,
+  modes: [
+    { name: "Một UPDATE", sub: "100 triệu dòng", steps: [
+      { k: 0, u: ["request ghi bình thường", "xong sau vài ms", "ok"], m: ["0 GB", "0 giây", "40 GB"],
+        n: "Một câu UPDATE cũng là một transaction. Mọi thứ nó sửa chỉ có hiệu lực khi COMMIT, và mọi khóa nó lấy cũng giữ tới lúc đó.",
+        term: [T("=# UPDATE users SET locale = … WHERE locale IS NULL;", "p")] },
+      { k: 3, st: "warn", u: ["sửa dòng đã bị đụng", "đứng chờ COMMIT", "warn"], m: ["30 GB", "6 phút 15", "52 GB"],
+        n: "Sau 25 phút, 30 triệu dòng đang bị khóa. Người dùng nào ghi vào một trong số đó phải chờ tới khi cả câu lệnh xong, chứ không chỉ tới khi dòng của họ được sửa xong.",
+        term: [T("25 phút: LOG process 8812 still waiting for ShareLock on transaction", "warn")] },
+      { k: 6, st: "warn", u: ["pool đầy phiên chờ", "request mới cũng treo", "bad"], m: ["60 GB", "12 phút 30", "64 GB"],
+        n: "Request chờ vẫn giữ kết nối. Kết nối trong pool cạn dần (bài 6.7), nên cả request không đụng tới dòng nào bị khóa cũng bắt đầu treo. Replica tụt lại đều đặn.",
+        term: [T("50 phút: pool 100/100 đang bận", "err")] },
+      { k: 9, st: "warn", u: ["100 phiên đang chờ", "lâu nhất 52 phút", "bad"], m: ["90 GB", "18 phút 45", "76 GB"],
+        n: "Bản cũ chưa được dọn vì transaction chưa xong, nên mỗi dòng sửa là thêm một bản mới vào bảng. Vacuum cũng không dọn được rác của các bảng khác sinh ra trong lúc này.",
+        term: [T("75 phút: replay_lag 00:18:45", "err")] },
+      { k: 9, st: "bad", u: ["khóa được nhả", "0 dòng được điền", "bad"], m: ["90 GB", "còn trễ", "76 GB"], v: "Người trực hủy ở 90%: mất toàn bộ 75 phút",
+        n: "PostgreSQL rollback gần như tức thì, nhưng công đã bỏ ra không lấy lại được. 90 triệu bản dòng mới thành rác. WAL đã gửi sang replica vẫn phải phát lại hết. Chạy lại là làm từ số 0.",
+        term: [T("ERROR: canceling statement due to user request", "err")] },
+    ] },
+    { name: "Chia lô", sub: "chết rồi chạy lại", steps: [
+      { done: 0, cp: "0", p: ["tiến trình bắt đầu", "hl"],
+        n: "Bảng được cắt theo khóa chính, mỗi lô 5.000 dòng. Điểm dừng nằm trong một bảng nhỏ của chính database, không nằm trong bộ nhớ tiến trình.",
+        term: [T("lô = 5.000 · điểm dừng = 0", "p")] },
+      { done: 2, cp: "10.000", p: ["lô 1, lô 2 đã COMMIT", "ok"],
+        n: "Mỗi lô commit xong là khóa được nhả ngay. Người dùng đụng đúng dòng đang sửa chỉ chờ tối đa một lô, khoảng 0,25 giây.",
+        term: [T("lô 2 · id ≤ 10.000 · COMMIT", "ok")] },
+      { done: 2, cur: 2, cp: "10.000", p: ["đang sửa lô 3", "hl"],
+        n: "Lô 3 lấy id lớn hơn 10.000. Index khóa chính nhảy thẳng tới đó, không phải đi lại qua 10.000 dòng đầu.",
+        term: [T("BEGIN; UPDATE … WHERE id > 10000 AND id <= 15000", "p")] },
+      { done: 2, dead: 2, cp: "10.000", p: ["bị kill giữa lô 3", "bad"], v: "Chỉ lô đang dở bị rollback",
+        n: "Tiến trình chết trước COMMIT. Database hủy đúng transaction đó: cả dữ liệu lẫn điểm dừng của lô 3 cùng biến mất. Hai lô trước còn nguyên.",
+        term: [T("kill -9 → rollback lô 3", "err")] },
+      { done: 3, cp: "15.000", p: ["chạy lại, làm lô 3", "ok"], good: 1, v: "Tiếp từ điểm dừng, không làm lại lô 1 và 2",
+        n: "Lần chạy mới đọc điểm dừng 10.000 và làm lại lô 3. Nếu nó chết ngay sau COMMIT mà chưa kịp biết kết quả cũng không sao: điểm dừng đã là 15.000.",
+        term: [T("đọc điểm dừng = 10.000 · lô 3 COMMIT", "ok")] },
+      { done: 2, cp: "15.000", p: ["cách sai: lưu trước", "bad"], skip: 2, v: "Điểm dừng đi trước dữ liệu: 5.000 dòng bị bỏ quên",
+        n: "Giả sử điểm dừng được commit riêng, trước khi sửa dữ liệu. Chết ở giữa thì điểm dừng đã là 15.000 còn lô 3 vẫn trống. Lần chạy sau bắt đầu từ lô 4 và không ai báo lỗi.",
+        term: [T("saveCheckpoint(15000); COMMIT · rồi chết trước khi UPDATE", "err")] },
+    ] },
+    { name: "Điều tốc", sub: "replica, thời gian lô", steps: [
+      { upto: 1, n: "Một lô 240 ms, replica trễ 0,4 giây: trong đích. Giữ cỡ lô, nghỉ một lúc bằng thời gian vừa chạy rồi đi tiếp.",
+        term: [T("240 ms ≤ 250 ms → giữ 5.000", "ok")] },
+      { upto: 2, n: "Database bận, cùng 5.000 dòng mà mất 900 ms. Request ghi phải chờ khóa lâu gấp bốn, nên chia đôi cỡ lô.",
+        term: [T("900 ms > 250 ms → 2.500", "warn")] },
+      { upto: 3, n: "Vẫn 450 ms, chia đôi tiếp. Cỡ lô không xuống dưới một sàn, nếu không tiến độ gần như dừng hẳn mà vẫn tốn một lượt commit mỗi lô.",
+        term: [T("450 ms > 250 ms → 1.250", "warn")] },
+      { upto: 4, n: "Hết bận: lô 1.250 dòng chỉ mất 110 ms, dưới nửa đích. Nhân đôi. Không có chiều tăng thì một phút chậm sẽ làm cả job chậm tới khi xong.",
+        term: [T("110 ms < 125 ms → 2.500", "ok")] },
+      { upto: 5, n: "2.500 dòng mất 200 ms, nằm giữa 125 và 250. Vùng đệm này giữ cỡ lô khỏi nhảy qua lại mỗi lần.",
+        term: [T("200 ms → giữ 2.500", "ok")] },
+      { upto: 6, n: "Replica trễ 6 giây. Không bắt đầu lô mới, ngủ rồi đọc lại, không giữ transaction nào trong lúc chờ. Trang đọc từ replica đang thấy dữ liệu cũ.",
+        term: [T("replay_lag 6 s > 2 s → chờ", "err")] },
+      { upto: 7, n: "Độ trễ về 1,8 giây, dưới ngưỡng. Chạy tiếp với cỡ lô cũ. Ngưỡng 2 giây là lựa chọn của ứng dụng này, không phải hằng số chung.",
+        term: [T("replay_lag 1,8 s → chạy tiếp", "ok")] },
+    ] },
+    { name: "Ghi xen vào", sub: "dòng 42", steps: [
+      { msgs: [["đọc: locale NULL", 0, 1]], n: "Giá trị được tính ở ứng dụng nên backfill đọc dòng 42 lên trước. SELECT thường không khóa gì cả.",
+        term: [T("SELECT id, country, locale … → 42 | VN | NULL", "p")] },
+      { msgs: [["đọc: locale NULL", 0, 1], ["chọn fr-FR, COMMIT", 2, 1, "ok"]], n: "Trong lúc backfill đang tính, người dùng 42 vào cài đặt chọn tiếng Pháp. Dòng chưa bị khóa nên lệnh ghi đi qua ngay.",
+        term: [T("người dùng: locale = 'fr-FR'", "ok")] },
+      { msgs: [["đọc: locale NULL", 0, 1], ["chọn fr-FR, COMMIT", 2, 1, "ok"], ["ghi vi-VN theo id", 0, 1, "bad"]], v: "Lựa chọn fr-FR bị đè mất",
+        n: "UPDATE chỉ có WHERE id = 42 dựa trên thứ đã đọc từ trước. Không lỗi, không cảnh báo, chỉ có một người dùng thấy ngôn ngữ tự đổi lại.",
+        term: [T("UPDATE … WHERE id = 42 → 1 dòng", "err")] },
+      { msgs: [["đọc: locale NULL", 0, 1], ["chọn fr-FR, COMMIT", 2, 1, "ok"], null, ["… AND locale IS NULL", 0, 1, "ok"]], good: 1, v: "0 dòng được sửa, fr-FR còn nguyên",
+        n: "Thêm điều kiện vào chính câu UPDATE. Database kiểm trên bản hiện tại của dòng, thấy không còn NULL và bỏ qua.",
+        term: [T("UPDATE … WHERE id = 42 AND locale IS NULL → 0 dòng", "ok")] },
+      { msgs: [null, null, null, null, ["ghi vi-VN, giữ khóa", 0, 1], ["chọn fr-FR: chờ", 2, 1]], good: 1, v: "Thứ tự ngược: người dùng ghi sau và thắng",
+        n: "Nếu backfill ghi trước, người dùng chờ tới khi lô commit, rồi ghi đè vi-VN bằng fr-FR. Kết quả đúng. Cái giá duy nhất là chờ một lô, nên lô phải ngắn.",
+        term: [T("người dùng chờ ≤ 1 lô, rồi COMMIT fr-FR", "ok")] },
+    ] },
+  ],
+  draw(g, S, M, i, m) {
+    const verdict = () => S.v && g.text(450, 430, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+    if (m === 0) {
+      g.text(20, 30, "bảng users, mỗi ô 10 triệu dòng", { size: 15, weight: 700 });
+      TEN.forEach(k => { const on = k < S.k; g.box(20 + k * 86, 44, 80, 56, { title: on ? (S.st === "bad" ? "rác" : "khóa") : "cũ", center: true, state: on ? S.st : "", key: "r" + k }); });
+      g.box(20, 138, 860, 62, { title: S.u[0], sub: S.u[1], center: true, state: S.u[2], key: "u" + S.u[0] });
+      ["WAL đã sinh", "replica trễ", "cỡ bảng"].forEach((t, k) => g.box(20 + k * 293, 250, 274, 64, { title: S.m[k], sub: t, center: true, state: i >= 3 ? "bad" : i ? "warn" : "", key: "m" + k + S.m[k] }));
+      verdict();
+    } else if (m === 1) {
+      g.text(20, 30, "8 lô đầu, mỗi lô 5.000 dòng", { size: 15, weight: 700 });
+      for (let k = 0; k < 8; k++) {
+        const st = k === S.dead || k === S.skip ? "bad" : k === S.cur ? "hl" : k < S.done ? "ok" : "";
+        const word = k === S.dead ? "hủy" : k === S.skip ? "sót" : k < S.done ? "xong" : k === S.cur ? "đang" : "trống";
+        g.box(20 + k * 108, 44, 100, 60, { title: "lô " + (k + 1), sub: word, center: true, state: st, key: "b" + k + word });
+      }
+      g.box(20, 160, 420, 62, { title: "điểm dừng: " + S.cp, sub: "đã commit trong database", center: true, state: S.skip !== undefined ? "bad" : "ok", key: "cp" + S.cp });
+      g.box(460, 160, 420, 62, { title: S.p[0], center: true, state: S.p[1], key: "p" + S.p[0] });
+      const at = S.cp === "0" ? 0 : S.cp === "10.000" ? 2 : 3;
+      g.arrow([70 + at * 108, 158], [70 + at * 108, 108], "", { ok: S.skip === undefined, bad: S.skip !== undefined, key: "a" + at });
+      g.text(450, 262, "mũi tên: lần chạy sau sẽ bắt đầu từ đây", { anchor: "middle", size: 14, color: "mu" });
+      verdict();
+    } else if (m === 2) {
+      const C = [["5.000", "240 ms", "0,4 s", "giữ", "ok"], ["5.000", "900 ms", "0,6 s", "÷ 2", "warn"], ["2.500", "450 ms", "0,9 s", "÷ 2", "warn"], ["1.250", "110 ms", "0,7 s", "× 2", "ok"], ["2.500", "200 ms", "1,1 s", "giữ", "ok"], ["–", "–", "6 s", "chờ", "bad"], ["2.500", "200 ms", "1,8 s", "giữ", "ok"]];
+      g.text(20, 40, "mỗi cột là một lần quyết định · đích 250 ms, trễ tối đa 2 s", { size: 15, weight: 700 });
+      ["cỡ lô", "thời gian", "replica trễ", "quyết định"].forEach((t, r) => g.text(20, 104 + r * 76, t, { size: 15, weight: 700 }));
+      C.slice(0, S.upto).forEach((c, k) => c.slice(0, 4).forEach((t, r) => g.box(172 + k * 104, 68 + r * 76, 98, 56, { title: t, center: true, ts: 15, state: r === 3 ? c[4] : k === S.upto - 1 ? "hl" : "", key: "c" + k + r })));
+    } else {
+      seq(g, { msgs: S.msgs, v: S.v, good: S.good }, [{ x: 150, t: "Backfill" }, { x: 450, t: "Dòng 42" }, { x: 750, t: "Người dùng" }], { h: 440, dy: 48 });
+    }
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Một transaction, sửa tất cả. Hãy viết lại.
+async function backfill(db, opt) {
+  await db.tx(async t => {
+    await t.update({
+      gt: 0,
+      lte: Infinity,
+      where: row => true,
+      set: row => ({ locale: guessLocale(row.country) }),
+    });
+  });
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+async function backfill(db, opt) {
+  let size = opt.batch;
+  while (true) {
+    // 1. Chờ replica. null nghĩa là không thấy replica: cũng chờ.
+    while (true) {
+      const lag = await db.lag();
+      if (lag !== null && lag <= opt.maxLag) break;
+      await sleep(100);
+    }
+    // 2. Một lô = một transaction, điểm dừng lưu cùng dữ liệu
+    const start = now();
+    const finished = await db.tx(async t => {
+      const last = await t.checkpoint();
+      const rows = await t.select({ gt: last, limit: size });
+      if (!rows.length) return true;
+      const hi = rows[rows.length - 1].id;
+      await t.update({
+        gt: last,
+        lte: hi,
+        where: row => row.locale === null,
+        set: row => ({ locale: guessLocale(row.country) }),
+      });
+      await t.saveCheckpoint(hi);
+      return false;
+    });
+    if (finished) return;
+    // 3. Chỉnh cỡ lô theo thời gian vừa đo
+    const took = now() - start;
+    if (took > opt.targetMs) size = Math.max(opt.minBatch, Math.floor(size / 2));
+    else if (took < opt.targetMs / 2) size = Math.min(opt.maxBatch, size * 2);
+    // 4. Nghỉ, ở ngoài transaction
+    await sleep(took);
+  }
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-7-3", file: "backfill.js", ntests: 12, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    const guessLocale = c => (c === "VN" ? "vi-VN" : c === "JP" ? "ja-JP" : "en-US");
+    const OPT = { batch: 200, minBatch: 50, maxBatch: 1000, targetMs: 100, maxLag: 2 };
+    let last = null;
+
+    // Bảng giả. o: n, ids, pre(i), ms(t) thời gian mỗi dòng, lag(t), users
+    function world(code, o = {}) {
+      const rows = [], byId = new Map();
+      for (let i = 0; i < (o.n ?? 1000); i++) {
+        const id = o.ids ? o.ids(i) : i + 1;
+        const r = { id, country: ["VN", "JP", "US"][i % 3], locale: o.pre && o.pre(i) ? "de-DE" : null };
+        rows.push(r); byId.set(id, r);
+      }
+      const ms = o.ms || (() => 0.2), lag = o.lag || (() => 0.3);
+      const W = { rows, cp: 0, ops: 0, wrote: 0, read: 0, maxWait: 0, maxIdle: 0, txs: [], limits: [], locks: new Map(), chosen: new Map(), badStart: 0 };
+      const after = id => { let a = 0, b = rows.length; while (a < b) { const m = (a + b) >> 1; if (rows[m].id <= id) a = m + 1; else b = m; } return a; };
+      const lagBad = t => { const v = lag(t); return v === null || v > OPT.maxLag; };
+      const put = (id, v) => { byId.get(id).locale = v; W.chosen.set(id, v); };
+      // người dùng tự chọn locale: dòng đang bị khóa thì phải chờ
+      W.userWrite = id => { if (!byId.has(id)) return; const v = "fr-FR"; const q = W.locks.get(id); if (q) q.push({ v, t: now() }); else put(id, v); };
+
+      W.run = async (killAt = 0, killWhen = null) => {
+        let dead = false, die, explode;
+        const gone = new Promise((res, rej) => { die = res; explode = rej; });
+        const open = new Set();
+        const never = () => new Promise(() => {});
+        const release = tx => {
+          for (const id of tx.locked) { const q = W.locks.get(id); W.locks.delete(id); for (const w of q || []) { W.maxWait = Math.max(W.maxWait, now() - w.t); put(id, w.v); } }
+          tx.locked.clear(); tx.closed = true; open.delete(tx);
+        };
+        const crash = () => { dead = true; for (const tx of [...open]) release(tx); die("chết"); };
+        // mỗi lần gọi database là một điểm có thể chết
+        const step = async cost => {
+          if (dead) return never();
+          if (++W.ops > 20000) { dead = true; explode({ fail: "Gọi database hơn 20.000 lần: vòng lặp không tiến lên, hoặc chờ mà không sleep." }); return never(); }
+          if (killAt && --killAt === 0) { crash(); return never(); }
+          await sleep(cost);
+          if (dead) return never();
+        };
+        const db = {
+          async lag() { await step(0); return lag(now()); },
+          async tx(fn) {
+            ok(typeof fn === "function", "db.tx() cần một hàm");
+            await step(0);
+            const tx = { start: now(), cost: 0, locked: new Set(), buf: new Map(), cp: null, wrote: 0, closed: false };
+            open.add(tx);
+            const use = async cost => { ok(!tx.closed, "Dùng t sau khi transaction đã đóng (thiếu await?)"); tx.cost += cost; await step(cost); };
+            const view = r => ({ id: r.id, country: r.country, locale: tx.buf.has(r.id) ? tx.buf.get(r.id) : r.locale });
+            const t = {
+              async checkpoint() { await use(1); return tx.cp ?? W.cp; },
+              async saveCheckpoint(id) { ok(typeof id === "number" && !Number.isNaN(id), "saveCheckpoint() cần một số, nhận " + id); await use(1); tx.cp = id; },
+              async select({ gt = 0, limit } = {}) {
+                W.limits.push(limit);
+                await use(2);
+                const a = after(gt), got = rows.slice(a, a + Math.min(limit ?? rows.length, rows.length)).map(view);
+                W.read += got.length;
+                // người dùng đổi cài đặt ngay sau khi backfill đọc xong
+                if (o.users && got.length) for (const k of [0, got.length >> 1, got.length - 1]) W.userWrite(got[k].id);
+                return got;
+              },
+              async update({ gt = 0, lte = Infinity, where = () => true, set } = {}) {
+                ok(typeof set === "function", "update() cần set: row => ({ locale: … })");
+                await use(0);
+                const hit = [];
+                for (let k = after(gt); k < rows.length && rows[k].id <= lte; k++) {
+                  const cur = view(rows[k]);
+                  if (!where({ ...cur })) continue;
+                  tx.buf.set(cur.id, set({ ...cur }).locale);
+                  tx.locked.add(cur.id); if (!W.locks.has(cur.id)) W.locks.set(cur.id, []);
+                  hit.push(cur.id);
+                }
+                tx.wrote += hit.length;
+                const took = hit.length * ms(now());
+                const free = o.users && hit.find(id => !W.chosen.has(id));
+                if (free) sleep(1).then(() => { if (!dead) W.userWrite(free); });
+                await use(took);
+                return hit.length;
+              },
+            };
+            let out;
+            try { out = await fn(t); }
+            catch (x) { release(tx); throw x; }
+            await step(2); tx.cost += 2;
+            // commit
+            if (tx.wrote) {
+              if (lagBad(tx.start) && lagBad(Math.max(0, tx.start - 20))) W.badStart++;
+              W.txs.push({ start: tx.start, ms: now() - tx.start, rows: tx.wrote });
+              W.maxIdle = Math.max(W.maxIdle, now() - tx.start - tx.cost);
+              W.wrote += tx.wrote;
+            }
+            for (const [id, v] of tx.buf) byId.get(id).locale = v;
+            if (tx.cp !== null) W.cp = tx.cp;
+            release(tx);
+            if (killWhen && killWhen(W)) { crash(); return never(); }
+            await step(0);          // chết sau commit, trước khi biết kết quả
+            return out;
+          },
+        };
+        // mỗi lần chạy nạp lại code: tiến trình mới thì biến trong bộ nhớ mất hết
+        const { backfill } = load(code, ["backfill"], { sleep, now, guessLocale });
+        const end = await Promise.race([Promise.resolve().then(() => backfill(db, { ...OPT })).then(() => "xong"), gone]);
+        dead = true;
+        return end;
+      };
+      last = W;
+      return W;
+    }
+    const check = (W, label = "") => {
+      for (const r of W.rows) {
+        const want = W.chosen.get(r.id);
+        if (want) ok(r.locale === want, label + "dòng " + r.id + ": người dùng đã chọn " + want + " nhưng bị đè thành " + r.locale);
+        else if (r.locale !== "de-DE") ok(r.locale === guessLocale(r.country), label + "dòng " + r.id + " (" + r.country + "): locale là " + r.locale + ", phải là " + guessLocale(r.country));
+      }
+    };
+    function makeEnv(code) { load(code, ["backfill"], { sleep, now, guessLocale }); return { world: o => world(code, o) }; }
+    const windows = (spans, bad, good) => t => (spans.some(([a, b]) => t >= a && t < b) ? bad : good);
+
+    const TESTS = [
+      { name: "Điền hết, kể cả khi id có lỗ", desc: "1.000 dòng, id nhảy cóc và có một khoảng trống rất lớn ở giữa. Dòng nào cũng phải được điền đúng.",
+        async run(e) { const W = e.world({ ids: i => (i < 500 ? i * 3 + 7 : i * 3 + 500000) }); await W.run(); check(W); ok(W.read <= 1000, "Bảng có 1.000 dòng mà đã đọc " + W.read + " lượt dòng: điểm dừng phải là id cuối của lô vừa làm"); } },
+      { name: "Bảng rỗng, và chạy lại lần nữa", desc: "Bảng không có dòng nào thì kết thúc ngay. Chạy lần hai trên bảng đã xong không sửa thêm dòng nào.",
+        async run(e) { await e.world({ n: 0 }).run(); const W = e.world({ n: 600 }); await W.run(); const n = W.wrote; await W.run(); check(W); ok(W.wrote === n, "Lần chạy thứ hai còn sửa " + (W.wrote - n) + " dòng"); } },
+      { name: "Dòng đã có giá trị thì để yên", desc: "Ứng dụng đã ghi sẵn một khối 1.200 dòng liền nhau ở giữa bảng. Không được đè, và không được tưởng đã hết khi gặp lô không sửa dòng nào.",
+        async run(e) { const W = e.world({ n: 3000, pre: i => i >= 600 && i < 1800 }); await W.run(); for (let i = 600; i < 1800; i++) ok(W.rows[i].locale === "de-DE", "Dòng " + W.rows[i].id + " đã có de-DE, bị đè thành " + W.rows[i].locale); check(W); } },
+      { name: "Lô ngắn, không ai phải chờ lâu", desc: "3.000 dòng: mỗi transaction sửa không quá maxBatch dòng, người dùng không chờ khóa quá 300 ms, không sleep trong transaction.",
+        async run(e) { const W = e.world({ n: 3000, users: true }); await W.run(); const big = Math.max(0, ...W.txs.map(t => t.rows)); ok(big <= OPT.maxBatch, "Một transaction sửa " + big + " dòng"); ok(W.maxWait <= 300, "Một request của người dùng phải chờ khóa " + Math.round(W.maxWait) + " ms"); ok(W.limits[0] === OPT.batch, "Lô đầu tiên phải có limit = opt.batch = " + OPT.batch + ", nhận " + W.limits[0]); ok(W.maxIdle <= 20, "Transaction ngồi không " + Math.round(W.maxIdle) + " ms trong khi đang giữ khóa"); check(W); } },
+      { name: "Người dùng ghi xen vào", desc: "Người dùng đổi locale ngay sau khi backfill đọc dòng, và trong lúc dòng bị khóa. Lựa chọn của họ phải còn nguyên.",
+        async run(e) { const W = e.world({ users: true }); await W.run(); ok(W.chosen.size > 0, "Chưa đọc dòng nào bằng t.select()"); check(W); } },
+      { name: "Chết ở mọi thời điểm", desc: "Giết tiến trình ở từng lần gọi database, cả trước và ngay sau commit, rồi chạy lại. Không được sót dòng nào.",
+        async run(e) {
+          for (let k = 1; k <= 200; k++) {
+            const W = e.world({ n: 600, users: k % 2 === 0 });
+            const end = await W.run(k);
+            if (end === "xong") return;
+            await W.run();
+            check(W, "Chết ở lần gọi thứ " + k + " rồi chạy lại: ");
+          }
+        } },
+      { name: "Chạy tiếp từ điểm dừng", desc: "Chết khi đã điền 2.000 trong 3.000 dòng. Lần chạy sau chỉ đọc phần còn lại, không dò lại từ đầu.",
+        async run(e) { const W = e.world({ n: 3000, ids: i => i * 7 + 1 }); const end = await W.run(0, w => w.wrote >= 2000); ok(end === "chết", "Chưa điền tới 2.000 dòng"); const left = 3000 - W.wrote, before = W.read; await W.run(); check(W); ok(W.read - before <= left + OPT.maxBatch, "Còn " + left + " dòng nhưng lần chạy lại đọc " + (W.read - before) + " dòng"); } },
+      { name: "Replica trễ thì đứng chờ", desc: "Replica trễ 2,5 giây trong hai đợt, còn lại đúng 2 giây (bằng maxLag, vẫn được chạy). Lúc trễ quá thì không lô nào được bắt đầu, và chờ không làm lô nhỏ đi.",
+        async run(e) { const W = e.world({ n: 3000, lag: windows([[100, 1200], [1500, 2600]], 2.5, 2) }); await W.run(); check(W); ok(W.badStart === 0, W.badStart + " lô được bắt đầu khi replica đang trễ quá maxLag"); const x = W.txs; for (let i = 1; i + 2 < x.length; i++) if (x[i].start - x[i - 1].start - x[i - 1].ms > 500) ok(x[i + 1].rows >= 0.9 * x[i].rows, "Sau khi chờ replica, lô bị thu từ " + x[i].rows + " xuống " + x[i + 1].rows + " dòng dù database không chậm đi: đừng tính thời gian chờ vào thời gian lô"); } },
+      { name: "Không thấy replica thì cũng chờ", desc: "db.lag() trả null (replica mất kết nối). Đó không phải là trễ 0 giây.",
+        async run(e) { const W = e.world({ n: 3000, lag: windows([[100, 1500]], null, 0.3) }); await W.run(); check(W); ok(W.badStart === 0, W.badStart + " lô được bắt đầu khi không thấy replica"); } },
+      { name: "Database chậm thì thu nhỏ lô", desc: "Từ mốc 200 ms, mỗi dòng tốn gấp mười. Sau vài lô, mỗi transaction phải về dưới 250 ms.",
+        async run(e) { const W = e.world({ n: 3000, ms: t => (t < 200 ? 0.2 : 2) }); await W.run(); check(W); const slow = W.txs.filter(t => t.start >= 200).slice(3); ok(slow.length > 0, "Không còn lô nào sau khi database chậm: lô quá to"); const worst = Math.max(...slow.map(t => t.ms)); ok(worst <= 250, "Sau khi đã chậm một lúc vẫn có lô " + Math.round(worst) + " ms"); } },
+      { name: "Nhanh lại thì lớn lại", desc: "600 ms đầu database chậm, sau đó nhanh. Cỡ lô phải tăng trở lại, ít nhất 300 dòng.",
+        async run(e) { const W = e.world({ n: 4000, ms: t => (t < 600 ? 2 : 0.2) }); await W.run(); check(W); const big = Math.max(0, ...W.txs.filter(t => t.start >= 600).map(t => t.rows)); ok(big >= 300, "Database đã nhanh lại mà lô lớn nhất chỉ " + big + " dòng"); } },
+      { name: "Cỡ lô có sàn và trần", desc: "Database cực chậm hay cực nhanh, limit truyền vào select() vẫn nằm trong [minBatch, maxBatch].",
+        async run(e) { for (const [v, n] of [[10, 600], [0.01, 6000]]) { const W = e.world({ n, ms: () => v }); await W.run(); check(W); ok(W.limits.length > 0, "Chưa gọi t.select() lần nào"); const bad = W.limits.find(x => !(x >= OPT.minBatch && x <= OPT.maxBatch)); ok(bad === undefined, "select() được gọi với limit = " + bad + ", ngoài khoảng " + OPT.minBatch + "…" + OPT.maxBatch); } } },
+    ];
+    function metaOf() { if (!last) return ""; const b = Math.max(0, ...last.txs.map(t => t.rows)); return last.txs.length + " transaction có sửa · lô lớn nhất " + b + " dòng · chờ khóa lâu nhất " + Math.round(last.maxWait) + " ms"; }
+  },
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4.3 Keep-alive và connection pool · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="4.3">
+<main>
+<div class="crumb">Phần 4 · Mạng bên dưới HTTP · Bài 3</div>
+<h1>Keep-alive và connection pool: chi phí của mỗi kết nối mới</h1>
+<p class="lede">Một lời gọi API sang vùng khác mất 70 ms đi về. Thế nhưng đo thật thì mỗi lời gọi tốn 210 ms. Hai phần ba thời gian không dành cho request, mà dành cho việc <em>mở kết nối</em>. Bài này đo cái giá đó, cách connection pool xóa nó, và cái bẫy khi hai bên không thống nhất lúc nào đóng kết nối rảnh.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Dịch vụ đặt hàng ở Singapore gọi dịch vụ tỉ giá ở Frankfurt qua HTTPS. RTT (thời gian đi và về của một gói) giữa hai nơi khoảng 70 ms (con số minh họa; đường thật thường lâu hơn). Mỗi lời gọi tạo kết nối mới:</p>
+<pre>curl -w "tcp=%{time_connect} tls=%{time_appconnect} ttfb=%{time_starttransfer}\n" https://fx.eu.internal/rate/VND
+tcp=0.071  tls=0.142  ttfb=0.213          ← 213 ms, trong đó 142 ms chỉ để mở kết nối</pre>
+<ul>
+<li><b>Bắt tay TCP:</b> 1 RTT (bài 4.1).</li>
+<li><b>Bắt tay TLS 1.3:</b> thêm 1 RTT (TLS 1.2: 2 RTT; bài 4.5).</li>
+<li><b>Request thật:</b> 1 RTT.</li>
+<li>Còn chưa tính <b>slow start</b>: kết nối mới chỉ được gửi khoảng 10 gói (~14 KB) trước khi chờ ACK. Response 100 KB trên kết nối mới cần thêm vài RTT, còn trên kết nối đã “ấm” thì đi một lèo.</li>
+</ul>
+<p>Ngoài độ trễ, mỗi kết nối mới còn tốn CPU cho mật mã của TLS ở cả hai bên, và để lại một TIME_WAIT (bài 4.2). Animation so sánh ba cảnh.</p>
+
+<div id="demo"></div>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: một client dùng chung, có pool</h2>
+<p>HTTP/1.1 mặc định giữ kết nối sống (<code>Connection: keep-alive</code>). Thư viện client giữ một <b>pool</b> các kết nối rảnh theo từng host, và mỗi request mượn một kết nối rồi trả lại. Điều kiện để pool có tác dụng:</p>
+<ol>
+<li><b>Một client cho cả ứng dụng</b>, không tạo mới mỗi request (Go <code>http.Client</code>, Python <code>Session</code>, Java <code>HttpClient</code>, Node <code>Agent</code>).</li>
+<li><b>Đọc hết và đóng body</b> của response, nếu không kết nối không được trả về pool.</li>
+<li><b>Đủ chỗ trong pool:</b> số kết nối rảnh được giữ phải xấp xỉ mức song song thật (bài 4.2: <code>MaxIdleConnsPerHost</code> mặc định 2 của Go).</li>
+</ol>
+<p>Định cỡ pool theo định luật Little: <b>số kết nối cần ≈ thông lượng × thời gian giữ kết nối</b>. 200 request/giây, mỗi request giữ kết nối 80 ms → khoảng 16 kết nối. Pool nhỏ hơn thì request phải xếp hàng chờ kết nối; lớn hơn nhiều thì lãng phí, và phía server (nhất là database) có thể hết slot.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao</h2>
+<h3>a. Thời gian chờ rảnh của hai bên phải lệch đúng chiều</h3>
+<p>Kết nối rảnh có thể bị đóng bởi <em>bất kỳ</em> ai đứng giữa: server (Node mặc định <code>keepAliveTimeout</code> 5 s, Nginx <code>keepalive_timeout</code> 75 s), load balancer (AWS ALB mặc định 60 s), NAT hoặc firewall (vài phút). Nếu bên kia đóng trước, client có thể gửi request vào một kết nối đã chết: <code>ECONNRESET</code>, “socket hang up”, “EOF”. Quy tắc: <b>thời gian chờ rảnh của client phải ngắn hơn của mọi thứ ở phía sau</b>. Ví dụ server 75 s → client 60 s.</p>
+<h3>b. Thử lại an toàn</h3>
+<p>Dù đặt đúng, vẫn có cửa sổ nhỏ server vừa đóng đúng lúc client gửi. Go tự thử lại khi lỗi xảy ra trên kết nối đã dùng lại và request <em>idempotent</em> (GET, HEAD…, hoặc có header <code>Idempotency-Key</code>). Với POST thường, không thể biết server đã xử lý hay chưa: cần khóa idempotency (Phần 9).</p>
+<h3>c. Pool và cân bằng tải</h3>
+<p>Kết nối sống lâu làm load balancer L4 mất tác dụng: client giữ 16 kết nối tới 16 backend đầu tiên, backend mới thêm vào không nhận được gì cho tới khi kết nối bị đóng. Cách xử lý: giới hạn tuổi kết nối (server gửi <code>Connection: close</code> sau N request hoặc sau vài phút), hoặc dùng LB L7 cân bằng theo từng request (bài 4.7). gRPC trên HTTP/2 gặp vấn đề này nặng hơn vì chỉ có một kết nối.</p>
+<h3>d. HTTP/2: một kết nối, nhiều luồng</h3>
+<p>HTTP/2 chạy nhiều request song song trên <em>một</em> kết nối, nên pool thường chỉ có một kết nối mỗi host. Đổi lại, gói mất trên kết nối đó làm chậm mọi luồng (bài 4.4).</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Vòng đời một kết nối trong pool</h3>
+<ol>
+<li><b>Mượn:</b> có kết nối rảnh thì lấy (thường lấy cái <em>vừa trả gần nhất</em>, để những cái lâu không dùng tự hết hạn). Không có, và chưa vượt giới hạn: mở kết nối mới. Đã vượt: chờ.</li>
+<li><b>Dùng:</b> gửi request, đọc response tới hết.</li>
+<li><b>Trả:</b> đánh dấu rảnh kèm thời điểm. Nếu response có <code>Connection: close</code> hoặc body chưa đọc hết thì đóng thay vì trả.</li>
+<li><b>Dọn:</b> kết nối rảnh quá <code>idleTimeout</code> bị đóng chủ động (client là bên đóng trước nên giữ TIME_WAIT, chuyện bình thường).</li>
+</ol>
+<h3>Phát hiện kết nối đã chết</h3>
+<p>Khi server đóng, nó gửi FIN. Kernel phía client nhận FIN và đánh dấu socket, nhưng ứng dụng chỉ biết khi đọc từ socket. Pool tốt (Go) có một goroutine đọc nền trên mỗi kết nối rảnh để phát hiện FIN sớm và loại kết nối đó. Nhưng nếu FIN tới đúng lúc request vừa được gửi, hoặc thiết bị ở giữa xóa trạng thái mà không gửi gì, client chỉ biết khi nhận RST.</p>
+
+<h2><span class="no">⑤</span>Lab: mô phỏng connection pool</h2>
+<p>Viết <code>simulate({ max, idleTimeout, serverIdle, rtt, requests })</code>. Mỗi request <code>{ at, dur }</code> (ms, đã sắp theo <code>at</code>). Xử lý lần lượt từng request, với <code>now = at</code>:</p>
+<ol>
+<li><b>Dọn:</b> bỏ các kết nối rảnh (<code>busyUntil ≤ now</code>) có <code>now − idleSince ≥ idleTimeout</code>. Client tự đóng, không tính lỗi.</li>
+<li><b>Mượn kết nối rảnh vừa dùng gần nhất</b> (<code>idleSince</code> lớn nhất; bằng nhau thì kết nối mở trước). Nếu <code>now − idleSince ≥ serverIdle</code> thì server đã đóng nó: <code>resets++</code>, bỏ kết nối đó, <code>now += rtt</code>, rồi quay lại bước 1. Ngược lại: <code>reuses++</code>, xong lúc <code>now + rtt + dur</code>.</li>
+<li><b>Không có kết nối rảnh, còn chỗ</b> (số kết nối đang mở &lt; <code>max</code>): mở mới, <code>dials++</code>, xong lúc <code>now + 3·rtt + dur</code> (TCP + TLS + request).</li>
+<li><b>Hết chỗ:</b> chờ kết nối bận xong sớm nhất (bằng nhau thì kết nối mở trước), <code>reuses++</code>, xong lúc <code>busyUntil + rtt + dur</code>.</li>
+<li>Kết nối được dùng: <code>busyUntil = idleSince = lúc xong</code>. Độ trễ của request = lúc xong − <code>at</code>.</li>
+</ol>
+<p>Trả về <code>{ latency: [...], dials, reuses, resets }</code>.</p>
+
+<div id="ide"></div>
+
+<details class="hint"><summary>Gợi ý: biểu diễn kết nối</summary>
+<p>Mảng <code>conns</code> các đối tượng <code>{ id, busyUntil, idleSince }</code>; “bỏ” là xóa khỏi mảng. Kết nối rảnh: <code>c.busyUntil &lt;= now</code>. Viết hàm <code>pickIdle(now)</code> trả kết nối rảnh có <code>idleSince</code> lớn nhất.</p></details>
+
+<h3>Làm lại với hệ thống thật (tùy chọn, 20 phút)</h3>
+<div class="lab">
+<ol>
+<li><code>curl -w</code> như mục ① tới một host HTTPS ở xa, rồi gọi hai URL trong cùng một lệnh <code>curl</code>: lần thứ hai <code>time_connect</code> gần bằng 0 vì dùng lại kết nối.</li>
+<li>Go: <code>httptrace.ClientTrace</code> với <code>GotConn</code> in ra <code>info.Reused</code> và <code>info.IdleTime</code> cho từng request.</li>
+<li>Dựng server Node với <code>server.keepAliveTimeout = 2000</code>, client Go với <code>IdleConnTimeout: 10s</code>, gọi POST cách nhau 2,1 s: thỉnh thoảng gặp lỗi EOF. Đổi <code>IdleConnTimeout</code> xuống 1 s: hết lỗi.</li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">trace.go · kết nối được dùng lại hay mở mới?</div>
+<pre>trace := &amp;httptrace.ClientTrace{
+    GotConn: <span class="kw">func</span>(info httptrace.GotConnInfo) {
+        log.<span class="f">Printf</span>(<span class="s">"reused=%v idle=%v"</span>, info.Reused, info.IdleTime)
+    },
+    ConnectDone:      <span class="kw">func</span>(_, addr <span class="kw">string</span>, err <span class="kw">error</span>) { log.<span class="f">Printf</span>(<span class="s">"dial %s err=%v"</span>, addr, err) },
+    TLSHandshakeDone: <span class="kw">func</span>(cs tls.ConnectionState, _ <span class="kw">error</span>) { log.<span class="f">Printf</span>(<span class="s">"tls resumed=%v"</span>, cs.DidResume) },
+}
+req, _ := http.<span class="f">NewRequestWithContext</span>(httptrace.<span class="f">WithClientTrace</span>(ctx, trace), <span class="s">"GET"</span>, url, <span class="kw">nil</span>)
+
+<span class="kw">var</span> client = &amp;http.Client{Transport: &amp;http.Transport{
+    MaxIdleConnsPerHost: <span class="s">32</span>,
+    IdleConnTimeout:     <span class="s">50</span> * time.Second,     <span class="c">// ngắn hơn idle timeout của LB (60 s) và server</span>
+    MaxConnsPerHost:     <span class="s">64</span>,                   <span class="c">// trần cứng: quá thì request chờ</span>
+}}</pre>
+<div class="file">server.js · Node: server giữ lâu hơn client và LB</div>
+<pre><span class="kw">const</span> server = http.<span class="f">createServer</span>(app);
+server.keepAliveTimeout = <span class="s">65_000</span>;      <span class="c">// lớn hơn idle timeout 60 s của ALB phía trước</span>
+server.headersTimeout   = <span class="s">66_000</span>;      <span class="c">// phải lớn hơn keepAliveTimeout</span></pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="207" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · Benefits of Keepalive Connections</a><span class="why">Tính số RTT tiết kiệm được khi dùng lại kết nối.</span></li>
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="37" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · Slow-Start</a><span class="why">Vì sao kết nối mới chậm hơn cả khi đã bắt tay xong.</span></li>
+<li><a class="book" data-file="High Performance Browser Networking (Ilya Grigorik).pdf" data-page="214" data-vi="High Performance Browser Networking (Ilya Grigorik).vi.mono.pdf">High Performance Browser Networking · Using Multiple TCP Connections</a><span class="why">Đánh đổi giữa nhiều kết nối song song và một kết nối dùng lại.</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation: sơ đồ tuần tự client ↔ server ---------- */
+const CX = 240, SX = 760, Y0 = 76, DY = 34, T = (t, c) => [t, c];
+function draw(g, S) {
+  g.box(CX - 110, 14, 220, 44, { title: "orders (Singapore)", ts: 14, state: S.clSt || "", key: "c" + S.clSt });
+  g.box(SX - 110, 14, 220, 44, { title: "fx (Frankfurt)", ts: 14, state: S.svSt || "", key: "s" + S.svSt });
+  g.line([CX, 58], [CX, 300], { dash: "4 4" }); g.line([SX, 58], [SX, 300], { dash: "4 4" });
+  (S.msgs || []).forEach(([lab, dir, st, time], i) => {
+    const y = Y0 + i * DY, a = dir > 0 ? [CX, y] : [SX, y], b = dir > 0 ? [SX, y + 22] : [CX, y + 22];
+    g.arrow(a, b, lab, { ok: st === "ok", bad: st === "bad", key: "m" + i + lab });
+    if (time) g.text(CX - 16, y + 26, time, { anchor: "end", size: 13, weight: 700, color: st === "bad" ? "bad" : "mu", key: "t" + i + time });
+  });
+  if (S.verdict) g.text(500, 330, S.verdict, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+}
+const TCP = [["SYN", 1, "", ""], ["SYN-ACK", -1, "", "70 ms"], ["ACK", 1, "", ""]];
+const TLS = [["ClientHello", 1, "", ""], ["ServerHello … Finished", -1, "", "140 ms"]];
+TC.stepper({
+  el: "#demo", vb: [900, 348], aria: "Sơ đồ tuần tự: kết nối mới, kết nối dùng lại, và kết nối chết do server đóng trước",
+  legend: [["hl", "gói tin"], ["ok", "dữ liệu thật"], ["fail", "lỗi"]],
+  term: true,
+  modes: [
+    { name: "Kết nối mới mỗi lần", sub: "3 RTT", steps: [
+      { msgs: TCP, term: [T("connect: 71 ms", "p")],
+        n: "Kết nối mới: bắt tay TCP gửi SYN, nhận SYN-ACK sau một RTT (70 ms), gửi ACK. Chưa có byte dữ liệu nào của ứng dụng." },
+      { msgs: [...TCP, ...TLS], term: [T("tls: 142 ms", "p")],
+        n: "Bắt tay TLS 1.3: ClientHello đi, ServerHello cùng chứng chỉ và Finished về. Thêm một RTT nữa, cộng chi phí mật mã ở hai đầu. 140 ms trôi qua mà request chưa được gửi." },
+      { msgs: [...TCP, ...TLS, ["GET /rate/VND", 1, "ok", ""], ["200 OK", -1, "ok", "210 ms"]], verdict: "210 ms cho 70 ms việc thật: 2/3 là chi phí mở kết nối",
+        term: [T("ttfb: 213 ms", "err")],
+        n: "Cuối cùng là request thật: một RTT. Tổng 210 ms. Nếu response lớn, slow start còn thêm vài RTT vì kết nối mới chỉ được gửi khoảng 14 KB trước khi chờ ACK." },
+    ] },
+    { name: "Dùng lại từ pool", sub: "1 RTT", steps: [
+      { msgs: [["GET /rate/VND", 1, "ok", ""], ["200 OK", -1, "ok", "70 ms"]], good: 1, verdict: "Kết nối đã mở sẵn: chỉ còn 1 RTT",
+        term: [T("GotConn reused=true idle=3.2s", "ok"), T("ttfb: 71 ms", "ok")],
+        n: "Request thứ hai mượn kết nối rảnh trong pool: không bắt tay TCP, không bắt tay TLS, cửa sổ gửi đã được nới rộng từ trước. Chỉ còn đúng một RTT." },
+      { msgs: [["GET /rate/VND", 1, "ok", ""], ["200 OK", -1, "ok", "70 ms"], ["GET /rate/USD", 1, "ok", ""], ["200 OK", -1, "ok", "140 ms"], ["GET /rate/EUR", 1, "ok", ""], ["200 OK", -1, "ok", "210 ms"]], good: 1,
+        verdict: "3 request trên 1 kết nối = thời gian của 1 request kiểu cũ",
+        n: "Ba request lần lượt trên cùng kết nối mất 210 ms, bằng đúng một request kiểu mở kết nối mới. Với hàng trăm request mỗi giây, đây là khác biệt giữa vài kết nối ổn định và hàng nghìn lần bắt tay TLS." },
+    ] },
+    { name: "Server đóng trước", sub: "idle timeout lệch", steps: [
+      { msgs: [["GET /rate/VND", 1, "ok", ""], ["200 OK", -1, "ok", "0 s"], ["FIN (rảnh 5 s)", -1, "", "5 s"]], svSt: "warn",
+        term: [T("server: keepAliveTimeout = 5 s · client: IdleConnTimeout = 90 s", "warn")],
+        n: "Sau request, kết nối nằm rảnh trong pool. Server Node có keepAliveTimeout 5 giây nên đóng nó lúc t = 5 s và gửi FIN. Client đặt thời gian chờ rảnh 90 giây nên vẫn coi kết nối này còn dùng được." },
+      { msgs: [["GET /rate/VND", 1, "ok", ""], ["200 OK", -1, "ok", "0 s"], ["FIN (rảnh 5 s)", -1, "", "5 s"], ["POST /orders", 1, "bad", ""], ["RST", -1, "bad", "5,1 s"]], clSt: "bad",
+        verdict: "POST gửi vào kết nối đã chết → ECONNRESET", term: [T("Post \"https://fx…/orders\": read: connection reset by peer", "err")],
+        n: "Đúng lúc đó có request mới. Pool đưa ra kết nối rảnh vừa dùng gần nhất, chính là cái server vừa đóng. Server trả RST. Đây là POST nên client không tự thử lại được, vì không biết server đã xử lý hay chưa." },
+      { msgs: [["GET /rate/VND", 1, "ok", ""], ["200 OK", -1, "ok", "0 s"], ["FIN (client rảnh 4 s)", 1, "", "4 s"], ["SYN … (kết nối mới)", 1, "", ""], ["POST /orders → 201", -1, "ok", "5,2 s"]], good: 1,
+        verdict: "Client đóng trước server: không bao giờ dùng kết nối đã chết",
+        term: [T("client: IdleConnTimeout = 4 s < server 5 s", "ok")],
+        n: "Sửa: thời gian chờ rảnh của client ngắn hơn của server (và của load balancer, NAT ở giữa). Client tự đóng kết nối lúc 4 s; request lúc 5,1 s mở kết nối mới, chậm hơn một chút nhưng không lỗi." },
+    ] },
+  ],
+  draw(g, S) { draw(g, S); },
+});
+</script>
+
+<script>
+/* ---------- LAB: mô phỏng pool ---------- */
+const LAB_START = `function simulate({ max, idleTimeout, serverIdle, rtt, requests }) {
+  const conns = [];                 // { id, busyUntil, idleSince }
+  const latency = [];
+  let dials = 0, reuses = 0, resets = 0, nextId = 0;
+  for (const r of requests) {
+    // TODO: dọn → mượn kết nối rảnh (MRU, kiểm serverIdle) → mở mới → chờ
+    dials++;
+    const end = r.at + 3 * rtt + r.dur;
+    conns.push({ id: nextId++, busyUntil: end, idleSince: end });
+    latency.push(end - r.at);
+  }
+  return { latency, dials, reuses, resets };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function simulate({ max, idleTimeout, serverIdle, rtt, requests }) {
+  let conns = [];
+  const latency = [];
+  let dials = 0, reuses = 0, resets = 0, nextId = 0;
+  const idle = now => conns.filter(c => c.busyUntil <= now);
+  for (const r of requests) {
+    let now = r.at, use = null, end;
+    for (;;) {
+      conns = conns.filter(c => !(c.busyUntil <= now && now - c.idleSince >= idleTimeout));   // 1. dọn
+      const cand = idle(now).sort((a, b) => b.idleSince - a.idleSince || a.id - b.id)[0];  // 2. MRU
+      if (!cand) break;
+      if (now - cand.idleSince >= serverIdle) {                 // server đã đóng: RST
+        resets++; conns = conns.filter(c => c !== cand); now += rtt; continue;
+      }
+      reuses++; use = cand; end = now + rtt + r.dur; break;
+    }
+    if (!use && conns.length < max) {                           // 3. mở mới
+      dials++; use = { id: nextId++ }; conns.push(use); end = now + 3 * rtt + r.dur;
+    } else if (!use) {                                          // 4. chờ
+      use = conns.slice().sort((a, b) => a.busyUntil - b.busyUntil || a.id - b.id)[0];
+      reuses++; end = use.busyUntil + rtt + r.dur;
+    }
+    use.busyUntil = use.idleSince = end;                        // 5.
+    latency.push(end - r.at);
+  }
+  return { latency, dials, reuses, resets };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-4-3", file: "pool.js", ntests: 7, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    function makeEnv(code) { const { simulate } = load(code, ["simulate"]); return { sim: o => simulate(Object.assign({ max: 4, idleTimeout: 1000, serverIdle: 5000, rtt: 10 }, o)) }; }
+    const R = (...ats) => ats.map(a => ({ at: a, dur: 5 }));
+    const eq = (got, want, what) => { last = { [what]: got }; ok(JSON.stringify(got) === JSON.stringify(want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want)); };
+    const pick = r => ({ latency: r.latency, dials: r.dials, reuses: r.reuses, resets: r.resets });
+    const TESTS = [
+      { name: "Dùng lại tuần tự", desc: "rtt 10, dur 5, request lúc 0, 100, 200 → 35, 15, 15 ms; 1 lần mở, 2 lần dùng lại.",
+        run(e) { eq(pick(e.sim({ requests: R(0, 100, 200) })), { latency: [35, 15, 15], dials: 1, reuses: 2, resets: 0 }, "kết quả"); } },
+      { name: "Song song thì mở thêm", desc: "3 request cùng lúc 0 → 3 kết nối mới, mỗi cái 35 ms.",
+        run(e) { eq(pick(e.sim({ requests: R(0, 0, 0) })), { latency: [35, 35, 35], dials: 3, reuses: 0, resets: 0 }, "kết quả"); } },
+      { name: "Hết chỗ thì chờ", desc: "max 2, 3 request lúc 0 → request thứ ba chờ tới 35 rồi chạy 15: độ trễ 50.",
+        run(e) { eq(pick(e.sim({ max: 2, requests: R(0, 0, 0) })), { latency: [35, 35, 50], dials: 2, reuses: 1, resets: 0 }, "kết quả"); } },
+      { name: "Chọn kết nối vừa dùng gần nhất", desc: "serverIdle 60: request lúc 0, 0, 60, 120. Lúc 120 có hai kết nối rảnh, từ 75 và từ 35: phải lấy cái rảnh từ 75 (không RST).",
+        run(e) { const r = e.sim({ serverIdle: 60, requests: R(0, 0, 60, 120) });
+          eq([r.resets, r.dials, r.latency[3]], [0, 2, 15], "[resets, dials, độ trễ request cuối]"); } },
+      { name: "Client đóng trước server", desc: "idleTimeout 50 < serverIdle 60: request lúc 0 và 100 → client tự bỏ kết nối rảnh 65 ms, mở mới; không RST.",
+        run(e) { eq(pick(e.sim({ idleTimeout: 50, serverIdle: 60, requests: R(0, 100) })), { latency: [35, 35], dials: 2, reuses: 0, resets: 0 }, "kết quả"); } },
+      { name: "Server đóng trước client", desc: "idleTimeout 90 > serverIdle 60: request lúc 100 dính RST (+10 ms) rồi mở mới: độ trễ 45.",
+        run(e) { eq(pick(e.sim({ idleTimeout: 90, serverIdle: 60, requests: R(0, 100) })), { latency: [35, 45], dials: 2, reuses: 0, resets: 1 }, "kết quả"); } },
+      { name: "Định cỡ pool", desc: "100 request cách nhau 5 ms, mỗi cái dur 20: max 12 → chỉ mở 10 kết nối, độ trễ tối đa 50; max 4 → hàng đợi dồn, request cuối chờ > 200 ms.",
+        run(e) { const reqs = Array.from({ length: 100 }, (_, i) => ({ at: i * 5, dur: 20 }));
+          const big = e.sim({ max: 12, requests: reqs }), small = e.sim({ max: 4, requests: reqs });
+          eq([big.dials, Math.max(...big.latency)], [10, 50], "max 12: [dials, độ trễ lớn nhất]");
+          last = { "max 4: dials": small.dials, "độ trễ cuối": small.latency[99] };
+          ok(small.dials === 4 && small.latency[99] > 200, "max 4: phải mở đúng 4 kết nối và request cuối trễ > 200 ms; nhận dials=" + small.dials + ", độ trễ cuối=" + small.latency[99]); } },
+    ];
+    function metaOf() { return last ? JSON.stringify(last).slice(0, 220) : ""; }
+  },
+});
+</script>
+</body>
+</html>

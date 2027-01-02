@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>8.1 Các mẫu cache · Bên dưới lớp vỏ</title>
+<link rel="stylesheet" href="../assets/tc.css">
+</head>
+<body data-theme="toi" data-root="../" data-lesson="8.1">
+<main>
+<div class="crumb">Phần 8 · Cache · Bài 1</div>
+<h1>Các mẫu cache: cache-aside, read-through, write-through, write-behind</h1>
+<p class="lede">Trang sản phẩm nhận 10.000 lượt đọc mỗi giây. Database chịu được 2.000. Cache giải quyết được, nhưng phải trả lời ba câu: ai nạp dữ liệu vào cache, ai ghi xuống database, và khi cache chết thì mất gì.</p>
+<ul class="toc"><li>① Vấn đề</li><li>② Giải pháp ban đầu</li><li>③ Giải pháp nâng cao</li><li>④ Cơ chế chi tiết</li><li>⑤ Lab</li><li>⑥ Code</li></ul>
+
+<h2><span class="no">①</span>Vấn đề</h2>
+<p>Mỗi lần mở trang sản phẩm là một truy vấn mất 20 ms. Ứng dụng có pool 40 kết nối, nên database làm được tối đa 40 ÷ 0,02 giây = <b>2.000 truy vấn mỗi giây</b> (giả định mỗi truy vấn vẫn mất 20 ms khi pool đầy, bài 6.7). Lưu lượng là 10.000. Số đo trong 60 giây (minh họa):</p>
+<pre>pg_stat_statements   SELECT … FROM products WHERE id = $1
+  calls              <b>120.000</b>           ← 2.000/giây: đụng trần
+  mean_exec_time     20 ms
+log ứng dụng
+  request            600.000
+  "timeout: không lấy được kết nối từ pool"   <b>480.000</b></pre>
+<p>Đặt Redis phía trước: đọc cache trước, không có mới hỏi database. Cùng lưu lượng đó:</p>
+<pre>redis-cli INFO stats          (chênh lệch trong 60 giây)
+  keyspace_hits:540000
+  keyspace_misses:60000       ← tỉ lệ trúng 90%
+pg_stat_statements   calls    60.000    <b>← 1.000/giây, 20 kết nối bận</b>
+log ứng dụng         lỗi      0</pre>
+<p><code>keyspace_hits</code> là số lần lệnh đọc tìm thấy key, <code>keyspace_misses</code> là số lần không thấy. Tỉ lệ trúng = hits ÷ (hits + misses). Số <code>calls</code> phía database khớp với số misses: chỉ lần trượt mới tới database.</p>
+<p>Soi 60.000 lần trượt thì thấy 54.000 lần hỏi vài chục id <b>không tồn tại</b>: sản phẩm đã xóa nhưng link cũ còn đó. Database trả “không có”, ứng dụng không cache cái “không có” ấy, nên lần sau lại hỏi. Cache luôn kết quả rỗng:</p>
+<pre>  keyspace_hits:594000
+  keyspace_misses:6000        ← tỉ lệ trúng <b>99%</b>
+pg_stat_statements   calls    6.000     ← 100/giây, 2 kết nối bận</pre>
+<p>(Vài chục key rỗng hết hạn rồi nạp lại chỉ thêm ít truy vấn, đã làm tròn.) Cách này chỉ giúp khi các id không tồn tại <b>lặp lại</b>. Ai đó gửi id ngẫu nhiên liên tục thì mỗi id vẫn trượt một lần.</p>
+<div id="demo"></div>
+<h3>Khi nào cache đáng dùng</h3>
+<p>Gọi <code>h</code> là tỉ lệ trúng. Một lần trúng mất 1 ms (hỏi cache). Một lần trượt mất 1 + 20 = 21 ms, với điều kiện ứng dụng <b>không đợi</b> lệnh ghi vào cache. Trung bình = <code>1 + (1 − h) × 20</code> ms.</p>
+<table>
+<tr><th>Tỉ lệ trúng</th><th>Độ trễ trung bình</th><th>Truy vấn/giây vào database</th><th>Kết nối bận</th></tr>
+<tr><td>0%</td><td>21 ms</td><td>10.000 (vượt trần)</td><td>cần 200, chỉ có 40</td></tr>
+<tr><td>80%</td><td>5 ms</td><td>2.000</td><td>40, hết sạch</td></tr>
+<tr><td>90%</td><td>3 ms</td><td>1.000</td><td>20</td></tr>
+<tr><td>99%</td><td>1,2 ms</td><td>100</td><td>2</td></tr>
+</table>
+<p>(Độ trễ ở dòng 0% là khi database không nghẽn.) Ba điều đọc ra từ bảng:</p>
+<ul>
+<li><b>90% và 99% không hơn nhau 9%.</b> Database nhận tỉ lệ <b>trượt</b>: 10% so với 1%, tức tải chênh 10 lần.</li>
+<li><b>Cache không miễn phí.</b> Hòa vốn về độ trễ khi <code>1 + (1 − h) × 20 = 20</code>, tức h = 5%. Với truy vấn chỉ 2 ms thì ngưỡng đó thành 50%. Chưa tính công vận hành và chuyện dữ liệu cũ.</li>
+<li><b>Trung bình che mất đuôi.</b> Ở 90%, p99 vẫn là 21 ms, vì hơn 1% request còn trượt.</li>
+</ul>
+<p>Cache đáng dùng khi đọc nhiều hơn ghi, cùng một key được hỏi lại nhiều lần, và người dùng chịu được dữ liệu cũ một lúc. Truy vấn chậm vì thiếu index thì sửa index trước (bài 6.1).</p>
+
+<h2><span class="no">②</span>Giải pháp ban đầu: cache-aside</h2>
+<p><b>Cache-aside</b> nghĩa là ứng dụng đứng giữa và tự làm mọi việc. Cache chỉ là một kho key–value, không biết database tồn tại.</p>
+<pre><span class="kw">async</span> <span class="kw">function</span> <span class="f">get</span>(id) {
+  <span class="kw">const</span> hit = <span class="kw">await</span> cache.<span class="f">get</span>(id);
+  <span class="kw">if</span> (hit !== <span class="kw">undefined</span>) <span class="kw">return</span> hit;          <span class="c">// null cũng là câu trả lời đã cache</span>
+  <span class="kw">const</span> value = <span class="kw">await</span> db.<span class="f">read</span>(id);
+  cache.<span class="f">set</span>(id, value, value === <span class="kw">null</span> ? <span class="s">30_000</span> : <span class="s">300_000</span>).<span class="kw">catch</span>(() =&gt; {});
+  <span class="kw">return</span> value;
+}
+<span class="kw">async</span> <span class="kw">function</span> <span class="f">update</span>(id, value) {
+  <span class="kw">await</span> db.<span class="f">write</span>(id, value);                  <span class="c">// database trước</span>
+  <span class="kw">await</span> cache.<span class="f">del</span>(id);                        <span class="c">// rồi xóa, không set giá trị mới</span>
+}</pre>
+<p>Ba chi tiết dễ sai:</p>
+<ul>
+<li><b>Hit là “key có tồn tại”, không phải “giá trị khác rỗng”.</b> <code>if (hit)</code> coi giá 0 và chuỗi rỗng là trượt. Redis không lưu được <code>null</code>, nên phải đặt một chuỗi đánh dấu “không có”.</li>
+<li><b>Kết quả rỗng có TTL ngắn hơn.</b> Sản phẩm vừa được tạo bởi một job không đi qua <code>update</code> thì vẫn bị báo “không có” cho tới khi key hết hạn.</li>
+<li><b>Ghi database rồi mới xóa cache.</b> Xóa trước thì một request đọc chen vào giữa sẽ nạp lại bản cũ. Thứ tự đúng vẫn còn một khe hở hẹp, và chuyện đó thuộc bài 8.2.</li>
+</ul>
+<p>Đường ghi này còn gọi là <b>write-around</b>: dữ liệu mới đi vòng qua cache, chỉ vào cache khi có người đọc. Nó hợp với dữ liệu ghi xong ít ai đọc ngay. Đổi lại lần đọc đầu sau khi ghi luôn trượt.</p>
+
+<h2><span class="no">③</span>Giải pháp nâng cao: để lớp cache làm thay</h2>
+<p>Ba mẫu còn lại đặt một lớp (thư viện hoặc dịch vụ) giữa ứng dụng và database. Ứng dụng chỉ nói chuyện với lớp đó.</p>
+<ul>
+<li><b>Read-through:</b> ứng dụng gọi <code>cache.get(id)</code>. Trượt thì <b>lớp cache</b> gọi hàm nạp bạn đã đăng ký, lưu lại rồi trả. Luồng giống cache-aside, khác ở chỗ code nạp nằm một nơi, nên gộp request trùng (bài 8.3) hay cache kết quả rỗng chỉ viết một lần.</li>
+<li><b>Write-through:</b> ứng dụng ghi vào lớp cache. Lớp đó ghi database, rồi cập nhật cache, xong cả hai mới trả lời. Đọc ngay sau khi ghi là trúng. Ghi chậm bằng database cộng cache.</li>
+<li><b>Write-behind</b> (write-back): lớp cache nhận giá trị, trả lời <b>ngay</b>, rồi gom lại ghi database sau. Ghi rất nhanh và nhiều lần ghi cùng key chỉ còn một. Cái giá: có một quãng database chưa biết gì.</li>
+</ul>
+<table>
+<tr><th>Mẫu</th><th>Ai nạp khi trượt</th><th>Ai ghi database</th><th>Trả lời ghi khi</th><th>Cache chết thì</th></tr>
+<tr><td>Cache-aside</td><td>Ứng dụng</td><td>Ứng dụng</td><td>Database xong</td><td>Đọc thẳng database, không mất dữ liệu</td></tr>
+<tr><td>Read-through</td><td>Lớp cache</td><td>(chỉ nói về đọc)</td><td>(tùy mẫu ghi đi kèm)</td><td>Cần đường đọc thẳng, nếu không thì ngừng đọc</td></tr>
+<tr><td>Write-through</td><td>Đi kèm read-through</td><td>Lớp cache, đồng bộ</td><td>Database và cache xong</td><td>Ghi phải lỗi hoặc đi vòng, không mất dữ liệu đã báo xong</td></tr>
+<tr><td>Write-behind</td><td>Đi kèm read-through</td><td>Lớp cache, sau đó</td><td>Cache nhận xong</td><td><b>Mất</b> phần chưa ghi xuống</td></tr>
+</table>
+<p>Read-through là chuyện đường đọc, write-through và write-behind là chuyện đường ghi, nên chúng ghép được với nhau. Tài liệu đặt tên không thống nhất: có sách gọi luồng “ứng dụng tự hỏi database rồi tự ghi cache” là read-through, bài này gọi nó là cache-aside.</p>
+<h3>Write-through vẫn là hai lần ghi</h3>
+<p>Database và cache không nằm chung một transaction. Database ghi xong mà tiến trình chết trước khi cập nhật cache thì cache giữ bản cũ tới hết TTL. Làm ngược lại (cache trước) thì database lỗi để lại trong cache một giá trị chưa từng được lưu. Vì vậy: database trước, luôn đặt TTL. Hai người cùng ghi một key còn có thể cập nhật cache ngược thứ tự (bài 8.2).</p>
+<h3>Write-behind: mất gì, khi nào</h3>
+<p>Ví dụ lưu vị trí đang xem video: 5.000 người xem, mỗi trình phát gửi vị trí 5 giây một lần, tức 1.000 lần ghi mỗi giây. Xả 10 giây một lần thì mỗi người chỉ còn một dòng: 5.000 dòng trong một lô, thay vì 10.000 lần ghi.</p>
+<table>
+<tr><th>Phần chưa ghi nằm ở</th><th>Tiến trình ứng dụng chết</th><th>Cache chết</th></tr>
+<tr><td>RAM của tiến trình</td><td>Mất</td><td>Không ảnh hưởng</td></tr>
+<tr><td>Redis (danh sách “dirty”)</td><td>Còn, tiến trình khác xả tiếp</td><td>Mất, trừ phần kịp ghi ra đĩa hoặc sang replica (bài 8.6)</td></tr>
+</table>
+<p>Lượng mất tối đa xấp xỉ những gì ghi trong một chu kỳ xả cộng thời gian xả: ở đây hơn 10 giây vị trí xem. Database ngừng 5 phút thì phần treo lại là 5 phút, nên phải đặt trần cho danh sách dirty và từ chối ghi khi đầy. Dùng write-behind cho thứ mất một ít không sao: vị trí xem, lượt xem, “hoạt động lần cuối”. Không dùng cho tiền, đơn hàng, tồn kho.</p>
+
+<h2><span class="no">④</span>Cơ chế chi tiết</h2>
+<h3>Lượt xả đúng</h3>
+<ol>
+<li>Đọc danh sách dirty, kèm <b>số phiên bản</b> của từng key.</li>
+<li>Ghi database một lô. Lỗi thì dừng, danh sách còn nguyên.</li>
+<li>Ghi xong mới đánh dấu sạch, và <b>chỉ khi phiên bản còn đúng như lúc đọc</b>. Có giá trị mới đến giữa chừng thì key vẫn dirty.</li>
+<li>Mỗi lúc một lượt xả. Hai lượt chồng nhau thì lượt cũ có thể commit sau và đè giá trị mới.</li>
+</ol>
+<p>Tiến trình chết giữa bước 2 và 3 thì lượt sau ghi lại cùng lô đó. Vì vậy phải ghi <b>giá trị tuyệt đối</b> (<code>sec = 734</code>), không ghi phép cộng (<code>views = views + 3</code>): chạy lại phép cộng là đếm đôi.</p>
+<h3>Cache hỏng thì ứng dụng chạy tiếp ra sao</h3>
+<p>Hỏng kiểu <b>từ chối kết nối</b> thì lỗi trả về ngay. Hỏng kiểu <b>treo</b> (máy đơ, mạng nuốt gói) mới nguy: không có timeout thì request đứng đó, giữ luôn tài nguyên của ứng dụng. Đặt timeout bằng vài lần p99 của cache lúc khỏe: p99 là 2–4 ms thì 10–20 ms (<code>app.py</code> ở mục ⑥ để 50 ms cho rộng tay trên máy cá nhân). Đừng để client tự thử lại nhiều lần, thời gian chờ sẽ nhân lên.</p>
+<table>
+<tr><th>Lệnh cache lỗi</th><th>Xử lý</th><th>Vì sao</th></tr>
+<tr><td><code>get</code></td><td>Coi như trượt, đọc database</td><td>Database là nguồn thật</td></tr>
+<tr><td><code>set</code> sau khi trượt</td><td>Bỏ qua, không đợi</td><td>Đã có câu trả lời</td></tr>
+<tr><td><code>del</code> sau khi ghi</td><td>Không báo lỗi cho người dùng, nhưng <b>ghi log và đếm</b></td><td>Dữ liệu đã commit. Cache còn bản cũ tới hết TTL</td></tr>
+</table>
+<p>Timeout chỉ cứu request. Nó không cứu database: cache chết thì 10.000 truy vấn/giây đổ vào trần 2.000. Đang trúng 90% thì tải database tăng 10 lần, đang trúng 99% thì tăng 100 lần. Cache càng hiệu quả, lúc mất nó càng đau.</p>
+<ul>
+<li><b>Giới hạn số truy vấn database đang chạy</b>, phần dư từ chối ngay. Phục vụ được 2.000 và báo lỗi 8.000 vẫn hơn là 10.000 request cùng xếp hàng rồi timeout.</li>
+<li><b>Circuit breaker:</b> cache lỗi liên tục thì bỏ qua nó một lúc, khỏi trả tiền timeout ở mọi request.</li>
+<li><b>Cache lạnh:</b> Redis khởi động lại rỗng thì tỉ lệ trúng về 0, tác động giống cache chết. Cho lưu lượng tăng dần hoặc nạp trước key nóng. Nhiều request cùng trượt một key là stampede (bài 8.3).</li>
+</ul>
+<p>Những phần còn lại: xóa cache đúng lúc và ghi đua (bài 8.2), một key quá nóng (bài 8.4), rải TTL và làm mới sớm (bài 8.5), Redis bên trong (bài 8.6). Nạp cache từ replica đang trễ sẽ đóng băng bản cũ (bài 6.9).</p>
+
+<h2><span class="no">⑤</span>Lab: viết cache-aside và write-behind</h2>
+<p>Cache và database đều giả, chạy trên đồng hồ ảo: mỗi lệnh cache 1 ms, mỗi truy vấn 20 ms. Bộ kiểm làm cache từ chối kết nối, làm cache treo, làm database lỗi và giết tiến trình giữa chừng.</p>
+<p><b>Phần 1.</b> <code>makeRepo({ cache, db, sleep, timeoutMs, ttlMs, emptyTtlMs, maxDb })</code> trả về <code>{ get(id), update(id, value) }</code>.</p>
+<ul>
+<li><code>cache.get(id)</code> trả <code>undefined</code> khi không có key. <code>cache.set(id, value, ttlMs)</code>, <code>cache.del(id)</code>. Dùng luôn <code>id</code> làm key. Lệnh nào cũng có thể ném lỗi hoặc <b>không bao giờ trả về</b>.</li>
+<li><code>db.read(id)</code> trả <code>null</code> khi không có dòng. <code>db.write(id, value)</code>.</li>
+<li>Cache không được làm request chờ quá <code>timeoutMs</code> cho mỗi lần hỏi. Kết quả rỗng dùng <code>emptyTtlMs</code>. Lỗi database phải ném ra.</li>
+<li>Cùng lúc tối đa <code>maxDb</code> lần <code>db.read</code>, phần dư ném lỗi ngay.</li>
+</ul>
+<p><b>Phần 2.</b> <code>makeWriteBehind({ cache, db })</code> trả về <code>{ set(id, value), flush() }</code>. Ở đây bạn không viết vòng hẹn giờ, bộ kiểm tự gọi <code>flush()</code>.</p>
+<ul>
+<li><code>cache.putDirty(id, value)</code>: lưu giá trị và đánh dấu chưa ghi, mỗi lần một phiên bản mới.</li>
+<li><code>cache.listDirty()</code> trả <code>[{ id, value, version }]</code>. <code>cache.ackDirty(id, version)</code> đánh dấu sạch <b>nếu</b> phiên bản còn khớp.</li>
+<li><code>db.writeMany([{ id, value }])</code>: ghi một lô.</li>
+<li><code>flush()</code> xong nghĩa là mọi <code>set</code> trước lúc gọi nó đã nằm trong database. Không xong được thì phải ném lỗi.</li>
+</ul>
+<div id="ide"></div>
+<details class="hint"><summary>Gợi ý: timeout</summary>
+<p><code>Promise.race([p, sleep(timeoutMs).then(() =&gt; { throw new Error("timeout"); })])</code>. Bọc mọi lời gọi cache bằng nó. Lời gọi nào không cần kết quả thì đừng <code>await</code>, nhưng nhớ <code>.catch</code>.</p></details>
+<details class="hint"><summary>Gợi ý: mỗi lúc một lượt xả</summary>
+<p>Giữ một biến <code>chain = Promise.resolve()</code>. Mỗi lần <code>flush()</code>: <code>const run = chain.then(flushOnce); chain = run.catch(() =&gt; {}); return run;</code>.</p></details>
+<h3>Làm lại với hệ thống thật (tùy chọn, 30 phút)</h3>
+<div class="lab">
+<p>Cần Docker và Python. Chạy trong bash (Windows thì dùng Git Bash). Lưu file ở mục ⑥ thành <code>app.py</code>.</p>
+<ol>
+<li><code>docker run -d --name c81-redis -p 56379:6379 redis:7 redis-server --save "" --appendonly no</code> (tắt lưu đĩa để thấy rõ phần bị mất).</li>
+<li><code>docker run -d --name c81-pg -p 55432:5432 -e POSTGRES_PASSWORD=pg postgres:17</code></li>
+<li>Chờ database: <code>until docker exec c81-pg pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done</code></li>
+<li><code>pip install redis "psycopg[binary]"</code>, rồi <code>python app.py setup</code>.</li>
+<li><code>python app.py get 1</code> hai lần: lần đầu đọc database, lần sau lấy từ cache. Thử <code>get 999</code> để thấy kết quả rỗng được cache. Xem <code>docker exec c81-redis redis-cli INFO stats | grep keyspace</code>.</li>
+<li>Cache treo: <code>docker pause c81-redis</code>, chạy <code>python app.py get 1</code>, xem thời gian, rồi <code>docker unpause c81-redis</code>.</li>
+<li>Cache từ chối kết nối: <code>docker stop c81-redis</code>, chạy lại <code>get 1</code>, rồi <code>docker start c81-redis</code>.</li>
+<li>Write-behind: <code>python app.py watch</code>, rồi <code>python app.py flush</code> và <code>python app.py show</code>. Chạy lại <code>watch</code>, lần này <code>docker kill c81-redis; docker start c81-redis</code> trước khi <code>flush</code>: flush ghi 0 dòng, database giữ vị trí cũ.</li>
+<li>Dọn: <code>docker rm -f c81-redis c81-pg</code></li>
+</ol>
+</div>
+
+<h2><span class="no">⑥</span>Code</h2>
+<div class="file">app.py · cache-aside và write-behind với Redis và PostgreSQL</div>
+<pre><span class="kw">import</span> sys, time, random, redis, psycopg
+<span class="kw">from</span> redis.retry <span class="kw">import</span> Retry
+<span class="kw">from</span> redis.backoff <span class="kw">import</span> NoBackoff
+
+r = redis.<span class="f">Redis</span>(host=<span class="s">"127.0.0.1"</span>, port=<span class="s">56379</span>, decode_responses=<span class="kw">True</span>, socket_timeout=<span class="s">0.05</span>,
+                socket_connect_timeout=<span class="s">0.05</span>, retry=<span class="f">Retry</span>(<span class="f">NoBackoff</span>(), <span class="s">0</span>))   <span class="c"># hạn ngắn, không tự thử lại</span>
+db = psycopg.<span class="f">connect</span>(<span class="s">"host=127.0.0.1 port=55432 user=postgres password=pg"</span>, autocommit=<span class="kw">True</span>)
+MISSING = <span class="s">"-"</span>                                                  <span class="c"># đánh dấu "không có dòng này"</span>
+
+<span class="kw">def</span> <span class="f">get</span>(pid):
+    key = f<span class="s">"product:{pid}"</span>
+    <span class="kw">try</span>:
+        v = r.<span class="f">get</span>(key)
+        <span class="kw">if</span> v is <span class="kw">not</span> <span class="kw">None</span>:
+            <span class="kw">return</span> (<span class="kw">None</span> <span class="kw">if</span> v == MISSING <span class="kw">else</span> <span class="f">int</span>(v)), <span class="s">"cache"</span>
+    <span class="kw">except</span> redis.RedisError:
+        pass                                                   <span class="c"># cache hỏng: coi như trượt</span>
+    row = db.<span class="f">execute</span>(<span class="s">"SELECT price FROM products WHERE id = %s"</span>, (pid,)).<span class="f">fetchone</span>()
+    <span class="kw">try</span>:                                                       <span class="c"># bản đơn giản: vẫn đợi, tối đa 50 ms</span>
+        r.<span class="f">set</span>(key, row[<span class="s">0</span>] <span class="kw">if</span> row <span class="kw">else</span> MISSING, ex=<span class="s">300</span> <span class="kw">if</span> row <span class="kw">else</span> <span class="s">30</span>)
+    <span class="kw">except</span> redis.RedisError:
+        pass
+    <span class="kw">return</span> (row[<span class="s">0</span>] <span class="kw">if</span> row <span class="kw">else</span> <span class="kw">None</span>), <span class="s">"database"</span>
+
+<span class="c"># chỉ xóa khỏi danh sách dirty nếu giá trị còn đúng cái vừa ghi</span>
+ack = r.<span class="f">register_script</span>(<span class="s">"if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then redis.call('HDEL', KEYS[1], ARGV[1]) end"</span>)
+
+<span class="kw">def</span> <span class="f">flush</span>():                                                   <span class="c"># chỉ chạy một tiến trình xả</span>
+    items = r.<span class="f">hgetall</span>(<span class="s">"wb:dirty"</span>)
+    <span class="kw">if</span> <span class="kw">not</span> items:
+        <span class="kw">return</span> <span class="s">0</span>
+    <span class="kw">with</span> db.<span class="f">transaction</span>(), db.<span class="f">cursor</span>() <span class="kw">as</span> cur:
+        cur.<span class="f">executemany</span>(<span class="s">"INSERT INTO progress VALUES (%s, %s) ON CONFLICT (user_id) DO UPDATE SET sec = EXCLUDED.sec"</span>,
+                        [(<span class="f">int</span>(k), <span class="f">int</span>(v)) <span class="kw">for</span> k, v <span class="kw">in</span> items.<span class="f">items</span>()])
+    <span class="kw">for</span> k, v <span class="kw">in</span> items.<span class="f">items</span>():                                 <span class="c"># commit xong mới đánh dấu sạch</span>
+        <span class="f">ack</span>(keys=[<span class="s">"wb:dirty"</span>], args=[k, v])
+    <span class="kw">return</span> <span class="f">len</span>(items)
+
+cmd = sys.argv[<span class="s">1</span>]
+<span class="kw">if</span> cmd == <span class="s">"setup"</span>:
+    db.<span class="f">execute</span>(<span class="s">"CREATE TABLE IF NOT EXISTS products (id int PRIMARY KEY, price int NOT NULL)"</span>)
+    db.<span class="f">execute</span>(<span class="s">"INSERT INTO products SELECT g, g * 1000 FROM generate_series(1, 100) g ON CONFLICT DO NOTHING"</span>)
+    db.<span class="f">execute</span>(<span class="s">"CREATE TABLE IF NOT EXISTS progress (user_id int PRIMARY KEY, sec int NOT NULL)"</span>)
+<span class="kw">elif</span> cmd == <span class="s">"get"</span>:
+    t = time.<span class="f">perf_counter</span>()
+    result = <span class="f">get</span>(<span class="f">int</span>(sys.argv[<span class="s">2</span>]))
+    <span class="f">print</span>(result, f<span class="s">"{(time.perf_counter() - t) * 1000:.1f} ms"</span>)
+<span class="kw">elif</span> cmd == <span class="s">"watch"</span>:                                           <span class="c"># 1000 lần ghi vị trí của 50 người</span>
+    base = random.<span class="f">randrange</span>(<span class="s">10_000</span>)
+    <span class="kw">for</span> i <span class="kw">in</span> <span class="f">range</span>(<span class="s">1000</span>):
+        r.<span class="f">hset</span>(<span class="s">"wb:dirty"</span>, i % <span class="s">50</span>, base + i)
+    <span class="f">print</span>(<span class="s">"người 0 đang ở giây"</span>, base + <span class="s">950</span>, <span class="s">"· dirty:"</span>, r.<span class="f">hlen</span>(<span class="s">"wb:dirty"</span>))
+<span class="kw">elif</span> cmd == <span class="s">"flush"</span>:
+    <span class="f">print</span>(<span class="s">"ghi"</span>, <span class="f">flush</span>(), <span class="s">"dòng"</span>)
+<span class="kw">elif</span> cmd == <span class="s">"show"</span>:
+    <span class="f">print</span>(db.<span class="f">execute</span>(<span class="s">"SELECT sec FROM progress WHERE user_id = 0"</span>).<span class="f">fetchone</span>())</pre>
+
+<h2><span class="no">📚</span>Đọc sâu</h2>
+<ul class="books">
+<li><a class="book" data-file="System Design Interview Vol 1 2nd Ed (Alex Xu).pdf" data-page="15" data-vi="System Design Interview Vol 1 2nd Ed (Alex Xu).vi.mono.pdf">System Design Interview Vol 1 · Cache tier</a><span class="why">Luồng đọc qua cache (sách gọi là read-through) và các điều cần cân nhắc: hết hạn, nhất quán, cache chết.</span></li>
+<li><a class="book" data-file="Systems Performance 2nd Ed (Brendan Gregg).pdf" data-page="75" data-vi="Systems Performance 2nd Ed (Brendan Gregg).vi.mono.pdf">Systems Performance · Cache hit ratio và hiệu năng</a><span class="why">Vì sao 98% và 99% cách nhau xa hơn 10% và 11%, và nên nhìn cả số lần trượt mỗi giây.</span></li>
+<li><a class="book" data-file="CSAPP_2016.pdf" data-page="658" data-vi="CSAPP_2016.vi.mono.pdf">CS:APP · Issues with Writes</a><span class="why">Write-through và write-back ở cache CPU: cùng một đánh đổi, ở tầng thấp hơn.</span></li>
+<li><a class="book" data-file="Database Internals - A Deep Dive (Alex Petrov).pdf" data-page="104" data-vi="Database Internals - A Deep Dive (Alex Petrov).vi.mono.pdf">Database Internals · Caching Semantics</a><span class="why">Page cache của database là một write-back cache, và vì sao nó cần thêm cơ chế để không mất dữ liệu.</span></li>
+<li><a class="book" data-file="Designing Data-Intensive Applications (Kleppmann).pdf" data-page="475" data-vi="Designing Data-Intensive Applications - ban tieng Viet.pdf">Designing Data-Intensive Applications · Dual writes</a><span class="why">Ghi vào hai kho từ ứng dụng thì hai bản có thể lệch mãi (bài 8.2).</span></li>
+</ul>
+</main>
+
+<script src="../assets/khoa.js"></script>
+<script src="../assets/tc-core.js"></script>
+<script src="../assets/tc-steps.js"></script>
+<script src="../assets/tc-lab.js"></script>
+<script>
+/* ---------- animation ---------- */
+const T = (t, c) => [t, c];
+const AX = [150, 450, 750], NAMES = ["ứng dụng", "cache", "database"];
+const HIT = [
+  { h: "không có cache", q: 10000, lat: "xếp hàng, timeout", conn: "cần 200, có 40", bad: 1, t: "10.000/s → database",
+    term: [T("db: 2.000 q/s · pool 40/40", "err")],
+    n: "Mọi request đều là một truy vấn. 40 kết nối, mỗi truy vấn 20 ms, chỉ làm được 2.000 cái mỗi giây. 8.000 cái còn lại xếp hàng chờ kết nối rồi timeout." },
+  { h: "trúng 80%", q: 2000, lat: "trung bình 5 ms", conn: "40/40 kết nối bận", bad: 1, t: "2.000/s → database",
+    term: [T("redis hit 80% · db 2.000 q/s", "warn")],
+    n: "Chỉ còn 2.000 truy vấn, đúng bằng trần. Không còn kết nối nào rảnh, nên một đợt tăng nhỏ hay một truy vấn chậm là hàng chờ dài ra ngay." },
+  { h: "trúng 90%", q: 1000, lat: "trung bình 3 ms", conn: "20/40 kết nối bận", t: "1.000/s → database",
+    term: [T("redis hit 90% · db 1.000 q/s", "ok")],
+    n: "Database làm một nửa sức. Nhưng p99 vẫn là 21 ms: cứ mười request có một cái trượt, nên đuôi độ trễ chưa được cache giúp gì." },
+  { h: "trúng 99%", q: 100, lat: "trung bình 1,2 ms", conn: "2/40 kết nối bận", t: "100/s → database",
+    term: [T("redis hit 99% · db 100 q/s", "ok")],
+    n: "Từ 90% lên 99% nghe như thêm chín điểm. Với database thì tỉ lệ trượt từ 10% xuống 1%, tải giảm mười lần." },
+  { h: "cache chết", q: 10000, lat: "xếp hàng, timeout", conn: "cần 200, có 40", bad: 1, t: "cache chết: 10.000/s → database",
+    term: [T("redis: connection refused · db cần 10.000 q/s", "err")],
+    n: "Database đang quen 100 truy vấn mỗi giây bỗng nhận 10.000, gấp trăm lần. Đội vận hành có thể đã thu nhỏ nó vì thấy lúc nào cũng rảnh, khi đó còn tệ hơn." },
+];
+const F = (s, msgs, n, extra = {}) => ({ s, msgs, n, ...extra });
+const ASIDE = [
+  F(["get(sp:7)", "rỗng", "sp:7 = 100k"], [["1. GET sp:7", 0, 1], ["2. không có", 1, 0], ["3. SELECT, 20 ms", 0, 2], ["4. 100k", 2, 0]],
+    "Lần đầu không ai nạp sẵn. Ứng dụng tự hỏi cache, tự hỏi database. Cache không biết database tồn tại.", { term: [T("GET sp:7 → (nil)", "p"), T("SELECT price … → 100000")] }),
+  F(["trả 100k", "sp:7 = 100k", "sp:7 = 100k"], [["5. SET, không đợi", 0, 1, "ok"], [0, "trả người dùng ngay"]],
+    "Ghi vào cache sau khi đã có câu trả lời, và không đợi. Người dùng không phải trả tiền cho việc nạp cache.", { st: [null, "ok"], term: [T("SET sp:7 100000 EX 300 → OK", "ok")] }),
+  F(["get(sp:7)", "sp:7 = 100k", "sp:7 = 100k"], [["GET sp:7", 0, 1], ["100k, 1 ms", 1, 0, "ok"]],
+    "Từ lần thứ hai tới khi hết TTL, database không biết có người hỏi. Toàn bộ lợi ích của cache nằm ở đường này.", { st: [null, "ok"], term: [T("GET sp:7 → 100000", "ok")] }),
+  F(["giá mới 90k", "sp:7 = 100k", "sp:7 = 90k"], [["1. UPDATE giá", 0, 2], ["2. commit", 2, 0, "ok"]],
+    "Ghi database trước. Trong khoảnh khắc này cache còn giá cũ, ai đọc sẽ thấy 100k. Đó là độ cũ chấp nhận được, vì lệnh ghi chưa báo xong.", { st: [null, "warn"], term: [T("UPDATE products SET price = 90000 … → COMMIT", "p")] }),
+  F(["báo xong", "rỗng", "sp:7 = 90k"], [["3. DEL sp:7", 0, 1], [0, "lần đọc sau sẽ nạp 90k"]],
+    "Xóa chứ không set giá mới. Hai lệnh ghi đồng thời mà cùng set thì cái đến sau có thể mang giá cũ hơn (bài 8.2).", { term: [T("DEL sp:7 → 1", "ok")] }),
+  F(["get(sp:999)", "sp:999 = không có", "không có 999"], [["GET: trượt", 0, 1], ["SELECT: 0 dòng", 0, 2], ["SET rỗng, 30 s", 0, 1, "warn"]],
+    "Id không tồn tại cũng là một câu trả lời đáng nhớ, nếu không lần nào hỏi cũng tới database. TTL ngắn để dòng mới tạo không bị che quá lâu.", { st: [null, "warn"], term: [T("SELECT … id = 999 → (0 rows)", "p"), T("SET sp:999 - EX 30 → OK", "warn")] }),
+];
+const THROUGH = [
+  F(["cache.get(sp:7)", "lớp cache: rỗng", "sp:7 = 100k"], [["get", 0, 1], ["loader: SELECT", 1, 2], ["100k", 2, 1], ["100k", 1, 0, "ok"]],
+    "Read-through: ứng dụng chỉ gọi get. Trượt thì lớp cache tự gọi hàm nạp. Code nạp nằm một chỗ thay vì rải khắp các handler.", { st: [null, "hl"], term: [T("cache.get(sp:7) → miss → loader()", "p")] }),
+  F(["set(sp:7, 90k)", "sp:7 = 100k", "sp:7 = 90k"], [["set 90k", 0, 1], ["UPDATE", 1, 2], ["commit", 2, 1, "ok"]],
+    "Write-through: ứng dụng ghi vào lớp cache, lớp này ghi database ngay. Chưa trả lời ứng dụng.", { st: [null, "warn"], term: [T("cache.set(sp:7, 90000) → UPDATE …", "p")] }),
+  F(["báo xong", "sp:7 = 90k", "sp:7 = 90k"], [[1, "cập nhật bản trong cache"], ["xong", 1, 0, "ok"]],
+    "Chỉ khi database và cache đều xong mới trả lời. Lần đọc kế tiếp trúng ngay. Giá phải trả là ghi chậm, và cache chứa cả những thứ chẳng ai đọc.", { st: [null, "ok", "ok"], term: [T("COMMIT · cache đã cập nhật · trả về", "ok")] }),
+  F(["lỗi / không rõ", "sp:7 = 90k (cũ)", "sp:7 = 80k"], [["set 80k", 0, 1], ["UPDATE", 1, 2], ["commit", 2, 1, "ok"], [1, "chết trước khi cập nhật"]],
+    "Hai lần ghi không nguyên tử. Lớp cache chết sau khi database commit thì ứng dụng không biết kết quả, còn cache (nếu vẫn sống) giữ giá cũ tới hết TTL.", { st: [null, "bad", "ok"], v: "Database 80k, cache 90k cho tới khi hết TTL", bad: 1, term: [T("lớp cache chết sau COMMIT, trước SET", "err")] }),
+];
+const BEHIND = [
+  F(["set vị trí 40 s", "u1 = 40 (dirty)", "u1 = 0"], [["set u1 = 40", 0, 1], ["OK ngay, 1 ms", 1, 0, "ok"]],
+    "Write-behind: cache nhận rồi trả lời luôn. Database chưa biết gì. Từ giây này, bản duy nhất của số 40 nằm trong cache.", { st: [null, "warn"], term: [T("HSET wb:dirty u1 40 → OK", "ok")] }),
+  F(["set 45 s, 50 s", "u1 = 50 (dirty)", "u1 = 0"], [["set u1 = 45", 0, 1], ["set u1 = 50", 0, 1]],
+    "Giá trị mới đè giá trị cũ ngay trong cache. Ba lần ghi sẽ chỉ còn một dòng gửi xuống database.", { st: [null, "warn"], term: [T("HSET wb:dirty u1 45", "p"), T("HSET wb:dirty u1 50", "p")] }),
+  F(["đang rảnh", "u1 = 50 (sạch)", "u1 = 50"], [["ghi lô: u1 = 50", 1, 2], ["commit", 2, 1, "ok"], [1, "giờ mới đánh dấu sạch"]],
+    "Tới chu kỳ, bộ xả ghi cả lô. Chỉ đánh dấu sạch sau khi database commit, và chỉ khi giá trị chưa bị thay trong lúc đang ghi.", { st: [null, "ok", "ok"], term: [T("INSERT … ON CONFLICT DO UPDATE → COMMIT", "p"), T("HDEL wb:dirty u1", "ok")] }),
+  F(["tiến trình chết", "u1 = 55 (dirty)", "u1 = 50"], [["set u1 = 55", 0, 1], [0, "✕ tiến trình chết"], ["tiến trình khác xả", 1, 2, "ok"]],
+    "Danh sách dirty nằm trong Redis nên tiến trình khác đọc được và xả tiếp. Nếu danh sách nằm trong RAM của tiến trình vừa chết thì số 55 mất.", { st: ["bad", "warn", "hl"], term: [T("HSET wb:dirty u1 55 · app chết", "warn"), T("tiến trình khác: HGETALL wb:dirty → u1 55", "ok")] }),
+  F(["đã báo OK", "✕ chết, mất 60", "u1 = 55"], [["set u1 = 60", 0, 1], ["OK", 1, 0, "ok"], [1, "✕ cache chết trước khi xả"]],
+    "Người dùng đã được báo là lưu rồi, nhưng database không bao giờ nhận được. Đây là giá của write-behind, nên chỉ dùng cho dữ liệu mất một ít không sao.", { st: [null, "bad", "warn"], v: "Đã xác nhận mà mất", bad: 1, term: [T("HSET wb:dirty u1 60 → OK", "ok"), T("redis chết, khởi động lại rỗng: mất 60", "err")] }),
+];
+const HANG = [
+  F(["request đứng", "treo", "rảnh"], [["GET sp:7", 0, 1, "bad"], [0, "chờ mãi, không lỗi"]],
+    "Cache treo khác cache từ chối kết nối: không có lỗi nào trả về. Không có timeout thì request đứng đây, database rảnh mà trang vẫn chết.", { st: ["bad", "bad"], v: "Cache hỏng kéo cả ứng dụng theo", bad: 1, term: [T("GET sp:7 … (không trả lời)", "err")] }),
+  F(["timeout 20 ms", "treo", "sp:7 = 100k"], [["GET sp:7", 0, 1, "bad"], [0, "quá 20 ms: bỏ"], ["SELECT", 0, 2], ["100k", 2, 0, "ok"]],
+    "Có hạn thì lỗi cache thành một lần trượt. Request này mất thêm 20 ms nhưng vẫn đúng. Con số 20 ms là ví dụ cho cache có p99 vài mili giây.", { st: ["ok", "bad"], term: [T("TimeoutError sau 20 ms → đọc database", "warn")] }),
+  F(["10.000 request/s", "treo", "trần 2.000/s"], [["10.000/s", 0, 2, "bad"], [2, "xếp hàng chờ kết nối"]],
+    "Mọi request đều làm như vậy thì database nhận toàn bộ lưu lượng, gấp năm lần sức. Timeout ngắn chỉ chuyển đám đông sang database nhanh hơn.", { st: [null, "bad", "bad"], v: "Hàng chờ dài ra, rồi gần như ai cũng timeout", bad: 1, term: [T("pool 40/40 · hàng chờ tăng", "err")] }),
+  F(["tối đa 40 truy vấn", "bị bỏ qua", "2.000/s, ổn"], [["2.000/s", 0, 2, "ok"], [0, "8.000/s: từ chối ngay"]],
+    "Giới hạn số truy vấn đang chạy, dư thì trả lỗi ngay hoặc trả bản rút gọn. Database sống và phục vụ được phần nó làm nổi. Circuit breaker giúp khỏi chờ cache ở mỗi request.", { st: ["ok", "ghost", "ok"], v: "Hỏng một phần thay vì sập hết", good: 1, term: [T("quá 40 truy vấn đang chạy → trả lỗi ngay", "warn")] }),
+];
+TC.stepper({
+  el: "#demo", vb: [900, 400], aria: "Tỉ lệ trúng và bốn mẫu cache: ai nạp, ai ghi, hỏng ở đâu",
+  term: true,
+  legend: [["ok", "xong, an toàn"], ["warn", "tạm lệch hoặc chưa ghi"], ["fail", "hỏng, mất hoặc quá tải"]],
+  modes: [
+    { name: "Tỉ lệ trúng", sub: "tải lên database", bars: 1, steps: HIT },
+    { name: "Cache-aside", sub: "ứng dụng tự lo", steps: ASIDE },
+    { name: "Read, write-through", sub: "lớp cache lo", steps: THROUGH },
+    { name: "Write-behind", sub: "ghi sau", steps: BEHIND },
+    { name: "Cache treo", sub: "timeout, giới hạn", steps: HANG },
+  ],
+  draw(g, S, M) {
+    if (M.bars) {
+      g.box(20, 24, 260, 64, { title: "10.000 đọc/s", sub: "từ người dùng", center: true });
+      g.box(320, 24, 260, 64, { title: S.h, sub: "cache 1 ms", center: true, state: S.h === "cache chết" ? "bad" : S.h === "không có cache" ? "ghost" : "hl", key: "h" + S.h });
+      g.box(620, 24, 260, 64, { title: "database", sub: "20 ms, 40 kết nối", center: true, state: S.bad ? "bad" : "ok" });
+      g.arrow([282, 56], [318, 56], "");
+      g.arrow([582, 56], [618, 56], "", { bad: S.q > 2000 });
+      g.text(20, 138, S.t, { size: 16, weight: 700, color: S.bad ? "bad" : "ok" });
+      g.box(20, 152, 860, 52, { state: "ghost" });
+      g.box(20, 152, Math.max(12, 860 * S.q / 10000), 52, { state: S.bad ? "bad" : "ok", fill: "panel2", key: "bar" + S.q });
+      g.line([192, 144], [192, 224], { color: "warn", width: 3 });
+      g.text(192, 244, "trần 2.000/s", { anchor: "middle", size: 14, color: "warn", weight: 700 });
+      g.box(20, 282, 420, 64, { title: S.lat, sub: "độ trễ", center: true, key: "l" + S.lat });
+      g.box(460, 282, 420, 64, { title: S.conn, sub: "pool kết nối", center: true, key: "c" + S.conn });
+      return;
+    }
+    const y = i => 108 + i * 52;
+    AX.forEach((x, i) => {
+      g.line([x, 76], [x, 356], { dash: "4 4" });
+      g.box(x - 130, 12, 260, 64, { title: NAMES[i], sub: S.s[i], center: true, state: (S.st || [])[i], key: "n" + i });
+    });
+    S.msgs.forEach((m, i) => {
+      if (typeof m[0] === "number") {
+        g.text(AX[m[0]], y(i) + 10, m[1], { anchor: "middle", size: 14, weight: 700, halo: true, color: m[1].startsWith("✕") ? "bad" : "mu", key: "t" + m[1] });
+        return;
+      }
+      const [lab, a, b, st] = m;
+      g.arrow([AX[a], y(i)], [AX[b], y(i) + 14], lab, { ok: st === "ok", bad: st === "bad", color: st === "warn" ? "warn" : undefined, key: "m" + i + lab });
+    });
+    if (S.v) g.text(450, 386, S.v, { anchor: "middle", size: 15, weight: 700, color: S.good ? "ok" : "bad" });
+  },
+});
+</script>
+
+<script>
+/* ---------- LAB ---------- */
+const LAB_START = `// Bản chạy được nhưng trượt: cache hỏng thì treo, ghi chậm thì đọc ra bản cũ,
+// và “write-behind” thật ra đang chờ database.
+function makeRepo({ cache, db, sleep, timeoutMs, ttlMs, emptyTtlMs, maxDb }) {
+  return {
+    async get(id) {
+      const hit = await cache.get(id);
+      if (hit) return hit;
+      const value = await db.read(id);
+      await cache.set(id, value, ttlMs);
+      return value;
+    },
+    async update(id, value) {
+      await cache.del(id);
+      await db.write(id, value);
+    },
+  };
+}
+
+function makeWriteBehind({ cache, db }) {
+  return {
+    async set(id, value) {
+      await cache.set(id, value);
+      await db.write(id, value);
+    },
+    async flush() {},
+  };
+}
+`;
+const LAB_SOL = `// Lời giải mẫu
+function makeRepo({ cache, db, sleep, timeoutMs, ttlMs, emptyTtlMs, maxDb }) {
+  // mọi lời gọi cache đều có hạn
+  const cap = p => Promise.race([p, sleep(timeoutMs).then(() => { throw new Error("cache timeout"); })]);
+  let inDb = 0;
+
+  return {
+    async get(id) {
+      try {
+        const hit = await cap(cache.get(id));
+        if (hit !== undefined) return hit;        // null, 0, "" đều là hit
+      } catch (e) { /* cache hỏng = miss */ }
+
+      if (inDb >= maxDb) throw new Error("quá tải: từ chối ngay");
+      inDb++;
+      let value;
+      try { value = await db.read(id); }          // lỗi database thì ném ra, không cache
+      finally { inDb--; }
+
+      // không chờ: người gọi đã có câu trả lời
+      cap(cache.set(id, value, value === null ? emptyTtlMs : ttlMs)).catch(() => {});
+      return value;
+    },
+    async update(id, value) {
+      await db.write(id, value);                  // database trước
+      try { await cap(cache.del(id)); }           // rồi mới xóa
+      catch (e) { /* đã ghi xong; bản cũ sống tối đa hết TTL (bài 8.2) */ }
+    },
+  };
+}
+
+function makeWriteBehind({ cache, db }) {
+  let chain = Promise.resolve();                  // chỉ một lượt xả chạy tại một thời điểm
+
+  async function flushOnce() {
+    const dirty = await cache.listDirty();
+    if (!dirty.length) return;
+    await db.writeMany(dirty.map(({ id, value }) => ({ id, value })));   // ném lỗi: vẫn còn dirty
+    for (const d of dirty) await cache.ackDirty(d.id, d.version);        // ghi xong mới đánh dấu sạch
+  }
+
+  return {
+    async set(id, value) {
+      await cache.putDirty(id, value);            // trả lời ngay, không đợi database
+    },
+    flush() {
+      const run = chain.then(flushOnce);
+      chain = run.catch(() => {});                // một lượt lỗi không làm kẹt lượt sau
+      return run;
+    },
+  };
+}
+`;
+TC.mountLab({
+  el: "#ide", key: "lab-8-1", file: "cache.js", ntests: 15, start: LAB_START, solution: LAB_SOL,
+  worker: function () {
+    let last = null;
+    const never = () => new Promise(() => {});
+    function world() {
+      const db = {
+        data: new Map(), reads: 0, writes: 0, batches: [], inFlight: 0, peak: 0, fail: false, manyMs: [],
+        async read(id) {
+          db.reads++; db.inFlight++; db.peak = Math.max(db.peak, db.inFlight);
+          const snap = db.data.has(id) ? db.data.get(id) : null;
+          await sleep(20); db.inFlight--;
+          if (db.fail) throw new Error("database lỗi");
+          return snap;
+        },
+        async write(id, value) { db.writes++; await sleep(20); if (db.fail) throw new Error("database lỗi"); db.data.set(id, value); },
+        async writeMany(rows) {
+          ok(Array.isArray(rows) && rows.length, "db.writeMany phải nhận một mảng { id, value } khác rỗng");
+          const copy = rows.map(r => ({ id: r.id, value: r.value }));
+          db.batches.push(copy);
+          await sleep(db.manyMs.length ? db.manyMs.shift() : 20);
+          if (db.fail) throw new Error("database lỗi");
+          copy.forEach(r => db.data.set(r.id, r.value));
+        },
+      };
+      let ver = 0;
+      const cache = {
+        data: new Map(), dirty: new Map(), mode: "ok", hang: {},
+        async op(name, fn) {
+          if (cache.mode === "hang" || cache.hang[name]) return never();
+          await sleep(1);
+          if (cache.mode === "down") throw new Error("cache từ chối kết nối");
+          return fn();
+        },
+        get: id => cache.op("get", () => { const e = cache.data.get(id); return e && e.exp > now() ? e.value : undefined; }),
+        set: (id, value, ttl) => cache.op("set", () => { cache.data.set(id, { value, ttl, exp: now() + (ttl > 0 ? ttl : Infinity) }); }),
+        del: id => cache.op("del", () => { cache.data.delete(id); }),
+        putDirty: (id, value) => cache.op("putDirty", () => { cache.dirty.set(id, { value, version: ++ver }); cache.data.set(id, { value, exp: Infinity }); return ver; }),
+        listDirty: () => cache.op("listDirty", () => [...cache.dirty].map(([id, d]) => ({ id, value: d.value, version: d.version }))),
+        ackDirty: (id, version) => cache.op("ackDirty", () => { const d = cache.dirty.get(id); if (d && d.version === version) cache.dirty.delete(id); }),
+        crash() { cache.data.clear(); cache.dirty.clear(); },
+      };
+      // Một tiến trình ứng dụng: giết rồi thì không lời gọi nào của nó đi tiếp được
+      function proc() {
+        let dead = false;
+        const wrap = (obj, names) => Object.fromEntries(names.map(n => [n, (...a) => dead ? never() : obj[n](...a).then(v => dead ? never() : v, e => { if (dead) return never(); throw e; })]));
+        return {
+          cache: wrap(cache, ["get", "set", "del", "putDirty", "listDirty", "ackDirty"]),
+          db: wrap(db, ["read", "write", "writeMany"]),
+          kill() { dead = true; },
+        };
+      }
+      last = { db, cache, proc };
+      return last;
+    }
+    function makeEnv(code) {
+      const api = load(code, ["makeRepo", "makeWriteBehind"]);
+      last = null;
+      return {
+        world,
+        repo(w, extra) { return api.makeRepo({ cache: w.cache, db: w.db, sleep, timeoutMs: 5, ttlMs: 60000, emptyTtlMs: 1000, maxDb: 100, ...extra }); },
+        wb(p) { return api.makeWriteBehind({ cache: p.cache, db: p.db }); },
+      };
+    }
+    const eq = (got, want, what) => ok(Object.is(got, want), what + ": nhận " + JSON.stringify(got) + ", phải là " + JSON.stringify(want));
+    const timed = async fn => { const t = now(); const v = await fn(); return [v, now() - t]; };
+    const rejects = async p => { try { await p; return false; } catch (e) { return true; } };
+    const TESTS = [
+      { name: "Miss rồi hit", desc: "Lần đầu đọc database, các lần sau lấy từ cache: 5 lần đọc chỉ chạm database 1 lần.",
+        async run(e) { const w = e.world(); w.db.data.set("a", 7); const r = e.repo(w); eq(await r.get("a"), 7, "lần đầu"); await sleep(3); for (let i = 0; i < 4; i++) eq(await r.get("a"), 7, "lần sau"); eq(w.db.reads, 1, "số lần đọc database"); ok(w.cache.data.get("a") && w.cache.data.get("a").ttl === 60000, "giá trị tìm thấy phải được cache với ttlMs"); } },
+      { name: "Giá trị giống rỗng vẫn là hit", desc: "Số 0, chuỗi rỗng và false đã nằm trong cache thì không được hỏi lại database.",
+        async run(e) { for (const v of [0, "", false]) { const w = e.world(); w.db.data.set("a", v); const r = e.repo(w); eq(await r.get("a"), v, "lần đầu"); await sleep(3); eq(await r.get("a"), v, "lần hai"); eq(w.db.reads, 1, "số lần đọc database với giá trị " + JSON.stringify(v)); } } },
+      { name: "Cache cả kết quả rỗng, hạn ngắn", desc: "Id không tồn tại được nhớ trong emptyTtlMs: trong hạn không chạm database, hết hạn thì thấy dòng mới.",
+        async run(e) { const w = e.world(); const r = e.repo(w); eq(await r.get("x"), null, "id không có"); await sleep(3); for (let i = 0; i < 5; i++) eq(await r.get("x"), null, "hỏi lại"); eq(w.db.reads, 1, "số lần đọc database cho id không tồn tại"); w.db.data.set("x", 5); eq(await r.get("x"), null, "còn trong hạn"); await sleep(1100); eq(await r.get("x"), 5, "sau emptyTtlMs, dòng do nơi khác tạo phải hiện ra"); } },
+      { name: "Ghi: database rồi xóa cache", desc: "Sau update, cache không còn bản của id đó (kể cả bản rỗng), lần đọc sau thấy giá trị mới.",
+        async run(e) { const w = e.world(); w.db.data.set("a", 1); const r = e.repo(w); await r.get("a"); await r.get("b"); await sleep(3); await r.update("a", 2); ok(!w.cache.data.has("a"), "update phải xóa key khỏi cache, không để lại bản nào"); eq(await r.get("a"), 2, "đọc sau update"); await r.update("b", 9); eq(await r.get("b"), 9, "tạo dòng mới rồi đọc"); } },
+      { name: "Có người đọc chen lúc đang ghi", desc: "Một lần get rơi vào giữa lúc database đang ghi không được để lại bản cũ trong cache.",
+        async run(e) { const w = e.world(); w.db.data.set("a", 1); const r = e.repo(w); await r.get("a"); await sleep(3); const u = r.update("a", 2); await sleep(5); const g = r.get("a"); await u; await g; await sleep(5); eq(await r.get("a"), 2, "đọc sau khi mọi thứ xong"); } },
+      { name: "Cache chết hoặc treo lúc đọc và ghi", desc: "get vẫn trả lời đúng, không chờ quá timeoutMs cộng thời gian database. update vẫn thành công.",
+        async run(e) { for (const mode of ["down", "hang"]) { const w = e.world(); w.db.data.set("a", 1); const r = e.repo(w); w.cache.mode = mode; const label = mode === "down" ? "cache từ chối kết nối" : "cache treo"; let [v, ms] = await timed(() => r.get("a")); eq(v, 1, label); ok(ms <= 26, label + ": get mất " + ms + " ms, phải không quá 26 ms"); await r.update("a", 2); eq(w.db.data.get("a"), 2, label + ": update"); w.db.fail = true; ok(await rejects(r.update("a", 3)), label + ": database ghi lỗi thì update phải ném lỗi"); } } },
+      { name: "Chỉ lệnh ghi cache bị treo", desc: "Đã đọc xong database thì trả lời ngay, không đợi cache.set.",
+        async run(e) { const w = e.world(); w.db.data.set("a", 1); const r = e.repo(w); w.cache.hang.set = true; const [v, ms] = await timed(() => r.get("a")); eq(v, 1, "kết quả"); ok(ms <= 22, "get mất " + ms + " ms, phải khoảng 21 ms: đừng đợi cache.set"); } },
+      { name: "Lỗi database không được cache", desc: "Database lỗi thì get ném lỗi. Database sống lại thì đọc được ngay.",
+        async run(e) { const w = e.world(); w.db.data.set("a", 1); const r = e.repo(w); w.db.fail = true; ok(await rejects(r.get("a")), "database lỗi thì get phải ném lỗi, không trả null"); await sleep(3); w.db.fail = false; eq(await r.get("a"), 1, "sau khi database sống lại"); } },
+      { name: "Cache chết không được đè sập database", desc: "Tối đa maxDb truy vấn cùng lúc, phần dư bị từ chối ngay. Chỗ được trả lại khi xong hoặc lỗi. Hit thì không bị giới hạn.",
+        async run(e) { const w = e.world(); for (let i = 0; i < 40; i++) w.db.data.set("k" + i, i); const r = e.repo(w, { maxDb: 10 }); const ids = [...Array(40).keys()].map(i => "k" + i); w.cache.mode = "down"; const t0 = now(); let good = 0, fastBad = 0; await Promise.all(ids.map(id => r.get(id).then(() => good++, () => { if (now() - t0 <= 7) fastBad++; }))); ok(w.db.peak <= 10, "database phải nhận tối đa 10 truy vấn cùng lúc, thực tế " + w.db.peak); eq(good, 10, "số request được phục vụ"); eq(fastBad, 30, "số request bị từ chối ngay"); w.db.fail = true; await Promise.all(ids.slice(0, 10).map(id => r.get(id).catch(() => {}))); w.db.fail = false; eq(await r.get("k1"), 1, "sau đợt lỗi, chỗ phải được trả lại"); w.cache.mode = "ok"; for (const id of ids) { await r.get(id); } await sleep(3); const n = w.db.reads; await Promise.all(ids.map(id => r.get(id))); eq(w.db.reads, n, "40 hit cùng lúc không được chạm database"); } },
+      { name: "Write-behind trả lời trước, gộp khi xả", desc: "100 lần set trên 5 id: database chưa bị chạm. flush ghi một lượt 5 dòng mang giá trị cuối.",
+        async run(e) { const w = e.world(); const b = e.wb(w); for (let i = 0; i < 100; i++) await b.set("p" + (i % 5), i); eq(w.db.writes + w.db.batches.length, 0, "số lần chạm database trước khi flush"); await b.flush(); eq(w.db.batches.length, 1, "số lần gọi writeMany"); eq(w.db.batches[0].length, 5, "số dòng"); for (let i = 0; i < 5; i++) eq(w.db.data.get("p" + i), 95 + i, "p" + i); await b.flush(); eq(w.db.batches.length, 1, "không có gì mới thì không gọi database"); } },
+      { name: "Có ghi mới trong lúc đang xả", desc: "Giá trị đến giữa chừng phải còn nguyên để lượt sau ghi.",
+        async run(e) { const w = e.world(); const b = e.wb(w); await b.set("a", 1); const f = b.flush(); await sleep(5); await b.set("a", 2); await b.set("b", 9); await f; await b.flush(); eq(w.db.data.get("a"), 2, "a"); eq(w.db.data.get("b"), 9, "b"); } },
+      { name: "Database lỗi lúc xả", desc: "flush ném lỗi, dữ liệu vẫn được đánh dấu chưa ghi, lượt sau ghi lại được.",
+        async run(e) { const w = e.world(); const b = e.wb(w); await b.set("a", 1); w.db.fail = true; ok(await rejects(b.flush()), "flush phải báo lỗi khi database lỗi"); w.db.fail = false; await b.flush(); eq(w.db.data.get("a"), 1, "a sau khi database sống lại"); } },
+      { name: "Hai lượt xả chồng nhau", desc: "Lượt đầu chậm không được ghi đè giá trị mới hơn của lượt sau.",
+        async run(e) { const w = e.world(); w.db.manyMs = [100, 20]; const b = e.wb(w); await b.set("a", 1); const f1 = b.flush(); await sleep(5); await b.set("a", 2); const f2 = b.flush(); await f2; eq(w.db.data.get("a"), 2, "a trong database khi flush thứ hai trả về"); await f1; await sleep(200); eq(w.db.data.get("a"), 2, "a sau khi cả hai lượt xong"); } },
+      { name: "Giết tiến trình trước hoặc giữa lúc xả", desc: "Giết trước khi xả và ở nhiều thời điểm đang xả, tiến trình mới xả lại: database có đủ giá trị.",
+        async run(e) { { const w = e.world(); const p = w.proc(); const b = e.wb(p); await b.set("a", 1); await b.set("b", 2); p.kill(); await e.wb(w.proc()).flush(); eq(w.db.data.get("a"), 1, "giết trước khi xả: a"); eq(w.db.data.get("b"), 2, "giết trước khi xả: b"); } for (const t of [0, 0.5, 1.5, 2.5, 3.5, 10, 21.5, 22.5, 30]) { const w = e.world(); const p1 = w.proc(); const b1 = e.wb(p1); await b1.set("a", 1); await b1.set("b", 2); b1.flush().catch(() => {}); await sleep(t); p1.kill(); const b2 = e.wb(w.proc()); await b2.flush(); await sleep(50); eq(w.db.data.get("a"), 1, "giết sau " + t + " ms: a"); eq(w.db.data.get("b"), 2, "giết sau " + t + " ms: b"); } } },
+      { name: "Cache chết trước khi xả", desc: "Mất đúng phần chưa xả, không hơn. Cache không nhận được lệnh ghi thì set phải báo lỗi.",
+        async run(e) { const w = e.world(); const b = e.wb(w); await b.set("a", 1); await b.flush(); await b.set("a", 2); w.cache.crash(); await b.flush(); eq(w.db.data.get("a"), 1, "database chỉ có phần đã xả"); w.cache.mode = "down"; let said = false; try { await b.set("c", 3); said = true; } catch (x) {} ok(!said || w.db.data.get("c") === 3, "set báo thành công nhưng giá trị không nằm ở đâu cả"); } },
+    ];
+    function metaOf() { return last ? "database: " + last.db.reads + " đọc · " + last.db.writes + " ghi lẻ · " + last.db.batches.length + " lượt ghi lô" : ""; }
+  },
+});
+</script>
+</body>
+</html>
