@@ -133,4 +133,4 @@ lúc đó học thuật toán vào nhanh hơn nhiều.
 | `kien-truc.html` | Bản web của `KIEN-TRUC.md` — 11 nấc tiến hoá, sơ đồ vẽ lại bằng SVG. |
 | `lo-trinh.html` | Tracker tiến độ bấm tick được, lưu trong trình duyệt. |
 
-**Code không nằm ở đây.** Tạo repo riêng: `D:/Code/ouroboros/`, git init, push lên GitHub công khai từ ngày đầu.
+**Code không nằm ở đây.** Tạo repo riêng: `~/code/ouroboros/`, git init, push lên GitHub công khai từ ngày đầu.

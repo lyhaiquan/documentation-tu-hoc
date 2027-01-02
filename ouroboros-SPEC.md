@@ -9,7 +9,7 @@ demo được, kể cả khi mọi thứ phía trên chưa tồn tại.
 
 ## Bố cục repo
 
-Code nằm ở `D:/Code/ouroboros/`, **không** nằm cùng thư mục sách.
+Code nằm ở `~/code/ouroboros/`, **không** nằm cùng thư mục sách.
 
 ```
 ouroboros/
@@ -535,7 +535,7 @@ services:
 | Copy code từ sách | Cao | `scratch/` tách riêng, trong `.gitignore` |
 | Thiếu DS&A khi phỏng vấn | **Cao** | Làn B bắt đầu tháng thứ 6, 3–5h/tuần, không đàm phán |
 | Thi cử, Tết làm trượt tiến độ | Trung bình | 4 tuần đệm mỗi năm đã tính sẵn trong `PROGRESS.md` |
-| WSL2 không đủ cho Phase 6 | Chắc chắn xảy ra | Chuẩn bị 3 VM Linux (Multipass/Vagrant) trước Phase 5 |
+| Một máy không đủ cho Phase 6 (cần nhiều node) | Chắc chắn xảy ra | Chuẩn bị 3 VM Linux (Multipass/Vagrant) trước Phase 5 |
 
 ---
 
@@ -543,7 +543,7 @@ services:
 
 | Phase | Cần gì |
 |---|---|
-| 0–4 | WSL2 Ubuntu · gcc · gdb · make · valgrind · perf |
+| 0–4 | Ubuntu (Linux thật) · gcc · gdb · make · valgrind · perf |
 | 5 | **3 VM Linux thật** (Multipass hoặc Vagrant) · Go toolchain |
-| 6–7 | 3 VM có quyền root đầy đủ. WSL2 **không đủ** — namespace và bridge networking bị giới hạn |
+| 6–7 | 3 VM có quyền root đầy đủ, tách khỏi máy đang dùng hằng ngày: namespace, bridge và iptables đổi cấu hình mạng của cả máy |
 | 8 | Ít nhất 1 máy có GPU, hoặc GPU cloud theo giờ |

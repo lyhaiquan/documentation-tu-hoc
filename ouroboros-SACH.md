@@ -2,7 +2,7 @@
 
 Mở file này mỗi đầu tuần. Nó trả lời đúng một câu: **tuần này đọc chương nào, cuốn nào.**
 
-Tất cả đường dẫn tính từ `D:/Documentation/`.
+Tất cả đường dẫn tính từ thư mục gốc của repo.
 
 ---
 
@@ -41,22 +41,22 @@ Công thức nhớ vai trò:
 
 | Sách | Đường dẫn | Phase |
 |---|---|---|
-| CSAPP 3rd ed | `OS-Linux-Networking/CSAPP_2016.pdf` | 0–3 |
-| OSTEP | `OS-Linux-Networking/Operating Systems - Three Easy Pieces.pdf` | 0–3 |
-| TLPI (Kerrisk) | `OS-Linux-Networking/The Linux Programming Interface (Kerrisk).pdf` | 1–6 |
-| UNIX Network Programming Vol.1 3e | `_repo-technical-books/UNIX Network Programming(Volume1,3rd).pdf` | 3 |
-| TCP/IP Illustrated Vol.1 | `OS-Linux-Networking/Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.pdf` | 3 |
-| Database Internals (Petrov) | `Database/Database Internals - A Deep Dive (Alex Petrov).pdf` | 1, 5 |
-| PostgreSQL 14 Internals (Rogov) | `Database/PostgreSQL 14 Internals (Egor Rogov).pdf` | 1 |
-| Learning Go (Bodner) | `Go/Learning Go 1st Ed 2021 (Jon Bodner).pdf` | 4 |
-| Mastering Go 3e | `Go/Mastering Go 3rd Ed (Mihalis Tsoukalos).pdf` | 4 |
-| Network Programming with Go | `Go/Network Programming with Go (Adam Woodbeck).pdf` | 4 |
-| Distributed Services with Go | `Go/Distributed Services with Go (Travis Jeffery).pdf` | 5 |
-| DDIA (Kleppmann) | `System-Design-Architecture/Designing Data-Intensive Applications*.pdf` | 5 |
-| Container Security 2e (Liz Rice) | `Kubernetes/Container Security 2nd Ed (Liz Rice).pdf` | 6 |
-| Kubernetes Up & Running 3e | `Kubernetes/Kubernetes Up and Running - 3rd Ed 2022*.pdf` | 7 |
-| Cloud Native Go (Titmus) | `Go/Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf` | 7 |
-| Machine Learning Systems Vol 1–2 | `AI-ML/Machine Learning Systems Vol 1.pdf`, `Vol 2.pdf` | 8 |
+| CSAPP 3rd ed | `sach/CSAPP_2016.pdf` | 0–3 |
+| OSTEP | `sach/Operating Systems - Three Easy Pieces.pdf` | 0–3 |
+| TLPI (Kerrisk) | `sach/The Linux Programming Interface (Kerrisk).pdf` | 1–6 |
+| UNIX Network Programming Vol.1 3e | `sach/UNIX Network Programming Vol 1 3rd Ed (Stevens, Fenner, Rudoff).pdf` | 3 |
+| TCP/IP Illustrated Vol.1 | `sach/Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.pdf` | 3 |
+| Database Internals (Petrov) | `sach/Database Internals - A Deep Dive (Alex Petrov).pdf` | 1, 5 |
+| PostgreSQL 14 Internals (Rogov) | `sach/PostgreSQL 14 Internals (Egor Rogov).pdf` | 1 |
+| Learning Go (Bodner) | `sach/Learning Go 1st Ed 2021 (Jon Bodner).pdf` | 4 |
+| Mastering Go 3e | `sach/Mastering Go 3rd Ed (Mihalis Tsoukalos).pdf` | 4 |
+| Network Programming with Go | `sach/Network Programming with Go (Adam Woodbeck).pdf` | 4 |
+| Distributed Services with Go | `sach/Distributed Services with Go (Travis Jeffery).pdf` | 5 |
+| DDIA (Kleppmann) | `sach/Designing Data-Intensive Applications*.pdf` | 5 |
+| Container Security 2e (Liz Rice) | `sach/Container Security 2nd Ed (Liz Rice).pdf` | 6 |
+| Kubernetes Up & Running 3e | `sach/Kubernetes Up and Running - 3rd Ed 2022*.pdf` | 7 |
+| Cloud Native Go (Titmus) | `sach/Cloud Native Go 1st Ed 2021 (Matthew Titmus).pdf` | 7 |
+| Machine Learning Systems Vol 1–2 | `sach/Machine Learning Systems Vol 1.pdf`, `Vol 2.pdf` | 8 |
 
 ### Tra cứu — không đọc tuần tự
 
@@ -71,7 +71,7 @@ Công thức nhớ vai trò:
 | Sách | Lý do |
 |---|---|
 | OS Concepts (Silberschatz) | Trùng ~90% OSTEP, dài gấp đôi, khô hơn. **Bỏ.** |
-| CSAPP 2e (`_repo-technical-books`) | Bản cũ. Bạn đã có 3e. Xóa cho khỏi nhầm. |
+| CSAPP 2e | Bản cũ. Bạn đã có 3e. Xóa cho khỏi nhầm. |
 | C++ Primer | Không dính gì dự án này. |
 | Deep Learning with Python · Python ML · ML cơ bản · ML Yearning | Sách dạy **làm model**. Bạn xây **cái máy chạy model**. Cất 2 năm. |
 | 6 cuốn Go còn lại (Pro Go, Practical Go, Everyday Go, Essentials, Little Go Book) | Bạn có 10 cuốn Go, cần 3. Đừng mở cho tới khi gặp vấn đề cụ thể. |

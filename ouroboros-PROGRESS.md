@@ -44,7 +44,7 @@ Ký hiệu: ⬜ chưa · 🟨 đang làm · ✅ xong · ⏸️ tạm dừng
 `[░░░░░] 0/5 tuần`
 
 **Mục tiêu:** học C thật sự qua CSAPP, và biết máy tính của mình nhanh chậm ở đâu, bằng số đo của chính mình.
-**Môi trường:** WSL2 Ubuntu · gcc · gdb · make · valgrind
+**Môi trường:** Ubuntu (Linux thật) · gcc · gdb · make · valgrind
 
 ### Tuần 1 — Bit và byte (21/09 – 27/09)
 - [ ] CSAPP Ch1 — đọc nhanh, coi như bản đồ, không sa đà
@@ -53,7 +53,7 @@ Ký hiệu: ⬜ chưa · 🟨 đang làm · ✅ xong · ⏸️ tạm dừng
 - [ ] Viết `hexdump.c` — tự viết, không xem bản có sẵn
 - [ ] TLPI Ch1–3 — khái niệm nền
 - [ ] Viết `util.c`: wrapper syscall có xử lý `errno` và retry `EINTR` đúng chuẩn
-- [ ] `git init` repo `D:/Code/ouroboros`, push lên GitHub công khai
+- [ ] `git init` repo `~/code/ouroboros`, push lên GitHub công khai
 
 > `util.c` bạn viết tuần này sẽ theo bạn suốt 2 năm. Làm cẩn thận.
 

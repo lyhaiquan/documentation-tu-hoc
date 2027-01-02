@@ -1123,7 +1123,7 @@ sudo apt update && sudo apt install -y build-essential gdb valgrind linux-tools-
 
 **2. Tạo repo (10 phút)**
 ```bash
-mkdir -p /mnt/d/Code/ouroboros && cd /mnt/d/Code/ouroboros
+mkdir -p ~/code/ouroboros && cd ~/code/ouroboros
 git init && mkdir -p store/src store/include store/tests docs scratch
 echo "scratch/" > .gitignore
 ```
