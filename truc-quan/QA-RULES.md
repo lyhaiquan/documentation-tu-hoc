@@ -279,6 +279,15 @@ Mỗi lỗi mới được báo thì thêm một quy tắc vào cuối danh sác
 - Không dùng mũi tên trang trí. Mỗi mũi tên nối **từ nguồn tới đích** của một luồng có thật (ví dụ: đầu inactive → đĩa),
   và có chữ nói luồng đó là gì.
 
+### R6. Không lộ ký hiệu soạn thảo ra trang
+
+`[[x]]`, dấu backtick, `*x*`, `&lt;/code>` chỉ được đổi thành thẻ trong khối code; viết trong bảng hay đoạn văn thì hiện nguyên chữ.
+Viết thẳng `<b>`, `<code>`, `<em>`. Kiểm mọi khóa: `python3 truc-quan/qa-chu-lo.py`. Lỗi gốc: 64 chỗ ở ba khóa (2027-01-02).
+
+### R7. Dockerfile không có chú thích cuối dòng
+
+Docker chỉ hiểu `#` ở đầu dòng. `COPY . .  # ...` làm hỏng build, `CMD ["node"]  # ...` âm thầm thành dạng shell. Đặt chú thích ở dòng riêng phía trên. Cùng script trên kiểm.
+
 ## Khóa `he-thong/` (Lập trình hệ thống và kernel)
 
 - Người dùng chê kiểu "ô hộp nối dây" là xấu (2026-12-25) và chọn **khối 3D**. Animation của khóa này vẽ bằng `HT.scene`
