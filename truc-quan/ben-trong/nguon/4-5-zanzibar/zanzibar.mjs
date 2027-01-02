@@ -16,8 +16,9 @@ export class Kho {                                                     // mỗi 
 }
 
 const motTrong = viec => new Promise((ok, hong) => {                   // có một nhánh đúng là trả lời ngay, không chờ nhánh khác
-  let con = viec.length; if (!con) ok(false);
-  viec.forEach(v => v.then(x => { if (x) ok(true); else if (!--con) ok(false); }, hong));
+  let con = viec.length, loi; if (!con) ok(false);                     // nhánh hỏng thì cứ chờ: nhánh khác có thể đúng
+  const het = () => { if (!--con) loi ? hong(loi) : ok(false); };
+  viec.forEach(v => v.then(x => x ? ok(true) : het(), e => { loi = e; het(); }));
 });
 
 export class KiemQuyen {
@@ -28,12 +29,15 @@ export class KiemQuyen {
   }
   async duoc(doiTuong, quanHe, ai, ve) { return this.kiem(doiTuong, quanHe, ai, this.mocGio(ve), 0); }
   kiem(dt, qh, ai, t, sau) {
-    if (sau > 25) return Promise.resolve(false);                       // nhóm lồng vòng tròn
+    if (sau > 25) return Promise.reject(new Error("nhóm lồng quá sâu, có thể thành vòng"));   // không biết thì báo lỗi, đừng nói "không"
     const khoa = `${dt}#${qh}@${ai}/${t}`, co = this.cache.get(khoa);
-    if (co) { this.trung++; return co; }                               // cất cả lời hứa: câu đang tính dở cũng dùng chung được
+    if (co && (co.xong || co.sau >= sau)) { this.trung++; return co.kq; }   // câu đang tính dở cũng dùng chung, nhưng chỉ chờ câu nằm sâu hơn: nhóm vòng tròn không chờ nhau mãi
     const loai = dt.split(":")[0], la = this.luat[loai]?.[qh] ?? [{ ghi: qh }];
     const kq = motTrong(la.map(l => this.la(l, dt, ai, t, sau)));
-    if (this.nho) this.cache.set(khoa, kq);
+    if (this.nho) {
+      const o = { kq, sau }; this.cache.set(khoa, o);                  // cất cả lời hứa; hỏng thì bỏ ra
+      kq.then(() => { o.xong = true; }, () => { if (this.cache.get(khoa) === o) this.cache.delete(khoa); });
+    }
     return kq;
   }
   async la(l, dt, ai, t, sau) {

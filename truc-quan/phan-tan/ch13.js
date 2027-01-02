@@ -22,7 +22,7 @@ const sceneLog = () => {
          cap:`Chỉ đoạn <b>đang hoạt động</b> nhận ghi. Đầy thì tạo đoạn mới làm đoạn hoạt động. Đoạn cũ chỉ đọc, và có thể xoá ở nền khi không cần nữa.`}]},
       {t:"Cùng một ý tưởng ở khắp nơi", view: uses, beats:[
         {n:{W:{tone:"accent"}, J:{tone:"accent"}},
-         cap:`Hệ tệp ext ghi thay đổi vào journal trước rồi mới sửa tệp dữ liệu; PostgreSQL ghi WAL rồi mới áp vào tệp dữ liệu, và chép WAL qua mạng để sao chép.`},
+         cap:`Hệ tệp ext ghi thay đổi về metadata vào journal trước rồi mới áp (mặc định không ghi nội dung tệp vào journal); PostgreSQL ghi WAL rồi mới áp vào tệp dữ liệu, và chép WAL qua mạng để sao chép.`},
         {n:{R:{tone:"green"}, X:{tone:"green"}},
          cap:`Raft đưa nhật ký vào máy trạng thái của mỗi nút; Redux ghi thay đổi rồi áp bằng hàm thuần. Cùng một công cụ: lưu, chia sẻ và xử lý dữ liệu có thứ tự.`}]},
     ]});
@@ -45,7 +45,7 @@ const sceneLogFail = () => {
         {c:{"0,0":["0→0", "accent"], "0,1":["1→19", "green"], "0,2":["", ""]},
          cap:`Khi đóng: đồng bộ vùng mmap xuống tệp, flush tệp xuống bộ nhớ bền, rồi cắt tệp về đúng lượng dữ liệu. Mục cuối lại nằm ở cuối.`},
         {c:{}, cp:1,
-         cap:`Cái giá: chỉ cứu được lần tắt êm. Máy mất điện vẫn để lại khoảng trống, nên khi dậy cần thêm cách dò mục cuối hợp lệ (ví dụ quét ngược tới mục khác 0).`}]},
+         cap:`Cái giá: chỉ cứu được lần tắt êm. Máy mất điện vẫn để lại khoảng trống, nên khi dậy cần thêm cách dò mục cuối hợp lệ (ví dụ đọc tuần tự store rồi dựng lại index).`}]},
       {fail:true, t:"Lỗi 2 · nhật ký dài mãi, đĩa đầy", view: disk, beats:[
         {hl:{f:[9, "đĩa đầy", "red"]}, ln:{a:[[[0, 1], [5, 5], [9, 9]], "red", "", "", 1]},
          cap:`Ghi thêm mãi mà không xoá gì thì đến lúc hết đĩa, và dịch vụ ngừng nhận ghi.`}]},
@@ -215,7 +215,7 @@ const sceneLBFail = () => {
   const stale = V3("seq", {lanes:[["Khách"], ["Leader cũ"], ["Leader mới"]], T:10, X0:96, gap:92});
   return mix3({
     idleTitle:"Gửi nhầm máy", tick: 3100,
-    idle:"Round-robin mặc định của gRPC coi mọi máy như nhau. Với dịch vụ có leader, một phần lời gọi ghi sẽ tới follower; và leader đổi thì khách phải biết.",
+    idle:"Round-robin của gRPC coi mọi máy như nhau (gRPC mặc định là pick_first, round_robin phải tự bật). Với dịch vụ có leader, một phần lời gọi ghi sẽ tới follower; và leader đổi thì khách phải biết.",
     acts:[
       {fail:true, t:"Lỗi 1 · round-robin gửi ghi nhầm", view: rr, beats:[
         {pk:[["K", "A", "", "red", 0]], tg:[["A", "không phải leader", "red", 0]],
@@ -230,7 +230,7 @@ const sceneLBFail = () => {
          cap:`Mọi lời ghi thất bại cho tới khi khách cập nhật danh sách.`}]},
       {fix:true, t:"Cách 2 · resolver hỏi lại khi lỗi", view: stale, beats:[
         {msg:[[0, 1.8, 1, 2.6, "Produce", "accent"], [1, 3.8, 0, 4.6, "lỗi", "red"]],
-         cap:`Gặp lỗi, gRPC gọi ResolveNow; resolver hỏi lại GetServers.`},
+         cap:`Mất kết nối thì gRPC gọi ResolveNow, resolver hỏi lại GetServers. Kết nối còn sống mà máy kia báo "không phải leader" thì khách phải tự yêu cầu làm mới.`},
         {msg:[[0, 5.6, 2, 6.4, "Produce", "green"]],
          cap:`Danh sách mới có leader mới; picker gửi đúng chỗ. Cái giá: lời gọi đầu sau khi đổi vẫn thất bại; khách cần thử lại có giới hạn.`}]},
     ]});
@@ -588,7 +588,7 @@ const STEPS = [
      sym:`Một phần lệnh ghi bị từ chối kiểu "không phải leader"; sau khi leader đổi, mọi lệnh ghi lỗi một lúc dài.`,
      cause:`Round-robin không biết vai trò từng máy, nên cứ ba lệnh ghi thì hai rơi vào follower (DSGO tr.177 nêu đúng vấn đề này). Danh sách máy và cờ leader trong resolver được lấy một lần, leader đổi thì khách vẫn gọi máy cũ.`,
      fixes:[["Picker theo loại RPC", `Produce tới máy đang được đánh dấu leader, Consume rải qua follower.`, `follower trả dữ liệu trễ một chút.`],
-            ["Resolver hỏi lại khi có lỗi", `lỗi "không phải leader" hay mất kết nối kích hoạt ResolveNow, lấy lại GetServers; có thể lấy định kỳ.`, `thêm lưu lượng metadata; vẫn có vài giây lỗi trong lúc bầu.`]] }),
+            ["Resolver hỏi lại khi có lỗi", `mất kết nối thì gRPC gọi ResolveNow, lấy lại GetServers; lỗi "không phải leader" không tự kích hoạt, phải tự gọi hoặc lấy định kỳ.`, `thêm lưu lượng metadata; vẫn có vài giây lỗi trong lúc bầu.`]] }),
    src:[["DSGO",177,"Ch.9 vấn đề của round-robin"],["DSGO",187,"Ch.9 picker"],["DSGO",188,"Ch.9 picker chọn leader và follower"]] },
 
  { short:"Bảo mật", tag:"13.5 Cơ chế", cls:"", title:"Mã hoá, xác thực, phân quyền",
