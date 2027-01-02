@@ -24,9 +24,11 @@ Mọi thứ nằm ở cấp ngoài cùng: các trang HTML mở thẳng bằng tr
 |---|---|
 | [Bên dưới lớp vỏ](truc-quan/thuc-chien/index.html) | 17 phần, 128 bài: sự cố thật trong hệ thống backend, từ tiến trình, mạng, database tới hệ phân tán và Kubernetes |
 | [Lập trình hệ thống và kernel](truc-quan/he-thong/index.html) | 8 phần, 54 bài: bên trong Linux, từ syscall tới module, cgroup, eBPF và đọc Oops |
+| [Container và Kubernetes](truc-quan/container/index.html) | 73 bài: từ namespace, cgroup, image tới Kubernetes, mạng, lưu trữ, bảo mật, vận hành và dựng cụm |
+| [Mổ xẻ hệ thống lớn](truc-quan/ben-trong/index.html) | 42 bài: bên trong Kafka, PostgreSQL, Redis, S3, YouTube, Uber và các hệ thống lớn khác, có code rút gọn và số đo thật |
 | [Hệ phân tán](truc-quan/phan-tan/index.html) | 17 chương, từ nền tảng, thời gian, nhân bản tới Raft, giao dịch và thiết kế hệ thống |
 
-Mở qua một server tĩnh ở thư mục gốc của repo, ví dụ `python -m http.server`.
+Mở qua một server tĩnh ở thư mục gốc của repo, ví dụ `python3 -m http.server`.
 
 ## Dự án và bài thực hành
 
@@ -50,6 +52,6 @@ Mở qua một server tĩnh ở thư mục gốc của repo, ví dụ `python -m
 
 ## Ghi chú
 
-- Một số lộ trình cũ có link tới sách không nằm trong repo (Java, C/C++, Quản lý dự án...); các link đó không mở được.
+- Nhánh `linux` là bản của `main` để chạy trên Linux: link sách ở mọi trang đều trỏ vào `sach/`. Sách nhắc tới mà không có trong repo (Java, APUE, Spring) thì chỉ ghi tên, không gắn link.
 - Bản trên máy tác giả giữ bố cục theo chủ đề (`Go/`, `Kubernetes/`...); repo này là bản phẳng sinh bằng `nguon-giao-an/export_repo.py`.
 - Tiến độ học lưu trong trình duyệt (localStorage), không nằm trong repo.

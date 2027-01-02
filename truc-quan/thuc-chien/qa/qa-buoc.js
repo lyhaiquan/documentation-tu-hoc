@@ -8,7 +8,7 @@
 window.qaBuoc = async function (svgSel = "#stage", wait = 650) {
   const svg = document.querySelector(svgSel);
   const vb = svg.viewBox.baseVal.width;
-  const ov = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+  const ov = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 1 && b.top < a.bottom - 1;   // dọc nới 1 px: Linux làm tròn khung chữ theo px nên chờm 0,8 px mà nét không chạm
   const inside = (a, b) => a.left >= b.left - 1 && a.right <= b.right + 1 && a.top >= b.top - 1 && a.bottom <= b.bottom + 1;
   const rgb = c => { const o = document.createElement("i"); o.style.color = c; document.body.append(o); const v = getComputedStyle(o).color.match(/[\d.]+/g).map(Number); o.remove(); return v; };
   const nho = {}, mau = c => nho[c] || (nho[c] = rgb(c));
