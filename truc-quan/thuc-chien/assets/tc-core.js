@@ -34,12 +34,29 @@
 
   /* ---------- link sách mở thẳng từ ổ ---------- */
   TC.sach = (file, page) => root + "../../sach/" + encodeURIComponent(file) + (page ? "#page=" + page : "");
+  /* Đa số bản Việt trùng số trang với bản gốc. Ba loại không trùng:
+     den: bản dịch chỉ tới trang đó · khuc: [gốc đầu, gốc cuối, trang Việt đầu] (bản dịch chỉ gồm vài chương, như vi-links.js)
+     trang: bản Việt là ấn bản 2, tra từng trang được trích (bài mới trích trang khác thì thêm vào đây, thiếu thì không hiện link bản Việt). */
+  const LECH_TRANG = {
+    "Continuous Delivery (Humble, Farley).pdf": { den: 308 },
+    "Linux Kernel Programming Part 2 (Kaiwan Billimoria).pdf": { den: 313 },
+    "Stevens W.R. - TCP IP Illustrated, Vol.1, The Protocols.pdf": { den: 526 },
+    "Kafka The Definitive Guide 2nd Ed (Shapira, Palino, Sivaram, Petty).pdf": { khuc: [[1, 6, 1], [22, 47, 7], [91, 188, 33], [221, 326, 131]] },
+    "Designing Data-Intensive Applications (Kleppmann).pdf": { trang: { 31: 64, 33: 49, 35: 52, 36: 54, 37: 56, 38: 57, 39: 66, 62: 100, 94: 141, 98: 142, 102: 148, 105: 152, 110: 172, 119: 163, 133: 185, 134: 187, 139: 194, 144: 196, 151: 204, 153: 205, 156: 209, 182: 235, 183: 238, 184: 238, 186: 240, 187: 241, 227: 296, 228: 301, 229: 302, 232: 291, 236: 298, 245: 312, 261: 330, 264: 334, 268: 339, 279: 350, 283: 355, 296: 385, 303: 392, 308: 397, 310: 399, 311: 401, 313: 403, 317: 408, 325: 418, 352: 453, 436: 528, 463: 540, 468: 545, 474: 552, 475: 553, 476: 554, 483: 564, 526: 610, 538: 620, 539: 621, 540: 623 } }
+  };
+  const trangViet = (file, page) => {
+    const L = LECH_TRANG[file], p = +page; if (!L || !p) return page;
+    if (L.den) return p <= L.den ? page : null;
+    if (L.trang) return L.trang[p] ?? null;
+    const k = L.khuc.find(([a, b]) => p >= a && p <= b); return k ? k[2] + p - k[0] : null;
+  };
   document.querySelectorAll("a.book[data-file]").forEach(a => {
     a.href = TC.sach(a.dataset.file, a.dataset.page);
     a.target = "_blank";
     if (a.dataset.vi) {
       const v = document.createElement("a");
-      v.href = TC.sach(a.dataset.vi, a.dataset.page); v.target = "_blank";
+      const trang = trangViet(a.dataset.file, a.dataset.page); if (trang === null) return; /* bản Việt không có trang này */
+      v.href = TC.sach(a.dataset.vi, trang); v.target = "_blank";
       v.textContent = "bản Việt"; v.className = "vi";
       a.after(" · ", v);
     }
