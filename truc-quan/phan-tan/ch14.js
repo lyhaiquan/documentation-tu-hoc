@@ -73,7 +73,7 @@ const sceneKin = () => {
          cap:`Controller chọn leader cho các phân vùng khi broker vào hay ra cụm. Từ Kafka 2.8 có KRaft: một nhóm controller dùng Raft thay cho ZooKeeper.`}]},
       {t:"Bản sao theo kịp (ISR)", view: isr, beats:[
         {c:{"0,0":["m0", "accent"], "0,1":["m1", "accent"], "0,2":["m2", "accent"], "0,3":["m3", "accent"], "1,0":["m0", "green"], "1,1":["m1", "green"], "1,2":["m2", "green"], "2,0":["m0", "amber"]},
-         cap:`Follower gửi Fetch kèm offset muốn đọc tiếp, nên leader biết mỗi bên đã có tới đâu. Quá 10 giây (replica.lag.time.max.ms) mà chưa theo kịp thì bị loại khỏi ISR.`},
+         cap:`Follower gửi Fetch kèm offset muốn đọc tiếp, nên leader biết mỗi bên đã có tới đâu. Quá 30 giây (replica.lag.time.max.ms) mà chưa theo kịp thì bị loại khỏi ISR.`},
         {c:{"0,2":["m2", "violet"], "1,2":["m2", "violet"]}, cp:1,
          cap:`High-water mark (ô tím) là offset cuối mà mọi bản trong ISR đã có; F2 đã ra khỏi ISR nên không tính. Khách chỉ đọc tới đó: m3 đã ghi ở leader nhưng chưa commit.`}]},
       {t:"acks=all: chờ trong purgatory", view: prod, beats:[
@@ -554,7 +554,7 @@ const STEPS = [
  { short:"Kafka bên trong", tag:"14.2 Cơ chế", cls:"", title:"Controller, ISR và high-water mark",
    scene: sceneKin,
    body:`<p>Mỗi phân vùng có một leader và vài follower trên các broker khác nhau. Một broker làm <b>controller</b>: theo dõi broker vào ra cụm và bầu leader cho các phân vùng. Bản cũ dùng nút tạm <code>/controller</code> trong ZooKeeper; từ Kafka 2.8 có <b>KRaft</b>, một nhóm controller chạy Raft (Chương 12). Mỗi lần đổi controller thì tăng <b>epoch</b>.</p>
-     <p>Follower kéo dữ liệu bằng chính yêu cầu Fetch mà consumer dùng, kèm offset muốn đọc tiếp, nên leader biết mỗi bản sao đã có tới đâu. Bản sao theo kịp trong <code>replica.lag.time.max.ms</code> (mặc định 10 giây khi sách viết) thuộc <b>ISR</b>; chỉ bản trong ISR được lên leader. Offset cuối mà mọi bản trong ISR có là <b>high-water mark</b>: consumer chỉ đọc tới đó.</p>
+     <p>Follower kéo dữ liệu bằng chính yêu cầu Fetch mà consumer dùng, kèm offset muốn đọc tiếp, nên leader biết mỗi bản sao đã có tới đâu. Bản sao theo kịp trong <code>replica.lag.time.max.ms</code> (mặc định 30 giây từ Kafka 2.5, trước đó 10 giây) thuộc <b>ISR</b>; chỉ bản trong ISR được lên leader. Offset cuối mà mọi bản trong ISR có là <b>high-water mark</b>: consumer chỉ đọc tới đó.</p>
      <p>Leader ghi vào bộ đệm hệ tệp và không chờ fsync; độ bền đến từ nhân bản. Yêu cầu acks=all nằm trong <b>purgatory</b> tới khi ISR đã fetch đủ.</p>`,
    src:[K(222,"Ch.6 cluster membership",132),K(223,"Ch.6 controller",133),K(224,"Ch.6 controller epoch, KRaft",135),K(230,"Ch.6 high-water mark",140),K(231,"Ch.6 in-sync replicas",141),K(237,"Ch.6 produce request",147),K(238,"Ch.6 purgatory, fetch",148)] },
 

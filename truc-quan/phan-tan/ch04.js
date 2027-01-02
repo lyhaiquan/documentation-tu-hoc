@@ -124,7 +124,7 @@ const scenePhiFail = () => {
          cap:`Chọn ngưỡng theo cái giá của việc nghi nhầm. Cassandra mặc định 8. Cái giá: nút chết thật được phát hiện chậm hơn (1,56 s thay vì 1,12 s).`}]},
       {fix:true, t:"Cách 2 · sàn cho độ lệch", view: ph, ln0:{a:[PHI05, "muted", "σ học được"]}, hl0:{t:[8, "ngưỡng 8", "red"]}, beats:[
         {ln:{b:[PHI2, "green", "σ ≥ 0,2 s", false, true]}, vl:{h:[1.3, "", "amber"]}, pt:{c:[1.3, 1.2, "1,3 s: φ ≈ 1,2", "green", -18]},
-         cap:`Đặt mức sàn cho σ (Akka, Cassandra gọi là min std deviation): mạng có êm mấy thì đường φ cũng không dựng đứng. Cái giá: nút chết thật được phát hiện sau khoảng 2,1 s.`}]},
+         cap:`Đặt mức sàn cho σ (Akka gọi là min-std-deviation): mạng có êm mấy thì đường φ cũng không dựng đứng. Cái giá: nút chết thật được phát hiện sau khoảng 2,1 s.`}]},
       {fix:true, t:"Cách 3 · hỏi nút khác", view: pr, beats:[
         {n:{B:{tone:"amber", sub:"φ = 9 từ A"}}, pk:[["A", "C", "", "accent", 0], ["A", "D", "", "accent", 0], ["C", "B", "", "accent", 1], ["D", "B", "", "accent", 1]],
          cap:`Vượt ngưỡng thì chưa loại ngay: nhờ nút khác kiểm tra (cách của SWIM, mục 4.3).`},
@@ -399,9 +399,9 @@ const STEPS = [
      sym:`Ngày nào cũng có nút bị loại rồi thêm lại; hoặc trong một đợt mạng bận, gần như mọi nút cùng bị đánh dấu nghi một lúc.`,
      cause:`φ chỉ tốt bằng ngưỡng và lịch sử. Ngưỡng thấp biến mỗi heartbeat trễ thành một lần nghi. Còn khi cửa sổ học trong lúc mạng quá êm, độ lệch chuẩn ước lượng rất nhỏ, đường φ dựng đứng và một thay đổi chung của mạng làm mọi nút vượt ngưỡng trước khi cửa sổ kịp học lại.`,
      fixes:[["Ngưỡng theo cái giá", `chọn ngưỡng theo cái giá của nghi nhầm so với phát hiện chậm (Cassandra mặc định 8).`, `phát hiện nút chết thật chậm hơn.`],
-            ["Sàn cho độ lệch chuẩn", `không cho σ ước lượng nhỏ hơn một mức (min std deviation trong Akka, Cassandra).`, `trên mạng thật sự êm, nút chết được phát hiện chậm hơn cần thiết.`],
+            ["Sàn cho độ lệch chuẩn", `không cho σ ước lượng nhỏ hơn một mức (min-std-deviation trong Akka; Cassandra tính φ từ khoảng cách trung bình, không dùng σ).`, `trên mạng thật sự êm, nút chết được phát hiện chậm hơn cần thiết.`],
             ["Hỏi nút khác trước khi loại", `vượt ngưỡng thì cho nút khác kiểm tra, như SWIM.`, `thêm tin và thêm thời gian.`]],
-     after: thin(`Hai sách trong kho mô tả φ và ngưỡng, nhưng không nói tới mức sàn cho σ; con số và tên tham số ở cách 2 lấy theo tài liệu cấu hình của Akka và Cassandra.`) }),
+     after: thin(`Hai sách trong kho mô tả φ và ngưỡng, nhưng không nói tới mức sàn cho σ; con số và tên tham số ở cách 2 lấy theo tài liệu cấu hình của Akka.`) }),
    src:[["DBI",220,"Ch.9 Phi-Accural (cửa sổ trượt, ngưỡng)"],["DBI",221,"Ch.9 (Cassandra, Akka)"],["DDIA",306,"Ch.8 Phi Accrual",{vi:395, viLabel:"Ch.9"}]] },
 
  { short:"SWIM", tag:"4.3 Cơ chế", cls:"", title:"SWIM: thăm dò ngẫu nhiên, gián tiếp, nghi ngờ",

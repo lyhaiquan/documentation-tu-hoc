@@ -95,7 +95,7 @@ const sceneRC = () => {
          cap:`Chỉ khi commit xong giá trị mới hiện ra với mọi người, cùng lúc cho mọi đối tượng giao dịch đã ghi.`}]},
       {t:"Không ghi bẩn", view: dw, beats:[
         {c:{"0,0":["Alice", "accent"], "1,1":["Bob", "red"]},
-         cap:`Ví dụ của Kleppmann: Alice và Bob cùng mua một chiếc xe; mỗi lần mua ghi hai chỗ: chủ xe và người nhận hoá đơn. Bob ghi đè hoá đơn trong lúc Alice chưa commit.`},
+         cap:`Ví dụ của Kleppmann: Alice và Bob cùng mua một chiếc xe; mỗi lần mua ghi hai chỗ: chủ xe và người nhận hoá đơn. Alice ghi chủ xe trước, Bob ghi hoá đơn trước; rồi mỗi người ghi đè chỗ kia trong lúc người kia chưa commit.`},
         {c:{"0,1":["Alice", "accent"], "1,0":["Bob", "red"]}, cp:1,
          cap:`Kết quả: xe về Bob mà hoá đơn gửi Alice. Read committed chặn việc này: ghi lên đối tượng đang bị giao dịch khác ghi dở thì phải chờ.`}]},
       {t:"Cài đặt: khoá dòng và giữ bản cũ", view: imp, beats:[
@@ -136,7 +136,7 @@ const sceneRCFail = () => {
          cap:`Giao dịch 13 trừ 100 ở tài khoản 2: dòng 500 bị đánh dấu xoá bởi 13, dòng 400 do 13 tạo. Cả hai dòng cùng nằm trong bảng.`}]},
       {fix:true, t:"Cách 1 · mỗi giao dịch một ảnh chụp", view: vis, beats:[
         {c:{"0,0":["500", "green"]},
-         cap:`Luật thấy: bỏ qua ghi của giao dịch chưa commit hoặc bắt đầu sau mình. Giao dịch 12 bắt đầu trước 13 nên vẫn thấy 500, dù 13 đã commit.`},
+         cap:`Luật thấy: bỏ qua ghi của giao dịch còn dở lúc mình bắt đầu (dù sau đó nó commit), đã huỷ, hoặc bắt đầu sau mình. Giao dịch 12 bắt đầu trước 13 nên vẫn thấy 500, dù 13 đã commit.`},
         {c:{"1,0":["400", "green"]}, cp:1,
          cap:`Giao dịch 14 bắt đầu sau khi 13 commit nên thấy 400. Người đọc không chặn người ghi và ngược lại. Cái giá: bản cũ phải được dọn rác, và giao dịch chạy lâu giữ bản cũ lại.`}]},
       {fix:true, t:"Cách 2 · cây B chép khi ghi", view: cow, beats:[
@@ -522,7 +522,7 @@ const sceneNew = () => {
         {ev:[[1, 2, "", "amber", 0], [1, 5, "", "amber", 0]], tg:[[1, 3.5, "± ε", "amber", 0, -30]],
          cap:`TrueTime không trả một thời điểm mà trả một <b>khoảng</b> [sớm nhất, muộn nhất]. Độ rộng ε phụ thuộc chất lượng đồng hồ.`},
         {ev:[[0, 5.2, "chờ xong mới báo", "green", 0], [2, 6.6, "mốc sau t", "green", 0]],
-         cap:`Leader chờ cho hết khoảng bất định rồi mới báo commit (commit chờ). Mọi giao dịch bắt đầu sau đó chắc chắn có mốc lớn hơn, nên thứ tự mốc khớp thứ tự thật. CockroachDB, YugabyteDB đi theo hướng này.`}]},
+         cap:`Leader chờ cho hết khoảng bất định rồi mới báo commit (commit chờ). Mọi giao dịch bắt đầu sau đó chắc chắn có mốc lớn hơn, nên thứ tự mốc khớp thứ tự thật. CockroachDB, YugabyteDB theo kiến trúc Spanner nhưng dùng đồng hồ lai (HLC) thay cho TrueTime.`}]},
       {t:"Percolator: giao dịch trên Bigtable", view: pc, beats:[
         {c:{"0,0":["10"], "1,0":["2"]},
          cap:`Percolator thêm giao dịch ảnh chụp cho Bigtable. Mỗi ô có thêm cột <b>khoá</b> và cột <b>ghi</b> (siêu dữ liệu phiên bản đã commit). Hai lần hỏi máy cấp mốc thời gian: lúc bắt đầu và lúc commit.`},
@@ -703,7 +703,7 @@ const STEPS = [
    body: failBody({
      sym:`Người dùng thấy tổng số dư thiếu 100 đồng, tải lại thì đủ. Bản sao lưu khôi phục ra một trạng thái chưa từng tồn tại.`,
      cause:`Read committed chỉ chặn giá trị chưa commit. Nếu giữa hai lần đọc có một giao dịch khác commit, hai lần đọc thấy hai thời điểm khác nhau: <b>đọc lệch</b> (read skew). Với trang web chỉ cần tải lại, nhưng sao lưu mất hàng giờ, truy vấn phân tích và kiểm tra toàn vẹn chạy lâu thì không chấp nhận được.`,
-     fixes:[["Cô lập ảnh chụp bằng MVCC", `mỗi giao dịch đọc một ảnh chụp nhất quán. Mỗi dòng mang mã giao dịch tạo và mã giao dịch xoá; luật thấy bỏ qua ghi của giao dịch chưa commit hoặc bắt đầu sau mình. Người đọc không chặn người ghi.`, `phải dọn bản cũ; giao dịch chạy lâu giữ bản cũ lâu.`],
+     fixes:[["Cô lập ảnh chụp bằng MVCC", `mỗi giao dịch đọc một ảnh chụp nhất quán. Mỗi dòng mang mã giao dịch tạo và mã giao dịch xoá; luật thấy bỏ qua ghi của giao dịch còn dở lúc mình bắt đầu, đã huỷ, hoặc bắt đầu sau mình. Người đọc không chặn người ghi.`, `phải dọn bản cũ; giao dịch chạy lâu giữ bản cũ lâu.`],
             ["Cây B chỉ thêm", `CouchDB, Datomic, LMDB sao chép các trang bị sửa ngược lên tới gốc; mỗi gốc là một ảnh chụp.`, `cần tiến trình nền gom rác và nén.`],
             ["Khoá đọc", `giữ khoá trên mọi thứ đã đọc tới cuối giao dịch.`, `một lần sao lưu dài chặn mọi lần ghi hàng giờ.`]],
      after: note("tip", `Tên gọi rối: Oracle gọi ảnh chụp là <i>serializable</i>, PostgreSQL và MySQL gọi là <i>repeatable read</i>, vì tiêu chuẩn SQL không có khái niệm ảnh chụp (DDIA tr.264). Đọc tài liệu cơ sở dữ liệu của bạn để biết nó thật sự hứa gì.`) }),
