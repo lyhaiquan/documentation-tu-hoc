@@ -52,7 +52,7 @@ export class Manh {
   }
   /* Gộp: đủ 10 khúc cùng cỡ thì nhập thành một, tiện tay bỏ luôn thứ đã xóa */
   gop() { for (;;) { const co = k => Math.floor(Math.log(Math.max(k.vb.length, 1)) / Math.log(this.tang) + 1e-9), nhom = Map.groupBy(this.khuc, co), g = [...nhom.values()].find(x => x.length >= this.tang); if (!g) return; const vb = g.flatMap(k => k.vb.filter((_, d) => !k.xoa.has(d))); this.chep += vb.length; this.khuc = this.khuc.filter(k => !g.includes(k)); if (vb.length) this.khuc.push(new Khuc(vb)) } }
-  chot() { this.lamMoi(); fs.writeFileSync(this.duong + ".moi", JSON.stringify(this.khuc.flatMap(k => k.vb.filter((_, d) => !k.xoa.has(d))))); fs.renameSync(this.duong + ".moi", this.duong + ".khuc"); fs.ftruncateSync(this.fd, 0) }
+  chot() { this.lamMoi(); fs.writeFileSync(this.duong + ".moi", JSON.stringify(this.khuc.flatMap(k => k.vb.filter((_, d) => !k.xoa.has(d)))), { flush: true }); fs.renameSync(this.duong + ".moi", this.duong + ".khuc"); fs.ftruncateSync(this.fd, 0) }
   soLieu(tu) { let n = 0, tong = 0; const df = tu.map(() => 0); for (const k of this.khuc) { n += k.vb.length; tong += k.tong; tu.forEach((x, i) => df[i] += k.tu.get(x)?.so ?? 0) } return { n, tong, df } }
 
   /* Tìm: kết quả hợp của các từ, k cái điểm cao nhất. nhay: bỏ qua cả khối nếu điểm tối đa của nó không lọt nổi bảng */

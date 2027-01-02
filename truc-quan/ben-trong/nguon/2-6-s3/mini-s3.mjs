@@ -43,7 +43,7 @@ export class Kho {
   chon(n, tranh = []) { const ra = []; while (ra.length < n) { const b = () => { for (;;) { const i = Math.floor(this.ngau() * this.o.length); if (!this.o[i].hong && !ra.includes(i) && !tranh.includes(i)) return i } }; const x = b(), y = b(); ra.push(this.o[x].cuoi <= this.o[y].cuoi ? x : y) } return ra }
   put(khoa, du) {
     const id = "v" + ++this.so, manh = this.ma.cat(du), noi = this.chon(manh.length)
-    manh.forEach((x, i) => this.o[noi[i]].viet(`${id}.${i}`, x))                                   // dữ liệu nằm yên trên đĩa trước
+    manh.forEach((x, i) => this.o[noi[i]].viet(`${id}.${i}`, x))                                   // ghi dữ liệu trước (bản thật phải fsync rồi mới đổi mục lục)
     const cu = this.mucLuc.get(khoa); this.mucLuc.set(khoa, { id, noi, dai: du.length }); if (cu) this.bo(cu)   // rồi mới đổi mục lục: một bước, không có lúc nửa chừng
   }
   bo({ id, noi }) { noi.forEach((o, i) => this.o[o].viet(`${id}.${i}`, null)) }

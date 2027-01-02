@@ -243,7 +243,7 @@ function sceneLatency(){
   const CH = V3("chart", {x:[0, 21], y:[1, 2.6], X1:740, xl:"20 yêu cầu, xếp theo thời gian →", yl:"↑ thời gian phản hồi (ms, thang log)",
     xt:[[1, "1"], [10, "10"], [20, "20"]], yt:[[1, "10"], [2, "100"], [lg(300), "300"]]});
   const MARK = [["trung bình", null], ["p50", 9], ["p95", 18], ["p99", 19]];
-  const CAPS = [`Trung bình 39 ms, nhưng 16/20 yêu cầu nhanh hơn thế. Một yêu cầu rất chậm kéo trung bình lên. Trung bình không cho biết người dùng điển hình chờ bao lâu.`,
+  const CAPS = [`Trung bình 39 ms, nhưng 17/20 yêu cầu nhanh hơn thế. Một yêu cầu rất chậm kéo trung bình lên. Trung bình không cho biết người dùng điển hình chờ bao lâu.`,
     `<b>p50</b> (trung vị): một nửa yêu cầu nhanh hơn. Đây là trải nghiệm "điển hình".`,
     `<b>p95</b>: 95% yêu cầu nhanh hơn ${LAT[18]} ms. Các khối hồng là phần đuôi.`,
     `<b>p99</b> = ${LAT[19]} ms. Khách chậm nhất thường là khách nhiều dữ liệu nhất, nên SLO hay đặt trên p99.`];

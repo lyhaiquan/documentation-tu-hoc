@@ -41,14 +41,17 @@ export class Kho {
 
 // Nhiều phiên bản: mỗi dòng ghi lại ai tạo ra và ai xóa nó. Người đọc mang theo một tấm ảnh chụp
 export class NhieuBan {
-  ban = []; xid = 1; dangChay = new Set();
-  batDau() { const x = { id: ++this.xid, chup: { toi: this.xid, dang: new Set(this.dangChay) } }; this.dangChay.add(x.id); return x }
+  ban = []; xid = 1; dangChay = new Map();                                     // ai đang chạy -> ảnh chụp của họ
+  batDau() { const x = { id: ++this.xid, chup: { toi: this.xid, dang: new Set(this.dangChay.keys()) } }; this.dangChay.set(x.id, x.chup); return x }
   xong(x) { this.dangChay.delete(x.id) }
   thay(x, id) { return id === x.id || (id < x.chup.toi && !x.chup.dang.has(id)) }
   doc(x, k) { return this.ban.find(b => b.k === k && this.thay(x, b.xmin) && !(b.xmax && this.thay(x, b.xmax)))?.v }
   sua(x, k, v) { const cu = this.ban.find(b => b.k === k && !b.xmax); if (cu) cu.xmax = x.id; this.ban.push({ k, v, xmin: x.id, xmax: 0 }) }
-  // Dọn: chỉ bỏ bản mà không ai đang chạy còn có thể nhìn thấy
-  don() { const cuNhat = Math.min(...this.dangChay, this.xid + 1), n = this.ban.length; this.ban = this.ban.filter(b => !b.xmax || b.xmax >= cuNhat); return n - this.ban.length }
+  // Dọn: chỉ bỏ bản mà không ai đang chạy còn có thể nhìn thấy. Xét theo ảnh chụp: người sửa chốt rồi, nhưng ai chụp lúc họ còn chạy thì vẫn cần bản cũ
+  don() {
+    const cuNhat = Math.min(this.xid + 1, ...[...this.dangChay.values()].flatMap(c => [c.toi, ...c.dang])), n = this.ban.length;
+    this.ban = this.ban.filter(b => !b.xmax || b.xmax >= cuNhat); return n - this.ban.length;
+  }
 }
 
 if (import.meta.main) {

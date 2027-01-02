@@ -364,14 +364,14 @@ function sceneFrameFail(){
     acts:[
       {fail:true, t:"Lỗi · mỗi read() một tin", beats:[
         {w:"send", cap:`Bên gửi ghi ba tin.`},
-        {w:"read", reads:[["read() → \"xinch\"", "dark"], ["tin 1 = \"xinch\"?!", "red"], ["tin 2 = \"àobạn\"?!", "red"]], cap:`Bên nhận coi mỗi lần đọc là một tin: <b>dính</b> hai tin vào nhau, rồi <b>cắt đôi</b> một tin. Khi chạy cục bộ, mỗi read() thường trùng một write() nên lỗi bị che.`}]},
+        {w:"read", reads:[["read() → \"xinch\"", "dark"], ["tin 1 = \"xinch\"?!", "red"], ["tin 2 = \"àob\"?!", "red"]], cap:`Bên nhận coi mỗi lần đọc là một tin: <b>dính</b> hai tin vào nhau, rồi <b>cắt đôi</b> một tin. Khi chạy cục bộ, mỗi read() thường trùng một write() nên lỗi bị che.`}]},
       {fix:true, t:"Cách 1 · tiền tố độ dài", beats:[
-        {w:"send", lab:["3|xin", "4|chào", "3|bạn"], how:"đọc độ dài trước", cap:`Mỗi tin đi kèm <b>độ dài</b> ở đầu. Store trong sách Go dùng đúng cách này: 8 byte độ dài (lenWidth = 8), thứ tự big endian.`},
-        {w:"read", lab:["3|xin", "4|chào", "3|bạn"], how:"đọc độ dài trước", reads:[["đọc độ dài: 3", "dark"], ["đọc đủ 3 byte: \"xin\" ✓", "green"], ["độ dài 4: \"chào\" ✓", "green"]], cap:`Bên nhận đọc độ dài, rồi đọc <b>đúng chừng ấy byte</b>. Không cần quét nội dung, dữ liệu nhị phân nào cũng được.`}]},
+        {w:"send", lab:["3|xin", "5|chào", "5|bạn"], how:"đọc độ dài trước", cap:`Mỗi tin đi kèm <b>độ dài</b> ở đầu. Store trong sách Go dùng đúng cách này: 8 byte độ dài (lenWidth = 8), thứ tự big endian.`},
+        {w:"read", lab:["3|xin", "5|chào", "5|bạn"], how:"đọc độ dài trước", reads:[["đọc độ dài: 3", "dark"], ["đọc đủ 3 byte: \"xin\" ✓", "green"], ["độ dài 5: \"chào\" ✓", "green"]], cap:`Bên nhận đọc độ dài, rồi đọc <b>đúng chừng ấy byte</b>. Không cần quét nội dung, dữ liệu nhị phân nào cũng được.`}]},
       {fix:true, t:"Cách 2 · ký tự phân cách", beats:[
         {w:"read", lab:["xin⏎", "chào⏎", "bạn⏎"], how:"tách theo xuống dòng", reads:[["gặp ⏎: \"xin\" ✓", "green"], ["gặp ⏎: \"chào\" ✓", "green"], ["gặp ⏎: \"bạn\" ✓", "green"]], cap:`Kết thúc mỗi tin bằng một ký tự riêng (xuống dòng), như HTTP/1 và nhiều giao thức chữ. Cái giá: nội dung có ký tự đó thì phải <b>escape</b>.`}]},
       {fix:true, t:"Cách 3 · đọc cho đủ", beats:[
-        {w:"read", lab:["3|xin", "4|chào", "3|bạn"], how:"io.ReadFull", reads:[["read trả 2/3 byte", "amber"], ["đọc tiếp 1 byte", "amber"], ["đủ 3 byte: \"xin\" ✓", "green"]], cap:`Ngay cả khi biết độ dài, một lần read() có thể trả <b>thiếu</b>. Phải đọc lặp tới khi đủ (io.ReadFull trong Go), hoặc dùng ReadAt trên file như store của sách.`}]},
+        {w:"read", lab:["3|xin", "5|chào", "5|bạn"], how:"io.ReadFull", reads:[["read trả 2/3 byte", "amber"], ["đọc tiếp 1 byte", "amber"], ["đủ 3 byte: \"xin\" ✓", "green"]], cap:`Ngay cả khi biết độ dài, một lần read() có thể trả <b>thiếu</b>. Phải đọc lặp tới khi đủ (io.ReadFull trong Go), hoặc dùng ReadAt trên file như store của sách.`}]},
     ],
     draw: frameDraw,
   });

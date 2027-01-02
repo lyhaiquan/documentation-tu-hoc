@@ -26,12 +26,13 @@ export class Bien {
     if (cu && cu.het > this.gio()) return this.tra(res, cu, "HIT");
     if (this.gom && this.dang.has(khoa)) {                                    // đã có người đi lấy: đợi header rồi xem ké
       const m = await this.dang.get(khoa);
+      if (m.ma === 304 && cu) return this.tra(res, cu, "HIT");                // gốc bảo bản cũ vẫn đúng: đưa bản cũ, đừng đưa câu 304 rỗng
       if (m.song > 0) return this.tra(res, m, "HIT");                         // của chung thì chia, của riêng thì tự đi lấy
     }
     const luc = this.gio(), di = this.layGoc(req, cu?.h.etag);
     this.dang.set(khoa, di);
     const m = await di;
-    if (m.ma === 304) { cu.het = this.gio() + cu.song; this.dang.delete(khoa); return this.tra(res, cu, "REVALIDATED"); }
+    if (m.ma === 304 && cu) { cu.het = this.gio() + cu.song; this.dang.delete(khoa); return this.tra(res, cu, "REVALIDATED"); }
     m.song = m.ma === 200 ? m.song : 0;
     m.nhan = (m.h["cache-tag"] ?? "").split(",").filter(Boolean);
     m.xong.then(() => {
